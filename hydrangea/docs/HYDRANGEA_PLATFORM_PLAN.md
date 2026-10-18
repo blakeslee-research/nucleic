@@ -1153,7 +1153,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, uncommitted, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1275,6 +1275,26 @@ because siblings' edits broke the live build):
 - Purity 180/8, unchanged. Convergence 549/0, protocol-abi byte-identical.
 
 Not run: a hydrangeaOS host kernel with the writer parameter (K2's QEMU item), and Darwin.
+
+*2026-10-17 (slice 7 built, uncommitted; D1 plan §3.9–§3.10).* `hydrangead` is packaged and a
+non-root daemon can pair.
+
+- **Persistence root.** `HydrangeaNode.Configuration.persistenceRoot` (additive, nil by default and
+  not encoded) roots the node's documents, secrets and legacy defaults below one directory;
+  `hydrangead` passes its node store. Two daemons under one user and one `HOME` no longer collide,
+  and a daemon under an account with no home (uid 65534) no longer fails its paired-devices gate.
+  The app's `.live` path is unchanged.
+- **Packaging.** A systemd unit (dedicated `hydrangead` user), an opt-in rung-2 drop-in (uid 0,
+  `Delegate=yes`, the writer cgroup documented), a launchd plist (parsed, not run on Darwin) and
+  `packaging/deb/build.sh`, which built a 27 MB arm64 `hydrangead_0.4.0_arm64.deb`. Installed with
+  `dpkg -i` in a scratch container, `hydrangead --check` and a v1 `status` run from the unit's own
+  `ExecStart` as the service account. systemd itself did not run.
+- **Pairing.** `hydrangead pair --open` prints the code and waits for the device (y/N at a
+  terminal), `hydrangead pair --code <code>` joins. Two real daemons as a non-root user paired.
+- **A bug the non-root e2e found** (`HydrangeaMesh/NIOLANTransport.swift`): TCP_NODELAY was set at
+  `SOL_SOCKET`, where its value 1 is `SO_DEBUG`. A root process set that silently; any other uid got
+  `EACCES`, so a non-root node could neither dial nor accept over NIO LAN. Fixed (two tokens).
+- Purity 180/8, convergence 549/0, corpora byte-identical. Darwin not run.
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;

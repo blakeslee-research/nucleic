@@ -213,6 +213,9 @@ public struct HydrangeadCheckReport: Sendable {
             "  profile headless, kind \(configuration.node.kind), transports "
                 + "[\(configuration.node.transports.map(\.rawValue).sorted().joined(separator: ", "))], "
                 + "store \(configuration.nodeStoreRoot.path)")
+        lines.append(
+            "  persistence: identity, paired devices, settings and secrets below the store "
+                + "(not the account's home)")
         lines.append("")
         lines.append("control")
         let control = configuration.control

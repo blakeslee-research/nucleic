@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "stateDirectory": "/var/lib/hydrangead",
+  "runtimeDirectory": "/run/hydrangead",
+  "node": {
+    "transports": ["lan"]
+  },
+  "control": {
+    "allowedGroups": ["hydrangead"]
+  },
+  "workspaces": {
+    "cgroupParent": "/hydrangea.workspaces",
+    "writerCgroup": "/system.slice/hydrangead.service",
+    "runtime": "crun"
+  }
+}

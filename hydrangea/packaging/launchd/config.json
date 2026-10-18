@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "stateDirectory": "/var/db/hydrangead",
+  "runtimeDirectory": "/var/db/hydrangead/run",
+  "node": {
+    "transports": ["lan"]
+  },
+  "control": {
+    "allowedGroups": ["admin"]
+  }
+}

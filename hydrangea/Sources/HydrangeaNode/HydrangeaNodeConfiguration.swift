@@ -157,6 +157,11 @@ public extension HydrangeaNode {
         /// HYDRANGEA_LEASES_C5_PLAN.md). Empty, the default, serves no leases; `host` is never
         /// served. Serving also needs `Delegates.workspaceLeases`. Omitted when encoded while empty.
         public var leaseServing: Set<WorkspaceClass> = []
+        /// A directory the node keeps its persistence below, in place of the per-user Application
+        /// Support, user defaults and secret medium (D1 slice 7). Nil, the default, keeps those
+        /// and is omitted when encoded; a headless host passes its state directory so two nodes
+        /// under one user, or a node under an account with no home, do not share or lack paths.
+        public var persistenceRoot: URL? = nil
 
         public init(
             hostName: String,
@@ -200,6 +205,7 @@ public extension HydrangeaNode {
             case traceEnabled
             case redoPolicy
             case leaseServing
+            case persistenceRoot
         }
 
         /// Writes each field as the synthesized encoder did, then the two evacuation hints only
@@ -232,6 +238,7 @@ public extension HydrangeaNode {
             if !leaseServing.isEmpty {
                 try container.encode(leaseServing.map(\.rawValue).sorted(), forKey: .leaseServing)
             }
+            try container.encodeIfPresent(persistenceRoot, forKey: .persistenceRoot)
         }
 
         /// Configurations persisted before profiles existed describe the only then-supported
@@ -272,6 +279,7 @@ public extension HydrangeaNode {
             self.leaseServing = Set(
                 try container.decodeIfPresent([String].self, forKey: .leaseServing)?
                     .compactMap(WorkspaceClass.init(rawValue:)) ?? [])
+            self.persistenceRoot = try container.decodeIfPresent(URL.self, forKey: .persistenceRoot)
         }
     }
 

@@ -189,7 +189,8 @@ public actor HydrangeaNode {
                 hostObservation: delegates.hostObservation,
                 hostControl: delegates.hostControl,
                 appMessages: delegates.appMessages,
-                liveViews: delegates.liveViews))
+                liveViews: delegates.liveViews,
+                persistenceRoot: configuration.persistenceRoot))
     }
 
     /// Shared by both public construction routes (the facade and the dependency-injected one).

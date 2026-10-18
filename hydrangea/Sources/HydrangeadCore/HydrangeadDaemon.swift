@@ -28,7 +28,7 @@ import HydrangeaWorkspacesLinux
 /// - The local control socket, API v1 (``HydrangeadControlEndpoint``), and the slice-1 v0 socket
 ///   only when `control.legacyV0` asks for it (``HydrangeadControlServer``).
 public final class HydrangeadDaemon: @unchecked Sendable {
-    public static let version = "hydrangead 0.3.0 (D1 slice 3, host-kernel rung)"
+    public static let version = "hydrangead 0.4.0 (D1 slice 7, packaging)"
 
     public let configuration: HydrangeadConfiguration
     public let configurationPath: String?

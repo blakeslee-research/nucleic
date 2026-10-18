@@ -233,9 +233,11 @@ public struct HydrangeaNodeServerDependencies: Sendable {
         hostObservation: any HydrangeaHostObservationDelegate,
         hostControl: (any HydrangeaHostControlDelegate)?,
         appMessages: (any HydrangeaAppMessageDelegate)? = nil,
-        liveViews: (any HydrangeaLiveViewDelegate)? = nil
+        liveViews: (any HydrangeaLiveViewDelegate)? = nil,
+        persistenceRoot: URL? = nil
     ) -> Self {
-        let persistenceRuntime = HydrangeaPersistenceRuntime.live
+        let persistenceRuntime = persistenceRoot.map { HydrangeaPersistenceRuntime.live(root: $0) }
+            ?? HydrangeaPersistenceRuntime.live
         return HydrangeaNodeServerDependencies(
             identityLoader: .live(secretStore: persistenceRuntime.identitySecretStore),
             pairedStoreFactory: .live,

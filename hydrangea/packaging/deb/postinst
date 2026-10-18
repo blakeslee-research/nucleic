@@ -1,0 +1,38 @@
+#!/bin/sh
+# hydrangead postinst: the account, the state directory, the unit.
+set -e
+
+user=hydrangead
+state=/var/lib/hydrangead
+
+case "$1" in
+configure)
+    if ! getent passwd "$user" >/dev/null; then
+        if command -v adduser >/dev/null 2>&1; then
+            adduser --system --group --home "$state" --no-create-home \
+                --gecos "Hydrangea host daemon" "$user" >/dev/null
+        else
+            groupadd --system "$user" 2>/dev/null || true
+            useradd --system --gid "$user" --home-dir "$state" --no-create-home \
+                --shell /usr/sbin/nologin --comment "Hydrangea host daemon" "$user"
+        fi
+    fi
+
+    # The node's identity, paired devices and secrets live below here; nothing else may read it.
+    install -d -o "$user" -g "$user" -m 0700 "$state" "$state/work"
+
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+        systemctl enable hydrangead.service >/dev/null 2>&1 || true
+        # A restart picks up a new binary; a first install starts it.
+        systemctl restart hydrangead.service || true
+    fi
+
+    if grep -qs 'hydrangeaos_gate\.writer=' /proc/cmdline 2>/dev/null; then
+        echo "hydrangead: this kernel carries hydrangeaos_gate.writer; for rung 2 install the" >&2
+        echo "  drop-in in /usr/share/doc/hydrangead/examples/rung2.conf (see hydrangead.service)." >&2
+    fi
+    ;;
+esac
+
+exit 0

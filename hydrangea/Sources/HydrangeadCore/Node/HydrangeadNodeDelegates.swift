@@ -68,6 +68,10 @@ enum HydrangeadNodeFactory {
             profile: .headless,
             alwaysOnHint: true)
         node.traceEnabled = configuration.node.traceEnabled
+        // Identity, paired devices and settings live below the state directory, not in the
+        // account's home: two daemons under one user stay apart, and a service account with no
+        // home directory works.
+        node.persistenceRoot = configuration.nodeStoreRoot
         return node
     }
 

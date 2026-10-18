@@ -1,8 +1,9 @@
 # Hydrangea D1: `hydrangead`
 
-Status: IN PROGRESS, 2026-10-16. The plan was PROPOSED and slice 1 built that day (committed in
-fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
-host-kernel rung; the old "plugins run" slice is now 4). Item D1 of
+Status: IN PROGRESS, 2026-10-17. The plan was PROPOSED and slice 1 built on 2026-10-16 (committed
+in fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
+host-kernel rung; the old "plugins run" slice is now 4). Slice 7 (packaging) was built on
+2026-10-17, uncommitted, Linux only. Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -51,7 +52,7 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | 4 | Plugins run: link the plugin targets as A2 P9a-d land them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P9 (§5) |
 | 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
-| 7 | Packaging: systemd/launchd units, headless pairing by code, the `.deb` | todo |
+| **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, uncommitted, Linux green; Darwin and a running systemd not run (§3.9) |
 
 L2's microVM engine needs no slice of its own: when it lands, the daemon fills `LinuxHostEngines.microVM`
 the way slice 3 fills `hostKernel`, behind the same container provider.
@@ -334,7 +335,8 @@ stranger. The real second uid is exercised end to end (§3.6).
 **v0.** The slice-1 JSON-over-HTTP API stays for one release behind `control.legacyV0`, which is off
 by default. It runs on `control-v0.sock`, keeps filesystem auth only and has no peer-credential
 check. The plan said v1 replaces it; the switch exists so a plugin under development keeps working
-through the change. It is removed in slice 7.
+through the change. Slice 7 did not remove it (nothing in the packaging uses it, it stays off by
+default and a test pins it); it goes with D2, once the old runner control plane no longer needs it.
 
 **Configuration** (additive, still version 1):
 
@@ -569,6 +571,135 @@ branches are compiled out of the Linux build and were reasoned only.
 - **Gates.** Purity 180 hits / 8 unclassified, unchanged, with zero hits under the new files.
   Convergence 549 PASS / 0 DRIFT, protocol-abi 541/541 byte-identical; no other corpus changed.
 
+### 3.9 Slice 7 as built (2026-10-17): packaging
+
+**The node's persistence root.** `HydrangeaPersistenceRuntime.live` derived every path from the
+account running the process: Application Support, the user defaults domain and the platform secret
+medium. A daemon needs the opposite.
+
+- *Two daemons under one user* collided on the host identity.
+- *A daemon under a service account with no home* (uid 65534, `HOME=/nonexistent`) could not create
+  those paths, and its paired-devices gate reported `persistence file.paired-devices.v1 …
+  verificationFailed`. That was the whole cause: a path problem, not a permission model problem.
+
+The fix is additive:
+
+- `HydrangeaNode.Configuration.persistenceRoot: URL?` (nil by default, omitted when encoded, so the
+  app's configuration bytes and its `.live` path are unchanged). `HydrangeaNode.init(configuration:
+  delegates:)` passes it to `HydrangeaNodeServerDependencies.live(…, persistenceRoot:)`, which uses
+  the new `HydrangeaPersistenceRuntime.live(root:)` when it is set.
+- `live(root:)` (new file `Persistence/HydrangeaRootedPersistence.swift`) puts everything below
+  `<root>/hydrangea/`, the same document subtree the app uses below its store root:
+  `identity/paired-devices.json` and the other node documents (`HydrangeaPersistencePaths`);
+  `secrets/<account>` (0600 files in a 0700 directory, every platform, no keychain);
+  `legacy/*.json` for what the app keeps in user defaults (session mirrors, settings, credential
+  tombstones) and `legacy/paired-devices.json`. `HydrangeaRootedLegacyPersistencePort` has the
+  standalone port's shapes and validation, over files, so the user defaults are never touched.
+- `hydrangead` sets `persistenceRoot = nodeStoreRoot` (`stateDirectory/node`). `--check` says so.
+  Nothing is read from `HOME`, `XDG_*` or `NUCLEIC_SECRETS_DIR` for the persistence gates.
+
+**Units.** All under `hydrangea/packaging/`.
+
+| File | What |
+|---|---|
+| `systemd/hydrangead.service` | the default host: `User=hydrangead`, `ExecStart=/usr/bin/hydrangead --config /etc/hydrangead/config.json`, `StateDirectory=hydrangead` (0700), `RuntimeDirectory=hydrangead` (0710), `KillMode=mixed`, `NoNewPrivileges=yes`; shell-only rung, nothing privileged |
+| `systemd/hydrangead-rung2.conf` | the opt-in drop-in for rung 2: `User=root`, `Group=hydrangead`, `Delegate=yes`, `TasksMax=infinity`; sets nothing the gate probe or crun needs removed (no `CapabilityBoundingSet`, `PrivateUsers`, `RestrictNamespaces`, `ProtectControlGroups`, `SystemCallFilter`) |
+| `config/config.json`, `config/config.rung2.json` | the packaged configuration (LAN transport, the `hydrangead` group may use the control socket) and its rung-2 variant (`workspaces.writerCgroup` `/system.slice/hydrangead.service`) |
+| `launchd/org.hydrangea.hydrangead.plist`, `launchd/config.json`, `launchd/README.md` | a LaunchDaemon as `_hydrangead` with `/var/db/hydrangead` for state and runtime; the `admin` group may use the control socket |
+
+*The writer cgroup.* systemd places the service in `/system.slice/hydrangead.service`. That path
+must be the kernel's `hydrangeaos_gate.writer=` (boot parameter) and `workspaces.writerCgroup`. The
+containers' cgroups live at `workspaces.cgroupParent` (`/hydrangea.workspaces`), at the cgroup2 root
+and outside the writer's subtree, because the kernel trusts "this cgroup or below". `Delegate=yes`
+gives the daemon its own subtree (the exec cgroups it registers as gate subjects) without systemd
+reclaiming it. Rung 2 is a different identity (uid 0 with `CAP_MAC_ADMIN` in the initial user
+namespace, user namespaces available for crun), so it is a drop-in the operator installs, never
+something the package does for them. A test pins that the base unit has no `Delegate` and no
+capabilities and that the drop-in restricts nothing.
+
+**The CLI.** `hydrangead pair` is first class, over the existing v1 verbs (`pairingOpen`,
+`pairingRequests`, `pairingRespond`, `pairingJoin`, `pairedDevices`, `pairingClose`); no protocol
+change.
+
+- `hydrangead pair --open [--no-wait] [--timeout s]` opens a window and prints the code alone on
+  stdout (unbuffered, so `code=$(hydrangead pair --open --no-wait)` works). Unless `--no-wait`, it
+  then waits. Each request is shown with its authenticated key and answered `y/N` at a terminal;
+  with no terminal it leaves the request pending and says how to answer it (`hydrangead control
+  pair accept <id>`). It exits 0 when a new device is paired, closes the window on Ctrl-C or the
+  timeout (default 300 s) and exits 1.
+- `hydrangead pair --code <code>` joins another host's mesh and prints the peer.
+- `--config <path>` / `--socket <path>` as for `control`. `hydrangead control pair …` still works.
+
+**The `.deb`.** `packaging/deb/build.sh [--binary p | --build] [--version v] [--arch a] [--out d]
+[--scratch-path d] [--no-strip]` produces `hydrangead_<version>_<arch>.deb`; the version is read from
+`hydrangead --version`. By default it builds `swift build -c release --product hydrangead
+--static-swift-stdlib` (the Swift runtime and Foundation are linked in, so the package needs system
+libraries only) and strips the binary.
+
+- *Depends* come from `dpkg-shlibdeps` on the binary, so they are exact for the build host's
+  distribution (a hard-coded noble set is the fallback), plus `adduser`. Built on swift:6.3-noble:
+  `libarchive13t64, libbz2-1.0, libc6, libcurl4t64, libgcc-s1, liblzma5, libssl3t64, libstdc++6,
+  zlib1g, adduser`.
+- *Recommends:* `crun, cloud-hypervisor, virtiofsd, util-linux`.
+- *Contents:* `/usr/bin/hydrangead`, `/usr/lib/systemd/system/hydrangead.service`,
+  `/etc/hydrangead/config.json` (a conffile), `/usr/share/doc/hydrangead/{README.packaging.md,
+  copyright, examples/rung2.conf, examples/config.rung2.json}`.
+- *postinst* creates the `hydrangead` system user and group and `/var/lib/hydrangead` (and `work/`)
+  at 0700, then, when systemd is running, `daemon-reload`, `enable` and `restart`; it prints a
+  notice when the kernel command line carries `hydrangeaos_gate.writer`. *prerm* stops and disables.
+  *postrm* `remove` keeps the node's identity, `purge` deletes the state, the configuration and the
+  account.
+
+### 3.10 Validation (slice 7)
+
+Linux only, in a scratch swift:6.3-noble container with `-j 2`, `--scratch-path` under `hydrangea/
+.build`, root there, and `libarchive-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev`. A sibling's
+in-flight test file broke the whole-package test build, so the build ran from a HEAD snapshot with
+this slice's files laid over it. No VM was used; Darwin was not run.
+
+- **Tests.**
+  - HydrangeadControlTests + HydrangeadCoreTests + HydrangeaToolServerTests: 77 tests in 19 suites
+    (was 71 in 18), three runs in a row. New in `HydrangeadPackagingTests` (6): the unit, the
+    drop-in, the configurations agreeing with the unit's directories and the writer, the plist
+    parsing and agreeing with its configuration, the maintainer scripts, and two in-process daemons
+    with different state directories whose persistence both verify with different identities.
+  - HydrangeaNodeTests `HydrangeaRootedPersistenceTests` (6): every gate verified with 0600 secrets
+    in a 0700 directory and nothing outside `hydrangea/`; two roots hold different identities and
+    paired-devices files; a restart keeps the identity; the legacy port round trips and refuses
+    malformed documents; the configuration field is absent by default and round-trips; two real
+    in-process nodes with different roots verify and hold different identities.
+  - 165 tests in 36 suites pass over the persistence suites, `NIOLANTransportTests`,
+    `LinuxNodePairingEndToEndTests`, `HydrangeaNodeProfileTests` and the above.
+- **The package, installed.** `dpkg -i hydrangead_0.4.0_arm64.deb` (27 MB; the unstripped binary was
+  291 MB) created the account `hydrangead` (uid 100) and `/var/lib/hydrangead` (0700). As that
+  account with `env -i`, `hydrangead --check` printed the ladder (shell-only here, no KVM and no
+  securityfs), `launchers: host`, `node: profile headless, kind cloud, transports [lan], store
+  /var/lib/hydrangead/node` and `control: socket /run/hydrangead/control.sock, api hydrangead-control
+  v1, peer credentials: the daemon's user and groups [hydrangead]`.
+- **The unit's `ExecStart`, run directly.** systemd itself is not running in the container, so the
+  `ExecStart` line was read out of the installed unit and run as `hydrangead` with the directories
+  systemd would prepare (`/run/hydrangead` 0710). The daemon came up (`running; tool endpoint
+  /run/hydrangead/tools.sock, control /run/hydrangead/control.sock`) with `control.sock` 0660,
+  `tools.sock` 0600 and `node/` populated. A v1 `status` from uid 65534 with supplementary group
+  `hydrangead` answered `hydrangead 0.4.0 (D1 slice 7, packaging)`, `node.server`/`client`
+  `running` and `problems: []`. Root, which is not in the group, got `unauthorized`.
+- **The non-root failure, fixed.** The same daemon as uid 65534 with no `HOME` (`env -i`) and its own
+  state directory: `problems: []`. Before the change the same run reported `persistence
+  file.paired-devices.v1 … verificationFailed`.
+- **Two daemons, one user, one `HOME`.** Two installed `hydrangead` processes as the `hydrangead`
+  user, `HOME=/var/lib/hydrangead` for both, only their state directories differing. `pair --open`
+  on A (stdout is the 553-character code), `pair --code` on B; A's request lists B's authenticated
+  key, `control pair accept` (and, in a second run under a pty, `y` at the prompt) approves it, and
+  both exit 0. Each lists the other in `pair devices`, both report `server`/`client` `running` with
+  no problems, and each state directory holds its own `secrets/com.nucleic.host.identity`.
+- **Gates.** Purity 180 hits / 8 unclassified, unchanged, with no hit in the new files (the two
+  `setSession…` MIGRATE rows are slice 2's). Convergence 549 PASS / 0 DRIFT, protocol-abi 541/541
+  byte-identical. No `fixtures/hydrangead-control/v1` vector changed (no body gained a field), and
+  `ProtocolABIFixtureTests` and the lease golden pass.
+- **Not run:** systemd running the unit (so the `RuntimeDirectory`/`StateDirectory` handling,
+  `KillMode`, and `Delegate=yes` are as written, not observed); rung 2 under the unit on a hydrangeaOS
+  kernel; the launchd plist on macOS; an amd64 package; publishing to the apt repository.
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -632,8 +763,9 @@ branches are compiled out of the Linux build and were reasoned only.
      `stateDirectory`: Application Support, user defaults and the secret directory are per user.
      So a second daemon run by the same user collides on the host identity ("startup persistence
      preparation did not verify"). The e2e isolates each daemon with its own `HOME`,
-     `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `NUCLEIC_SECRETS_DIR`. Rooting the node's persistence
-     under `stateDirectory` is a daemon item for slice 7.
+     `XDG_DATA_HOME`, `XDG_CONFIG_HOME` and `NUCLEIC_SECRETS_DIR`. *Resolved in slice 7 (§3.9):*
+     the node's persistence is rooted at `stateDirectory/node`, and the e2e now needs only two state
+     directories. That e2e had also run as root; as a non-root user it exposed finding 20.
 9. **The node control delegate spells two gated stems.** `HydrangeaHostControlDelegate` requires
    `setSessionAutoShip` and `setSessionShipBranch`, so every conformer carries `autoship` and
    `shipBranch` identifiers. They are baselined MIGRATE in
@@ -710,6 +842,36 @@ branches are compiled out of the Linux build and were reasoned only.
     under the cgroup2 mount). The daemon's gate probe adds that: "run hydrangead as uid 0 (this
     process is uid N)".
 
+19. **A daemon under an account with no home failed its paired-devices gate (slice 3's "node
+    persistence problem").** The cause was the per-user paths, not permissions: `nobody`'s home is
+    `/nonexistent`, so Application Support (`~/.local/share`) and the legacy paired-devices file
+    could not be created. Rooting the persistence at the state directory removes the dependence
+    (§3.9). The same rooting makes the secrets 0600 files below the state directory on every
+    platform, including Darwin, where a LaunchDaemon account has no login keychain.
+20. **TCP_NODELAY was set at the wrong socket level in the NIO LAN transport, so a non-root node
+    could neither dial nor accept.** `NIOLANTransport` used `ChannelOptions.socketOption(.tcp_nodelay)`,
+    which NIO applies at `SOL_SOCKET`. There the value 1 is `SO_DEBUG`, which needs
+    `CAP_NET_ADMIN`. A root process set `SO_DEBUG` silently (so the slice-2 root e2e and the node
+    pairing test passed); any other uid got `EACCES` in channel initialisation: `strace` showed
+    `setsockopt(SOL_SOCKET, SO_DEBUG, [1]) = -1 EACCES`, then `close`, and a dialer never reached
+    `connect()` (`pair --code` answered `pairingFailed: unreachable` at once). The accepted-child
+    option had the same flaw. Fixed in `NIOLANTransport.swift` (both options are now
+    `ChannelOptions.tcpOption(.tcp_nodelay)`); proven by the non-root two-daemon e2e (§3.10). No unit
+    test: the option is applied inside NIO's channel initialiser and `NIOLANChannel` keeps its
+    channel private, so an in-process test as root cannot see the difference; only a non-root
+    process fails.
+21. **Even root cannot use the control socket unless it is in the allowed group.** The authorizer
+    admits the daemon's own uid or a member of `control.allowedGroups`. Root is neither, so
+    `sudo hydrangead control …` answers `unauthorized` (§3.10). That is deliberate and consistent
+    with the kernel-checked model; the packaged README says to `usermod -aG hydrangead <user>`.
+22. **The LAN port is still remembered in user defaults.** `HydrangeaTransportManager` reads and
+    writes `nucleic.sync.lanPort` in `UserDefaults.standard`, so daemons that share a user share that
+    preference: the second falls to an ephemeral port because the remembered one is taken. It is
+    harmless (the pairing code carries the real port), but it is the one remaining per-user
+    persistence the rooted runtime does not cover, in `Server/`, outside slice 7's scope. Likewise
+    the other `UserDefaults.standard` readers in `HydrangeaMesh` (tailnet transport set, relay
+    access, wide-area discovery) are not rooted; none of them is on the headless path today.
+
 ## 5. What slice 4 needs (from slices 2 and 3)
 
 - **The `installed` arm of `HydrangeadSessionController`.** `start` should make the backend
@@ -751,9 +913,23 @@ branches are compiled out of the Linux build and were reasoned only.
   - slice 3 (built): the runner's containers run on rung 2 under crun, gated by the host kernel;
   - slice 4, so dispatched chats execute;
   - slice 5, which puts the runner credential vault on the SDK credential port;
-  - slice 7, which switches the image to the `.deb`/binary;
-  - a store migration step beside the node's store, under the frozen `carbon/` rules;
-  - the node's Linux inbound listener, so a runner can pair (finding 8).
+  - slice 7 (built): the image switches to the `.deb`. What remains for D2 on the package side:
+    - publish it to the hydrangeaOS apt repository (signing and the repository layout are not part
+      of the build script) and build `amd64` as well as the `arm64` that was built;
+    - confirm `crun`, `cloud-hypervisor` and `virtiofsd` exist in that repository under those
+      names (the `Recommends` are the C1 plan's names, unverified against an index);
+    - run the unit under a real systemd: `RuntimeDirectory`/`StateDirectory` handling, `KillMode=
+      mixed` on stop, and the rung-2 drop-in on a hydrangeaOS kernel booted with
+      `hydrangeaos_gate.writer=/system.slice/hydrangead.service` (K2's QEMU item);
+    - the runner image's boot sequence installs the drop-in and `config.rung2.json` itself (the
+      package never does, by design), and adds the runner's operators to the `hydrangead` group;
+    - `control.legacyV0` and `HydrangeadControlServer` go when the old runner control plane no
+      longer needs them;
+  - a store migration step beside the node's store, under the frozen `carbon/` rules (the rooted
+    runtime puts the node documents at `stateDirectory/node/hydrangea/…`, the same relative layout
+    as the app's store root, so a migrated `carbon/` tree drops in);
+  - the node's Linux inbound listener, so a runner can pair (finding 8): built, and now proven for a
+    non-root daemon (finding 20).
 - **D3 (Phases 10, 12, 13):** nothing from D1 beyond the package shape; the relay
   (`cloud/...-edge`) move can proceed independently. iOS (Phase 12) never links `HydrangeadCore`.
 - **The app adopting the SDK server** (after D1): `NucleicToolEndpoint` registers its platform and

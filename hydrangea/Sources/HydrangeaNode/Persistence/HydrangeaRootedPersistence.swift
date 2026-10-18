@@ -1,0 +1,253 @@
+import Foundation
+import HydrangeaContinuity
+import HydrangeaCore
+import HydrangeaMesh
+import HydrangeaProtocol
+
+// A node whose persistence lives below one directory the host names (D1 slice 7).
+//
+// `HydrangeaPersistenceRuntime.live` derives everything from the user running the process:
+// Application Support, the user defaults domain and the platform secret medium. That is right for
+// an app and wrong for a daemon, in two ways. Two daemons run by one user collide on the host
+// identity, and a daemon run as a service account with no home directory (`nobody`,
+// `/nonexistent`) cannot create the per-user paths at all, so its paired-devices gate fails with
+// `verificationFailed`. `live(root:)` takes both from one directory instead: documents, secrets,
+// and the three values the app keeps in user defaults.
+//
+// Layout below `root` (the same `hydrangea/` document subtree the app uses below its store root):
+//
+//     <root>/hydrangea/identity/paired-devices.json     node documents (HydrangeaPersistencePaths)
+//     <root>/hydrangea/settings/...
+//     <root>/hydrangea/secrets/<account>                0600 files in a 0700 directory
+//     <root>/hydrangea/legacy/<document>.json           what the app keeps in user defaults
+//     <root>/hydrangea/legacy/paired-devices.json       the pre-node paired-devices file
+
+extension HydrangeaPersistenceRuntime {
+    /// Persistence rooted at `root`: no Application Support, no user defaults, no keychain. The
+    /// app never passes a root and keeps `live` byte for byte; a daemon passes its state
+    /// directory.
+    public static func live(root: URL) -> HydrangeaPersistenceRuntime {
+        let layout = HydrangeaRootedPersistenceLayout(root: root)
+        let markers = HydrangeaImportMarkerStore(url: layout.paths.importMarkers)
+        let secrets = HydrangeaRootedFileSecretStore(directory: layout.secretsDirectory)
+        return HydrangeaPersistenceRuntime(
+            // Never read or written: the rooted legacy port below does not use user defaults.
+            verifyingDefaults: HydrangeaVerifyingUserDefaults(
+                defaults: UserDefaults(suiteName: "org.hydrangea.node.rooted") ?? .standard,
+                domainName: "org.hydrangea.node.rooted"),
+            legacyPortFactory: { _ in
+                HydrangeaRootedLegacyPersistencePort(
+                    documentsDirectory: layout.legacyDirectory,
+                    pairedDevicesURL: layout.legacyPairedDevices)
+            },
+            legacySecretStore: secrets,
+            nodeSecretStore: secrets,
+            persistencePaths: layout.paths,
+            legacyPairedDevicesURL: layout.legacyPairedDevices,
+            importMarkers: markers,
+            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+            dispatchServingGate: HydrangeaPersistenceServingControl(
+                enable: {}, disable: {}, isEnabled: { true }))
+    }
+}
+
+/// Every path a rooted node persists to, as a pure function of the root.
+struct HydrangeaRootedPersistenceLayout: Sendable, Equatable {
+    let root: URL
+
+    var paths: HydrangeaPersistencePaths { HydrangeaPersistencePaths(durabilityStoreRoot: root) }
+    var secretsDirectory: URL {
+        paths.hydrangeaRoot.appendingPathComponent("secrets", isDirectory: true)
+    }
+    var legacyDirectory: URL {
+        paths.hydrangeaRoot.appendingPathComponent("legacy", isDirectory: true)
+    }
+    var legacyPairedDevices: URL {
+        legacyDirectory.appendingPathComponent("paired-devices.json")
+    }
+}
+
+/// The platform secret medium for a rooted node: 0600 files in a 0700 directory, one per account
+/// string, on every platform. A system daemon has no login keychain to use, and a file the
+/// daemon's own account owns is what its state directory already is.
+struct HydrangeaRootedFileSecretStore: VerifiedSecretStore {
+    let directory: URL
+
+    private func url(for account: String) -> URL {
+        directory.appendingPathComponent(account.replacingOccurrences(of: "/", with: "_"))
+    }
+
+    func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        do {
+            return .present(try Data(contentsOf: url(for: account)))
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain,
+                nsError.code == CocoaError.fileReadNoSuchFile.rawValue
+            {
+                return .absent
+            }
+            return .failure(SecretStoreFailure(
+                operation: .read, code: nsError.code, message: "Secret file read failed"))
+        }
+    }
+
+    func writeSecret(
+        service: String?, account: String, data: Data
+    ) -> SecretStoreMutationStatus {
+        do {
+            try SecretFile.createDirectory(at: directory)
+            try SecretFile.write(data, to: url(for: account))
+            return .success
+        } catch {
+            let nsError = error as NSError
+            return .failure(SecretStoreFailure(
+                operation: .write, code: nsError.code, message: "Secret file write failed"))
+        }
+    }
+
+    func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        do {
+            try FileManager.default.removeItem(at: url(for: account))
+            return .success
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain,
+                nsError.code == CocoaError.fileNoSuchFile.rawValue
+            {
+                return .success
+            }
+            return .failure(SecretStoreFailure(
+                operation: .remove, code: nsError.code, message: "Secret file removal failed"))
+        }
+    }
+
+    func get(service: String?, account: String) -> Data? {
+        guard case .present(let data) = readSecret(service: service, account: account) else {
+            return nil
+        }
+        return data
+    }
+
+    @discardableResult
+    func set(service: String?, account: String, data: Data) -> Bool {
+        writeSecret(service: service, account: account, data: data) == .success
+    }
+
+    func remove(service: String?, account: String) {
+        _ = removeSecret(service: service, account: account)
+    }
+}
+
+/// The legacy-document medium for a rooted node: the five documents the app keeps in user
+/// defaults and in its paired-devices file, held as files below the root. The shapes and
+/// validation are the standalone port's, so a document that imports from one medium imports from
+/// the other.
+struct HydrangeaRootedLegacyPersistencePort: HydrangeaLegacyPersistencePort {
+    let documentsDirectory: URL
+    let pairedDevicesURL: URL
+
+    private func file(for source: HydrangeaPersistenceSourceID) -> URL? {
+        switch source {
+        case .sessionMirror: documentsDirectory.appendingPathComponent("session-mirrors.json")
+        case .settings: documentsDirectory.appendingPathComponent("settings.json")
+        case .credentialTombstones:
+            documentsDirectory.appendingPathComponent("credential-tombstones.json")
+        default: nil
+        }
+    }
+
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? {
+        switch source {
+        case .sessionAttribution:
+            return try canonical([HydrangeaLegacySessionAttribution]())
+        case .sessionMirror, .credentialTombstones:
+            return try readFile(for: source)
+        case .settings:
+            // The standalone port always answers a settings document, `{}` when nothing is set.
+            return try readFile(for: source) ?? canonical(
+                HydrangeaLegacySettingsDocument(
+                    storageMode: nil, diskCapGiB: nil, snapshotSeconds: nil,
+                    relayAllowed: nil, paranoidMode: nil))
+        case .pairedDevices:
+            return try FilePairedDeviceStore.readDocument(from: pairedDevicesURL).map(
+                FilePairedDeviceStore.canonicalBytes)
+        default:
+            throw HydrangeaPersistenceError.notPrepared([source])
+        }
+    }
+
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {
+        switch source {
+        case .sessionAttribution:
+            guard document == (try canonical([HydrangeaLegacySessionAttribution]())) else {
+                throw HydrangeaPersistenceError.notPrepared([source])
+            }
+        case .sessionMirror:
+            if let document { _ = try JSONDecoder().decode([HydrangeaSessionMirror].self, from: document) }
+            try writeFile(document, for: source)
+        case .settings:
+            if let document {
+                _ = try JSONDecoder().decode(HydrangeaLegacySettingsDocument.self, from: document)
+            }
+            try writeFile(document, for: source)
+        case .credentialTombstones:
+            if let document { _ = try JSONDecoder().decode([CredentialTombstone].self, from: document) }
+            try writeFile(document, for: source)
+        case .pairedDevices:
+            if let document {
+                try FilePairedDeviceStore.writeDocument(
+                    FilePairedDeviceStore.decodeDocument(document), to: pairedDevicesURL)
+            } else {
+                try FilePairedDeviceStore.removeDocument(at: pairedDevicesURL)
+            }
+        default:
+            throw HydrangeaPersistenceError.notPrepared([source])
+        }
+    }
+
+    private func readFile(for source: HydrangeaPersistenceSourceID) throws -> Data? {
+        guard let url = file(for: source) else {
+            throw HydrangeaPersistenceError.notPrepared([source])
+        }
+        do {
+            return try Data(contentsOf: url)
+        } catch {
+            let nsError = error as NSError
+            if nsError.domain == NSCocoaErrorDomain,
+                nsError.code == CocoaError.fileReadNoSuchFile.rawValue
+            {
+                return nil
+            }
+            throw error
+        }
+    }
+
+    private func writeFile(_ document: Data?, for source: HydrangeaPersistenceSourceID) throws {
+        guard let url = file(for: source) else {
+            throw HydrangeaPersistenceError.notPrepared([source])
+        }
+        guard let document else {
+            do { try FileManager.default.removeItem(at: url) } catch {
+                let nsError = error as NSError
+                guard nsError.domain == NSCocoaErrorDomain,
+                    nsError.code == CocoaError.fileNoSuchFile.rawValue
+                else { throw error }
+            }
+            return
+        }
+        try SecretFile.createDirectory(at: documentsDirectory)
+        try SecretFile.write(document, to: url)
+        guard try Data(contentsOf: url) == document else {
+            throw FileHydrangeaDocumentStoreError.readBackMismatch
+        }
+    }
+
+    private func canonical<T: Encodable>(_ value: T) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
+    }
+}
