@@ -1,3 +1,4 @@
+#if os(macOS)
 import Containerization
 import ContainerizationExtras
 import Foundation
@@ -13,7 +14,7 @@ import Virtualization
 /// adds `LinuxContainer.Configuration.vmExtensions` to bridge that gap (see
 /// `hydrangea/third_party/containerization/PATCHES.md`).
 ///
-/// `ContainerEngine`'s autoballoon loop drives `setTarget` from the guest's live working set; the
+/// `ContainerizationWorkspaceEngine`'s autoballoon loop drives `setTarget` from the guest's live working set; the
 /// `MemoryManagementLevel` / ``BalloonPolicy`` picks how aggressively.
 ///
 /// Thread-safety: `configureVZ`/`didCreate` run on the framework's VM-setup path while `setTarget`
@@ -71,3 +72,4 @@ public final class MemoryBalloon: VZInstanceExtension, @unchecked Sendable {
         return bytes
     }
 }
+#endif

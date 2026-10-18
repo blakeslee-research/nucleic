@@ -789,7 +789,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step; 2026-10-17: the W5 move built, uncommitted (manager → `HydrangeaWorkspaces`, engine → new `HydrangeaWorkspacesDarwin`), Darwin root build and container suites green (only the known failure), Linux green) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
@@ -972,6 +972,20 @@ a gRPC vminitd stand-in. Real virtiofsd starts with its namespace binds and take
 Real cloud-hypervisor v54.0 is run only to `--version` and to its no-KVM exit ("no supported
 hypervisor", before the API socket exists). Booting a guest, TAP and nftables, and a session turn
 with gate events need a host with `/dev/kvm` (an owner step).
+
+*2026-10-17 (the W5 move built, uncommitted; details in the W5 row and §2.1 of the C1 plan).* The
+container manager and the Apple-containerization engine now live in the SDK, moved by `git mv`:
+- `ContainerWorkspaceManager` in `HydrangeaWorkspaces` (portable, because Windows runs the real
+  manager over the wslc engine); its health lines go through a new `WorkspaceLog` port.
+- `ContainerizationWorkspaceEngine` (+ rootfs, the guest process handle, the memory balloon,
+  `OCIBlobArtifact`, the gate transport) in the new macOS-only target `HydrangeaWorkspacesDarwin`.
+  The kernel artifact's credential is now host-supplied (`Configuration.artifactCredentials`).
+
+The app keeps `ContainerManager`/`ContainerEngine` as typealiases plus its product files, so no
+call site changed. Darwin (owner's Mac): root build green, 266 container/gate/naming/host/golden
+tests with only the known `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec` failure, and
+the SDK's Darwin suites 109/109. Linux: 397 SDK tests green. Purity 180 / 8 is unchanged. The
+other `AppStore` sites of D6 remain.
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into

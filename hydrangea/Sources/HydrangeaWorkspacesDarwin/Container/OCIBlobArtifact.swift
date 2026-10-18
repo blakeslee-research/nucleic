@@ -1,23 +1,26 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 
 /// Fetches a **single-blob OCI artifact** (one raw file pushed with `oras push … file:mediaType`)
 /// from a registry to a local path, speaking the distribution API directly: exchange credentials for
 /// a pull-scoped bearer token, fetch the manifest, then download its single layer blob. Used for the
 /// prebuilt guest artifacts the Mac host can't build itself — the sandbox kernel
-/// (`ContainerEngine.downloadKernel`) and the Linux VM kernel/rootfs
-/// (`MacVMEngine.resolveLinuxArtifacts`). A token is **optional**: a public package pulls
-/// anonymously (GHCR hands back an anonymous read token), which is the point of publishing these as
-/// public packages while the repo stays private.
-enum OCIArtifact {
+/// (`ContainerizationWorkspaceEngine.downloadKernel`) and, through the embedding app, the Linux VM
+/// kernel/rootfs. A credential is **optional**: a public package pulls anonymously (GHCR hands back
+/// an anonymous read token), which is the point of publishing these as public packages while the
+/// repo stays private. Which credential to present is the host's choice (C1 W5 move): the caller
+/// passes it, already resolved.
+public enum OCIBlobArtifact {
     /// Errors from a single-blob artifact pull. `CustomStringConvertible` so callers can wrap the
-    /// message into their own domain error (`ContainerError` / `MacVMError`) without losing detail.
-    enum FetchError: Error, CustomStringConvertible {
+    /// message into their own domain error (`ContainerError` / the VM engine's) without losing detail.
+    public enum FetchError: Error, CustomStringConvertible {
         case authFailed(ref: String, hadToken: Bool)
         case manifestMissing(ref: String, status: Int)
         case noLayer(ref: String)
         case blobFailed(ref: String, status: Int)
 
-        var description: String {
+        public var description: String {
             switch self {
             case let .authFailed(ref, hadToken):
                 return hadToken
@@ -35,19 +38,20 @@ enum OCIArtifact {
     /// stable identity of what a (mutable) tag currently points at. Callers cache the digest alongside
     /// a downloaded blob so a republished `:latest` / `:26.07` invalidates the cache instead of being
     /// silently reused forever (docs/LINUX_VM.md §artifact cache).
-    static func resolveLayerDigest(imageRef: String, explicitToken: String? = nil) async throws -> String {
-        try await resolve(imageRef: imageRef, explicitToken: explicitToken).digest
+    public static func resolveLayerDigest(
+        imageRef: String, credential: WorkspaceRegistryCredential? = nil
+    ) async throws -> String {
+        try await resolve(imageRef: imageRef, credential: credential).digest
     }
 
-    /// Download the single layer blob of `imageRef` (`host/repo[:tag]`) to `dest`. Resolves a pull
-    /// token from `explicitToken`, else `NUCLEIC_REGISTRY_TOKEN`, else the app's GitHub token, else
-    /// anonymous. Overwrites `dest` atomically. Does not set execute permissions — that's the
-    /// caller's call. Returns the layer's content digest (the cache key callers pin against).
+    /// Download the single layer blob of `imageRef` (`host/repo[:tag]`) to `dest`, presenting
+    /// `credential` when the host supplies one and pulling anonymously otherwise. Overwrites `dest`
+    /// atomically. Does not set execute permissions — that's the caller's call. Returns the layer's content digest (the cache key callers pin against).
     @discardableResult
-    static func fetchSingleBlob(imageRef: String, to dest: URL, explicitToken: String? = nil) async throws
-        -> String
-    {
-        let r = try await resolve(imageRef: imageRef, explicitToken: explicitToken)
+    public static func fetchSingleBlob(
+        imageRef: String, to dest: URL, credential: WorkspaceRegistryCredential? = nil
+    ) async throws -> String {
+        let r = try await resolve(imageRef: imageRef, credential: credential)
 
         // Download the layer blob (URLSession follows the redirect to blob storage).
         let blobURL = URL(string: "https://\(r.host)/v2/\(r.repo)/blobs/\(r.digest)")!
@@ -72,17 +76,12 @@ enum OCIArtifact {
 
     /// Authenticate and resolve `imageRef`'s single layer digest. Shared by ``resolveLayerDigest``
     /// (digest only) and ``fetchSingleBlob`` (digest + blob), so both speak one code path.
-    private static func resolve(imageRef: String, explicitToken: String?) async throws -> Resolved {
-        let (host, repo, tag) = try ContainerEngine.parseImageRef(imageRef)
-        let env = ProcessInfo.processInfo.environment
-        let token: String? = explicitToken.flatMap { $0.isEmpty ? nil : $0 }
-            ?? env["NUCLEIC_REGISTRY_TOKEN"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? GitHubCredentialStore.loadToken().flatMap { $0.isEmpty ? nil : $0 }
-        let owner = repo.split(separator: "/").first.map(String.init)
-        let username = env["NUCLEIC_REGISTRY_USER"].flatMap { $0.isEmpty ? nil : $0 }
-            ?? ContainerServiceSettings.registryUsername
-            ?? owner
-            ?? "x-access-token"
+    private static func resolve(
+        imageRef: String, credential: WorkspaceRegistryCredential?
+    ) async throws -> Resolved {
+        let (host, repo, tag) = try ContainerizationWorkspaceEngine.parseImageRef(imageRef)
+        let token = credential?.token
+        let username = credential?.username ?? ""
 
         // 1. Exchange credentials for a pull-scoped bearer token (anonymous when none supplied).
         var tokenReq = URLRequest(url: URL(string:
@@ -136,3 +135,4 @@ enum OCIArtifact {
         return Resolved(host: host, repo: repo, tag: tag, bearer: bearer, digest: digest)
     }
 }
+#endif

@@ -2,6 +2,11 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+#if canImport(Containerization)
+// The engine's nested types (`ContainerEngine.ControlPlaneProbe`, `.Configuration`) are declared in
+// the SDK target it moved to (C1 W5 move), which a file must import to name them.
+import HydrangeaWorkspacesDarwin
+#endif
 
 /// The app's `WorkspaceHost` (C1 D5): one policy provider whose container fields are the container
 /// settings' own, one delegate both managers share (removals forwarded, the VM eviction ranking bound

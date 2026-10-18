@@ -2,6 +2,9 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The guest stdio adapters (`StreamWriter`/`StreamReader`) are module-internal to the SDK target the
+// engine moved to (C1 W5 move).
+@testable import HydrangeaWorkspacesDarwin
 
 @Suite("Container sandbox", .isolatedContainerSettings)
 struct ContainerSandboxTests {

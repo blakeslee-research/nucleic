@@ -3,9 +3,9 @@ import Foundation
 // Linux substitutes for the Apple-only surface NucleicCore leans on (docs/HYDRANGEA_RUNNER.md
 // §9, CLOUD_RUNTIME §3.1). Everything here is `#if`-gated to compile ONLY where the Apple
 // original is absent, so Darwin builds are untouched. The Windows build (docs/WINDOWS_PORT.md)
-// shares these stand-ins too, with one exception: Windows compiles the REAL
-// `Container/ContainerManager.swift` (retargeted onto `SandboxEngine`), so the stub
-// `ContainerManager` below is additionally gated `!os(Windows)`.
+// shares these stand-ins too, with one exception: Windows uses the REAL manager (the SDK's
+// `ContainerWorkspaceManager`, aliased in Container/ContainerManager+Product.swift since the C1 W5
+// move), so the stub `ContainerManager` below is additionally gated `!os(Windows)`.
 
 // The `os.Logger` shim lives in PortableLogging.swift (shared with the Windows build —
 // docs/WINDOWS_PORT.md §4.3).
@@ -13,10 +13,11 @@ import Foundation
 // MARK: - Sandbox-service stubs
 
 #if !canImport(Containerization)
-/// The two container-probe value types the engine defines on Darwin
-/// (`Container/ContainerEngine.swift`); mirrored here so the shared surface compiles. The CPU/memory
-/// reading is the SDK's on every platform (C1 D2), as on Darwin, so the real ContainerManager.swift
-/// that Windows compiles sees one type.
+/// The two container-probe value types the Darwin engine reports (the SDK's
+/// `ContainerizationWorkspaceEngine` since the C1 W5 move; the kill diagnosis is the app's, in
+/// Container/NucleicWorkspaceProvisioner.swift); mirrored here so the shared surface compiles. The
+/// CPU/memory reading is the SDK's on every platform (C1 D2), as on Darwin, so the real manager that
+/// Windows compiles sees one type.
 public typealias ContainerResourceSample = WorkspaceUsageSample
 
 public struct ContainerKillDiagnosis: Sendable, Equatable {
@@ -38,13 +39,13 @@ public struct ContainerKillDiagnosis: Sendable, Equatable {
 
 /// Namespace mirror of the Darwin engine, carrying the one nested type the shared backend
 /// surface names (`ControlPlaneProbe`, returned by `probeControlPlane`). Keep in lockstep with
-/// `Container/ContainerEngine.swift`. Windows uses this mirror too: the real engine file is
+/// the SDK's `ContainerizationWorkspaceEngine` (hydrangea/Sources/HydrangeaWorkspacesDarwin). Windows uses this mirror too: the real engine file is
 /// excluded there and the wslc engine is its own type (docs/WINDOWS_PORT.md §3.2).
 public enum ContainerEngine {
     public typealias ControlPlaneProbe = WorkspaceControlPlaneProbe
 }
 
-/// Mirror of the Darwin engine's error surface (same file), shared by the Windows wslc
+/// Mirror of the Darwin engine's error surface (`HydrangeaWorkspacesDarwin.ContainerError`), shared by the Windows wslc
 /// engine so call sites keep one error taxonomy cross-platform. Keep in lockstep.
 public enum ContainerError: Error, Sendable, CustomStringConvertible {
     case unavailable(String)
@@ -81,8 +82,9 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
 /// Tier-1 session sandboxes on Linux arrive later via the RunnerPool acquire seam
 /// (docs/HYDRANGEA_RUNNER.md §4), not through this type. The pure naming statics mirror the
 /// Darwin originals exactly (same channel defines), so names stay identical cross-platform.
-/// Not compiled on Windows, which builds the real `Container/ContainerManager.swift` against
-/// the `SandboxEngine` protocol instead (docs/WINDOWS_PORT.md §3.1).
+/// Not compiled on Windows, which uses the real manager (the SDK's `ContainerWorkspaceManager`,
+/// aliased in Container/ContainerManager+Product.swift) over the wslc engine instead
+/// (docs/WINDOWS_PORT.md §3.1).
 public actor ContainerManager {
     public struct LinuxUnsupported: Error, CustomStringConvertible {
         public let description = "the Apple-containerization sandbox service does not exist on Linux"

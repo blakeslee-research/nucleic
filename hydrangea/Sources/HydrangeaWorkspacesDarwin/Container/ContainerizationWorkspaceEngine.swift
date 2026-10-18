@@ -1,7 +1,13 @@
+// The Apple-containerization container engine (C1 W5 move, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
+// §2.1), moved from the embedding app by rename. Every product value it used to read (pins, storage,
+// registry and artifact credentials, the guest contract, the seed, the policy, the gate, the App Nap
+// reason, the kernel-pull hints) arrives in ``ContainerizationWorkspaceEngine/Configuration``.
+#if os(macOS)
 import Foundation
 import Containerization
 import ContainerizationOCI
 import ContainerizationExtras
+import HydrangeaWorkspaces
 import NIOPosix
 
 /// Errors surfaced from the in-process container engine.
@@ -41,10 +47,10 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
 // The engine reports the SDK's readouts (C1 D2): `WorkspaceUsageSample` for CPU/memory (the app
 // aliases it as `ContainerResourceSample`), `WorkspaceDownloadProgress`, `WorkspaceImageUpdateStatus`,
 // `WorkspaceControlPlaneProbe` and `WorkspaceExitDiagnosis`. The app's kill-diagnosis shape and its
-// `SandboxEngine` conformance are in NucleicWorkspaceProvisioner.swift.
+// `SandboxEngine` conformance are the embedding app's.
 
 /// Lock-backed references for the health/stop escape lane. Reads and hard-stop requests do not
-/// queue on `ContainerEngine` actor work, which may itself be suspended in a failed lifecycle call.
+/// queue on `ContainerizationWorkspaceEngine` actor work, which may itself be suspended in a failed lifecycle call.
 private final class ContainerEmergencyRegistry: @unchecked Sendable {
     struct Entry: Sendable {
         let handle: EmergencyVMHandle
@@ -125,12 +131,12 @@ private final class ContainerExecCancellation: @unchecked Sendable {
 /// an idle-stopped or app-restarted container recreates fast and skips re-seeding.
 ///
 /// Lifecycle *policy* (busy ref-counting, idle timers, shared-container naming) lives one layer up
-/// in `ContainerManager`; this engine is the mechanism it drives.
+/// in ``ContainerWorkspaceManager``; this engine is the mechanism it drives.
 ///
 /// > Note: `containerization` also exposes a type named `ContainerManager`; this is **not** it —
-/// > Nucleic's `ContainerManager` is the policy actor, and this engine drives `LinuxContainer`
+/// > ``ContainerWorkspaceManager`` is the policy actor, and this engine drives `LinuxContainer`
 /// > directly (mirroring how `apple/container`'s `RuntimeService` consumes the framework).
-public actor ContainerEngine {
+public actor ContainerizationWorkspaceEngine {
     /// Independent of this actor's executor so confirmed-dead recovery can still request VZ stop.
     nonisolated private let emergencyVMs = ContainerEmergencyRegistry()
 
@@ -225,8 +231,7 @@ public actor ContainerEngine {
     /// §2.2). The engine reads no product state: the pins and storage root, the channel-scoped names
     /// disk GC keeps to, the guest ABI, the seed, registry credentials, the policy (read at each
     /// decision, so the host can change it live), the kernel gate's exec hooks, and two strings the
-    /// engine shows the system. The app supplies its own value
-    /// (NucleicWorkspaceProvisioner.swift).
+    /// engine shows the system. An embedding app supplies its own value.
     public struct Configuration: Sendable {
         public var artifacts: WorkspaceArtifacts
         /// Disk GC reaps only the names this naming `owns`, since several hosts' builds may share
@@ -236,6 +241,10 @@ public actor ContainerEngine {
         public var provisioner: any WorkspaceProvisioner
         /// `nil` pulls everything anonymously.
         public var registryCredentials: (any WorkspaceRegistryCredentials)?
+        /// The credential for a single-blob artifact pull (the sandbox kernel, ``OCIBlobArtifact``),
+        /// asked by reference. Separate from ``registryCredentials`` because a host may scope the two
+        /// differently. `nil` pulls the kernel anonymously.
+        public var artifactCredentials: (any WorkspaceRegistryCredentials)?
         public var policy: @Sendable () -> WorkspacePolicy
         /// `nil` for a host without a kernel gate.
         public var gate: (any WorkspaceExecGate)?
@@ -250,6 +259,7 @@ public actor ContainerEngine {
             artifacts: WorkspaceArtifacts, naming: WorkspaceNaming,
             guestContract: WorkspaceGuestContract, provisioner: any WorkspaceProvisioner,
             registryCredentials: (any WorkspaceRegistryCredentials)? = nil,
+            artifactCredentials: (any WorkspaceRegistryCredentials)? = nil,
             policy: @escaping @Sendable () -> WorkspacePolicy,
             gate: (any WorkspaceExecGate)? = nil,
             activityReason: String, probeHostName: String,
@@ -260,6 +270,7 @@ public actor ContainerEngine {
             self.guestContract = guestContract
             self.provisioner = provisioner
             self.registryCredentials = registryCredentials
+            self.artifactCredentials = artifactCredentials
             self.policy = policy
             self.gate = gate
             self.activityReason = activityReason
@@ -300,7 +311,7 @@ public actor ContainerEngine {
 
     /// The host's configuration. Immutable for the engine's life; the policy inside it is a
     /// provider, so policy changes still reach the engine.
-    nonisolated let configuration: Configuration
+    public nonisolated let configuration: Configuration
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -406,7 +417,7 @@ public actor ContainerEngine {
     private static let vmEventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 4)
 
     /// Where the cached kernel came from, recorded beside it (`vmlinux-arm64.provenance`). The cache
-    /// is keyed on this — not on the file merely existing — so bumping `ProjectSandbox.kernelImage`
+    /// is keyed on this — not on the file merely existing — so bumping the host's kernel pin
     /// (e.g. to the hydrangeaOS gate kernel) refetches instead of booting whatever kernel happened to
     /// be cached first, and a bundled / Apple-CLI stand-in is never mistaken for the pinned image.
     struct KernelProvenance: Codable, Equatable, Sendable {
@@ -522,12 +533,14 @@ public actor ContainerEngine {
     /// distribution API directly: exchange credentials for a pull token, fetch the manifest, then
     /// fetch the single layer blob. A token is **optional** — when the package is public the pull is
     /// anonymous (the point of shipping the kernel as a package: it can be public while the repo stays
-    /// private). When the package is private it authenticates with the same GitHub token used for the
-    /// sandbox image. Resolution mirrors `registryAuth`.
+    /// private). When the package is private it authenticates with the host's
+    /// ``Configuration/artifactCredentials``.
     private func downloadKernel(_ image: String, to dest: URL) async throws -> String {
         do {
-            return try await OCIArtifact.fetchSingleBlob(imageRef: image, to: dest)
-        } catch let e as OCIArtifact.FetchError {
+            return try await OCIBlobArtifact.fetchSingleBlob(
+                imageRef: image, to: dest,
+                credential: configuration.artifactCredentials?.credential(for: image))
+        } catch let e as OCIBlobArtifact.FetchError {
             // Re-wrap with the host's kernel-specific recovery hint (where its token lives, how to
             // point at a local kernel): ``Configuration/kernelPullHints``.
             switch e {
@@ -544,7 +557,7 @@ public actor ContainerEngine {
     /// Split a registry reference `host/path…/name[:tag]` into its host, repository (`path…/name`),
     /// and tag (defaulting to `latest`). The host is everything before the first `/`; once it's
     /// stripped, any remaining `:` is the tag separator (a `host:port` colon precedes the first `/`).
-    static func parseImageRef(_ ref: String) throws -> (host: String, repo: String, tag: String) {
+    public static func parseImageRef(_ ref: String) throws -> (host: String, repo: String, tag: String) {
         guard let firstSlash = ref.firstIndex(of: "/") else {
             throw ContainerError.imagePullFailed("malformed image reference: \(ref)")
         }
@@ -967,7 +980,7 @@ public actor ContainerEngine {
 
     /// The kernel gate transport for `name`'s current VM generation (vendored patch #21), or nil
     /// when it isn't running. Read off the lock-backed emergency registry, so it never queues on
-    /// this actor. `ContainerManager` attaches it to the gate coordinator on every start. Public:
+    /// this actor. The container manager attaches it to the gate coordinator on every start. Public:
     /// it is this engine's `ContainerWorkspaceEngine.gateTransport(name:)` (C1 W3).
     public nonisolated func gateTransport(name: String) -> (any HydrangeaGateTransport)? {
         guard let entry = emergencyVMs.entry(name: name) else { return nil }
@@ -1098,7 +1111,7 @@ public actor ContainerEngine {
 
     /// Rebuild the one vmnet NAT shared by every container in this app process. A normal container
     /// restart intentionally reuses `network`; that is why a wedged vmnet DNS proxy used to survive
-    /// every agent retry and only quitting Nucleic fixed it. `ContainerManager` invokes this behind
+    /// every agent retry and only quitting the app fixed it. The container manager invokes this behind
     /// a global idle barrier, so stopping all live (but idle) VMs cannot interrupt a turn. Rootfs
     /// clones and `lastSpec` remain, making the next start a fast recreate on a new vmnet reference.
     public func resetNetwork() async {
@@ -1137,7 +1150,7 @@ public actor ContainerEngine {
     // MARK: - Resource usage
 
     /// Each statistics round trip is independently bounded; two reads plus the interval stay inside
-    /// `ContainerManager`'s 4.5-second per-container budget.
+    /// the container manager's 4.5-second per-container budget.
     private static let resourceStatisticsDeadlineSeconds: TimeInterval = 2
     private static let resourceSampleIntervalNanoseconds: UInt64 = 200_000_000
 
@@ -1313,13 +1326,13 @@ public actor ContainerEngine {
 }
 
 // The app's `SandboxEngine` conformance (its env-convention `exec` form and its kill-diagnosis
-// shape) is in NucleicWorkspaceProvisioner.swift.
+// shape) is the embedding app's.
 
 /// The engine behind the SDK's container engine protocol (C1 D1, D2). The readouts above are the
 /// SDK's types, so they satisfy both this protocol and the app's `SandboxEngine` directly; the
 /// members here are the requirements whose shape differs from the engine's own calls (a started
 /// value rather than a tuple, a typed user, a keep set) and the ones both protocols default.
-extension ContainerEngine: ContainerWorkspaceEngine {
+extension ContainerizationWorkspaceEngine: ContainerWorkspaceEngine {
     public nonisolated var kind: WorkspaceEngineKind { .darwinContainerization }
 
     /// Session, control and scratch containers on Apple silicon, unbounded by policy. The kernel
@@ -1404,73 +1417,7 @@ extension ContainerEngine: ContainerWorkspaceEngine {
 /// The engine's independent recovery lane (the lock-backed registry and the retained VZ stop
 /// handle above) is the SDK's `ContainerEmergencyLane`, which the manager's emergency-replacement
 /// quorum drives.
-extension ContainerEngine: ContainerEmergencyLane {}
+extension ContainerizationWorkspaceEngine: ContainerEmergencyLane {}
 
-// MARK: - Kernel gate transport
-
-/// `HydrangeaGateTransport` over one container VM generation's vendored gate client (vendored
-/// patch #21: `LinuxContainer.setGatePolicy(_:)` / `gateEvents(onBatch:)`), what
-/// ``ContainerEngine/gateTransport(name:)`` hands out. The conversion to and from the vendored types
-/// lives only here, so the projection and coordinator stay platform-neutral. It sits with the engine
-/// (C1 D6; formerly HydrangeaGateContainerTransport.swift) because it moves with it to the Darwin and
-/// Linux microVM engine targets.
-struct LinuxContainerGateTransport: HydrangeaGateTransport {
-    let container: LinuxContainer
-    let generationID: String
-
-    func apply(_ plan: HydrangeaGatePlan) async throws -> HydrangeaGateApplyResult {
-        let result = try await container.setGatePolicy(Self.policy(plan))
-        return HydrangeaGateApplyResult(
-            supported: result.supported, registeredSubjects: result.registeredSubjects,
-            mode: result.mode)
-    }
-
-    func events(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void) async throws {
-        try await container.gateEvents { batch in
-            await onBatch(batch.map(Self.raw))
-        }
-    }
-
-    static func policy(_ plan: HydrangeaGatePlan) -> GatePolicy {
-        let mode: GateMode
-        switch plan.mode {
-        case .off: mode = .off
-        case .observe: mode = .observe
-        case .enforce: mode = .enforce
-        }
-        return GatePolicy(
-            mode: mode,
-            roots: plan.roots,
-            rules: plan.rules.map {
-                GateRule(
-                    subjectID: $0.subjectID, read: $0.read, write: $0.write, enforce: $0.enforce,
-                    path: $0.path)
-            },
-            bindings: plan.bindings.map {
-                GateBinding(containerID: $0.containerID, execID: $0.execID, subjectID: $0.subjectID)
-            })
-    }
-
-    static func raw(_ e: GateEvent) -> HydrangeaGateRawEvent {
-        let kind: HydrangeaGateRawEvent.Kind
-        switch e.kind {
-        case .exec: kind = .exec
-        case .write: kind = .write
-        case .read: kind = .read
-        case .connect: kind = .connect
-        case .mount: kind = .mount
-        case .unknown(let v): kind = .unknown(v)
-        }
-        let action: HydrangeaGateRawEvent.Action
-        switch e.action {
-        case .observed: action = .observed
-        case .wouldDeny: action = .wouldDeny
-        case .denied: action = .denied
-        case .reported: action = .reported
-        case .unknown(let v): action = .unknown(v)
-        }
-        return HydrangeaGateRawEvent(
-            seq: e.seq, subjectID: e.subjectID, cgroupID: e.cgroupID, dropped: e.dropped,
-            pid: e.pid, kind: kind, action: action, aux: e.aux, comm: e.comm, path: e.path)
-    }
-}
+// The kernel gate transport ``gateTransport(name:)`` hands out is Gate/LinuxContainerGateTransport.swift.
+#endif

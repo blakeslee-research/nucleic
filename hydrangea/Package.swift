@@ -247,20 +247,51 @@ let workspacesLinuxTarget: Target = .target(
     name: "HydrangeaWorkspacesLinux",
     dependencies: [
         "HydrangeaWorkspaces", "HydrangeaProtocol",
+        // [.macOS, .linux], the same list as workspacesDarwinTarget: a product condition is
+        // package-wide (see the note in protocolTarget), so the two must not differ.
         .product(
             name: "Containerization", package: "containerization",
-            condition: .when(platforms: [.linux])),
+            condition: .when(platforms: [.macOS, .linux])),
         .product(
             name: "ContainerizationOCI", package: "containerization",
-            condition: .when(platforms: [.linux])),
+            condition: .when(platforms: [.macOS, .linux])),
         .product(
             name: "ContainerizationExtras", package: "containerization",
-            condition: .when(platforms: [.linux])),
+            condition: .when(platforms: [.macOS, .linux])),
     ])
 
 let workspacesLinuxTestsTarget: Target = .testTarget(
     name: "HydrangeaWorkspacesLinuxTests",
     dependencies: ["HydrangeaWorkspacesLinux", "HydrangeaWorkspaces", "HydrangeaProtocol"])
+
+// The macOS-host container engine (C1 plan §2.1, the W5 move): the Apple-containerization engine
+// (`ContainerizationWorkspaceEngine`, over the vendored Containerization and Virtualization), its
+// rootfs/clone/GC half, the guest process handle, the memory balloon, the single-blob OCI artifact
+// fetch and the kernel gate transport, moved from the monorepo app with every product value
+// host-supplied. Every source is `#if os(macOS)`, so the module is empty on Linux and Windows. The
+// Containerization condition is [.macOS, .linux] because a product condition is package-wide and
+// HydrangeaWorkspacesLinux needs it on Linux (the note in protocolTarget).
+let workspacesDarwinTarget: Target = .target(
+    name: "HydrangeaWorkspacesDarwin",
+    dependencies: [
+        "HydrangeaWorkspaces", "HydrangeaProtocol",
+        .product(
+            name: "Containerization", package: "containerization",
+            condition: .when(platforms: [.macOS, .linux])),
+        .product(
+            name: "ContainerizationOCI", package: "containerization",
+            condition: .when(platforms: [.macOS, .linux])),
+        .product(
+            name: "ContainerizationExtras", package: "containerization",
+            condition: .when(platforms: [.macOS, .linux])),
+        .product(
+            name: "NIOPosix", package: "swift-nio",
+            condition: .when(platforms: [.macOS, .linux, .windows])),
+    ])
+
+let workspacesDarwinTestsTarget: Target = .testTarget(
+    name: "HydrangeaWorkspacesDarwinTests",
+    dependencies: ["HydrangeaWorkspacesDarwin", "HydrangeaWorkspaces", "HydrangeaProtocol"])
 
 // The code every agent plugin shares (docs/HYDRANGEA_PLUGINS_A2_PLAN.md, platform plan A2). Plugins and
 // the kit live under `hydrangea/Plugins`, which the monorepo root also uses for a SwiftPM build-tool
@@ -502,6 +533,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaWorkspaceRuntime", targets: ["HydrangeaWorkspaceRuntime"]),
     .library(name: "HydrangeaWorkspacesMDM", targets: ["HydrangeaWorkspacesMDM"]),
     .library(name: "HydrangeaWorkspacesLinux", targets: ["HydrangeaWorkspacesLinux"]),
+    .library(name: "HydrangeaWorkspacesDarwin", targets: ["HydrangeaWorkspacesDarwin"]),
     .library(name: "HydrangeaPluginKit", targets: ["HydrangeaPluginKit"]),
     .library(name: "HydrangeaPluginCodex", targets: ["HydrangeaPluginCodex"]),
     .library(name: "HydrangeaPluginACP", targets: ["HydrangeaPluginACP"]),
@@ -533,6 +565,7 @@ let allTargets: [Target] = [
     workspaceRuntimeTarget,
     workspacesMDMTarget,
     workspacesLinuxTarget,
+    workspacesDarwinTarget,
     pluginKitTarget,
     pluginCodexTarget,
     pluginACPTarget,
@@ -555,6 +588,7 @@ let allTargets: [Target] = [
     workspaceRuntimeTestsTarget,
     workspacesMDMTestsTarget,
     workspacesLinuxTestsTarget,
+    workspacesDarwinTestsTarget,
     pluginKitTestsTarget,
     pluginCodexTestsTarget,
     pluginACPTestsTarget,

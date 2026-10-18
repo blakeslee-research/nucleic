@@ -1,10 +1,12 @@
+#if os(macOS)
 import Foundation
 import Containerization
+import HydrangeaWorkspaces
 
 /// Bridges a containerization-framework `LinuxProcess` (a process running inside the guest VM,
-/// with stdio carried over vsock) onto Nucleic's existing ``ProcessHandle`` contract — the same
+/// with stdio carried over vsock) onto the existing ``ProcessHandle`` contract — the same
 /// protocol a host-spawned ``ChildProcess`` satisfies. Because both conform to ``ProcessHandle``,
-/// every backend (``ClaudeCodeBackend`` and friends) drives an in-container agent with the *exact*
+/// every agent backend drives an in-container agent with the *exact*
 /// same code path it uses for a host spawn: `writeLine` the NDJSON prompt, iterate `stdoutLines`,
 /// `wait()` for the exit code, `sendSignal` to interrupt.
 ///
@@ -37,12 +39,12 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     /// line streams, this fires for every raw stdout/stderr chunk, including partial lines which
     /// never reach a decoder. If output raced attachment, each writer immediately republishes its
     /// most recent real chunk so the turn's activity record does not acquire an artificial gap.
-    func setRawActivityObserver(_ observer: (@Sendable (UInt64) -> Void)?) {
+    public func setRawActivityObserver(_ observer: (@Sendable (UInt64) -> Void)?) {
         stdoutWriter.setActivityObserver(observer)
         stderrWriter.setActivityObserver(observer)
     }
 
-    /// Built by ``ContainerEngine/exec(name:workdir:env:argv:uid:gid:)`` *after* `process.start()`,
+    /// Built by ``ContainerizationWorkspaceEngine/exec(name:workdir:env:argv:uid:gid:)`` *after* `process.start()`,
     /// handing in the same stdin reader, stdout/stderr line streams, and the ``StreamWriter``s that
     /// were attached to the process configuration. Spins up the exit waiter immediately so `wait()`
     /// is cheap to await repeatedly.
@@ -206,3 +208,4 @@ final class StreamReader: Containerization.ReaderStream, @unchecked Sendable {
         continuation.finish()
     }
 }
+#endif

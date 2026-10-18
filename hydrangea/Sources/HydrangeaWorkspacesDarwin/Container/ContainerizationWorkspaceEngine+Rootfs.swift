@@ -1,23 +1,25 @@
+#if os(macOS)
 import Foundation
 import Containerization
 import ContainerizationOCI
+import HydrangeaWorkspaces
 
 /// Rootfs management, per-container clones, seeding, and on-disk GC.
 ///
 /// The old runtime built the sandbox image on-device with `container build`. The framework has no
 /// Dockerfile builder, and provisioning in a builder VM at runtime is slow and needs the agent's
-/// package registries reachable — so instead the `nucleic-sandbox` image is built in CI and pushed
+/// package registries reachable — so instead the sandbox image is built in CI and pushed
 /// to a registry, and the engine just **pulls + unpacks** it to an ext4 (cached per image version),
 /// then **clones** that per container so each gets an isolated writable rootfs. Users install no
 /// build tools; the toolchain ships inside the published image.
-extension ContainerEngine {
+extension ContainerizationWorkspaceEngine {
     // MARK: - On-disk layout
 
     private var rootfsDir: URL { storageRoot.appendingPathComponent("rootfs", isDirectory: true) }
     private var instancesDir: URL { storageRoot.appendingPathComponent("instances", isDirectory: true) }
 
-    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/blakeslee-research/nucleic-sandbox:v3` →
-    /// `ghcr.io_blakeslee-research_nucleic-sandbox_v3`), used as the cache filename stem.
+    /// A filesystem-safe form of an image reference (e.g. `ghcr.io/acme/sandbox:v3` →
+    /// `ghcr.io_acme_sandbox_v3`), used as the cache filename stem.
     static func sanitizeRef(_ ref: String) -> String {
         String(ref.map { ($0 == "/" || $0 == ":") ? "_" : $0 })
     }
@@ -128,7 +130,7 @@ extension ContainerEngine {
     // MARK: - Cached image rootfs
 
     /// Ensure the rootfs for `imageRef` is pulled and cached, returning the cache file URL. Every
-    /// image — the default `nucleic-sandbox` (built in CI, pushed to a registry) and any custom
+    /// image — the host default (built in CI, pushed to a registry) and any custom
     /// bring-your-own ref alike — is simply pulled and unpacked. There is no on-device provisioning:
     /// the toolchain + Claude Code live in the published image, so users need no build tools.
     ///
@@ -147,8 +149,8 @@ extension ContainerEngine {
     }
 
     /// Download + unpack the default sandbox image ahead of any session, so a fresh install has the
-    /// Nucleic Control sandbox ready instead of making the user's first chat wait out a multi-GB
-    /// pull. Called once per launch (``AppStore/prefetchSandboxImageIfNeeded()``).
+    /// control sandbox ready instead of making the user's first chat wait out a multi-GB
+    /// pull. Called once per launch (by the host).
     ///
     /// Strictly a *first*-install fetch: an already-cached rootfs returns immediately without so
     /// much as a digest check, so launch never spends bandwidth re-pulling — refreshing a superseded
@@ -264,7 +266,7 @@ extension ContainerEngine {
     ///
     /// LIVE CONTAINERS ARE ALWAYS KEPT, whatever the caller's keep-list says. At launch that guard
     /// is vacuous — daemonless, so the registry is empty in a fresh process and there are no live
-    /// VMs to reap. It is load-bearing for the periodic sweep (``ContainerManager/reclaimIdleClones``),
+    /// VMs to reap. It is load-bearing for the periodic sweep (``ContainerWorkspaceManager/reclaimIdleClones(keepSessions:scratchIdleRetention:)``),
     /// where deleting the backing `.ext4` out from under a running guest — or from under a clone
     /// that ``ensureRunning`` has staged but not yet registered — would corrupt a working session.
     /// Keeping the guard here rather than in the policy layer means no future caller can lose it.
@@ -359,7 +361,7 @@ extension ContainerEngine {
     }
 
     /// Remove cached rootfs files for superseded versions of the default image — the leftovers after
-    /// the default image tag is bumped (e.g. an old `…nucleic-sandbox_v2` after moving to `v3`).
+    /// the default image tag is bumped (e.g. an old `…sandbox_v2` after moving to `v3`).
     /// Matches by the default ref's family (everything before its tag), so a custom bring-your-own
     /// cache is never touched. Best-effort.
     public func pruneObsoleteRootfs() async {
@@ -525,3 +527,4 @@ extension ContainerEngine {
     // provisioned on-device beyond the host's seed (`WorkspaceProvisioner`); the engine only
     // pulls + unpacks.
 }
+#endif

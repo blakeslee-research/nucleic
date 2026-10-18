@@ -2,6 +2,8 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The engine's cache-GC helpers are module-internal to the SDK target it moved to (C1 W5 move).
+@testable import HydrangeaWorkspacesDarwin
 
 /// Policy-layer coverage for container disk reclamation: a chat's throwaway `linux_container`
 /// boxes must die with the chat, and long-idle ones must be reclaimed while the app runs rather

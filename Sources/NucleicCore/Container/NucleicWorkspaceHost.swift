@@ -13,6 +13,9 @@
 // LinuxSupport.swift stubs.
 import Foundation
 import HydrangeaCore
+#if canImport(Containerization)
+import HydrangeaWorkspacesDarwin
+#endif
 
 /// The app's host delegate, shared by its container and VM managers (C1 D5). A permanently removed
 /// shared control container releases its container-scoped approval server and control socket; the

@@ -1,8 +1,8 @@
 // Nucleic's product provisioning for Linux container workspaces (C1 D1,
 // hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.2, §5.4): everything the container engine used
-// to read from the product directly. The engine (ContainerEngine.swift, +Rootfs.swift) takes these
-// through `ContainerEngine.Configuration` and the SDK ports, so it moves into the SDK (D2) without
-// carrying any of them.
+// to read from the product directly. The engine (the SDK's `ContainerizationWorkspaceEngine` since the
+// C1 W5 move, hydrangea/Sources/HydrangeaWorkspacesDarwin) takes these through
+// `ContainerEngine.Configuration` and the SDK ports, and carries none of them.
 //
 // - `NucleicWorkspaceProvisioner`: the fresh-clone seed (git safe.directory, hydrashell policy, the
 //   agent lockdown, the passwd entry, the git/gh interceptor shims, the command interceptor, the
@@ -19,6 +19,9 @@ import Foundation
 import HydrangeaCore
 #if canImport(os)
 import os
+#endif
+#if canImport(Containerization)
+import HydrangeaWorkspacesDarwin
 #endif
 
 /// The container-health log the manager writes to (same subsystem and category), declared here
@@ -767,8 +770,10 @@ extension ContainerEngine.Configuration {
     /// Nucleic's engine configuration over `storageRoot` (`locations.containers`). Every value equals
     /// what the engine read directly before D1: the pins (`ProjectSandbox.defaultImage`,
     /// `ProjectSandbox.kernelImage`, ``ContainerEngine/vminitReference``), the `NUCLEIC_KERNEL_PATH`
-    /// and `NUCLEIC_KERNEL_NO_REUSE` developer overrides, the registry credentials and the App Nap
-    /// reason; and, from `host` (C1 D5), the channel-scoped naming, the guest ABI, the seed, the
+    /// and `NUCLEIC_KERNEL_NO_REUSE` developer overrides, the registry credentials, the kernel
+    /// artifact's credential precedence (``NucleicArtifactCredentials``, before the W5 move inside the
+    /// engine's artifact fetch) and the App Nap reason; and, from `host` (C1 D5), the channel-scoped
+    /// naming, the guest ABI, the seed, the
     /// settings-backed policy (read live) and the shared gate coordinator.
     public static func nucleic(
         storageRoot: URL, host: NucleicWorkspaceHost = NucleicWorkspaceHost()
@@ -788,6 +793,7 @@ extension ContainerEngine.Configuration {
             naming: host.naming, guestContract: host.guestContract,
             provisioner: host.nucleicProvisioner,
             registryCredentials: NucleicRegistryCredentials(),
+            artifactCredentials: NucleicArtifactCredentials(),
             policy: host.policyProvider,
             gate: host.execGate,
             activityReason: "Nucleic sandbox container running",

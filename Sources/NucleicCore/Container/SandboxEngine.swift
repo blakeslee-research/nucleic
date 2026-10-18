@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(Containerization)
+// `ContainerEngine.ControlPlaneProbe` is declared in the SDK target the engine moved to (C1 W5 move).
+import HydrangeaWorkspacesDarwin
+#endif
 
 /// Result of resolving a public hostname from inside a sandbox. This deliberately separates a
 /// real lookup failure from a probe that could not run: both warrant rebuilding networking after
