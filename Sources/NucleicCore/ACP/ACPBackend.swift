@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginACP
 
 /// Generic `AgentBackend` for ACP wrapper agents.
 /// ACP (the Agent Client Protocol) is standards JSON-RPC 2.0 over the process's stdio, so this

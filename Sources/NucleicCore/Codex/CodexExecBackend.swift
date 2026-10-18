@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginCodex
 
 /// `AgentBackend` over `codex exec --json` — the **unattended** Codex path (ADAPTERS §3), for
 /// `ApprovalPolicy.fixed` runs. `codex` has no *native* approval channel here, so its own

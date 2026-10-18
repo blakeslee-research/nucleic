@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginClaude
+import HydrangeaPluginCodex
 
 /// `AgentBackend` over the Codex CLI's `app-server` (ADAPTERS §2; BACKEND_PROTOCOL §7.2).
 /// Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio (`JSONRPCConnection`, with the

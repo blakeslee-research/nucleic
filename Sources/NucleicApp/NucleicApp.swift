@@ -166,44 +166,17 @@ struct NucleicApp: App {
                 obsidianManager: obsidianManager, obsidianProjectOverrides: obsidianProjectOverrides,
                 runtimeHost: runtimeHost
             ) { session in
-                switch session.backend {
-                case .codex, .codexExec:
-                    // Resolved through the backend registry under the Codex plugin (A2 P9a). The
-                    // backends still construct here; a miss falls back to the same constructors.
-                    let codex: NucleicBackendRegistry.Factory = { id in
-                        if id == .codexExec {
-                            // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs
-                            // in its control container on the vsock control-plane path;
-                            // `--ask-for-approval never` means no acquire seam, so it joins the lock
-                            // system on observe/release only.
-                            return CodexExecBackend(
-                                containerManager: containerManager,
-                                macVMManager: macVMManager,
-                                conflictCoordinator: conflictCoordinator,
-                                approvalServerRegistry: approvalServerRegistry,
-                                host: runtimeHost)
-                        }
-                        // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
-                        // §2). Joins the lock/arbitration system via the conflict coordinator
-                        // (file-change approvals acquire locks; the interceptor releases on merge);
-                        // execs in its control container and receives the same platform MCP tools
-                        // as Claude.
-                        return CodexAppServerBackend(
-                            containerManager: containerManager,
-                            macVMManager: macVMManager,
-                            conflictCoordinator: conflictCoordinator,
-                            approvalServerRegistry: approvalServerRegistry,
-                            host: runtimeHost)
-                    }
-                    return NucleicBackendRegistry.linked(codex: codex)
-                        .makeBackend(session.backend, fallback: codex)
-                case .claudeCode:
+                // Every backend id resolves through the registry under the plugin that serves it
+                // (A2 P9a–e). The backends still construct here; an id whose plugin this build does
+                // not link answers nil, and the store surfaces that session as unavailable instead
+                // of building another backend.
+                let claude: NucleicBackendRegistry.Factory = { _ in
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
                     // approval server: Claude's streaming-input mode hangs alongside
                     // --permission-prompt-tool. Approval server is authoritative
                     // (--permission-mode default); child is hermetic (--strict-mcp-config).
-                    return ClaudeCodeBackend(
+                    ClaudeCodeBackend(
                         configuration: .init(closeStdinAfterPrompt: true),
                         containerManager: containerManager,
                         macVMManager: macVMManager,
@@ -213,47 +186,65 @@ struct NucleicApp: App {
                         // Nucleic (refreshed on demand), not `claude`'s own credential store.
                         oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() },
                         host: runtimeHost)
-                case .grok:
-                    // Grok is a first-class headless provider: `grok -p` with native NDJSON,
-                    // native resume, and explicit `--reasoning-effort`. It receives the same
-                    // platform MCP tool surface as Claude, advertised through the project
-                    // config file `grok` reads at startup (it has no MCP command-line flag).
-                    // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same
-                    // constructor.
-                    let grok: NucleicBackendRegistry.Factory = { _ in
-                        GrokBuildBackend(
-                            conflictCoordinator: conflictCoordinator,
-                            containerManager: containerManager,
-                            macVMManager: macVMManager,
-                            approvalServerRegistry: approvalServerRegistry,
-                            host: runtimeHost)
-                    }
-                    return NucleicBackendRegistry.linked(grok: grok)
-                        .makeBackend(session.backend, fallback: grok)
-                case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                    // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
-                    // `cursor-agent acp`): standards JSON-RPC over stdio with a native
-                    // `session/request_permission` approval request, suspending on the same
-                    // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4, ADAPTERS §5). One
-                    // generic `ACPBackend` drives them all — only the per-agent profile differs.
-                    // The conflict coordinator joins these sessions to the lock system + autoship;
-                    // on the vsock control-plane path they exec in their control container with the
-                    // interceptor wired. A non-ACP backend here is unreachable (compiler-checked).
-                    // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss
-                    // falls back to the same constructor.
-                    let acp: NucleicBackendRegistry.Factory = { id in
-                        let agent = ACPAgent.forBackend(id) ?? .opencode
-                        return ACPBackend(
-                            configuration: .init(agent: agent),
-                            conflictCoordinator: conflictCoordinator,
-                            containerManager: containerManager,
-                            macVMManager: macVMManager,
-                            approvalServerRegistry: approvalServerRegistry,
-                            host: runtimeHost)
-                    }
-                    return NucleicBackendRegistry.linked(acp: acp)
-                        .makeBackend(session.backend, fallback: acp)
                 }
+                let codex: NucleicBackendRegistry.Factory = { id in
+                    if id == .codexExec {
+                        // Unattended Codex (codex exec --json), fail-closed (ADAPTERS §3). Execs
+                        // in its control container on the vsock control-plane path;
+                        // `--ask-for-approval never` means no acquire seam, so it joins the lock
+                        // system on observe/release only.
+                        return CodexExecBackend(
+                            containerManager: containerManager,
+                            macVMManager: macVMManager,
+                            conflictCoordinator: conflictCoordinator,
+                            approvalServerRegistry: approvalServerRegistry,
+                            host: runtimeHost)
+                    }
+                    // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
+                    // §2). Joins the lock/arbitration system via the conflict coordinator
+                    // (file-change approvals acquire locks; the interceptor releases on merge);
+                    // execs in its control container and receives the same platform MCP tools
+                    // as Claude.
+                    return CodexAppServerBackend(
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        conflictCoordinator: conflictCoordinator,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                // Grok is a first-class headless provider: `grok -p` with native NDJSON,
+                // native resume, and explicit `--reasoning-effort`. It receives the same
+                // platform MCP tool surface as Claude, advertised through the project
+                // config file `grok` reads at startup (it has no MCP command-line flag).
+                let grok: NucleicBackendRegistry.Factory = { _ in
+                    GrokBuildBackend(
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
+                // `cursor-agent acp`): standards JSON-RPC over stdio with a native
+                // `session/request_permission` approval request, suspending on the same
+                // ApprovalCoordinator as Claude/Codex (GROK_ADAPTER §3–4, ADAPTERS §5). One
+                // generic `ACPBackend` drives them all — only the per-agent profile differs.
+                // The conflict coordinator joins these sessions to the lock system + autoship;
+                // on the vsock control-plane path they exec in their control container with the
+                // interceptor wired. The ACP plugin serves all five ids.
+                let acp: NucleicBackendRegistry.Factory = { id in
+                    let agent = ACPAgent.forBackend(id) ?? .opencode
+                    return ACPBackend(
+                        configuration: .init(agent: agent),
+                        conflictCoordinator: conflictCoordinator,
+                        containerManager: containerManager,
+                        macVMManager: macVMManager,
+                        approvalServerRegistry: approvalServerRegistry,
+                        host: runtimeHost)
+                }
+                return NucleicBackendRegistry.linked(
+                    claude: claude, codex: codex, grok: grok, acp: acp
+                ).backend(session.backend)
             }
             store.intelligence = AppleIntelligenceProvider()
             // The bundled purpose classifier, so a chat started from a paired phone is labeled by

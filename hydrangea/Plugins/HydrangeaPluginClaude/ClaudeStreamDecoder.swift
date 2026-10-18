@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Translates Claude Code `stream-json` stdout lines into normalized event kinds
 /// (ADAPTERS §1.4). Lenient by contract: anything unrecognized becomes `.raw`,

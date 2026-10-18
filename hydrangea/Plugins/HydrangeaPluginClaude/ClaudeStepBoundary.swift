@@ -1,4 +1,7 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 #if canImport(CryptoKit)
 import CryptoKit
@@ -34,29 +37,29 @@ import Crypto
 /// Known limits (F4): `defer` exists only at tool-call boundaries (sudden death is not covered);
 /// with parallel tool calls only the last deferred call survives the resume; subagent tool calls
 /// fire the same hook and are counted as steps of the parent turn.
-enum ClaudeStepBoundary {
+public enum ClaudeStepBoundary {
     /// The control-server route the http hook posts to.
-    static let hookPath = "/claude-pre-tool-use"
+    public static let hookPath = "/claude-pre-tool-use"
     /// The Claude Code build the F4 spike verified `defer` and the deferred-result shape against.
-    static let verifiedCLIVersion = "2.1.293"
+    public static let verifiedCLIVersion = "2.1.293"
     /// Seconds the CLI waits on the hook. The route answers immediately, so this only bounds a
     /// wedged control server; a timed-out http hook is a non-blocking error and the call proceeds.
-    static let hookTimeoutSeconds = 30
+    public static let hookTimeoutSeconds = 30
     /// The `stop_reason` / `terminal_reason` of a turn that ended on a `defer` answer.
-    static let deferredTerminalReason = "tool_deferred"
+    public static let deferredTerminalReason = "tool_deferred"
 
-    typealias HookHandler = @Sendable (HookCall) async -> HookAnswer
+    public typealias HookHandler = @Sendable (HookCall) async -> HookAnswer
 
     /// The fields of a `PreToolUse` hook input this adapter reads.
-    struct HookCall: Sendable, Equatable {
-        let toolUseID: String
-        let toolName: String
-        let input: JSONValue
-        let backendSessionID: String?
+    public struct HookCall: Sendable, Equatable {
+        public let toolUseID: String
+        public let toolName: String
+        public let input: JSONValue
+        public let backendSessionID: String?
         /// Absolute path of the session JSONL on the CLI's filesystem.
-        let transcriptPath: String?
+        public let transcriptPath: String?
 
-        init(
+        public init(
             toolUseID: String, toolName: String, input: JSONValue,
             backendSessionID: String?, transcriptPath: String?
         ) {
@@ -69,7 +72,7 @@ enum ClaudeStepBoundary {
 
         /// Parse the CLI's hook input. Nil for anything that is not a `PreToolUse` call with a
         /// tool id and name, which the route answers with "proceed".
-        init?(hookInput: JSONValue) {
+        public init?(hookInput: JSONValue) {
             if let event = hookInput["hook_event_name"]?.stringValue, event != "PreToolUse" {
                 return nil
             }
@@ -84,7 +87,7 @@ enum ClaudeStepBoundary {
     }
 
     /// The hook's answer.
-    enum HookAnswer: Sendable, Equatable {
+    public enum HookAnswer: Sendable, Equatable {
         /// No decision: the call continues to the normal permission flow.
         case proceed
         /// Park the run in front of this call (the CLI's headless `defer`).
@@ -95,7 +98,9 @@ enum ClaudeStepBoundary {
         /// `--permission-prompt-tool` instead of being approved by the rewrite itself.
         case updateInput(JSONValue, autoApprove: Bool)
 
-        func wireJSON() -> String {
+        /// The hook's JSON answer. `deferReason` is the `permissionDecisionReason` a `defer` carries,
+        /// the host's own wording (it names the host to the user), so it is host data.
+        public func wireJSON(deferReason: String) -> String {
             switch self {
             case .proceed:
                 return JSONValue.object([:]).canonicalString()
@@ -112,8 +117,7 @@ enum ClaudeStepBoundary {
                     "hookSpecificOutput": .object([
                         "hookEventName": .string("PreToolUse"),
                         "permissionDecision": .string("defer"),
-                        "permissionDecisionReason": .string(
-                            "Nucleic paused this session at a step boundary to move it."),
+                        "permissionDecisionReason": .string(deferReason),
                     ])
                 ]).canonicalString()
             }
@@ -123,7 +127,7 @@ enum ClaudeStepBoundary {
     // MARK: - Settings
 
     /// The `--settings` hooks block that installs the http hook for every tool.
-    static func hookSettings(baseURL: String, token: String) -> JSONValue {
+    public static func hookSettings(baseURL: String, token: String) -> JSONValue {
         .object([
             "hooks": .object([
                 "PreToolUse": .array([
@@ -149,7 +153,7 @@ enum ClaudeStepBoundary {
     /// block merged in: an existing `hooks.PreToolUse` list is kept and ours appended. A base that
     /// cannot be read as a JSON object is ignored rather than passed alongside, because the CLI
     /// takes one `--settings`.
-    static func mergedSettings(base: String?, hookSettings: JSONValue) -> JSONValue {
+    public static func mergedSettings(base: String?, hookSettings: JSONValue) -> JSONValue {
         var document: [String: JSONValue] = [:]
         if let base, !base.isEmpty {
             let text: String? =
@@ -172,7 +176,7 @@ enum ClaudeStepBoundary {
     /// The pending call of a turn that ended on a `defer`, read from the CLI's `result` line
     /// (`terminal_reason`/`stop_reason == "tool_deferred"` plus `deferred_tool_use`). Nil for
     /// every other line.
-    static func deferredToolUse(inResultLine line: String) -> AgentStepCheckpoint.PendingToolCall? {
+    public static func deferredToolUse(inResultLine line: String) -> AgentStepCheckpoint.PendingToolCall? {
         guard line.contains(deferredTerminalReason),
             let root = try? JSONValue(parsing: line), root["type"]?.stringValue == "result",
             root["terminal_reason"]?.stringValue == deferredTerminalReason
@@ -184,7 +188,7 @@ enum ClaudeStepBoundary {
     }
 
     /// Whether `line` is the CLI's turn-ending `result` line.
-    static func isResultLine(_ line: String) -> Bool {
+    public static func isResultLine(_ line: String) -> Bool {
         guard line.contains("\"result\"") else { return false }
         return (try? JSONValue(parsing: line))?["type"]?.stringValue == "result"
     }
@@ -193,7 +197,7 @@ enum ClaudeStepBoundary {
 
     /// `projects/<hash>/<id>.jsonl`: the part of the JSONL path under the CLI's config home, which
     /// is what differs between hosts. Nil when the path does not have that shape.
-    static func relativeTranscriptPath(_ absolute: String?) -> String? {
+    public static func relativeTranscriptPath(_ absolute: String?) -> String? {
         guard let absolute, let range = absolute.range(of: "/projects/", options: .backwards)
         else { return nil }
         return "projects/" + absolute[range.upperBound...]
@@ -201,13 +205,13 @@ enum ClaudeStepBoundary {
 
     /// The size and SHA-256 of a native transcript as this process sees it. Nil when the file is
     /// not readable here (a container-only path).
-    static func filePosition(_ path: String?) -> (length: UInt64, sha256: String)? {
+    public static func filePosition(_ path: String?) -> (length: UInt64, sha256: String)? {
         guard let path, let data = FileManager.default.contents(atPath: path) else { return nil }
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         return (UInt64(data.count), digest)
     }
 
-    static func fileLength(_ path: String?) -> UInt64? {
+    public static func fileLength(_ path: String?) -> UInt64? {
         guard let path,
             let size = (try? FileManager.default.attributesOfItem(atPath: path))?[.size]
                 as? NSNumber
@@ -228,26 +232,26 @@ enum ClaudeStepBoundary {
     ///   checkpoint fails ("No deferred tool marker found") instead of executing twice;
     /// - absolute paths in the replayed input name the source worktree, so the re-fired hook
     ///   answers with `updatedInput` when the destination worktree differs.
-    struct ResumePlan: Sendable, Equatable {
-        let backendSessionID: String
-        let pending: AgentStepCheckpoint.PendingToolCall
+    public struct ResumePlan: Sendable, Equatable {
+        public let backendSessionID: String
+        public let pending: AgentStepCheckpoint.PendingToolCall
         /// Steps already durable in the turn; the pending call is step `stepIndex`.
-        let stepIndex: Int
-        let sourceWorktree: String
-        let destinationWorktree: String
-        let autoApprove: Bool
+        public let stepIndex: Int
+        public let sourceWorktree: String
+        public let destinationWorktree: String
+        public let autoApprove: Bool
 
         /// The launch arguments this adds: `--resume <id>` and nothing else (no `--fork-session`,
         /// no prompt).
-        var arguments: [String] { ["--resume", backendSessionID] }
+        public var arguments: [String] { ["--resume", backendSessionID] }
 
-        func matches(_ call: HookCall) -> Bool { call.toolUseID == pending.toolCallID }
+        public func matches(_ call: HookCall) -> Bool { call.toolUseID == pending.toolCallID }
 
         /// The answer to the re-fired hook of the pending call. Nil means "no decision" (the
         /// normal permission flow decides, exactly as for any other call). A path rewrite is the
         /// only reason to answer anything else: an unconditional `allow` would approve a call the
         /// user never saw approved, because the `defer` fired before the permission gate.
-        func hookAnswer(for call: HookCall) -> HookAnswer? {
+        public func hookAnswer(for call: HookCall) -> HookAnswer? {
             guard matches(call), sourceWorktree != destinationWorktree else { return nil }
             let rewritten = ClaudeStepBoundary.rewritePaths(
                 in: call.input, from: sourceWorktree, to: destinationWorktree)
@@ -260,7 +264,7 @@ enum ClaudeStepBoundary {
     /// session JSONL lives on this host, when known; if it is readable, the deferred marker is
     /// checked there so a missing or already-consumed marker is a typed error before any process
     /// is spawned (the CLI would only say "No deferred tool marker found" and exit 1).
-    static func resumePlan(
+    public static func resumePlan(
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec, transcriptPath: String?
     ) throws -> ResumePlan {
         guard checkpoint.backend == .claudeCode else {
@@ -295,7 +299,7 @@ enum ClaudeStepBoundary {
     /// config home is `CLAUDE_CONFIG_DIR` (the container's env, else this process's for a host
     /// run), else `~/.claude`. Nil when the checkpoint has no relative path, or the run is
     /// containerized with no config home it names (the file is not visible from here).
-    static func localTranscriptPath(
+    public static func localTranscriptPath(
         checkpoint: AgentStepCheckpoint, spec: ResumeSpec,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String? {
@@ -320,7 +324,7 @@ enum ClaudeStepBoundary {
     /// Whether the transcript still holds a live `hook_deferred_tool` marker for `toolUseID`: the
     /// last marker in the file names it, and nothing after it is that call's result (a result
     /// after the marker means the call already ran, the "stale marker" case F4 recorded).
-    static func hasDeferMarker(transcriptPath: String, toolUseID: String) -> Bool {
+    public static func hasDeferMarker(transcriptPath: String, toolUseID: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: transcriptPath) else { return false }
         let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
         guard let markerIndex = lines.lastIndex(where: { $0.contains("hook_deferred_tool") }),
@@ -335,7 +339,7 @@ enum ClaudeStepBoundary {
     /// `value` with every string that is `from`, or a path under it, moved to `to`. Whole-path
     /// matching only (`/w` does not match `/work2`), and free text such as a Bash command is left
     /// alone: only a string that *is* an absolute path under the source worktree is rewritten.
-    static func rewritePaths(in value: JSONValue, from: String, to: String) -> JSONValue {
+    public static func rewritePaths(in value: JSONValue, from: String, to: String) -> JSONValue {
         guard !from.isEmpty, from != to else { return value }
         let root = from.hasSuffix("/") ? String(from.dropLast()) : from
         let base = to.hasSuffix("/") ? String(to.dropLast()) : to
@@ -355,12 +359,12 @@ enum ClaudeStepBoundary {
 
     /// The CLI's stderr when a no-prompt resume finds no live marker. It does not distinguish
     /// "no marker" from "no such session" (F4 surprise 3).
-    static func isMarkerMissingMessage(_ text: String) -> Bool {
+    public static func isMarkerMissingMessage(_ text: String) -> Bool {
         text.contains("No deferred tool marker found")
     }
 
     /// A stream that fails with `error` and yields nothing (a refused resume).
-    static func failedStream(_ error: Error) -> AsyncThrowingStream<AgentEvent, Error> {
+    public static func failedStream(_ error: Error) -> AsyncThrowingStream<AgentEvent, Error> {
         AsyncThrowingStream { $0.finish(throwing: error) }
     }
 
@@ -368,29 +372,29 @@ enum ClaudeStepBoundary {
 
     /// The per-run step state machine. Pure: it maps hook calls and the turn's end to step events
     /// and hook answers; the backend feeds it and emits what it returns.
-    struct Tracker: Sendable {
-        private(set) var completedSteps = 0
+    public struct Tracker: Sendable {
+        public private(set) var completedSteps = 0
         private var nextIndex = 0
         private var open: (index: Int, toolUseID: String, toolName: String)?
         /// Set by `pauseAtNextStep()`; the next hook answers `defer`.
-        var pauseArmed = false
+        public var pauseArmed = false
         /// The call the run was parked in front of, once a hook answered `defer`.
-        private(set) var deferred: AgentStepCheckpoint.PendingToolCall?
-        private(set) var backendSessionID: String?
-        private(set) var transcriptPath: String?
+        public private(set) var deferred: AgentStepCheckpoint.PendingToolCall?
+        public private(set) var backendSessionID: String?
+        public private(set) var transcriptPath: String?
 
-        init() {}
+        public init() {}
 
         /// A resumed turn (A5): `completedSteps` calls are already durable, so the next step
         /// (the pending call re-fired by the CLI) continues the numbering.
-        init(resumingAfter completedSteps: Int) {
+        public init(resumingAfter completedSteps: Int) {
             self.completedSteps = completedSteps
             self.nextIndex = completedSteps
         }
 
         /// A `PreToolUse` hook fired. `transcriptLength` is the JSONL's size right now, if
         /// readable: everything before this call is durable at that length.
-        mutating func preToolUse(_ call: HookCall, transcriptLength: UInt64?)
+        public mutating func preToolUse(_ call: HookCall, transcriptLength: UInt64?)
             -> (events: [AgentEvent.Kind], answer: HookAnswer)
         {
             if let id = call.backendSessionID { backendSessionID = id }
@@ -410,7 +414,7 @@ enum ClaudeStepBoundary {
         }
 
         /// The turn's `result` line arrived: every result is in the JSONL now.
-        mutating func turnEnded(transcriptLength: UInt64?) -> [AgentEvent.Kind] {
+        public mutating func turnEnded(transcriptLength: UInt64?) -> [AgentEvent.Kind] {
             closeOpenStep(transcriptLength: transcriptLength)
         }
 
@@ -424,7 +428,7 @@ enum ClaudeStepBoundary {
         }
 
         /// The checkpoint for a run parked on a `defer`. Nil until a hook has answered `defer`.
-        func checkpoint(
+        public func checkpoint(
             sessionID: SessionID, fallbackBackendSessionID: String?, run: RunSpec, createdAt: Date
         ) -> AgentStepCheckpoint? {
             guard let deferred,

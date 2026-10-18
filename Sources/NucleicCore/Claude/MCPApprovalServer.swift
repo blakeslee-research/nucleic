@@ -1,6 +1,7 @@
 import Foundation
 import NIOCore
 import HydrangeaContinuity
+import HydrangeaPluginClaude
 import HydrangeaRuntime
 
 /// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code

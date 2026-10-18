@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaCore
+import HydrangeaPluginClaude
 #if canImport(os)
 import os
 #endif
@@ -1009,28 +1010,24 @@ public actor ClaudeCodeBackend: AgentBackend {
             appendSystemPrompt: resume.appendSystemPrompt)
     }
 
-    /// The `--allowedTools` entries for the host's tools that the lease actually advertises. Every
-    /// candidate under the lease's server prefix (`mcp__<serverName>__`) must be a tool the lease
-    /// serves; the pre-rename worker spelling rides along with the current one. Anything outside the
-    /// prefix passes through.
+    /// The `--allowedTools` entries for the host's tools that the lease actually advertises
+    /// (`ClaudeCommandLine.leasedAllowedTools`, A2 P9d): the pre-rename worker spelling rides along
+    /// with the current one.
     static func leasedAllowedTools(
         _ candidates: [String], advertised: [AdvertisedTool], serverName: String
     ) -> [String] {
-        let prefix = "mcp__\(serverName)__"
-        let served = Set(advertised.map(\.qualifiedName))
-        return candidates.filter { name in
-            guard name.hasPrefix(prefix) else { return true }
-            if served.contains(name) { return true }
-            return name == MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName
-                && served.contains(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
-        }
+        ClaudeCommandLine.leasedAllowedTools(
+            candidates, advertised: advertised, serverName: serverName,
+            aliases: [
+                MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName:
+                    MCPApprovalServer.qualifiedOrchestraWorkerToolName
+            ])
     }
 
-    /// The launch switches that remove the native tools in `roles` from Claude's built-in set. A
-    /// permission-time denial is too late to keep a native Task/Agent lifecycle out of the transcript,
-    /// so the sub-agent spawn tools are removed at launch (the spelling `NativeSubagentPolicy` keeps).
+    /// The launch switches that remove the native tools in `roles` from Claude's built-in set
+    /// (`ClaudeCommandLine.nativeLaunchArguments`; the spelling `NativeSubagentPolicy` keeps).
     static func nativeLaunchArguments(blocking roles: Set<NativeToolRole>) -> [String] {
-        roles.contains(.subagentSpawn) ? ["--disallowedTools", "Task,Agent"] : []
+        ClaudeCommandLine.nativeLaunchArguments(blocking: roles)
     }
 
     /// The knowledge-graph tool names a run contributes to `--allowedTools`.
@@ -2506,13 +2503,10 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
-    /// Whether a stderr line is the `claude -p` background-wait cutoff warning — the CLI announcing it
-    /// gave up waiting on still-running background subagents/tasks and is terminating them (so their
-    /// work is lost). Matched on the two stable fragments of the CLI's message ("Background tasks still
-    /// running …; terminating.") rather than the whole sentence, so a reword of the surrounding text
-    /// (e.g. the env-var hint) doesn't silently disable detection. See ``printBackgroundWaitEnv``.
+    /// Whether a stderr line is the `claude -p` background-wait cutoff warning
+    /// (`ClaudeCommandLine.isBackgroundWaitCutoff`). See ``printBackgroundWaitEnv``.
     static func isBackgroundWaitCutoff(_ line: String) -> Bool {
-        line.contains("Background tasks still running") && line.contains("terminating")
+        ClaudeCommandLine.isBackgroundWaitCutoff(line)
     }
 
     /// User-facing copy for a launch aborted because the agent's stdio channel never established (the
@@ -2802,30 +2796,10 @@ public actor ClaudeCodeBackend: AgentBackend {
     private func emit(_ kind: AgentEvent.Kind, nativeType: String?) {
         platformEventPort.emit(kind, nativeType: nativeType, at: configuration.now())
     }
-    /// NDJSON user-message envelope (ADAPTERS §1.3 — pinned by the M0 live capture).
+    /// NDJSON user-message envelope (`ClaudeCommandLine.userMessageLine`). Attachments normally
+    /// arrive already materialized by `AppStore.materializeRemoteAttachments`.
     static func userMessageLine(for input: AgentInput) -> Data {
-        var blocks: [JSONValue] = []
-        for part in input.parts {
-            switch part {
-            case .text(let text):
-                blocks.append(.object(["type": .string("text"), "text": .string(text)]))
-            case .context(let label, let body):
-                blocks.append(
-                    .object(["type": .string("text"), "text": .string("[\(label)]\n\(body)")]))
-            case .attachment(let attachment):
-                // Attachments are normally materialized to disk and folded into the text before a
-                // turn reaches any backend (`AppStore.materializeRemoteAttachments`), so this is a
-                // defensive fallback: reference the file by name rather than drop it silently.
-                blocks.append(.object([
-                    "type": .string("text"),
-                    "text": .string("[Attached file: \(attachment.filename)]")]))
-            }
-        }
-        let line = JSONValue.object([
-            "type": .string("user"),
-            "message": .object(["role": .string("user"), "content": .array(blocks)]),
-        ])
-        return (try? line.encodedData()) ?? Data()
+        ClaudeCommandLine.userMessageLine(for: input)
     }
 
     private func makeCaptureFile() throws -> CaptureFile? {

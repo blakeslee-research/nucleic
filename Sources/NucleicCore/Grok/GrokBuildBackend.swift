@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginGrok
 
 /// First-class xAI Grok backend. Each turn runs the documented headless CLI surface:
 /// `grok -p <prompt> --output-format streaming-json --reasoning-effort <level>`.

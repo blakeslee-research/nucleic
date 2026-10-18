@@ -1,7 +1,9 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+
+@testable import HydrangeaPluginClaude
 
 /// Tier-0 golden normalization (OBSERVABILITY B.3): recorded native line →
 /// expected AgentEvent kinds, exact equality.
@@ -250,5 +252,28 @@ import Testing
         #expect(usage?.contextInputTokens == 150_200)
         // Cumulative fields are still preserved (they drive cost, not context).
         #expect(usage?.cachedInputTokens == 900_000)
+    }
+}
+
+/// The recorded `stream-json` captures under `Fixtures/claude` (copies of the app's
+/// `NucleicCoreTests/Fixtures/claude`, which the app's transcript tests keep using), read through
+/// `#filePath` so the SDK package runs them on its own.
+private enum Fixtures {
+    static func url(_ name: String) -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()  // HydrangeaPluginClaudeTests
+            .appendingPathComponent("Fixtures/claude/\(name).ndjson")
+    }
+
+    static func lines(_ name: String) throws -> [Data] {
+        // Split as bytes: on Linux, `Data.split` is ambiguous between the stdlib and Foundation.
+        let bytes = [UInt8](try Data(contentsOf: url(name)))
+        return bytes.split(separator: 0x0A, omittingEmptySubsequences: true).map { Data($0) }
+    }
+
+    /// Run a whole fixture through a fresh decoder, returning just the kinds.
+    static func decode(_ name: String) throws -> [AgentEvent.Kind] {
+        let decoder = ClaudeStreamDecoder()
+        return try lines(name).flatMap { decoder.decode(line: $0).map(\.kind) }
     }
 }

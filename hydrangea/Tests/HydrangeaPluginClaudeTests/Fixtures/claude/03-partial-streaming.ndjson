@@ -1,0 +1,9 @@
+{"type":"system","subtype":"init","cwd":"/tmp/demo","session_id":"sess-claude-003","tools":[],"model":"claude-fable-5-1"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_04","role":"assistant"}},"session_id":"sess-claude-003"}
+{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":"sess-claude-003"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hel"}},"session_id":"sess-claude-003"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"lo"}},"session_id":"sess-claude-003"}
+{"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":"sess-claude-003"}
+{"type":"stream_event","event":{"type":"message_stop"},"session_id":"sess-claude-003"}
+{"type":"assistant","message":{"id":"msg_04","role":"assistant","content":[{"type":"text","text":"Hello"}]},"session_id":"sess-claude-003"}
+{"type":"result","subtype":"success","is_error":false,"duration_ms":900,"num_turns":1,"result":"Hello","session_id":"sess-claude-003","usage":{"input_tokens":4,"output_tokens":2}}

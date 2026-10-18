@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginGrok
 
 /// Nucleic's spellings over the Grok plugin's `GrokHookConfig` (platform plan A2 P9b): the generated
 /// files are `nucleic-<uuid>.py`/`.json`, `NUCLEIC_GROK_HOOK_CONFIG` names the config (the fake

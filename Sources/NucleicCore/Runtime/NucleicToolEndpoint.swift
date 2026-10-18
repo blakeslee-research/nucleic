@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginCodex
+import HydrangeaPluginGrok
 
 /// The host-owned tool endpoint behind the SDK's port (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md §3.4),
 /// over ``ApprovalServerRegistry`` and ``MCPApprovalServer``.

@@ -11,12 +11,7 @@
 @_exported import HydrangeaRuntime
 // The code every agent plugin shares (hydrangea/docs/HYDRANGEA_PLUGINS_A2_PLAN.md, P1): the JSON-RPC
 // connection and the control-socket listener moved there. Re-exported so NucleicCore's backends, the
-// token proxy and the approval server compile unchanged; dropped in P9e with the plugin re-exports.
+// token proxy and the approval server compile unchanged. The per-backend plugins
+// (HydrangeaPlugin{Claude,Codex,Grok,ACP}) are not re-exported (A2 P9e): a file naming a plugin type
+// imports that plugin.
 @_exported import HydrangeaPluginKit
-// The Codex plugin (A2 P9a): its decoders, decision mapping, step boundary and gate overrides moved
-// there while the two backends stay here. Temporary, like the kit's; dropped in P9e.
-@_exported import HydrangeaPluginCodex
-// The ACP (P9c) and Grok Build (P9b) plugins: decoders, mapping, handshake/command-line rendering
-// and the Grok config writers moved there while the backends stay here. Temporary; dropped in P9e.
-@_exported import HydrangeaPluginACP
-@_exported import HydrangeaPluginGrok

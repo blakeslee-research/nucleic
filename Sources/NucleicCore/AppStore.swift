@@ -667,9 +667,11 @@ struct WorkerTokenTally: Sendable, Equatable {
 @MainActor
 @Observable
 public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
-    /// Builds the backend for a new session. The app injects a `ClaudeCodeBackend`
-    /// factory; tests inject a scripted one.
-    public typealias BackendFactory = @Sendable (Session) -> any AgentBackend
+    /// Builds the backend for a new session. The app injects one that resolves the session's
+    /// backend id through `NucleicBackendRegistry`; tests inject a scripted one. `nil` means no
+    /// linked plugin serves the id (A2 P9e): the session is surfaced as unavailable with
+    /// `AgentPluginRegistryError.notInstalled`'s text, never handed another backend.
+    public typealias BackendFactory = @Sendable (Session) -> (any AgentBackend)?
 
     public private(set) var projects: [Project] = [] {
         didSet { meshNamingGeneration &+= 1 }
@@ -5335,11 +5337,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
             changed = true
         }
-        guard let controller = reconstructController(
-            for: session, in: project, events: prepared.events, pendingApprovals: approvals)
-        else {
-            summaries.removeAll { $0.id == session.id }
-            persistedSessionRecords[session.id] = nil
+        let controller: SessionController
+        do {
+            guard let reconstructed = try reconstructController(
+                for: session, in: project, events: prepared.events, pendingApprovals: approvals)
+            else {
+                summaries.removeAll { $0.id == session.id }
+                persistedSessionRecords[session.id] = nil
+                return nil
+            }
+            controller = reconstructed
+        } catch {
+            // No linked plugin serves this session's backend (A2 P9e): its row stays, surfaced as
+            // unavailable, instead of the session being handed another backend.
+            lastError = "\(error)"
+            lastErrorSessionID = session.id
             return nil
         }
 
@@ -5542,10 +5554,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .add(request, sessionID: nil)
     }
 
+    /// Nil when the transcript is gone; throws `AgentPluginRegistryError.notInstalled` when no linked
+    /// plugin serves the session's backend (A2 P9e).
     private func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
         pendingApprovals: [ApprovalRequest] = []
-    ) -> SessionController? {
+    ) throws -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
         guard let writer = try? TranscriptWriter.appOwned(
             appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq,
@@ -5558,10 +5572,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 sessionID: session.id, path: path, branch: branch,
                 baseSHA: baseSHA, createdAt: session.createdAt)
         }
+        guard let backend = backendFactory(session) else {
+            throw AgentPluginRegistryError.notInstalled(session.backend)
+        }
         let orchestra = restoredOrchestraHandlers(for: session, in: project)
         let knowledge = knowledgeWiring(for: session.id, in: project)
         return SessionController(
-            session: session, backend: backendFactory(session), transcript: writer,
+            session: session, backend: backend, transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             orchestraWorkerSpawner: orchestra.worker,
@@ -14080,8 +14097,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Project knowledge graph: the four `nucleic_knowledge_*` tools plus the digest the
         // environment briefing carries. Absent for a Scratch chat — see `knowledgeWiring`.
         let knowledge = knowledgeWiring(for: sessionID, in: project)
+        guard let backend = backendFactory(session) else {
+            // No linked plugin serves this backend (A2 P9e). Nothing is registered yet, so unwind
+            // the checkout and transcript this call made and refuse the session as unavailable.
+            if let worktree { try? await worktrees.discard(worktree, in: project, force: true) }
+            try? FileManager.default.removeItem(at: transcriptURL.deletingLastPathComponent())
+            throw AgentPluginRegistryError.notInstalled(session.backend)
+        }
         let controller = SessionController(
-            session: session, backend: backendFactory(session), transcript: writer,
+            session: session, backend: backend, transcript: writer,
             worktreeManager: worktrees, project: project, worktree: worktree,
             metadataStore: database, conversational: true,
             orchestraWorkerSpawner: workerSpawner,
@@ -20290,7 +20314,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 factorySession.setBackendFromController(target.backend)
                 factorySession.model = target.resolution.model
                 factorySession.effort = target.resolution.effort
-                let newBackend = backendFactory(factorySession)
+                // A target no linked plugin serves fails the switch with the unavailable text
+                // (A2 P9e) rather than landing on another backend.
+                guard let newBackend = backendFactory(factorySession) else {
+                    throw AgentPluginRegistryError.notInstalled(factorySession.backend)
+                }
                 let oldModel = latest.session.model ?? latest.session.backend.rawValue
                 let oldEffort = latest.session.effort ?? EffortLadder.fallbackEffort
                 let routingNote = RoutingNote(
@@ -20410,7 +20438,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 "The chat became busy while compacting. Nothing was changed."
             return
         }
-        let newBackend = backendFactory(latest.session)
+        guard let newBackend = backendFactory(latest.session) else {
+            compactionFailures[sessionID] =
+                "Could not compact this chat: "
+                + "\(AgentPluginRegistryError.notInstalled(latest.session.backend))"
+            return
+        }
         do {
             try await controller.compactContext(
                 backend: newBackend,
@@ -26333,7 +26366,16 @@ extension AppStore: SyncHostBridge {
     func activateTransferredSession(_ session: Session) async {
         guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
         let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
-        guard let controller = reconstructController(for: session, in: project, events: events) else { return }
+        let reconstructed: SessionController?
+        do {
+            reconstructed = try reconstructController(for: session, in: project, events: events)
+        } catch {
+            // The arrival names a backend this build does not link (A2 P9e): surfaced, not retargeted.
+            lastError = "\(error)"
+            lastErrorSessionID = session.id
+            return
+        }
+        guard let controller = reconstructed else { return }
         controllers[session.id] = controller
         // A session returning to a Mac it once left would otherwise keep its old "Moved to"
         // record here until its first event.
@@ -31426,7 +31468,14 @@ extension AppStore {
         factorySession.setBackendFromController(backendID)
         factorySession.model = model
         factorySession.effort = effort
-        let selectedBackend = backendFactory(factorySession)
+        guard let selectedBackend = backendFactory(factorySession) else {
+            // The routed backend has no linked plugin (A2 P9e): the chat keeps its creation-time
+            // backend and the opening message is not sent, with the unavailable text surfaced.
+            lastError = "New chat failed to start: "
+                + "\(AgentPluginRegistryError.notInstalled(factorySession.backend))"
+            lastErrorSessionID = id
+            return
+        }
         guard await controller.configureUnstartedSession(
             model: model, effort: effort, backendID: backendID,
             backend: selectedBackend, routingNote: selection.routing)

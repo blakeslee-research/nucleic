@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginCodex
 import HydrangeaProtocol
 
 // Manual context compaction: the composer's "Compact" button (shown once a chat's context window is

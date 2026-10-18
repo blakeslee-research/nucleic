@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginCodex
 
 /// Nucleic's spellings for the Codex plugin's gate-ownership overrides (platform plan A2 P9a). The
 /// plugin's `CodexGateOwnership` takes the server name, token variable and servers as host data; these

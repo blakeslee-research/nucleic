@@ -341,6 +341,21 @@ let pluginGrokTarget: Target = .target(
     ],
     path: "Plugins/HydrangeaPluginGrok")
 
+// The Claude Code agent plugin (A2 P9d): the `stream-json` decoder, the permission-reply mapping, the
+// A4 step boundary (the `PreToolUse` http hook and its `defer` protocol, the A5 resume plan) and the
+// command-line pieces; the backend follows once its host types leave. Like Codex, its one dependency
+// beyond the plugin trio is swift-crypto off Apple platforms, for the step boundary's transcript
+// SHA-256 (CryptoKit on Apple).
+let pluginClaudeTarget: Target = .target(
+    name: "HydrangeaPluginClaude",
+    dependencies: [
+        "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
+    ],
+    path: "Plugins/HydrangeaPluginClaude")
+
 // Shared test fixtures — in-memory channels, listeners and dialers, a scriptable host bridge,
 // polling — for the SDK's own test targets and the embedding monorepo's app tests. Test-only: no
 // production target may depend on it.
@@ -393,6 +408,16 @@ let pluginGrokTestsTarget: Target = .testTarget(
         "HydrangeaProtocol",
     ],
     path: "Tests/HydrangeaPluginGrokTests")
+
+let pluginClaudeTestsTarget: Target = .testTarget(
+    name: "HydrangeaPluginClaudeTests",
+    dependencies: [
+        "HydrangeaPluginClaude", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+    ],
+    path: "Tests/HydrangeaPluginClaudeTests",
+    // The recorded stream-json captures and the F4 step-boundary evidence the tests replay, read
+    // through #filePath.
+    exclude: ["Fixtures"])
 
 let protocolTestsTarget: Target = .testTarget(
     name: "HydrangeaProtocolTests",
@@ -538,6 +563,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaPluginCodex", targets: ["HydrangeaPluginCodex"]),
     .library(name: "HydrangeaPluginACP", targets: ["HydrangeaPluginACP"]),
     .library(name: "HydrangeaPluginGrok", targets: ["HydrangeaPluginGrok"]),
+    .library(name: "HydrangeaPluginClaude", targets: ["HydrangeaPluginClaude"]),
     .library(name: "HydrangeaHostSensing", targets: ["HydrangeaHostSensing"]),
     .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
     .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
@@ -570,6 +596,7 @@ let allTargets: [Target] = [
     pluginCodexTarget,
     pluginACPTarget,
     pluginGrokTarget,
+    pluginClaudeTarget,
     hostSensingTarget,
     testSupportTarget,
     protocolTestsTarget,
@@ -593,6 +620,7 @@ let allTargets: [Target] = [
     pluginCodexTestsTarget,
     pluginACPTestsTarget,
     pluginGrokTestsTarget,
+    pluginClaudeTestsTarget,
     hostSensingTestsTarget,
     toolServerTarget,
     toolServerTestsTarget,

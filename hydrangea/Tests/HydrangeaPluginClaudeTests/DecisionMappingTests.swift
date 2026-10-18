@@ -1,7 +1,10 @@
 import Foundation
 import Testing
 
-@testable import NucleicCore
+import HydrangeaProtocol
+import HydrangeaRuntime
+
+@testable import HydrangeaPluginClaude
 
 /// Tier-0 decision mapping (OBSERVABILITY B.3): every Decision → the exact
 /// native reply bytes (BACKEND_PROTOCOL §4.1, source-confirmed shapes).
@@ -41,4 +44,9 @@ import Testing
         let reply = ClaudeDecisionMapping.reply(for: .cancelRun, originalInput: originalInput)
         #expect(reply.wireJSON() == #"{"behavior":"deny","message":"Run canceled by user"}"#)
     }
+}
+
+/// The bytes Claude reads, through the plugin's encoding (the host's endpoint answers the same).
+private extension PermissionPromptReply {
+    func wireJSON() -> String { ClaudeDecisionMapping.wireJSON(self) }
 }
