@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -9,24 +11,26 @@ import CryptoKit
 import Crypto
 #endif
 
-/// The OAuth 2.0 + PKCE mechanics Nucleic uses to sign a user into their Grok subscription
+/// The OAuth 2.0 + PKCE mechanics a host uses to sign a user into their Grok subscription
 /// **itself**, without shelling out to `grok login` or requiring an external terminal — the Grok
-/// counterpart to ``ClaudeOAuth`` and ``CodexOAuth``.
+/// counterpart to the Claude and Codex plugins' `ClaudeOAuth` and `CodexOAuth`.
 ///
 /// Grok's login is a public-client Authorization-Code-with-PKCE flow against x.ai's OIDC provider:
 /// `auth.x.ai/oauth2/authorize` (consent) and `auth.x.ai/oauth2/token` (exchange + refresh). Unlike
 /// Codex — whose client pins one fixed redirect — x.ai registers a loopback redirect per RFC 8252,
-/// so the port is whatever Nucleic (or the phone) manages to bind and only the `/callback` path is
-/// fixed. Nucleic mints the PKCE pair, opens consent in the browser, catches the redirect, exchanges
-/// the code, and writes the `~/.grok/auth.json` entry ``GrokAuthFile`` reconciles — which the
+/// so the port is whatever the host (or the phone) manages to bind and only the `/callback` path is
+/// fixed. The host mints the PKCE pair, opens consent in the browser, catches the redirect,
+/// exchanges the code, and writes the `~/.grok/auth.json` entry (``GrokCredentialFile``) that the
 /// credential mesh then seals to runners and paired devices over Hydrangea.
 ///
 /// The persisted shape was pinned against the shipping CLI (v0.2.117) rather than guessed; see
 /// ``authFileJSON(fromTokenResponse:now:fallbackRefreshToken:)`` for what each field is for and
 /// which four the CLI's deserializer actually requires.
 ///
-/// The parsing/URL-building surface is pure and unit-tested; the two networked calls run through an
-/// injectable ``Transport`` so tests exercise the flow without touching x.ai.
+/// The parsing/URL-building surface is pure and unit-tested (``GrokLoginFlow`` is its
+/// `AgentLoginFlow` face); the two networked calls run through an injectable ``Transport`` so tests
+/// exercise the flow without touching x.ai (A2 P10: moved from the app, its storage and browser
+/// halves stay host-side).
 public struct GrokOAuth: Sendable {
     // MARK: - Public client constants
 
@@ -55,14 +59,14 @@ public struct GrokOAuth: Sendable {
     /// The loopback redirect for a bound `port`. The literal IP (not `localhost`) is what the CLI
     /// registers and what RFC 8252 §7.3 calls for.
     public static func redirectURI(port: UInt16) -> String {
-        "http://127.0.0.1:\(port)\(loopbackPath)"
+        GrokLoginFlow().redirect.loopbackURI(port: port)
     }
 
     // MARK: - Dependencies
 
     /// A single HTTP round-trip: request in, `(body, response)` out. Injectable so tests never hit
     /// the network; the default drives `URLSession`.
-    public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    public typealias Transport = AgentLoginTransport
 
     private let transport: Transport
     private let now: @Sendable () -> Date
@@ -75,21 +79,7 @@ public struct GrokOAuth: Sendable {
         self.now = now
     }
 
-    public enum OAuthError: Error, CustomStringConvertible, Equatable {
-        case network(String)
-        case httpStatus(Int, String)
-        case malformedResponse
-        case stateMismatch
-
-        public var description: String {
-            switch self {
-            case .network(let m): return "Network error: \(m)"
-            case .httpStatus(let code, _): return "Sign-in server returned HTTP \(code)"
-            case .malformedResponse: return "Sign-in server returned an unexpected response"
-            case .stateMismatch: return "Sign-in response did not match this request"
-            }
-        }
-    }
+    public typealias OAuthError = AgentLoginError
 
     // MARK: - PKCE
 
@@ -114,6 +104,18 @@ public struct GrokOAuth: Sendable {
             self.challenge = GrokOAuth.PKCE.challenge(for: verifier)
             self.state = state
             self.nonce = nonce
+        }
+
+        /// The kit's provider-neutral form.
+        public var login: AgentLoginPKCE {
+            AgentLoginPKCE(verifier: verifier, challenge: challenge, state: state, nonce: nonce)
+        }
+
+        init(_ login: AgentLoginPKCE) {
+            verifier = login.verifier
+            challenge = login.challenge
+            state = login.state
+            nonce = login.nonce ?? ""
         }
 
         static func challenge(for verifier: String) -> String {
@@ -154,54 +156,52 @@ public struct GrokOAuth: Sendable {
     /// Exchange an authorization `code` for a credential, returning a one-entry `auth.json` body.
     /// `redirectURI` must be the exact one the authorize request carried — x.ai binds the code to it.
     public func exchange(code: String, pkce: PKCE, redirectURI: String) async throws -> String {
-        let form = [
-            "grant_type": "authorization_code",
-            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-            "redirect_uri": redirectURI,
-            "client_id": Self.clientID,
-            "code_verifier": pkce.verifier,
-        ]
-        let data = try await post(form)
-        guard let json = Self.authFileJSON(fromTokenResponse: data, now: now()) else {
-            throw OAuthError.malformedResponse
-        }
-        return json
+        try await GrokLoginFlow().exchange(
+            code: code, pkce: pkce.login, redirectURI: redirectURI,
+            transport: transport, now: now())
     }
 
     /// Rotate a `refreshToken` into a fresh one-entry `auth.json` body. Returns nil when the server
     /// rejects/garbles the exchange (the caller treats nil as "re-login required").
     ///
-    /// Nucleic does not normally drive this — the CLI refreshes in place and hot-reloads, and
-    /// ``GrokAuthFile/copyIfNewer(from:to:)`` mirrors the result — but the mesh needs a way to
-    /// revive a credential on a host that has no `grok` process running.
+    /// A host does not normally drive this — the CLI refreshes in place and hot-reloads, and the
+    /// host's file mirror copies the result — but the mesh needs a way to revive a credential on a
+    /// host that has no `grok` process running.
     public func refresh(refreshToken: String) async -> String? {
-        let form = [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "client_id": Self.clientID,
-            "scope": Self.scopes.joined(separator: " "),
-        ]
-        guard let data = try? await post(form) else { return nil }
-        return Self.authFileJSON(
-            fromTokenResponse: data, now: now(), fallbackRefreshToken: refreshToken)
+        guard case .refreshed(let json) = await GrokLoginFlow().refresh(
+            refreshToken: refreshToken, transport: transport, now: now())
+        else { return nil }
+        return json
     }
 
-    private func post(_ form: [String: String]) async throws -> Data {
-        var request = URLRequest(url: URL(string: Self.tokenEndpoint)!)
+    /// The token-endpoint request for an exchange.
+    static func exchangeRequest(code: String, pkce: PKCE, redirectURI: String) -> URLRequest {
+        tokenRequest([
+            "grant_type": "authorization_code",
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+            "redirect_uri": redirectURI,
+            "client_id": clientID,
+            "code_verifier": pkce.verifier,
+        ])
+    }
+
+    /// The token-endpoint request rotating `refreshToken`.
+    static func refreshRequest(refreshToken: String) -> URLRequest {
+        tokenRequest([
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": clientID,
+            "scope": scopes.joined(separator: " "),
+        ])
+    }
+
+    private static func tokenRequest(_ form: [String: String]) -> URLRequest {
+        var request = URLRequest(url: URL(string: tokenEndpoint)!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = Data(Self.formURLEncode(form).utf8)
-        let (data, response): (Data, HTTPURLResponse)
-        do {
-            (data, response) = try await transport(request)
-        } catch {
-            throw OAuthError.network(String(describing: error))
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw OAuthError.httpStatus(response.statusCode, String(decoding: data, as: UTF8.self))
-        }
-        return data
+        request.httpBody = Data(formURLEncode(form).utf8)
+        return request
     }
 
     // MARK: - Response → auth.json shape
@@ -247,7 +247,7 @@ public struct GrokOAuth: Sendable {
             ?? (obj["expires_in"] as? Int).map(Double.init)
             ?? 3600
         var entry: [String: Any] = [
-            // The bearer the CLI actually sends (and what `GrokUsageFetcher` reads).
+            // The bearer the CLI actually sends (and what a usage fetcher reads).
             "key": accessToken,
             "access_token": accessToken,
             "refresh_token": refreshToken,
@@ -312,7 +312,7 @@ public struct GrokOAuth: Sendable {
     }
 
     /// URL-safe base64 without padding (RFC 7636 §A).
-    static func base64URL(_ data: Data) -> String {
+    public static func base64URL(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -320,7 +320,7 @@ public struct GrokOAuth: Sendable {
     }
 
     /// Decode a base64url string (JWT segments have no padding and use the URL-safe alphabet).
-    static func base64URLDecode(_ string: String) -> Data? {
+    public static func base64URLDecode(_ string: String) -> Data? {
         var s = string
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -329,7 +329,7 @@ public struct GrokOAuth: Sendable {
     }
 
     /// The default `Transport`: a `URLSession` round-trip wrapped in a continuation so it compiles
-    /// identically on macOS and on the Linux runner.
+    /// identically on macOS and on Linux.
     public static let liveTransport: Transport = { request in
         try await withCheckedThrowingContinuation { continuation in
             let task = URLSession.shared.dataTask(with: request) { data, response, error in
@@ -345,5 +345,81 @@ public struct GrokOAuth: Sendable {
             }
             task.resume()
         }
+    }
+}
+
+/// Grok's sign-in as the kit's ``AgentLoginFlow`` (A2 P10). Any bound loopback port is accepted on
+/// the literal `127.0.0.1`; there is no paste fallback.
+public struct GrokLoginFlow: AgentLoginFlow {
+    public init() {}
+
+    public var credentialKind: CredentialKind { .grokAuth }
+
+    public var redirect: AgentLoginRedirect {
+        AgentLoginRedirect(loopbackHost: "127.0.0.1", loopbackPath: GrokOAuth.loopbackPath)
+    }
+
+    public var credentialFile: any AgentCredentialFileCodec { GrokCredentialFile() }
+
+    public func makePKCE() -> AgentLoginPKCE { GrokOAuth.PKCE.generate().login }
+
+    public func authorizationURL(pkce: AgentLoginPKCE, redirectURI: String) -> URL {
+        GrokOAuth.authorizeURL(pkce: GrokOAuth.PKCE(pkce), redirectURI: redirectURI)
+    }
+
+    public func exchangeRequest(code: String, pkce: AgentLoginPKCE, redirectURI: String)
+        -> URLRequest
+    {
+        GrokOAuth.exchangeRequest(code: code, pkce: GrokOAuth.PKCE(pkce), redirectURI: redirectURI)
+    }
+
+    public func decodeExchange(_ body: Data, now: Date) -> String? {
+        GrokOAuth.authFileJSON(fromTokenResponse: body, now: now)
+    }
+
+    public func refreshRequest(refreshToken: String) -> URLRequest {
+        GrokOAuth.refreshRequest(refreshToken: refreshToken)
+    }
+
+    public func decodeRefresh(_ body: Data, now: Date, refreshToken: String) -> String? {
+        GrokOAuth.authFileJSON(
+            fromTokenResponse: body, now: now, fallbackRefreshToken: refreshToken)
+    }
+
+    public func refreshRejected(status: Int) -> Bool { status == 400 || status == 401 }
+}
+
+/// Grok's credential file, `~/.grok/auth.json`: a map of scope id → entry (A2 P10). The newest-wins
+/// rule and the scope merge are `HydrangeaProtocol`'s `GrokCredentialFormat`, which the phone vault
+/// shares; the CLI's file lock, the write and `GROK_HOME` are the host's.
+public struct GrokCredentialFile: AgentCredentialFileCodec {
+    public init() {}
+
+    public var homeRelativePath: String { ".grok/auth.json" }
+
+    /// A login the CLI would select (see `GrokCredentialFormat.isValidLogin`).
+    public func isValidLogin(_ json: String) -> Bool { GrokCredentialFormat.isValidLogin(json) }
+
+    /// The reconciled entry's `expires_at`, in seconds since the epoch.
+    public func freshness(_ json: String) -> Double? { GrokCredentialFormat.expiresAt(json) }
+
+    public func shouldReplace(candidate: String, current: String?) -> Bool {
+        GrokCredentialFormat.shouldReplace(candidate: candidate, current: current)
+    }
+
+    public func refreshToken(_ json: String) -> String? {
+        guard let token = GrokCredentialFormat.reconciledEntry(json)?["refresh_token"] as? String,
+              !token.isEmpty
+        else { return nil }
+        return token
+    }
+
+    /// The signed-in account's label (its email, where the token carried one), or nil.
+    public func accountLabel(_ json: String) -> String? {
+        guard let entry = GrokCredentialFormat.reconciledEntry(json) else { return nil }
+        for field in ["email", "principal_display_name"] {
+            if let value = entry[field] as? String, !value.isEmpty { return value }
+        }
+        return nil
     }
 }

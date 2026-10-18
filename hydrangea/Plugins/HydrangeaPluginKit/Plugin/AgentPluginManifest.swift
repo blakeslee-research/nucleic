@@ -10,9 +10,19 @@ import HydrangeaProtocol
 public struct AgentPluginManifest: Sendable, Equatable {
     public let name: String
     public let backends: [BackendID]
+    /// The provider sign-in the plugin's backends share, if it has one (A2 P10). A host drives it;
+    /// see ``AgentLoginFlow``.
+    public let loginFlow: (any AgentLoginFlow)?
 
-    public init(name: String, backends: [BackendID]) {
+    public init(name: String, backends: [BackendID], loginFlow: (any AgentLoginFlow)? = nil) {
         self.name = name
         self.backends = backends
+        self.loginFlow = loginFlow
+    }
+
+    /// Two manifests are equal when they name the same plugin, ids and login credential kind.
+    public static func == (lhs: AgentPluginManifest, rhs: AgentPluginManifest) -> Bool {
+        lhs.name == rhs.name && lhs.backends == rhs.backends
+            && lhs.loginFlow?.credentialKind == rhs.loginFlow?.credentialKind
     }
 }

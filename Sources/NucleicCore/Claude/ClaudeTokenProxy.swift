@@ -97,7 +97,8 @@ public actor ClaudeTokenProxy {
         /// that has no body, which api.anthropic.com's edge answers by resetting the connection.
         fileprivate func makeUploadPump() -> BoundPairUploadPump? {
             guard hasDeclaredBody, let streamingBody else { return nil }
-            return BoundPairUploadPump(streamingBody)
+            return BoundPairUploadPump(
+                streamingBody, queueLabel: ClaudeTokenProxy.uploadPumpQueueLabel)
         }
 
         fileprivate func cancelStreamingBody() {
@@ -816,12 +817,13 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     let bodyStream: InputStream
     private let writeEnd: OutputStream
     private let source: StreamingRequestBody
-    /// Confines all `writeEnd` operations; streams are not thread-safe.
-    private let queue = DispatchQueue(label: "xyz.blakeslee.nucleic.claude-token-proxy.upload-pump")
+    /// Confines all `writeEnd` operations; streams are not thread-safe. Its label is host data.
+    private let queue: DispatchQueue
     /// Accessed only on `queue`; makes normal EOF and cancellation teardown idempotent.
     private var writeEndClosed = false
 
-    init(_ source: StreamingRequestBody) {
+    init(_ source: StreamingRequestBody, queueLabel: String) {
+        queue = DispatchQueue(label: queueLabel)
         var readEnd: InputStream?
         var writeEnd: OutputStream?
         Stream.getBoundStreams(
@@ -932,7 +934,8 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     let bodyStream: InputStream
     private let stream: DemandDrivenUploadStream
 
-    init(_ source: StreamingRequestBody) {
+    /// `queueLabel` names the Darwin pump's queue; this leg has none.
+    init(_ source: StreamingRequestBody, queueLabel: String) {
         let stream = DemandDrivenUploadStream(source)
         self.stream = stream
         self.bodyStream = stream

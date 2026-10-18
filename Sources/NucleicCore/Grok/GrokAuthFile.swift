@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaCore
+import HydrangeaPluginGrok
 
 #if canImport(Darwin)
 import Darwin
@@ -118,13 +119,9 @@ public enum GrokAuthFile {
     }
 
     /// The signed-in account's label (its email, where the token carried one) for the
-    /// "who is signed in" affordances, or nil.
+    /// "who is signed in" affordances, or nil. The read is the Grok plugin's (A2 P10).
     public static func accountLabel(_ json: String) -> String? {
-        guard let entry = GrokCredentialFormat.reconciledEntry(json) else { return nil }
-        for field in ["email", "principal_display_name"] {
-            if let value = entry[field] as? String, !value.isEmpty { return value }
-        }
-        return nil
+        GrokCredentialFile().accountLabel(json)
     }
 
     /// The host's `auth.json` contents when they amount to a login the CLI would actually select,

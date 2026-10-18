@@ -2,13 +2,18 @@ import Foundation
 import HydrangeaProtocol
 import Testing
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
 
-@testable import NucleicCore
+import HydrangeaPluginKit
+
+@testable import HydrangeaPluginGrok
 
 /// The pure half of Grok sign-in: PKCE, the authorize URL x.ai's consent page is opened with, and
 /// the `~/.grok/auth.json` entry the token response is shaped into. The two networked calls run
@@ -68,7 +73,7 @@ struct GrokOAuthTests {
     @Test func scopeIDIsIssuerAndClientID() {
         // The top-level key of `auth.json`, and the one `GrokUsageFetcher` reads the bearer from.
         #expect(GrokOAuth.scopeID == "\(GrokOAuth.issuer)::\(GrokOAuth.clientID)")
-        // NucleicProtocol carries its own copy for the phone (which doesn't link NucleicCore);
+        // HydrangeaProtocol carries its own copy for the phone (which doesn't link this plugin);
         // they must not drift.
         #expect(GrokOAuth.scopeID == GrokCredentialFormat.xaiScopeID)
     }
@@ -135,8 +140,8 @@ struct GrokOAuthTests {
         #expect(entry["user_id"] as? String == "user-1")
         #expect(entry["auth_mode"] as? String == "oidc")
         // …and it reads back as a login through the accessors the sync path and the phone use.
-        #expect(GrokAuthFile.isValidLogin(json))
-        #expect(GrokAuthFile.accountLabel(json) == "grok@x.ai")
+        #expect(GrokCredentialFile().isValidLogin(json))
+        #expect(GrokCredentialFile().accountLabel(json) == "grok@x.ai")
     }
 
     /// `oidc_issuer` + `oidc_client_id` are what gate the CLI's own refresh; without them it logs
@@ -160,14 +165,14 @@ struct GrokOAuthTests {
         #expect(entry["create_time"] as? String == "2023-11-14T22:13:20Z")
         #expect(entry["expires_at"] as? String == "2023-11-14T22:28:20Z")
         // The mesh's freshness stamp reads straight off that field.
-        #expect(GrokAuthFile.expiresAt(json) == now.addingTimeInterval(900).timeIntervalSince1970)
+        #expect(GrokCredentialFile().freshness(json) == now.addingTimeInterval(900).timeIntervalSince1970)
     }
 
     @Test func missingExpiresInFallsBackToAnHour() throws {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         let json = try #require(GrokOAuth.authFileJSON(
             fromTokenResponse: tokenResponse(expiresIn: nil), now: now))
-        #expect(GrokAuthFile.expiresAt(json) == now.addingTimeInterval(3_600).timeIntervalSince1970)
+        #expect(GrokCredentialFile().freshness(json) == now.addingTimeInterval(3_600).timeIntervalSince1970)
     }
 
     @Test func grantedScopesOverrideTheRequestedListWhenPresent() throws {
@@ -204,9 +209,9 @@ struct GrokOAuthTests {
         let entry = try entry(json)
         #expect(entry["email"] == nil)
         #expect(entry["principal_display_name"] == nil)
-        #expect(GrokAuthFile.accountLabel(json) == nil)
+        #expect(GrokCredentialFile().accountLabel(json) == nil)
         // Still a valid login: the label is cosmetic.
-        #expect(GrokAuthFile.isValidLogin(json))
+        #expect(GrokCredentialFile().isValidLogin(json))
     }
 
     // MARK: - Exchange / refresh over an injected transport

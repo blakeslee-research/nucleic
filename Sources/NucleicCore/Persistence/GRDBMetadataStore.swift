@@ -682,6 +682,18 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func deleteProject(id: ProjectID) async throws {
         _ = try await writer.write { db in
             try ProjectRow.deleteOne(db, key: id.rawValue)
+            // The host deletes the project's sessions it loaded one by one first; a row naming a
+            // backend this build does not know was never loaded, so it goes with the project here.
+            let unknown = try Row.fetchAll(
+                db, sql: "SELECT id, backend FROM session WHERE project_id = ?",
+                arguments: [id.rawValue]
+            ).compactMap { row -> String? in
+                let backend: String = row["backend"]
+                return BackendID(rawValue: backend) == nil ? row["id"] : nil
+            }
+            for sessionID in unknown {
+                try SessionRow.deleteOne(db, key: sessionID)
+            }
         }
     }
 
@@ -753,6 +765,8 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         }
     }
 
+    /// A row whose stored backend id this build does not know is not a `Session` (the loaders below
+    /// skip it; see ``UnavailableBackendSession``), so this answers nil for it.
     public func loadSession(id: SessionID) async throws -> Session? {
         try await writer.read { db in
             try SessionRow.fetchOne(db, key: id.rawValue)?.toSession()
@@ -764,13 +778,45 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             try SessionRow
                 .filter(Column("project_id") == projectID.rawValue)
                 .order(Column("updated_at").desc)
-                .fetchAll(db).map { $0.toSession() }
+                .fetchAll(db).compactMap { $0.toSession() }
         }
     }
 
     public func loadAllSessions() async throws -> [Session] {
         try await writer.read { db in
-            try SessionRow.order(Column("updated_at").desc).fetchAll(db).map { $0.toSession() }
+            try SessionRow.order(Column("updated_at").desc).fetchAll(db)
+                .compactMap { $0.toSession() }
+        }
+    }
+
+    /// A stored session naming a backend id this build does not know (written by a newer build, or
+    /// arrived from a peer that links a plugin this one lacks). `BackendID` is a closed enum carried
+    /// on the wire, so such a row cannot become a `Session`; the loaders skip it instead of
+    /// retargeting it at another backend, and since nothing loads it nothing re-saves it, so its row
+    /// (the raw id included) survives byte for byte until a build that knows the id reads it
+    /// (hydrangea/docs/HYDRANGEA_PLUGINS_A2_PLAN.md §4.1, slice P10). The host surfaces each one as
+    /// "<raw id> is not installed on this host" at restore; deleting its project deletes it.
+    public struct UnavailableBackendSession: Sendable, Equatable {
+        public let id: SessionID
+        public let projectID: ProjectID
+        public let title: String
+        /// The stored backend id, verbatim.
+        public let backend: String
+    }
+
+    /// Every stored session whose backend id this build does not know, newest first.
+    public func loadUnavailableBackendSessions() async throws -> [UnavailableBackendSession] {
+        try await writer.read { db in
+            try Row.fetchAll(
+                db, sql: "SELECT id, project_id, title, backend FROM session ORDER BY updated_at DESC"
+            ).compactMap { row -> UnavailableBackendSession? in
+                let backend: String = row["backend"]
+                guard BackendID(rawValue: backend) == nil else { return nil }
+                return UnavailableBackendSession(
+                    id: SessionID(rawValue: row["id"]),
+                    projectID: ProjectID(rawValue: row["project_id"]),
+                    title: row["title"], backend: backend)
+            }
         }
     }
 
@@ -2601,14 +2647,17 @@ private struct SessionRow: Codable, FetchableRecord, PersistableRecord {
         updated_at = s.updatedAt
     }
 
-    func toSession() -> Session {
+    /// Nil when the stored backend id is unknown to this build: never retarget a session at another
+    /// backend (`GRDBMetadataStore.UnavailableBackendSession`).
+    func toSession() -> Session? {
+        guard let backend = BackendID(rawValue: backend) else { return nil }
         let diffStat = diff_files.map {
             DiffStat(filesChanged: $0, added: diff_added ?? 0, removed: diff_removed ?? 0)
         }
         return Session(
             id: SessionID(rawValue: id),
             projectID: ProjectID(rawValue: project_id),
-            backend: BackendID(rawValue: backend) ?? .claudeCode,
+            backend: backend,
             backendSessionID: backend_session_id,
             title: title,
             status: SessionStatus(rawValue: status) ?? .idle,

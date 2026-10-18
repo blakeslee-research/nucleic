@@ -30,11 +30,24 @@ public struct TranslationTarget: Sendable, Hashable {
         self.backgroundModelID = backgroundModelID
     }
 
+    /// The environment variables a host reads an upstream base-URL override from, one per provider.
+    /// Host data (A2 P10): the host's spelling lives with the host (`TranslationHostSpellings`).
+    public struct UpstreamOverrideKeys: Sendable, Hashable {
+        public let openAI: String
+        public let xAI: String
+
+        public init(openAI: String, xAI: String) {
+            self.openAI = openAI
+            self.xAI = xAI
+        }
+    }
+
     /// Resolves catalog SKUs without consulting mutable application state. The environment reader
     /// is injectable because Swift Testing executes suites concurrently in one process.
     public static func forSKU(
         _ sku: String?,
-        environment: Environment = { ProcessInfo.processInfo.environment[$0] }
+        overrideKeys: UpstreamOverrideKeys,
+        environment: Environment
     ) -> TranslationTarget? {
         guard let sku, !sku.isEmpty else { return nil }
 
@@ -46,12 +59,12 @@ public struct TranslationTarget: Sendable, Hashable {
         case .codex:
             provider = .openAI
             defaultBaseURL = URL(string: "https://api.openai.com")!
-            overrideName = "NUCLEIC_TRANSLATION_OPENAI_UPSTREAM"
+            overrideName = overrideKeys.openAI
             backgroundModelID = "gpt-6-luna"
         case .grok:
             provider = .xAI
             defaultBaseURL = URL(string: "https://api.x.ai")!
-            overrideName = "NUCLEIC_TRANSLATION_XAI_UPSTREAM"
+            overrideName = overrideKeys.xAI
             backgroundModelID = "grok-4.3"
         default:
             return nil

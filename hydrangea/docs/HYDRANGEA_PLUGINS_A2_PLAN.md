@@ -6,7 +6,9 @@ and its follow-ups (one resolution path, backends hold only the port), P7 (the p
 follow-ups (approval title/detail on the policy, host-filled tool risk) and the credential half of P8 are done;
 P6's launch wiring and P8's token-proxy move wait for C1's workspace model. *2026-10-17:* P9a–d's four
 plugin targets hold the pure halves, P9e's SDK registry resolves every backend id with no fallback, and the
-four backends stay app-side; see
+four backends stay app-side. *2026-10-18:* P10 splits provider sign-in (a kit `AgentLoginFlow` on each
+manifest; storage, browser and brokers stay app-side), and the store keeps an unknown backend id instead of
+retargeting it; see
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -535,6 +537,8 @@ In A2, **`BackendID` stays the closed `String` enum on the wire and in the store
   silently retargets a session. Change it to keep the session and surface the unavailable-backend
   state. Without that fix, a host that does not link a plugin cannot preserve a session that names
   it, and with the enum still closed the case cannot otherwise arise.
+  *2026-10-18 (P10):* done as option (b) of §5.4's P10 entry. A row whose stored id is unknown is not
+  loaded as a `Session`, is kept byte for byte, is surfaced at restore, and is deleted with its project.
 - **The `UnavailableBackend` stub is required even with a closed enum.** `hydrangead` builds may
   link a subset of plugins, so the factory stops being total.
   *Superseded by the owner, 2026-10-16:* no stub type (`AgentBackend.id` is static, so one stub cannot stand
@@ -1668,18 +1672,156 @@ commits. P6 and P8 are M. Everything else is S.
     (the last three exercise the optional `BackendFactory` through test factories), plus `make dev`.
   - **Not done in P9e, and why.** `GRDBMetadataStore`'s `BackendID(rawValue:) ?? .claudeCode` (~`:2611`)
     was not in this slice's write scope; it needs its own slice to keep an unknown id and surface it through
-    the same `notInstalled` path. `SessionController` needed no change, because it receives its backend from
+    the same `notInstalled` path. *Done in P10 (2026-10-18).* `SessionController` needed no change, because it receives its backend from
     the factory.
-- [ ] **P10–P12: not started.**
-  - **P10** moves `ClaudeOAuth`, `CodexOAuth` and `GrokOAuth` (with the auth-file codecs) into their plugins
-    as `AgentLoginFlow`s. The Claude plugin has no login piece yet.
+- [~] **P10 Provider sign-in split, and the unknown-backend fix: landed 2026-10-18, uncommitted.** The owner
+  allowed the pure parts of provider login to move within A2.
+  - [x] **Kit protocol** (`HydrangeaPluginKit/Plugin/AgentLoginFlow.swift`, additive). `AgentLoginFlow` has:
+    - `credentialKind`;
+    - `redirect: AgentLoginRedirect` (loopback host and path, an optional fixed port, an optional
+      provider paste page);
+    - `credentialFile: any AgentCredentialFileCodec`;
+    - `makePKCE() -> AgentLoginPKCE` (verifier, challenge, state, optional OIDC nonce);
+    - `authorizationURL(pkce:redirectURI:)`;
+    - `exchangeRequest(code:pkce:redirectURI:) throws -> URLRequest`, which throws `stateMismatch` for a
+      bad pasted `code#state`, with `decodeExchange(_:now:)`;
+    - `refreshRequest(refreshToken:)` with `decodeRefresh(_:now:refreshToken:)`;
+    - `refreshRejected(status:)`.
+
+    `AgentCredentialFileCodec` has `homeRelativePath`, `isValidLogin`, `freshness`, `shouldReplace` and
+    `refreshToken`. A protocol extension drives one round-trip over a host `AgentLoginTransport`:
+    `exchange(code:pkce:redirectURI:transport:now:)` throws `AgentLoginError` (`network`, `httpStatus`,
+    `malformedResponse`, `stateMismatch`; the descriptions are the old ones, word for word), and
+    `refresh(refreshToken:transport:now:)` answers `AgentLoginRefreshOutcome`
+    (`refreshed`/`invalidGrant`/`transientFailure`). `AgentPluginManifest` gains
+    `loginFlow: (any AgentLoginFlow)?`, defaulting to nil. Its `==` is now hand-written and compares name,
+    backends and the flow's credential kind. The Claude, Codex and Grok manifests vend `ClaudeLoginFlow`,
+    `CodexLoginFlow` and `GrokLoginFlow`; ACP has none.
+  - [x] **Moved by `git mv`.** `Sources/NucleicCore/Claude/ClaudeOAuth.swift` →
+    `HydrangeaPluginClaude/ClaudeOAuth.swift`, `Codex/CodexOAuth.swift` → `HydrangeaPluginCodex/`, and
+    `Grok/GrokOAuth.swift` → `HydrangeaPluginGrok/`. Each keeps its public API, so the brokers read
+    unchanged:
+    - `OAuthError` is a typealias of `AgentLoginError`, and `Transport` of `AgentLoginTransport`.
+    - `PKCE` gains `.login` and an init from the kit form.
+    - `exchange` and `refresh` go through the flow's request builders and decoders, so the app and a
+      headless host share one code path.
+    - Claude's refresh logging takes a `HydrangeaLogSink`. The broker passes `NucleicLogSink.claudeAuth`,
+      so the "claudeauth" lines are unchanged. `claudeAuthLog` now lives in `ClaudeCredentialBroker.swift`.
+    - `CodexOAuth.base64URL`/`base64URLDecode` and `GrokOAuth.base64URL`/`base64URLDecode` are public,
+      because app tests build JWTs with them.
+    - The vendor constants (client ids, endpoints, scopes, `claude.ai`/`auth.openai.com`/`auth.x.ai`, the
+      Codex 1455 port, the Grok `referrer`) stay in the plugins: they are the provider's, and the purity
+      gate accepts them. The only Nucleic words left were in comments, which were reworded.
+  - [x] **New codecs in the plugins.** Each is over `HydrangeaProtocol`'s `*CredentialFormat`:
+    - `ClaudeCredentialFile` adds `accessToken` and `refreshMaterial`, cut from `ClaudeLoginKeychain` and
+      `ClaudeCredentialBroker`, which now forward.
+    - `CodexCredentialFile` adds `subscriptionPlanType`, cut from `CodexAuthFile`, which forwards.
+    - `GrokCredentialFile` adds `accountLabel`, cut from `GrokAuthFile`, which forwards.
+  - [x] **Package.** swift-crypto off Apple platforms is added to `HydrangeaPluginGrok` (the PKCE SHA-256)
+    and to the Claude and Grok test targets (their OAuth tests hash). Codex had it already.
+  - **Stayed app-side, and why.**
+    - `ClaudeLoginKeychain`: the Keychain/`SecretStores` item, the Linux `.credentials.json` hub,
+      `NUCLEIC_DISABLE_LOGIN_SYNC`, and export into session homes. This is storage, and it is host policy.
+    - The three brokers: the FIFO gate, the mesh refresh lease, `open(1)`/`NSWorkspace`, the paste prompt,
+      remote capture and the user-facing wording ("Nucleic could not open a local sign-in listener…").
+      This is product behaviour.
+    - `OAuthLoopback` (`Network.framework`): the listener is the host's.
+    - `CodexAuthFile` and `GrokAuthFile`: file I/O, the Grok CLI's `flock`, `SecretFile` modes, `GROK_HOME`
+      and the kill switch. They now delegate their pure reads to the plugin codecs.
+    - `AgentLoginCoordinator`: the UI and remote-login transport.
+
+    The app's construction sites (`NucleicApp.swift`, `NucleicHeadless.swift`, `AppStore`) needed no
+    change, because the broker inits' defaults carry the log sink.
+  - [x] **Tests.** `git mv` `ClaudeOAuthTests`, `CodexOAuthTests` and `GrokOAuthTests` into the plugin test
+    targets. Every expected value is unchanged; only the accessor targets moved, for example
+    `ClaudeLoginKeychain.accessToken(json)` → `ClaudeCredentialFile().accessToken(json)` and
+    `CodexAuthFile.lastRefresh` → `CodexCredentialFile().freshness`. `FoundationNetworking` imports were
+    added for Linux. Claude's two `OAuthLoopback` cases need the app listener, so they were split into
+    `NucleicCoreTests/OAuthLoopbackTests.swift`. New tests:
+    - `AgentLoginFlowTests` (kit, 5): the exchange classification, refresh dead-lineage versus transient,
+      the loopback URI, and manifest equality.
+    - `ClaudeLoginFlowTests` (7), `CodexLoginFlowTests` (5) and `GrokLoginFlowTests` (5): flow parity with
+      the OAuth types (URL, request bodies, decoders as JSON-equal) and the codecs over decoded output.
+
+    `AgentLoginCoordinatorTests`, `CodexAuthFileTests` and `GrokAuthFileTests` gain plugin imports only.
+  - [x] **Unknown stored backend id** (`Persistence/GRDBMetadataStore.swift`). The choice is (b), not (a).
+    `Session.backend` is the closed `BackendID`, so a `Session` cannot carry an id this build does not know
+    without naming some other backend. A raw string beside the enum would still hand every consumer a
+    fake backend. The `backend` column already stores the raw string, so no column or migration is
+    needed.
+    - `SessionRow.toSession()` returns nil for an unknown id instead of `.claudeCode`.
+    - `loadSession(id:)`, `loadSessions(projectID:)` and `loadAllSessions()` skip the row. Nothing loads
+      it, so nothing re-saves it, and the row survives byte for byte.
+    - New `loadUnavailableBackendSessions() -> [UnavailableBackendSession]` (id, project, title, raw id).
+    - `AppStore.loadSessions` sets `lastError` to "<title>: <raw id> is not installed on this host" for
+      the first such row in an active project. The text is the same sentence as `notInstalled`. It calls
+      through `(database as? GRDBMetadataStore)`, so `SessionMetadataStore` is untouched.
+    - `deleteProject(id:)` also deletes the project's unknown-id rows, because `AppStore.deleteProject`
+      deletes sessions one by one from `loadSessions(projectID:)`, which now skips them.
+    - Write paths checked: `saveSession` upserts only loaded sessions. The `UPDATE session SET …` owner
+      and generation passes touch columns by id and never rewrite `backend`. `writeArrivedSession` only
+      inserts an arrived session or updates a tombstoned one. No maintenance pass deletes rows it did
+      not load.
+    - New `UnknownBackendPersistenceTests` (3): a byte-for-byte row survives a full load/save cycle and is
+      reported raw; a project holding only unknown-id rows is deleted with no orphan, while another
+      project's row stays; a restore surfaces "newer: future-agent is not installed on this host",
+      shows no sidebar row, and leaves the row unchanged.
+    - **Not done:** an unknown raw id gets no sidebar row. Every summary carries a `BackendID`, so
+      showing one needs the open-ID conversion (§4.2). Until then `lastError` is the surface. P11, or
+      whichever slice next touches `SessionMetadataStore`, should lift `loadUnavailableBackendSessions` onto
+      the protocol and drop the cast.
+  - [x] **Spellings made host data** (no behaviour change):
+    - `TranslationTarget.forSKU(_:overrideKeys:environment:)` takes `UpstreamOverrideKeys`.
+    - The old `forSKU(_:environment:)` lives in the new app-side
+      `Claude/Translation/TranslationHostSpellings.swift` and passes `.nucleic`
+      (`NUCLEIC_TRANSLATION_OPENAI_UPSTREAM`/`_XAI_UPSTREAM`), so every caller and the tests read
+      unchanged.
+    - The token proxy's upload-pump queue label (`xyz.blakeslee.nucleic.claude-token-proxy.upload-pump`) is
+      `ClaudeTokenProxy.uploadPumpQueueLabel` in the same file, passed into both `BoundPairUploadPump`
+      legs.
+
+    `ClaudeTokenProxy.swift` and `Translation/*` now spell no brand word outside that file (comments
+    included).
+  - [x] **Validation** ran in a Linux scratch container (`swift:6.3-noble`, `-j 2`):
+    - SDK `swift build --build-tests` passes.
+    - `swift test --filter 'PluginKit|Codex|Grok|Claude|OAuth|Login|Registry'` passes 241 tests in 32
+      suites.
+    - `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks, with no warning in an edited file.
+    - `NucleicCoreTests` is Darwin-only in the root manifest. The new and edited test files were
+      type-checked with `swiftc -typecheck` against the built modules. They are clean apart from
+      `AgentLoginCoordinatorTests`, whose existing `URLRequest`/`#require(state(…))` lines fail only on
+      Linux.
+    - Purity is 180 / 8, with zero hits under `hydrangea/Plugins` (with `--include-tests` too).
+    - Convergence is 549 PASS / 0 DRIFT, and the protocol-abi corpora are byte-identical (541 files).
+    - Darwin: **not run (VMs disabled)**. CI must pass these, from the repo root with `GIT_CONFIG_COUNT=0`:
+      - `swift build --build-tests -j 2`
+      - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+      - `swift test --no-parallel -j 2 --filter 'OAuthLoopback|ClaudeCredentialBroker|ClaudeLoginKeychain|CodexAuthFile|GrokAuthFile|AgentLoginCoordinator|CredentialMesh|ProviderCredentialSync|CredentialPortContract|UnknownBackendPersistence|GRDBMetadataStore|UnavailableBackendSession|BackendRegistry|TranslationEngine|TranslationProxyIntegration|BackendLaunchGolden|AgentEnvironmentGolden'`
+      - in `hydrangea/`, the plugin filter above
+      - `make dev`
+      - a manual sign-in smoke for each provider
+  - **For P11** (what still spells the host, so Claude's backend and proxy cannot move yet):
+    - `ClaudeCodeBackend.Configuration.StepBoundarySetting.envKey = "NUCLEIC_STEP_BOUNDARIES"` (plus its
+      defaults key).
+    - `ContainerSpawnPhaseHooks.environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"` (`ClaudeCodeBackend.swift:258`).
+    - Moving the proxy: `ClaudeTokenProxy.uploadPumpQueueLabel` and `TranslationTarget.UpstreamOverrideKeys`
+      become init or configuration parameters of the plugin's proxy, and the app passes
+      `TranslationHostSpellings`' values. `forSKU`'s wrapper stays app-side.
+    - The proxy's credential reads (`TranslationCredentials`) move behind the credential port (P8).
+    - The proxy tests still need a Linux streaming leg. `BoundPairUploadPump`'s corelibs leg compiles,
+      but `TranslationProxyIntegrationTests` are Darwin-only.
+    - `ClaudeCredentialBroker` could drive `ClaudePlugin.manifest.loginFlow` (the kit driver) instead of
+      `ClaudeOAuth`; the same holds for Codex and Grok. That is a no-op today and is left for when D1's
+      headless refresh needs it.
+- [ ] **P11–P12: not started.**
   - **P11** brings `HydrangeaRuntimeProcess` and the `MCPApprovalServer` core
     (`HydrangeaToolEndpointServer`; the Claude PreToolUse route would serve `ClaudeStepBoundary.hookPath`
     with the plugin's `HookCall`/`HookAnswer`). After it, the hostless backend constructors can take an
     embedder factory and the four backends can move.
-  - **Before Claude's backend moves:** the token proxy and `Translation/` need their
-    `NUCLEIC_TRANSLATION_*` and queue-label spellings as host data, plus a Linux streaming leg for their
-    tests. `StepBoundarySetting` and the spawn-phase env key need to become host data.
+  - **Before Claude's backend moves:** the proxy's `NUCLEIC_TRANSLATION_*` and queue-label spellings are
+    already host data (P10). They still have to become proxy init parameters when it moves, and its tests
+    need a Linux streaming leg. `StepBoundarySetting` and the spawn-phase env key also need to become host
+    data (see the P10 entry's "For P11" list).
   - **D1** can make `HydrangeadPluginRegistry` conform to `AgentPluginRegistry` and link the four plugins'
     manifests.
 
@@ -1728,9 +1870,9 @@ block records what was chosen.
 | # | Decision | Chosen |
 |---|---|---|
 | 1 | Tool endpoint ownership | The MCP approval server stays app-side behind `NucleicToolEndpoint` for all of A2; its generic core moves into the SDK in D1, after C1. The endpoint **lease** contract is designed so an SDK-owned server can implement it later with no plugin change. Today (A1) a plugin hands `HydrangeaToolEndpointPort.lease` a `ToolEndpointRequest` (session, backend, placement, `PlatformToolGrants`, the typed `RunExtensions` bag) plus `ToolEndpointCallbacks` (permission prompt, pre-tool-use, shell-observed, all closures over SDK DTOs) and gets back a `ToolEndpointLease` of plain values (`token`, `url`, `mcpConfigJSON`, `tools: [AdvertisedTool]`, `hookEnv`); `release` and `skipToolCall` complete the port. Every input and output is a `Sendable` value or an SDK DTO; no plugin-visible type names `MCPApprovalServer`, `ApprovalServerRegistry`, a route path or a socket, and which server a lease lands on (a shared control-container server multiplexed by token, or a server of its own that the lease owns and stops) is decided inside `lease`. An SDK server therefore needs only to register the same three callbacks under a fresh token and fill the same struct. The §2.3 additions (`NativeToolRole`, `serverName`, `servers`, `skipped`, `tokenEnvVar`, `emit`/`cancelRun`, `resolveProcessStall`/`interruptTools`/`stopMonitors`) are additive data and port methods in the same style. One app-side seam to carry over: `NucleicWorkspaceExec.prepare` reaches the lease's concrete server (`NucleicToolEndpoint.server(forToken:)`) to bind a container's relayed control socket; an SDK endpoint pairs with an SDK workspace adapter the same way. **Approvals are the only SDK-provided tool; every other tool is host-registered** and arrives as data in `lease.tools`. |
-| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. *2026-10-16:* no stub type; a miss is `notInstalled(backendID)` with that text (§4.1). The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. The open-ID conversion stays deferred (§4.2). |
+| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. *2026-10-16:* no stub type; a miss is `notInstalled(backendID)` with that text (§4.1). The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. *2026-10-18:* fixed in P10 (§5.4); an unknown raw id has no sidebar row until the open-ID conversion. The open-ID conversion stays deferred (§4.2). |
 | 3 | Brand-word purity | `nucleic` is a gated stem for `hydrangea/Plugins` only (not for `hydrangea/Sources`, which legitimately reads `NUCLEIC_CHANNEL`). Landed in P0. |
-| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. |
+| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. Its pure parts may move within A2. *2026-10-18:* landed as P10 (§5.4). |
 | 6 | `ContainerSpec` renames | `claudeHome*` → `agentHome*` in P6 (typealias accessors in the app). |
 | 7 | ACP target identity | One `HydrangeaPluginACP` serves its five `BackendID`s; the `GrokACP*` files are renamed `ACP*`. |
 

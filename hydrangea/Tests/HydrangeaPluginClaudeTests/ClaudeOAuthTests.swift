@@ -1,13 +1,19 @@
 import Foundation
 import Testing
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
 
-@testable import NucleicCore
+import HydrangeaPluginKit
+import HydrangeaProtocol
+
+@testable import HydrangeaPluginClaude
 
 struct ClaudeOAuthTests {
     // MARK: - PKCE
@@ -67,10 +73,10 @@ struct ClaudeOAuthTests {
             fromTokenResponse: tokenResponse(expiresIn: 3600),
             requestedScopes: ClaudeOAuth.scopes, now: now))
         // Parses through the exact accessor the rest of the system uses.
-        #expect(ClaudeLoginKeychain.isValidLogin(json))
-        #expect(ClaudeLoginKeychain.accessToken(json) == "acc")
-        #expect(ClaudeLoginKeychain.expiresAt(json) == Double((1_000_000 + 3600) * 1000))
-        let material = try #require(ClaudeCredentialBroker.refreshMaterial(from: json))
+        #expect(ClaudeCredentialFile().isValidLogin(json))
+        #expect(ClaudeCredentialFile().accessToken(json) == "acc")
+        #expect(ClaudeCredentialFile().freshness(json) == Double((1_000_000 + 3600) * 1000))
+        let material = try #require(ClaudeCredentialFile().refreshMaterial(json))
         #expect(material.refreshToken == "ref")
         #expect(material.scopes == ["user:profile", "user:inference"])
     }
@@ -81,14 +87,14 @@ struct ClaudeOAuthTests {
             fromTokenResponse: tokenResponse(refresh: nil, expiresIn: 60),
             requestedScopes: ClaudeOAuth.scopes, now: now,
             fallbackRefreshToken: "kept-refresh"))
-        #expect(ClaudeCredentialBroker.refreshMaterial(from: json)?.refreshToken == "kept-refresh")
+        #expect(ClaudeCredentialFile().refreshMaterial(json)?.refreshToken == "kept-refresh")
     }
 
     @Test func credentialJSONFallsBackToRequestedScopes() throws {
         let json = try #require(ClaudeOAuth.credentialJSON(
             fromTokenResponse: tokenResponse(scope: nil),
             requestedScopes: ["a", "b"], now: Date()))
-        #expect(ClaudeCredentialBroker.refreshMaterial(from: json)?.scopes == ["a", "b"])
+        #expect(ClaudeCredentialFile().refreshMaterial(json)?.scopes == ["a", "b"])
     }
 
     @Test func credentialJSONRejectsMissingAccessOrRefresh() {
@@ -122,8 +128,8 @@ struct ClaudeOAuthTests {
         let pkce = ClaudeOAuth.PKCE(verifier: "v", state: "s")
         let json = try await client.exchange(
             rawCode: "the-code", pkce: pkce, redirectURI: "http://localhost:1/callback")
-        #expect(ClaudeLoginKeychain.accessToken(json) == "live")
-        #expect(ClaudeLoginKeychain.expiresAt(json) == Double((3_000_000 + 120) * 1000))
+        #expect(ClaudeCredentialFile().accessToken(json) == "live")
+        #expect(ClaudeCredentialFile().freshness(json) == Double((3_000_000 + 120) * 1000))
     }
 
     @Test func exchangeRejectsMismatchedStateInPastedCode() async {
@@ -168,8 +174,8 @@ struct ClaudeOAuthTests {
             Issue.record("expected a refreshed credential")
             return
         }
-        #expect(ClaudeLoginKeychain.accessToken(json) == "rotated")
-        #expect(ClaudeCredentialBroker.refreshMaterial(from: json)?.refreshToken == "new-ref")
+        #expect(ClaudeCredentialFile().accessToken(json) == "rotated")
+        #expect(ClaudeCredentialFile().refreshMaterial(json)?.refreshToken == "new-ref")
     }
 
     @Test func tokenErrorSummaryExtractsOAuthErrorWithoutLeakingBody() {
@@ -178,22 +184,4 @@ struct ClaudeOAuthTests {
         // A non-JSON body yields nothing (never echoed into logs).
         #expect(ClaudeOAuth.tokenErrorSummary("refresh_token=secret").isEmpty)
     }
-
-    // MARK: - Loopback callback parsing (macOS)
-
-    #if canImport(Network)
-    @Test func loopbackParsesCodeAndState() throws {
-        let request = "GET /callback?code=abc123&state=xyz HTTP/1.1\r\nHost: localhost\r\n\r\n"
-        let callback = try #require(OAuthLoopback.parseCallback(fromRequestLine: request))
-        #expect(callback.code == "abc123")
-        #expect(callback.state == "xyz")
-    }
-
-    @Test func loopbackIgnoresRequestsMissingParams() {
-        #expect(OAuthLoopback.parseCallback(
-            fromRequestLine: "GET /favicon.ico HTTP/1.1") == nil)
-        #expect(OAuthLoopback.parseCallback(
-            fromRequestLine: "GET /callback?code=only HTTP/1.1") == nil)
-    }
-    #endif
 }

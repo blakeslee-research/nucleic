@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; the backend moves, the token-proxy move and the `GRDBMetadataStore` unknown-id fix wait for the hostless fallbacks, A3, P10/P11 and their own slice) |
+| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; the backend moves and the token-proxy move wait for the hostless fallbacks, A3 and P11) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -393,6 +393,20 @@ installed on this host"; it never lands on another backend. The app links every 
 changes only for a host missing one. The per-backend plugin re-exports are gone, and the files that name
 plugin types import them. Goldens are unchanged, purity has zero hits under `hydrangea/Plugins`, and the
 corpora are byte-identical. Darwin verification was not run (VMs disabled) and is deferred to CI
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-18 (P10, uncommitted).* Provider sign-in is split. The plugin kit gains `AgentLoginFlow`: PKCE
+material, the consent URL, the token-endpoint requests and their decoders, and a credential-file codec. It
+also gains a host-transport driver that tells a rejected refresh token apart from a transient failure.
+Each plugin manifest now vends its flow. `ClaudeOAuth`, `CodexOAuth` and `GrokOAuth` moved into their
+plugins by `git mv`, with their tests, and every expected value is unchanged. Each plugin also gained a
+credential-file codec over the SDK's freshness formats. The app keeps the Keychain or secret storage, the
+browser, the loopback listener, remote capture, the locked `auth.json` mirrors, the brokers and their
+wording. The store no longer rewrites an unknown stored backend id to Claude. Such a row is skipped by the
+loaders, kept byte for byte, surfaced at restore with "<id> is not installed on this host", and deleted
+with its project. The translation lanes' override keys and the proxy's queue label became host data.
+Linux: the SDK build and the plugin, login and registry tests pass, and `NucleicCore` type-checks.
+Purity, convergence and the corpora are unchanged. Darwin was not run (VMs disabled) and is deferred to CI
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and

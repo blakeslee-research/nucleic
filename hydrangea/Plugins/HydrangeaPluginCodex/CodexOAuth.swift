@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaProtocol
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -9,20 +11,23 @@ import CryptoKit
 import Crypto
 #endif
 
-/// The OAuth 2.0 + PKCE mechanics Nucleic uses to sign a user into their ChatGPT/Codex subscription
+/// The OAuth 2.0 + PKCE mechanics a host uses to sign a user into their ChatGPT/Codex subscription
 /// **itself**, without shelling out to `codex login` or requiring an external terminal — the Codex
-/// counterpart to ``ClaudeOAuth``.
+/// counterpart to the Claude plugin's `ClaudeOAuth`.
 ///
 /// Codex's login is a public-client Authorization-Code-with-PKCE flow against
 /// `auth.openai.com/oauth/authorize` (consent) and `auth.openai.com/oauth/token` (exchange +
 /// refresh), whose client only permits the fixed redirect `http://localhost:1455/auth/callback`.
-/// Nucleic mints the PKCE pair, opens consent in the browser, catches the redirect on that loopback,
-/// exchanges the code, and writes the exact `~/.codex/auth.json` shape ``CodexAuthFile`` reconciles
-/// — which the credential mesh then seals to runners and paired devices over Hydrangea. Token
-/// requests are `application/x-www-form-urlencoded` (OpenAI's endpoint), unlike Claude's JSON.
+/// The host mints the PKCE pair, opens consent in the browser, catches the redirect on that
+/// loopback, exchanges the code, and writes the exact `~/.codex/auth.json` shape
+/// (``CodexCredentialFile``) that the credential mesh then seals to runners and paired devices over
+/// Hydrangea. Token requests are `application/x-www-form-urlencoded` (OpenAI's endpoint), unlike
+/// Claude's JSON.
 ///
-/// The parsing/URL-building surface is pure and unit-tested; the two networked calls run through an
-/// injectable ``Transport`` so tests exercise the flow without touching OpenAI.
+/// The parsing/URL-building surface is pure and unit-tested (``CodexLoginFlow`` is its
+/// `AgentLoginFlow` face); the two networked calls run through an injectable ``Transport`` so tests
+/// exercise the flow without touching OpenAI (A2 P10: moved from the app, its storage and browser
+/// halves stay host-side).
 public struct CodexOAuth: Sendable {
     // MARK: - Public client constants
 
@@ -40,7 +45,7 @@ public struct CodexOAuth: Sendable {
 
     /// A single HTTP round-trip: request in, `(body, response)` out. Injectable so tests never hit
     /// the network; the default drives `URLSession`.
-    public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    public typealias Transport = AgentLoginTransport
 
     private let transport: Transport
     private let now: @Sendable () -> Date
@@ -53,21 +58,7 @@ public struct CodexOAuth: Sendable {
         self.now = now
     }
 
-    public enum OAuthError: Error, CustomStringConvertible, Equatable {
-        case network(String)
-        case httpStatus(Int, String)
-        case malformedResponse
-        case stateMismatch
-
-        public var description: String {
-            switch self {
-            case .network(let m): return "Network error: \(m)"
-            case .httpStatus(let code, _): return "Sign-in server returned HTTP \(code)"
-            case .malformedResponse: return "Sign-in server returned an unexpected response"
-            case .stateMismatch: return "Sign-in response did not match this request"
-            }
-        }
-    }
+    public typealias OAuthError = AgentLoginError
 
     // MARK: - PKCE
 
@@ -94,6 +85,15 @@ public struct CodexOAuth: Sendable {
             self.verifier = verifier
             self.challenge = challenge
             self.state = state
+        }
+
+        /// The kit's provider-neutral form.
+        public var login: AgentLoginPKCE {
+            AgentLoginPKCE(verifier: verifier, challenge: challenge, state: state)
+        }
+
+        init(_ login: AgentLoginPKCE) {
+            self.init(verifier: login.verifier, challenge: login.challenge, state: login.state)
         }
 
         static func challenge(for verifier: String) -> String {
@@ -135,50 +135,48 @@ public struct CodexOAuth: Sendable {
 
     /// Exchange an authorization `code` for a credential, returning the `~/.codex/auth.json` JSON.
     public func exchange(code: String, pkce: PKCE) async throws -> String {
-        let form = [
-            "grant_type": "authorization_code",
-            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
-            "redirect_uri": Self.redirectURI,
-            "client_id": Self.clientID,
-            "code_verifier": pkce.verifier,
-        ]
-        let data = try await post(form)
-        guard let json = Self.authFileJSON(fromTokenResponse: data, now: now()) else {
-            throw OAuthError.malformedResponse
-        }
-        return json
+        try await CodexLoginFlow().exchange(
+            code: code, pkce: pkce.login, redirectURI: Self.redirectURI,
+            transport: transport, now: now())
     }
 
     /// Rotate a `refreshToken` into a fresh `auth.json`. Returns nil when the server
     /// rejects/garbles the exchange (the caller treats nil as "re-login required").
     public func refresh(refreshToken: String) async -> String? {
-        let form = [
-            "grant_type": "refresh_token",
-            "refresh_token": refreshToken,
-            "client_id": Self.clientID,
-            "scope": Self.scopes.joined(separator: " "),
-        ]
-        guard let data = try? await post(form) else { return nil }
-        return Self.authFileJSON(
-            fromTokenResponse: data, now: now(), fallbackRefreshToken: refreshToken)
+        guard case .refreshed(let json) = await CodexLoginFlow().refresh(
+            refreshToken: refreshToken, transport: transport, now: now())
+        else { return nil }
+        return json
     }
 
-    private func post(_ form: [String: String]) async throws -> Data {
-        var request = URLRequest(url: URL(string: Self.tokenEndpoint)!)
+    /// The token-endpoint request for an exchange.
+    static func exchangeRequest(code: String, pkce: PKCE) -> URLRequest {
+        tokenRequest([
+            "grant_type": "authorization_code",
+            "code": code.trimmingCharacters(in: .whitespacesAndNewlines),
+            "redirect_uri": redirectURI,
+            "client_id": clientID,
+            "code_verifier": pkce.verifier,
+        ])
+    }
+
+    /// The token-endpoint request rotating `refreshToken`.
+    static func refreshRequest(refreshToken: String) -> URLRequest {
+        tokenRequest([
+            "grant_type": "refresh_token",
+            "refresh_token": refreshToken,
+            "client_id": clientID,
+            "scope": scopes.joined(separator: " "),
+        ])
+    }
+
+    private static func tokenRequest(_ form: [String: String]) -> URLRequest {
+        var request = URLRequest(url: URL(string: tokenEndpoint)!)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.httpBody = Data(Self.formURLEncode(form).utf8)
-        let (data, response): (Data, HTTPURLResponse)
-        do {
-            (data, response) = try await transport(request)
-        } catch {
-            throw OAuthError.network(String(describing: error))
-        }
-        guard (200..<300).contains(response.statusCode) else {
-            throw OAuthError.httpStatus(response.statusCode, String(decoding: data, as: UTF8.self))
-        }
-        return data
+        request.httpBody = Data(formURLEncode(form).utf8)
+        return request
     }
 
     // MARK: - Response → auth.json shape
@@ -186,8 +184,8 @@ public struct CodexOAuth: Sendable {
     /// Build the persisted `auth.json` from a token-endpoint response. The response carries
     /// `id_token`, `access_token`, `refresh_token`; Codex derives the ChatGPT `account_id` from the
     /// id_token's `https://api.openai.com/auth` claim and stamps `last_refresh` (which
-    /// ``CodexAuthFile`` uses for newest-wins). A refresh response may omit `refresh_token` — the
-    /// lineage is unchanged, so `fallbackRefreshToken` preserves it.
+    /// ``CodexCredentialFile`` uses for newest-wins). A refresh response may omit `refresh_token` —
+    /// the lineage is unchanged, so `fallbackRefreshToken` preserves it.
     static func authFileJSON(
         fromTokenResponse data: Data,
         now: Date,
@@ -262,7 +260,7 @@ public struct CodexOAuth: Sendable {
     }
 
     /// URL-safe base64 without padding (RFC 7636 §A).
-    static func base64URL(_ data: Data) -> String {
+    public static func base64URL(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
@@ -270,7 +268,7 @@ public struct CodexOAuth: Sendable {
     }
 
     /// Decode a base64url string (JWT segments have no padding and use the URL-safe alphabet).
-    static func base64URLDecode(_ string: String) -> Data? {
+    public static func base64URLDecode(_ string: String) -> Data? {
         var s = string
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
@@ -279,7 +277,7 @@ public struct CodexOAuth: Sendable {
     }
 
     /// The default `Transport`: a `URLSession` round-trip wrapped in a continuation so it compiles
-    /// identically on macOS and on the Linux runner.
+    /// identically on macOS and on Linux.
     public static let liveTransport: Transport = { request in
         try await withCheckedThrowingContinuation { continuation in
             let task = URLSession.shared.dataTask(with: request) { data, response, error in
@@ -296,4 +294,48 @@ public struct CodexOAuth: Sendable {
             task.resume()
         }
     }
+}
+
+/// Codex's sign-in as the kit's ``AgentLoginFlow`` (A2 P10). The client pins one redirect, so the
+/// host must bind exactly ``AgentLoginRedirect/fixedPort``; there is no paste fallback.
+public struct CodexLoginFlow: AgentLoginFlow {
+    public init() {}
+
+    public var credentialKind: CredentialKind { .codexAuth }
+
+    public var redirect: AgentLoginRedirect {
+        AgentLoginRedirect(
+            loopbackHost: "localhost", loopbackPath: CodexOAuth.loopbackPath,
+            fixedPort: CodexOAuth.loopbackPort)
+    }
+
+    public var credentialFile: any AgentCredentialFileCodec { CodexCredentialFile() }
+
+    public func makePKCE() -> AgentLoginPKCE { CodexOAuth.PKCE.generate().login }
+
+    /// The client allows one redirect, so `redirectURI` is not consulted.
+    public func authorizationURL(pkce: AgentLoginPKCE, redirectURI: String) -> URL {
+        CodexOAuth.authorizeURL(pkce: CodexOAuth.PKCE(pkce))
+    }
+
+    public func exchangeRequest(code: String, pkce: AgentLoginPKCE, redirectURI: String)
+        -> URLRequest
+    {
+        CodexOAuth.exchangeRequest(code: code, pkce: CodexOAuth.PKCE(pkce))
+    }
+
+    public func decodeExchange(_ body: Data, now: Date) -> String? {
+        CodexOAuth.authFileJSON(fromTokenResponse: body, now: now)
+    }
+
+    public func refreshRequest(refreshToken: String) -> URLRequest {
+        CodexOAuth.refreshRequest(refreshToken: refreshToken)
+    }
+
+    public func decodeRefresh(_ body: Data, now: Date, refreshToken: String) -> String? {
+        CodexOAuth.authFileJSON(
+            fromTokenResponse: body, now: now, fallbackRefreshToken: refreshToken)
+    }
+
+    public func refreshRejected(status: Int) -> Bool { status == 400 || status == 401 }
 }

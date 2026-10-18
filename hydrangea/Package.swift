@@ -333,11 +333,15 @@ let pluginACPTarget: Target = .target(
 
 // The Grok Build agent plugin (A2 P9b): the `grok -p` stream decoder, command line, and the per-turn
 // hook and project MCP config writers. Its stream decoder reuses the ACP plugin's tool-call decoding,
-// the one plugin-to-plugin edge (both are plugins, so the purity rule still holds).
+// the one plugin-to-plugin edge (both are plugins, so the purity rule still holds). swift-crypto off
+// Apple platforms is for the sign-in flow's PKCE SHA-256 (A2 P10; CryptoKit on Apple).
 let pluginGrokTarget: Target = .target(
     name: "HydrangeaPluginGrok",
     dependencies: [
         "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
     ],
     path: "Plugins/HydrangeaPluginGrok")
 
@@ -406,6 +410,9 @@ let pluginGrokTestsTarget: Target = .testTarget(
     dependencies: [
         "HydrangeaPluginGrok", "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime",
         "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
     ],
     path: "Tests/HydrangeaPluginGrokTests")
 
@@ -413,6 +420,9 @@ let pluginClaudeTestsTarget: Target = .testTarget(
     name: "HydrangeaPluginClaudeTests",
     dependencies: [
         "HydrangeaPluginClaude", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        .product(
+            name: "Crypto", package: "swift-crypto",
+            condition: .when(platforms: [.linux, .windows])),
     ],
     path: "Tests/HydrangeaPluginClaudeTests",
     // The recorded stream-json captures and the F4 step-boundary evidence the tests replay, read

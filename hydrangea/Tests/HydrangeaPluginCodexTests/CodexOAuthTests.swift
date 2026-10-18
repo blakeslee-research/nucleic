@@ -1,13 +1,19 @@
 import Foundation
 import Testing
 
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 #if canImport(CryptoKit)
 import CryptoKit
 #else
 import Crypto
 #endif
 
-@testable import NucleicCore
+import HydrangeaPluginKit
+import HydrangeaProtocol
+
+@testable import HydrangeaPluginCodex
 
 struct CodexOAuthTests {
     // MARK: - PKCE / URL
@@ -73,8 +79,8 @@ struct CodexOAuthTests {
         let json = try #require(CodexOAuth.authFileJSON(
             fromTokenResponse: tokenResponse(), now: now))
         // Parses through the accessors the sync path uses.
-        #expect(CodexAuthFile.isValidLogin(json))
-        #expect(CodexAuthFile.lastRefresh(json) != nil)
+        #expect(CodexCredentialFile().isValidLogin(json))
+        #expect(CodexCredentialFile().freshness(json) != nil)
         let obj = try #require(
             try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
         let tokens = try #require(obj["tokens"] as? [String: Any])
@@ -120,7 +126,7 @@ struct CodexOAuthTests {
         let client = oauth(body: tokenResponse(access: "live", account: "acct_live"))
         let pkce = CodexOAuth.PKCE(verifier: "v", state: "s")
         let json = try await client.exchange(code: "the-code", pkce: pkce)
-        #expect(CodexAuthFile.isValidLogin(json))
+        #expect(CodexCredentialFile().isValidLogin(json))
         let tokens = (try JSONSerialization.jsonObject(with: Data(json.utf8)) as! [String: Any])["tokens"] as! [String: Any]
         #expect(tokens["access_token"] as? String == "live")
         #expect(tokens["account_id"] as? String == "acct_live")
