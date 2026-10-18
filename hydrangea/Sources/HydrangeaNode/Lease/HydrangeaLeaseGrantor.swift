@@ -72,18 +72,24 @@ actor HydrangeaLeaseGrantor {
     private var timer: Task<Void, Never>?
     private var timerDeadline: Date?
     private var stopped = false
-    /// The lane cursor the grantor's checkout of `session` has applied (C5 P5 supplies it); nil
-    /// holds a command that names a lane cursor until the barrier expires.
+    /// The lane cursor the grantor's checkout of `session` has applied (the lane service's
+    /// follower of the session lane as `.lease`); nil holds a command that names a lane cursor
+    /// until the barrier expires.
     private let laneApplied: @Sendable (SessionID) async -> UInt64?
-    /// The op seq of the reverse (write-back) lane after a finished command's last write; nil: no
-    /// write-back to wait for (C5 P5 supplies it, through ``setWriteBackCursor(_:)``).
-    private var writeBackCursor: @Sendable (SessionID) async -> UInt64? = { _ in nil }
+    /// The op seq of the lease's reverse (write-back) lane after a finished command's last write;
+    /// nil: no write-back to wait for. The lane service supplies it at node construction;
+    /// ``setWriteBackCursor(_:)`` replaces it.
+    private var writeBackCursor: @Sendable (SessionID, UUID) async -> UInt64?
+    /// What the lane service needs of each lease it granted: the owner's session, project and
+    /// generation. Read through ``laneGrants()``, which drops the ended ones.
+    private var laneInfo: [UUID: HydrangeaLeaseLaneGrant] = [:]
 
     init(
         deviceID: String, epoch: String = UUID().uuidString.lowercased(),
         serving: any WorkspaceLeaseServing, servedClasses: Set<WorkspaceClass>,
         clock: HydrangeaNodeClock, configuration: WorkspaceLeaseConfiguration = .default,
-        laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil }
+        laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil },
+        writeBackCursor: @escaping @Sendable (SessionID, UUID) async -> UInt64? = { _, _ in nil }
     ) {
         self.deviceID = deviceID
         self.epoch = epoch
@@ -91,6 +97,7 @@ actor HydrangeaLeaseGrantor {
         self.servedClasses = servedClasses.filter(\.isLeasable)
         self.clock = clock
         self.laneApplied = laneApplied
+        self.writeBackCursor = writeBackCursor
         self.table = WorkspaceLeaseGrantorTable(
             grantorDeviceID: deviceID, grantorEpoch: epoch, configuration: configuration)
     }
@@ -144,7 +151,21 @@ actor HydrangeaLeaseGrantor {
     /// Install the reverse lane's cursor source: every `exit` then names the op the owner must
     /// have applied before it reports the command done.
     func setWriteBackCursor(_ cursor: @escaping @Sendable (SessionID) async -> UInt64?) {
+        writeBackCursor = { session, _ in await cursor(session) }
+    }
+
+    /// The same, per lease: the source is told which lease's lane to fence.
+    func setWriteBackCursor(forLease cursor: @escaping @Sendable (SessionID, UUID) async -> UInt64?) {
         writeBackCursor = cursor
+    }
+
+    /// The live leases whose workspace is a lane checkout of the owner's session: what the lane
+    /// service follows and serves for.
+    func laneGrants() -> [HydrangeaLeaseLaneGrant] {
+        for leaseID in laneInfo.keys where table.entry(leaseID)?.isLive != true {
+            laneInfo[leaseID] = nil
+        }
+        return laneInfo.values.sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
     }
 
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
@@ -276,6 +297,12 @@ actor HydrangeaLeaseGrantor {
                 emulated: resolution.emulated, guestWorktreePath: resolution.guestWorktreePath,
                 now: clock.now())
             if let retired = recorded.retiredPrior { await serving.release(retired) }
+            if let worktree = offer.spec.worktree, worktree.sessionID == offer.sessionID {
+                laneInfo[offer.leaseID] = HydrangeaLeaseLaneGrant(
+                    leaseID: offer.leaseID, sessionID: offer.sessionID,
+                    projectUUID: worktree.projectUUID, borrowerDeviceID: borrower,
+                    ownerGeneration: offer.ownerGeneration)
+            }
             send(.grant(recorded.grant), to: borrower)
         } catch let refusal as WorkspaceLeaseRefusalError {
             refuse(offer, refusal.reason, detail: refusal.detail, to: borrower)
@@ -321,7 +348,7 @@ actor HydrangeaLeaseGrantor {
         if running[key] == nil { running[key] = Running(borrower: borrower) }
     }
 
-    /// The lane checkout applied `opSeq` for `session` (C5 P5): held commands it satisfies run.
+    /// The lane checkout applied `opSeq` for `session`: held commands it satisfies run.
     func laneApplied(through opSeq: UInt64, session: SessionID) async {
         for request in table.laneApplied(through: opSeq, session: session, now: clock.now()) {
             if let borrower = table.entry(request.leaseID)?.borrowerDeviceID {
@@ -446,11 +473,11 @@ actor HydrangeaLeaseGrantor {
         if live, let ring = borrowers[process.borrower]?.pump.ring(
             leaseID: key.leaseID, execID: key.execID)
         {
-            // The reverse lane's cursor after the command's last write (C5 P5 supplies it): the
-            // owner holds the exit until it applied that op (the write-back fence).
+            // The reverse lane's cursor after the command's last write: the owner holds the exit
+            // until it applied that op (the write-back fence).
             var writeBackOpSeq: UInt64?
             if let session = table.entry(key.leaseID)?.sessionID {
-                writeBackOpSeq = await writeBackCursor(session)
+                writeBackOpSeq = await writeBackCursor(session, key.leaseID)
             }
             let exit = LeaseExecExit(
                 leaseID: key.leaseID, execID: key.execID, exitCode: exitCode,

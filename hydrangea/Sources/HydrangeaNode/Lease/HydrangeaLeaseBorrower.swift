@@ -95,6 +95,9 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     private let clock: HydrangeaNodeClock
     private let probe: Probe
     private var table: WorkspaceLeaseBorrowerTable
+    /// Offers whose workspace is a lane checkout of the session (`spec.worktree`): the leases
+    /// whose write-back lane the owner follows.
+    private var laneOffers: Set<UUID> = []
     private var channels: [String: Channel] = [:]
     private var opening: [String: Task<Void, any Error>] = [:]
     private var resumePoints: [String: LiveViewResume] = [:]
@@ -131,6 +134,9 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     ) async throws -> MeshWorkspaceLease {
         try await ensureChannel(grantorDeviceID)
         table.offered(offer, to: grantorDeviceID, now: clock.now())
+        if let worktree = offer.spec.worktree, worktree.sessionID == offer.sessionID {
+            laneOffers.insert(offer.leaseID)
+        }
         // The keepalive cadence starts with the channel's first lease, not at its first ack.
         if lastAckSent[grantorDeviceID] == nil { lastAckSent[grantorDeviceID] = clock.now() }
         reschedule()
@@ -177,11 +183,23 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
 
     nonisolated func events() -> AsyncStream<WorkspaceLeaseClientEvent> { hub.subscribe() }
 
-    /// The owner applied the lease's write-back lane through `opSeq` (C5 P5 feeds it): commands
-    /// whose exit waited for that op complete.
+    /// The owner applied the lease's write-back lane through `opSeq` (the lane service feeds it
+    /// from its follower of `LaneSubject.lease`): commands whose exit waited for that op complete.
     func writeBackApplied(leaseID: UUID, through opSeq: UInt64) async {
         await perform(table.writeBackApplied(leaseID: leaseID, through: opSeq, now: clock.now()))
         reschedule()
+    }
+
+    /// The held leases whose write-back lane this node follows as the session's owner.
+    func laneBorrows() -> [HydrangeaLeaseLaneBorrow] {
+        laneOffers.formIntersection(Set(table.held.keys).union(table.pending.keys))
+        return table.held.values.map(\.lease).filter { laneOffers.contains($0.id) }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .map {
+                HydrangeaLeaseLaneBorrow(
+                    leaseID: $0.id, sessionID: $0.local.owner, grantorDeviceID: $0.grantorDeviceID,
+                    ownerGeneration: $0.local.ownerGeneration)
+            }
     }
 
     // MARK: - Observation

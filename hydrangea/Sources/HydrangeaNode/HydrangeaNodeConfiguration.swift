@@ -335,6 +335,13 @@ public extension HydrangeaNode {
         /// `WorkspaceLeaseServer`). Nil, or an empty `Configuration.leaseServing`: the node
         /// grants nothing and advertises no `canServeWorkspaceLeases`.
         public var workspaceLeases: (any WorkspaceLeaseServing)? = nil
+        /// Asks the relay whether a device holds its own room, for a lease borrower whose grantor
+        /// has gone silent (C5 P5). A node with a resuscitation monitor asks that instead (it is
+        /// the same probe); this source is for a node without one, so a borrower with no
+        /// automatic failover still gets a presence answer rather than waiting out the grace.
+        /// The app passes `AppStore.confirmOwnerGone`. Nil: the relay cannot be asked.
+        public var leasePresenceProbe: (@Sendable (_ deviceID: String) async
+            -> HydrangeaRelayPresenceProbeResult)? = nil
 
         /// Full-scope construction: one witness of the composed `HydrangeaHostDelegate` populates
         /// observation and control alike. This is the pre-split signature, unchanged.

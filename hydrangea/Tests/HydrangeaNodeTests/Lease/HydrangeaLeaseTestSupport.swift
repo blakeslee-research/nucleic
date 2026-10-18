@@ -267,6 +267,10 @@ actor LeaseProbeScript {
 extension HydrangeaNode {
     /// The grantor service, as the SDK routing builds it.
     func leaseGrantorForTesting() -> HydrangeaLeaseGrantor? { workspaceLeaseGrantor() }
+
+    /// Stand in the lane service the node would build, so the grantor's lane closures reach a
+    /// service the test drives on its virtual clock.
+    func installLaneServiceForTesting(_ service: HydrangeaNodeLanes?) { laneService = service }
 }
 
 /// A grantor node served over a real `SyncHost`, and borrower connections into it.
@@ -285,7 +289,8 @@ struct LeaseTestMesh {
     static func make(
         leaseServing: Set<WorkspaceClass> = [.linuxVM, .sessionContainer],
         serving: FakeLeaseServing? = FakeLeaseServing(), hostServesLiveViews: Bool = true,
-        convergence: (any HydrangeaConvergenceHostDelegate)? = nil
+        convergence: (any HydrangeaConvergenceHostDelegate)? = nil,
+        presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil
     ) async throws -> LeaseTestMesh {
         let clock = HydrangeaDrillVirtualClock(start: LeaseNodeFixtures.t0)
         let host = NodeTestHostDelegate()
@@ -300,6 +305,7 @@ struct LeaseTestMesh {
             hostObservation: host, durability: NodeTestEmptyDurabilityDataSource(), dispatch: nil)
         delegates.workspaceLeases = serving
         delegates.convergence = convergence
+        delegates.leasePresenceProbe = presenceProbe
         var config = HydrangeaNode.Configuration(
             hostName: "Lease Grantor", selfKind: .mac,
             transports: TransportSelection(enabled: [], directPathEnabled: false),

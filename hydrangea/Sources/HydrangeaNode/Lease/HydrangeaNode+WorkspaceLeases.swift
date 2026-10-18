@@ -28,11 +28,44 @@ extension HydrangeaNode {
         guard servesWorkspaceLeases, let serving = delegates.workspaceLeases,
             let deviceID = serverDependencies.ownerDeviceIDProvider.value()
         else { return nil }
+        // The lane service answers both questions the grantor asks of the lanes: how far the
+        // checkout of the session lane has applied (the exec barrier), and the reverse lane's
+        // position after a command's last write (the write-back fence). Without a lane service
+        // (no convergence delegate) neither is known: a command waits out the barrier, and no
+        // exit waits for a write-back.
         let grantor = HydrangeaLeaseGrantor(
             deviceID: deviceID, serving: serving, servedClasses: servedLeaseClasses,
-            clock: serverDependencies.clock)
+            clock: serverDependencies.clock,
+            laneApplied: { [weak self] session in
+                await self?.laneService?.leaseCheckoutApplied(session)
+            },
+            writeBackCursor: { [weak self] _, leaseID in
+                await self?.laneService?.leaseWriteBackFence(leaseID)
+            })
         leaseGrantor = grantor
         return grantor
+    }
+
+    /// What the lane service asks of the lease roles (C5 P5): the leases whose session lane this
+    /// node follows as the grantor and whose write-back lane it serves; the leases whose
+    /// write-back lane it follows as the owner; and where the two report progress.
+    func leaseLanePort() -> HydrangeaLeaseLanePort {
+        HydrangeaLeaseLanePort(
+            grants: { [weak self] in await self?.workspaceLeaseGrantor()?.laneGrants() ?? [] },
+            laneApplied: { [weak self] session, opSeq in
+                await self?.leaseGrantor?.laneApplied(through: opSeq, session: session)
+            },
+            borrowed: { [weak self] in await self?.leaseBorrower?.laneBorrows() ?? [] },
+            writeBackApplied: { [weak self] leaseID, opSeq in
+                await self?.leaseBorrower?.writeBackApplied(leaseID: leaseID, through: opSeq)
+            })
+    }
+
+    /// The checkout the grantor's lane follower keeps of `session` (the workspace a lease's guest
+    /// mounts at the owner's worktree path), once its first reset completed. Nil before then, or
+    /// when this node follows no lane of the session.
+    func leaseCheckout(of session: SessionID) async -> URL? {
+        await laneService?.leaseCheckoutTree(session)
     }
 
     /// The borrower client (`WorkspaceLeaseClient`), built on first need. Nil before this node
@@ -59,13 +92,18 @@ extension HydrangeaNode {
 
     /// What the relay says about a silent grantor's own room (C5 P4): B4's presence probe, as the
     /// host supplied it to the resuscitation monitor, whose second-path confirmation asks the
-    /// same. Without an installed monitor the relay cannot be asked, and a silent grantor's
-    /// leases are given up only when `grantorSuspectGrace` runs out.
+    /// same. A node with no monitor (automatic failover is opt-in) asks the host's own probe
+    /// source, `Delegates.leasePresenceProbe`, which the app wires to `confirmOwnerGone`. With
+    /// neither the relay cannot be asked, and a silent grantor's leases are given up only when
+    /// `grantorSuspectGrace` runs out.
     func leaseGrantorPresence(_ grantor: String) async -> HydrangeaRelayPresenceProbeResult {
-        guard let monitor = resuscitationMonitor else {
-            return .unreachable("no resuscitation monitor installed")
+        if let monitor = resuscitationMonitor {
+            return await monitor.relayPresence(of: grantor)
         }
-        return await monitor.relayPresence(of: grantor)
+        if let source = delegates.leasePresenceProbe {
+            return await source(grantor)
+        }
+        return .unreachable("no resuscitation monitor or presence probe installed")
     }
 
     /// Republish a session's summary when its lease grantors change (granted, released, lost):

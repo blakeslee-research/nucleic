@@ -75,6 +75,9 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// Standby side: a tail frame from the owner of a followed session, with its project
     /// (`HydrangeaNodeTrace.receiveFollowedTail`).
     var followedTraceTail: @Sendable (HydrangeaTraceTail, UUID) async -> Void = { _, _ in }
+    /// C5 workspace leases: the lease roles' view of the lanes (the leases to follow and serve
+    /// for, and where lane progress is reported). Nil: this node has no leases.
+    var leaseLanes: HydrangeaLeaseLanePort?
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -232,6 +235,11 @@ actor HydrangeaNodeLanes {
         var frozen = false
         var promoted = false
         var lastResetAttach: Date?
+        /// Why this host follows: `.standby` (B5/B6), `.lease` (the grantor of a C5 lease following
+        /// the owner's session lane), or `.follower` (a root lane, or a lease's write-back lane).
+        var role: LaneFollowRole = .follower
+        /// A write-back lane (`.lease` subject): the session whose worktree it writes into.
+        var writeBackSession: SessionID?
     }
 
     private var followed: [LaneSubject: Followed] = [:]
@@ -304,6 +312,7 @@ actor HydrangeaNodeLanes {
         await resolveSource()
         await serveTick()
         await followTick()
+        await reportLeaseProgress()
         writeRootMarkers()
         await publishStreamed()
         await publishReadiness()
@@ -360,21 +369,7 @@ actor HydrangeaNodeLanes {
             await flushNow(subject, scope: nil)
         }
         if served[subject] == nil {
-            await resolveSource()
-            let listing = await LaneCapturer.list(root: path)
-            if served[subject] == nil, !stopped {
-                guard let local = environment.localDeviceID() else { return }
-                var publisher = LanePublisher(
-                    subject: subject, writerDeviceID: local, ownerGeneration: ownerGeneration,
-                    sealer: LaneSealer(key: key), capturer: LaneCapturer(root: path, key: key),
-                    log: LaneOpLog(epoch: nextEpoch(), maxOps: environment.ringOps))
-                publisher.seed(listing)
-                served[subject] = Served(
-                    publisher: publisher, path: path, lastScan: environment.clock.now(),
-                    lastValidated: environment.clock.now())
-                startWatch(subject, path: path)
-                await environment.log("lanes: serving \(Self.describe(subject)) from \(path)")
-            }
+            await startServing(subject, path: path, ownerGeneration: ownerGeneration, key: key)
         }
         guard served[subject] != nil else { return }
         openOutbox(subject, peer: peer.deviceID, sink: sink)
@@ -386,6 +381,27 @@ actor HydrangeaNodeLanes {
             await pumpSession(sessionID)
         }
         refreshTapWatch()
+    }
+
+    /// Starts capturing `subject` from the tree at `path`, with no follower yet.
+    private func startServing(
+        _ subject: LaneSubject, path: String, ownerGeneration: UInt64?, key: HydrangeaLaneKey
+    ) async {
+        await resolveSource()
+        let listing = await LaneCapturer.list(root: path)
+        if served[subject] == nil, !stopped {
+            guard let local = environment.localDeviceID() else { return }
+            var publisher = LanePublisher(
+                subject: subject, writerDeviceID: local, ownerGeneration: ownerGeneration,
+                sealer: LaneSealer(key: key), capturer: LaneCapturer(root: path, key: key),
+                log: LaneOpLog(epoch: nextEpoch(), maxOps: environment.ringOps))
+            publisher.seed(listing)
+            served[subject] = Served(
+                publisher: publisher, path: path, lastScan: environment.clock.now(),
+                lastValidated: environment.clock.now())
+            startWatch(subject, path: path)
+            await environment.log("lanes: serving \(Self.describe(subject)) from \(path)")
+        }
     }
 
     private func resolve(_ request: LaneFollowRequest, peer: SyncLanePeer) async -> Resolution {
@@ -433,12 +449,132 @@ actor HydrangeaNodeLanes {
             else { return .refused(.notDesignated) }
             projectUUID = uuid
             path = project.rootPath
-        case .lease:
-            // Served by the grantor once C5 P5 lands; nothing writes one before then.
-            return .refused(.notDesignated)
+        case .lease(let leaseID):
+            // A leased workspace's write-back (C5): the grantor serves the tree its guest writes,
+            // to the lease's borrower alone.
+            guard peer.grantedScope >= .control,
+                let grant = await leaseGrant(leaseID), grant.borrowerDeviceID == peer.deviceID
+            else { return .refused(.notDesignated) }
+            if let expected = request.ownerGeneration, let current = grant.ownerGeneration,
+                expected != current
+            {
+                return .refused(.ownerChanged)
+            }
+            // The tree is the checkout of the owner's session lane. Until its first reset has
+            // finished it holds a partial copy, which a follower must not take for the baseline.
+            guard let tree = leaseCheckoutTree(grant.sessionID) else { return .refused(.stopped) }
+            projectUUID = grant.projectUUID
+            path = tree.path
+            ownerGeneration = grant.ownerGeneration
         }
         guard let key = await environment.laneKey(projectUUID, nil) else { return .refused(.stopped) }
         return .serve(path: path, ownerGeneration: ownerGeneration, key: key)
+    }
+
+    // MARK: - Leases (C5)
+
+    /// The follows the lease roles ask for. A grantor follows the owner's session lane as
+    /// `.lease`, unless it already follows that lane as the session's standby (which carries
+    /// everything a lease does, and whose checkout the lease then shares). An owner follows the
+    /// write-back lane of each lease it holds, into the session's own worktree.
+    private func addLeaseFollows(
+        to desired: inout [LaneSubject: Desired], projects: [HydrangeaConvergenceProject]
+    ) async {
+        guard let port = environment.leaseLanes else { return }
+        for grant in await port.grants() {
+            let subject = LaneSubject.session(sessionID: grant.sessionID)
+            guard desired[subject] == nil else { continue }
+            desired[subject] = Desired(
+                owner: grant.borrowerDeviceID, projectUUID: grant.projectUUID,
+                ownerGeneration: grant.ownerGeneration,
+                repo: projects.first { $0.namespaces.contains(grant.projectUUID) }?.rootPath,
+                role: .lease)
+        }
+        for borrow in await port.borrowed() {
+            guard let worktree = await environment.delegate.sessionWorktree(borrow.sessionID)
+            else { continue }
+            desired[.lease(leaseID: borrow.leaseID)] = Desired(
+                owner: borrow.grantorDeviceID, projectUUID: worktree.projectUUID,
+                ownerGeneration: borrow.ownerGeneration,
+                tree: URL(fileURLWithPath: worktree.path), role: .follower,
+                writeBackSession: borrow.sessionID)
+        }
+    }
+
+    /// Whether the owner may take its first reset of a write-back lane. A reset makes the
+    /// session's worktree equal to the grantor's checkout, so it waits until the grantor has
+    /// applied the whole of the owner's lane: then the two differ by the guest's writes alone.
+    private func writeBackAttachReady(_ follow: Followed) -> Bool {
+        guard let session = follow.writeBackSession,
+            let stream = served[.session(sessionID: session)],
+            let peer = stream.publisher.followers[follow.owner]
+        else { return false }
+        return peer.resetOpSeq == nil && peer.ackedOpSeq >= stream.publisher.cursor.opSeq
+    }
+
+    /// Reports lane progress to the lease roles: the grantor's checkouts (the exec barrier) and
+    /// the owner's applied write-back lanes (the write-back fence). Every tick as well as every
+    /// frame, since an exit can arrive after the lane it waits for has been applied for a while.
+    private func reportLeaseProgress() async {
+        guard let port = environment.leaseLanes else { return }
+        let granted = Set(await port.grants().map(\.sessionID))
+        for (subject, follow) in followed where !follow.frozen && follow.replica.cursor != nil
+            && !follow.replica.isResetting
+        {
+            guard let opSeq = follow.replica.cursor?.opSeq else { continue }
+            switch subject {
+            case .session(let session) where granted.contains(session):
+                // The standby's lane is the lease's checkout when this host is both.
+                await port.laneApplied(session, opSeq)
+            case .lease(let leaseID):
+                await port.writeBackApplied(leaseID, opSeq)
+            default:
+                break
+            }
+        }
+    }
+
+    private func leaseGrant(_ leaseID: UUID) async -> HydrangeaLeaseLaneGrant? {
+        await environment.leaseLanes?.grants().first { $0.leaseID == leaseID }
+    }
+
+    /// The checkout this node keeps of a session's lane for a lease it grants, once its first
+    /// reset completed: the tree the guest mounts and the write-back lane is captured from.
+    func leaseCheckoutTree(_ session: SessionID) -> URL? {
+        guard let follow = followed[.session(sessionID: session)], !follow.frozen, !follow.promoted,
+            follow.replica.cursor != nil, !follow.replica.isResetting
+        else { return nil }
+        return follow.replica.treeRoot
+    }
+
+    /// How far the grantor's checkout of `session` has applied the owner's lane; nil while it has
+    /// none (no follow, or a reset in progress), which holds a command at the exec barrier.
+    func leaseCheckoutApplied(_ session: SessionID) -> UInt64? {
+        guard leaseCheckoutTree(session) != nil else { return nil }
+        return followed[.session(sessionID: session)]?.replica.cursor?.opSeq
+    }
+
+    /// The write-back fence of a finished command (C5 §1.5): everything the guest wrote into the
+    /// checkout is captured and published on the lease's reverse lane, and the lane's position
+    /// after it is what the owner must have applied before the command's exit is reported. Nil
+    /// when the lane has nothing to wait for (no lane, or no change ever).
+    func leaseWriteBackFence(_ leaseID: UUID) async -> UInt64? {
+        let subject = LaneSubject.lease(leaseID: leaseID)
+        if served[subject] == nil {
+            // The owner has not followed yet, or let the lane lapse: capture from here, so the
+            // fence has a position and the owner's first follow resets to it.
+            guard let grant = await leaseGrant(leaseID),
+                let tree = leaseCheckoutTree(grant.sessionID),
+                let key = await environment.laneKey(grant.projectUUID, nil)
+            else { return nil }
+            await startServing(
+                subject, path: tree.path, ownerGeneration: grant.ownerGeneration, key: key)
+        }
+        guard served[subject] != nil else { return nil }
+        await flushNow(subject, scope: takePending(subject))
+        await flushNow(subject, scope: nil)
+        guard let opSeq = served[subject]?.publisher.cursor.opSeq, opSeq > 0 else { return nil }
+        return opSeq
     }
 
     /// A follower's ack: its cursor and any chunks its cache lacks.
@@ -620,6 +756,23 @@ actor HydrangeaNodeLanes {
                     reason = .sessionGone
                 } else if worktree?.ownerGeneration != served[subject]?.publisher.ownerGeneration {
                     reason = .ownerChanged
+                }
+                if let reason {
+                    end(subject, reason: reason)
+                    continue
+                }
+            }
+            // A write-back lane lives as long as its lease, over the checkout it was started on.
+            if case .lease(let leaseID) = subject, let stream = served[subject],
+                now.timeIntervalSince(stream.lastValidated) >= Self.scanInterval
+            {
+                served[subject]?.lastValidated = now
+                var reason: LaneEndReason?
+                if let grant = await leaseGrant(leaseID) {
+                    let tree = followed[.session(sessionID: grant.sessionID)]?.replica.treeRoot.path
+                    if tree != stream.path { reason = .stopped }
+                } else {
+                    reason = .sessionGone
                 }
                 if let reason {
                     end(subject, reason: reason)
@@ -1022,6 +1175,8 @@ actor HydrangeaNodeLanes {
         var repo: String?
         var branch: String?
         var tree: URL?
+        var role: LaneFollowRole = .follower
+        var writeBackSession: SessionID?
     }
 
     private func desiredFollows() async -> [LaneSubject: Desired] {
@@ -1039,9 +1194,10 @@ actor HydrangeaNodeLanes {
                 desired[.session(sessionID: candidate.sessionID)] = Desired(
                     owner: candidate.ownerDeviceID, projectUUID: projectUUID,
                     ownerGeneration: candidate.ownerGeneration, repo: repo,
-                    branch: candidate.branch)
+                    branch: candidate.branch, role: .standby)
             }
         }
+        await addLeaseFollows(to: &desired, projects: projects)
         if let local, await environment.delegate.followsRootLanes() {
             for project in projects {
                 guard let writer = project.rootSourceDeviceID, writer != local else { continue }
@@ -1083,7 +1239,7 @@ actor HydrangeaNodeLanes {
                 continue
             }
             _ = await environment.sendFollow(
-                LaneFollowRequest(subject: subject, role: Self.role(subject), stop: true), follow.owner)
+                LaneFollowRequest(subject: subject, role: follow.role, stop: true), follow.owner)
             await discard(subject)
             await environment.log("lanes: stopped following \(Self.describe(subject))")
         }
@@ -1093,7 +1249,15 @@ actor HydrangeaNodeLanes {
             if followed[subject] == nil {
                 guard await open(subject, wanted) else { continue }
             }
-            guard let follow = followed[subject], !follow.frozen, !follow.promoted else { continue }
+            guard var follow = followed[subject], !follow.frozen, !follow.promoted else { continue }
+            if follow.role != wanted.role {
+                // The same lane for another reason (the grantor was named standby, or a lease
+                // ended under a standby): attach again in the new role, from the cursor.
+                followed[subject]?.role = wanted.role
+                followed[subject]?.attached = false
+                followed[subject]?.transcriptStreaming = false
+                follow = followed[subject]!
+            }
             if let endedAt = follow.endedAt, now.timeIntervalSince(endedAt) < Self.endedRetry {
                 continue
             }
@@ -1103,13 +1267,18 @@ actor HydrangeaNodeLanes {
                 followed[subject]?.attached = false
                 continue
             }
+            if case .lease = subject, !follow.attached, follow.replica.cursor == nil,
+                !writeBackAttachReady(follow)
+            {
+                continue
+            }
             if !follow.attached {
                 await attach(subject)
             } else if now.timeIntervalSince(follow.lastFrameAt) > Self.stallTimeout {
                 stats.stallReattaches += 1
                 await attach(subject)
-            } else if case .session(let id) = subject, !follow.transcriptStreaming,
-                await environment.mirror?.held(id) != nil
+            } else if case .session(let id) = subject, follow.role == .standby,
+                !follow.transcriptStreaming, await environment.mirror?.held(id) != nil
             {
                 // The coordinator wrote the first copy: re-attach (a cursor resume) to stream it.
                 await attach(subject)
@@ -1137,9 +1306,19 @@ actor HydrangeaNodeLanes {
             replica = LaneReplica(
                 subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(backupRoot: stateRoot.appendingPathComponent("backup")))
-        case .lease:
-            // Followed by the owner once C5 P5 lands.
-            return false
+        case .lease(let leaseID):
+            // A lease's write-back, into the session's own worktree (C5): a tree someone edits, so
+            // a local version a write replaces is backed up first, as for a root checkout.
+            guard let tree = wanted.tree else { return false }
+            let stateRoot = environment.root.appendingPathComponent("leases")
+                .appendingPathComponent(leaseID.uuidString)
+            // Backups sit beside the lane's state, not in it: the state goes with the lease, the
+            // user's replaced versions stay.
+            let backups = environment.root.appendingPathComponent("lease-backups")
+                .appendingPathComponent(leaseID.uuidString)
+            replica = LaneReplica(
+                subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
+                options: LaneReplicaOptions(backupRoot: backups))
         }
         if replica.needsSeed {
             // Files already there (a root checkout, or a lane from an earlier run): the first
@@ -1153,20 +1332,23 @@ actor HydrangeaNodeLanes {
         followed[subject] = Followed(
             owner: wanted.owner, replica: replica, sealer: LaneSealer(key: key),
             projectUUID: wanted.projectUUID, ownerGeneration: wanted.ownerGeneration,
-            repo: wanted.repo, branch: wanted.branch)
+            repo: wanted.repo, branch: wanted.branch, role: wanted.role,
+            writeBackSession: wanted.writeBackSession)
         return true
     }
 
     private func attach(_ subject: LaneSubject) async {
         guard let follow = followed[subject], !follow.frozen else { return }
         var transcript: LaneTranscriptCursor?
-        if case .session(let id) = subject, let held = await environment.mirror?.held(id) {
+        if case .session(let id) = subject, follow.role == .standby,
+            let held = await environment.mirror?.held(id)
+        {
             transcript = LaneTranscriptCursor(afterSeq: held.seq, revertEpoch: held.epoch)
         }
         let request = LaneFollowRequest(
-            subject: subject, role: Self.role(subject), ownerGeneration: follow.ownerGeneration,
+            subject: subject, role: follow.role, ownerGeneration: follow.ownerGeneration,
             cursor: follow.replica.cursor, transcript: transcript,
-            wantsCheckpoints: Self.role(subject) == .standby)
+            wantsCheckpoints: follow.role == .standby)
         let sent = await environment.sendFollow(request, follow.owner)
         guard followed[subject] != nil else { return }
         followed[subject]?.attached = sent
@@ -1266,6 +1448,24 @@ actor HydrangeaNodeLanes {
         }
         if receipt.completedReset || receipt.opsApplied > 0 {
             await attachWorktreeIfDue(frame.subject)
+            await noteLeaseApplied(frame.subject)
+        }
+    }
+
+    /// A lease lane applied frames: the grantor's checkout of the owner's lane moved (a command
+    /// held at the exec barrier may run), or the owner's worktree took more of the write-back
+    /// (an exit held for it may be reported).
+    private func noteLeaseApplied(_ subject: LaneSubject) async {
+        guard let port = environment.leaseLanes, let follow = followed[subject],
+            !follow.frozen, !follow.replica.isResetting, let opSeq = follow.replica.cursor?.opSeq
+        else { return }
+        switch subject {
+        case .lease(let leaseID):
+            await port.writeBackApplied(leaseID, opSeq)
+        case .session(let session) where follow.role == .lease:
+            await port.laneApplied(session, opSeq)
+        default:
+            break
         }
     }
 
@@ -1375,7 +1575,9 @@ actor HydrangeaNodeLanes {
     var laneCoverage: [HydrangeaStandbyCoverage] {
         var result: [HydrangeaStandbyCoverage] = []
         for (subject, follow) in followed {
-            guard case .session(let id) = subject, let generation = follow.ownerGeneration,
+            // A lease's checkout is no standby: it is never promoted and covers nothing.
+            guard case .session(let id) = subject, follow.role != .lease,
+                let generation = follow.ownerGeneration,
                 follow.replica.cursor != nil || follow.frozen
             else { continue }
             result.append(HydrangeaStandbyCoverage(
@@ -1395,7 +1597,7 @@ actor HydrangeaNodeLanes {
     /// Coverage as the standby registry reads it: ready lanes, and every lane held.
     var coverageState: HydrangeaLaneCoverageState {
         var held = Set<SessionID>()
-        for subject in followed.keys {
+        for (subject, follow) in followed where follow.role != .lease {
             if case .session(let id) = subject { held.insert(id) }
         }
         return HydrangeaLaneCoverageState(covered: laneCoverage, held: held)
@@ -1469,7 +1671,9 @@ actor HydrangeaNodeLanes {
         branch: String?, rollBackToCheckpoint: Bool, nativePlacement: URL?
     ) async -> Result<HydrangeaLanePromotion, PromotionRefusal> {
         let subject = LaneSubject.session(sessionID: sessionID)
-        guard let follow = followed[subject], !follow.promoted else { return .failure(.noLane) }
+        guard let follow = followed[subject], !follow.promoted, follow.role != .lease else {
+            return .failure(.noLane)
+        }
         if let ownerGeneration, follow.ownerGeneration != ownerGeneration {
             return .failure(.wrongGeneration(follow.ownerGeneration))
         }
@@ -1566,11 +1770,6 @@ actor HydrangeaNodeLanes {
     /// The one element, or nil when there are none or several (no guessing between them).
     private static func single(_ paths: [String]) -> String? {
         paths.count == 1 ? paths[0] : nil
-    }
-
-    private static func role(_ subject: LaneSubject) -> LaneFollowRole {
-        if case .session = subject { return .standby }
-        return .follower
     }
 
     /// A session ID as one path component: kept when it is plain, hex-encoded when it is not.

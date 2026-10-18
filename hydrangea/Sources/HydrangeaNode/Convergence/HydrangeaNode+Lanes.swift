@@ -338,6 +338,7 @@ extension HydrangeaNode {
                 await delegate.convergenceDidLog(line)
             })
         environment.leaseGrantorIDs = { [stamps = leaseGrantorStamps] in stamps.grantorIDs(for: $0) }
+        environment.leaseLanes = leaseLanePort()
         environment.transcriptTap = laneTranscriptTap
         environment.transcriptEvents = { id, afterSeq in
             guard let served = await bridge.transcriptEvents(id, afterSeq: afterSeq) else {

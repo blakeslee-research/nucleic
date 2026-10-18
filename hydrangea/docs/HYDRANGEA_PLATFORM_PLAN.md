@@ -812,7 +812,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, uncommitted, Linux green, Darwin not run; next P5 lanes both ways, P7 placement) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, uncommitted, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, uncommitted, Linux green, Darwin not run; next P6 runtime providers, P7 placement) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1189,6 +1189,26 @@ no new wire kind and the corpora byte-identical.
 - Gates: HydrangeaWorkspacesTests, HydrangeaNodeTests and HydrangeaProtocolTests 1478 green on Linux;
   convergence 549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux.
   Darwin not run.
+
+*2026-10-18 (P5 built, uncommitted; plan §8.9).* A leased workspace now carries its files over lanes
+both ways, with no new wire kind (`laneFollow`, `laneAck`, `laneFrame` and the lease live view only)
+and the corpora byte-identical.
+- **Forward.** The grantor follows the owner's session lane as `.lease` into a checkout (a standby
+  grantor shares its one standby follow), reports how far it has applied, and a command held at the
+  exec barrier runs the moment the checkout reaches the owner's cursor.
+- **Back.** The grantor serves `LaneSubject.lease(leaseID)` over that checkout to the lease's
+  borrower only; a finished command's exit names the lane position after its last write, and the
+  owner holds the exit until its worktree has applied through it (the borrower's `writeBackApplied`
+  is fed from the owner's applied cursor). Apply echoes are suppressed both ways.
+- **Presence probe source.** `Delegates.leasePresenceProbe`, which the app wires to
+  `confirmOwnerGone`, answers for a node without a resuscitation monitor, so a borrower without
+  automatic failover learns a silent grantor is gone from the relay instead of at the 120 s grace.
+- **Open:** the owner still overwrites a local edit that raced the first write-back reset (it is
+  backed up first, not parked); parking is the B5 §10 surface and goes with P8.
+- Gates: the node, workspaces, protocol and convergence suites 1548 green on Linux (the P5 wire
+  suite 9, stable over three runs, and shown to fail with the owner's feed disabled); convergence
+  549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux from a HEAD
+  snapshot with these hunks. Darwin not run.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:

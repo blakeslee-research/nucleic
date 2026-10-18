@@ -87,7 +87,8 @@ struct HydrangeaLeaseP4MeshTests {
         let mesh = try await LeaseTestMesh.make()
         defer { Task { await mesh.stop() } }
         let node = mesh.node
-        #expect(await node.leaseGrantorPresence("peer") == .unreachable("no resuscitation monitor installed"))
+        #expect(await node.leaseGrantorPresence("peer")
+            == .unreachable("no resuscitation monitor or presence probe installed"))
 
         let asked = LeaseProbeScript([.hostAbsent])
         let monitor = HydrangeaResuscitationMonitor(

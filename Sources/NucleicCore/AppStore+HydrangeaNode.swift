@@ -224,6 +224,12 @@ extension AppStore {
         // Live project convergence: the checkouts this Mac holds, its file watcher, and the peer
         // sessions it could stand by for. The node runs the follow loop and capture itself.
         delegates.convergence = self
+        // A lease borrower's silent grantor (C5): the relay presence answer of the same
+        // `confirmOwnerGone` the resuscitation monitor uses, for a node without one (automatic
+        // failover is opt-in), so it need not wait out the grace to learn a grantor is gone.
+        delegates.leasePresenceProbe = { [weak self] deviceID in
+            await self?.confirmOwnerGone(deviceID) ?? .unreachable("the app is shutting down")
+        }
         // The trace (C3): off unless opted in; when on, the node imports `nash_event`'s session rows
         // once through this read-only source, and the table keeps its dual-writes.
         configuration.traceEnabled = Self.hydrangeaTraceEnabled()
