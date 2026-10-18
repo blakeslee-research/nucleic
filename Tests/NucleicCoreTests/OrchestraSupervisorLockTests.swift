@@ -151,6 +151,50 @@ struct OrchestraSupervisorLockTests {
         store.releaseOrchestraWorkerSlot()
     }
 
+    /// A raw-shell write hydrashell observes after the fact (a redirect the pre-command parse could
+    /// not name, such as `{ …; } > file`) is claimed by the supervisor, like every other edit in the
+    /// fan-out. Claimed under the worker's own id, it made the worker's next gated edit of that file,
+    /// which acquires as the supervisor, queue behind the worker itself.
+    @Test func aWorkersObservedShellWriteIsClaimedByTheSupervisor() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let (project, supervisorID, supervisor) = try await makeSupervisor(store, repo: repo)
+
+        let result = await store.spawnOrchestraWorker(
+            OrchestraWorkerRequest(task: "write", prompt: "write it"),
+            parent: supervisor, project: project)
+        guard case .spawned(let workerID, _, _) = result else {
+            Issue.record("expected .spawned, got \(result)")
+            return
+        }
+        let worktree = try #require(supervisor.worktreePath)
+        let target = (worktree as NSString).appendingPathComponent("Framing.swift")
+        await store.observeShellEvents(
+            sessionID: workerID,
+            calls: [
+                MCPApprovalServer.ShellReportCall(
+                    kind: .redirect(
+                        op: ">", fd: 1, target: target, bytes: 12, truncated: false, hash: "",
+                        previewB64: ""),
+                    sessionID: workerID.rawValue)
+            ])
+
+        let snapshot = await store.lockQueueSnapshot()
+        let held = try #require(snapshot.files.first { $0.path == "Framing.swift" })
+        // `#require`, not `#expect`: under the old behavior the arbitrate below parks forever.
+        try #require(held.holders.map(\.sessionID) == [supervisorID])
+
+        // The worker's next gated edit re-enters the supervisor's lock instead of waiting on itself.
+        #expect(
+            await store.arbitrate(sessionID: workerID, task: "edit", files: ["Framing.swift"])
+                .resolution == .proceed)
+        #expect(store.sessionsWaitingForAccess.isEmpty)
+
+        await store.teardownOrchestra(supervisor: supervisorID)
+        store.releaseOrchestraWorkerSlot()
+    }
+
     /// A worker runs in its supervisor's checkout and cuts nothing of its own — the condition that
     /// makes supervisor-held locks sound (release is measured in the holder's tree) and that makes
     /// "two workers in one file" mean one file rather than two copies. Its `baseSHA` stays `nil`,

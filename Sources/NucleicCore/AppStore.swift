@@ -10470,10 +10470,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 let input = hydrangeaProjectInput(for: project),
                 await remoteLockAuthority(projectUUID: input.uuid) != nil
             { continue }
+            // An Orchestra worker shares its supervisor's checkout, so its unmerged files are the
+            // supervisor's (LOCKING §11.1). Seeding them under the worker's own id would hand
+            // whichever controller this loop visits first a lock the rest of the fan-out, acquiring
+            // as the supervisor, then queues behind.
+            let holder = orchestraLockOwner(of: sid) ?? sid
             let files = (try? await controller.unmergedFiles()) ?? []
             for file in files {
                 let path = ConflictDetector.normalize(file)
-                if !path.isEmpty { locks.append(.init(domain: domain.ref, path: path, holder: sid)) }
+                if !path.isEmpty { locks.append(.init(domain: domain.ref, path: path, holder: holder)) }
             }
         }
         guard !locks.isEmpty else { return }
@@ -12149,10 +12154,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             !WorktreeMutationGuard.isEphemeral(rel)
         else { return }
 
-        if let domain = lockDomain(for: session),
-            !(await lockManager.wouldBlock(sessionID, domain: domain, files: [rel]))
+        // Claim as the lock owner `arbitrate` would use (LOCKING §11.1). An Orchestra worker's
+        // write belongs to its supervisor; claiming it under the worker's own id made the worker's
+        // next gated edit of that file, which acquires as the supervisor, queue behind itself.
+        let holderID = orchestraLockOwner(of: sessionID) ?? sessionID
+        let holderSession =
+            holderID == sessionID ? session : await controllers[holderID]?.snapshot.session
+        if let holderSession, let domain = lockDomain(for: holderSession),
+            !(await lockManager.wouldBlock(holderID, domain: domain, files: [rel]))
         {
-            _ = await lockManager.acquire(sessionID, domain: domain, files: [rel])
+            _ = await lockManager.acquire(holderID, domain: domain, files: [rel])
         }
         // Land it the way a structured edit lands: `captureCommandResidue` commits the dirty paths
         // this session owns as their own trunk commits and already excludes files other sessions
@@ -14338,6 +14349,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// cleared alongside `orchestraWorkerScopes`, so it never outlives the run.
     private var orchestraWorkerChannels: [SessionID: OrchestraWorkerCoordinator] = [:]
 
+    /// Whether `supervisor` still has Orchestra workers with a live run task — spawned and not yet
+    /// finished, including ones parked for a concurrency slot. Any of them may be about to write
+    /// into the supervisor's tree under a lock the supervisor holds for it, so the turn-end sweep
+    /// leaves that supervisor's locks alone while this is true.
+    func hasLiveOrchestraWorkers(_ supervisor: SessionID) -> Bool {
+        orchestraWorkerRunTasks.keys.contains { orchestraLockOwner(of: $0) == supervisor }
+    }
+
     /// The session that OWNS the file locks for edits made by `sessionID` (LOCKING §11.1).
     ///
     /// For an Orchestra worker that is the supervisor at the root of its spawn lineage: the whole
@@ -14349,14 +14368,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// `nil` for anything else — a top-level chat, a blocking (non-Orchestra) worker, or a worker
     /// whose root supervisor is gone — and the caller locks under its own id, unchanged.
-    /// Whether `supervisor` still has Orchestra workers with a live run task — spawned and not yet
-    /// finished, including ones parked for a concurrency slot. Any of them may be about to write
-    /// into the supervisor's tree under a lock the supervisor holds for it, so the turn-end sweep
-    /// leaves that supervisor's locks alone while this is true.
-    func hasLiveOrchestraWorkers(_ supervisor: SessionID) -> Bool {
-        orchestraWorkerRunTasks.keys.contains { orchestraLockOwner(of: $0) == supervisor }
-    }
-
+    ///
+    /// Every lock-table write made on a session's behalf must go through this, not just
+    /// `arbitrate`: a lock taken under a worker's own id is one its supervisor, and so the worker's
+    /// own next gated edit, contends with.
     func orchestraLockOwner(of sessionID: SessionID) -> SessionID? {
         guard let root = summaries.first(where: { $0.id == sessionID })?.rootSpawnedBySessionID,
             root != sessionID,
