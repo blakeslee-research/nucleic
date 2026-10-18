@@ -216,6 +216,7 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaWorkspaceRuntime"),
+            hydrangea("HydrangeaToolServer"),
             // The macOS container engine (C1 W5 move); an empty module elsewhere.
             .product(
                 name: "HydrangeaWorkspacesDarwin", package: "hydrangea",
@@ -516,6 +517,7 @@ let crossPlatformTargets: [Target] = [
                 hydrangea("HydrangeaProtocol"),
                 hydrangea("HydrangeaRuntime"),
                 hydrangea("HydrangeaWorkspaceRuntime"),
+                hydrangea("HydrangeaToolServer"),
                 // The Apple-containerization engine (C1 W5 move; Container/ContainerEngine+Product.swift
                 // aliases it). macOS only, like the Containerization products below.
                 .product(

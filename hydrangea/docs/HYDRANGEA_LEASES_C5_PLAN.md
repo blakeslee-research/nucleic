@@ -1,6 +1,6 @@
 # Hydrangea C5: cross-host workspace leases
 
-Status: IN PROGRESS, 2026-10-16. Item C5 of
+Status: IN PROGRESS, 2026-10-18. Item C5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-c-workspaces-and-tracing-second-priority-c2-can-start-now)
 ("L, then XL"; blocked on B5 lanes, which have since landed). The owner decided carriage (§6
 decision 1) and phase-2 scope (decision 2) on 2026-10-16; the other §6 items take their
@@ -10,6 +10,8 @@ node's borrower client), P4 (the borrower's wiring: relay presence probe, summar
 follows the session lane and serves the write-back lane, the exit held for the owner's applied
 cursor, the host's presence probe source) are built, uncommitted, Linux green, Darwin not run; §8
 records them as built, with the corrections to the design below (§8.3, §8.5, §8.7, §8.9).
+P6's runtime bridges, mounts, exact cursor and completion note, and P7's placement are built
+uncommitted in §8.11; §8.12 records the prepared-checkout/adoption/parking/trace work for P8.
 
 Inputs:
 
@@ -504,8 +506,8 @@ fake engines and the lane fake mesh. No slice needs a VM except P10. Gates on ev
 | **P3 — Grantor service** (**built 2026-10-16**, §8.5; the directory is `HydrangeaNode/Lease/`, and the node's borrower client landed with it) | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseGrantor,HydrangeaLeaseChannelProducer}.swift` (new); node wiring: the `Delegates.workspaceLeases` slot and `Configuration.leaseServing` in `HydrangeaNodeConfiguration.swift`, namespace routing in `Server/HydrangeaServerBridgeAdapter.swift`, the capability overlay; `hydrangea/Package.swift` (the node → `HydrangeaWorkspaces` edge only) | a `FakeLeaseServing` over the fake mesh: grant/refuse/exec/exit/heartbeat; a forced mux overflow loses no byte; a newer stamp revokes and kills | M |
 | **P4 — Borrower client** (**built 2026-10-17**, §8.7; the client itself shipped in P3 as `HydrangeaLeaseBorrower`; P4 is its wiring, §8.6) | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseClient,HydrangeaLeaseRegistry}.swift` (new); the `laneLeaseHolders` answer and the `leaseGrantorIDs` stamp source (node side only) | two nodes in-process: open, offer, exec round trip, reconnect with resume, grantor silence → lost, epoch change → lost | M |
 | **P5 — Lanes both ways** (**built 2026-10-18**, §8.9; it needed no `HydrangeaConvergence` change: the publisher and replica already served any subject, and the existing apply-echo suppression covers both directions) | `HydrangeaNode/Convergence/HydrangeaNodeLanes.swift` (the `.lease(id)` serve arm, the grantor's `.lease` follow and the owner's write-back follow), `HydrangeaNode/Lease/HydrangeaLeaseLanePort.swift` (new) | lane fake mesh: the forward exec barrier, the write-back fence before exit, no echo, grantor restart mid write-back; conflict parking and the relay-only path → `writeBackPending` stay open (§8.9) | L |
-| **P6 — Runtime providers** | `hydrangea/Sources/HydrangeaWorkspaceRuntime/{MeshWorkspaceExecProvider,WorkspaceLeaseServer}.swift` (new); `WorkspaceExecAdapter.swift` (`Providers.remote`, `ownerGeneration(for:)`); `HydrangeaWorkspaces/Lease/WorkspaceExecProvider.swift` (two error cases); the exhaustive-switch arms; `HydrangeaTestSupport/FakeRuntimeHost.swift` (arms only) | the adapter falls through to remote on `noProvider` and on capacity; `PreparedWorkspace.leaseID == grant.id`; a revoke reaches `attachRun(onLoss:)` as a typed loss (the provider is a `WorkspaceRunSupervisingProvider`); release idempotent across hosts; `VMEngineExecProvider` over a fake `VMWorkspaceEngine` as the grantor's provider | M |
-| **P7 — Placement** | `hydrangea/Sources/HydrangeaNode/Leases/HydrangeaLeasePlacement.swift` (new); the presence overlay publishing `leasable` from `leaseServing` | pure table tests: every filter and the rank order; refusal → next candidate | S |
+| **P6 — Runtime providers (built 2026-10-18, §8.11)** | `HydrangeaWorkspaceRuntime/{MeshWorkspaceExecProvider,WorkspaceLeaseServer}.swift`; `WorkspaceExecAdapter` remote routing; `WorkspaceExecCompletionNote` and Runtime completion wrapper; node checkout/client/capture seams; app note rendering | remote fallback on no provider/capacity; grant ID and owner generation; exact cursor; fake provider sees guest mount; checkout absence refuses; held-exit note on relay/LAN and no note after fence lands; revoke and idempotent release | M |
+| **P7 — Placement (built 2026-10-18, §8.11)** | `HydrangeaNode/Lease/HydrangeaLeasePlacement.swift`; host presence/policy composition remains P10 | literal scoring table and permutations; capability/policy/capacity/direct-path filters; refusal → next candidate | S |
 | **P8 — Fence, adoption, trace** | `HydrangeaNode/Leases/HydrangeaLeaseAdoption.swift` (new); `HydrangeaNode/Trace` (ingest `LeaseTraceBatch`, `environment = lease`); `HydrangeaStandbyElection.swift` (the one preference, decision 7) | owner death → `G+1` adopts the warm guest, the checkout resets to the promoted tree, the trace ring reaches B7 and the redo reads evidence; false positive → old frames refused | M |
 | **P9 — Drills** | `Tests/HydrangeaNodeTests/Drills/Scenarios/{lease-exec-roundtrip,lease-grantor-dies,lease-owner-takeover,lease-fenced-return,lease-overflow}.json` and their runner tests (new) | on virtual time over the node runner and the lane fake mesh: zero lost output bytes, write-back fenced before every exit, a dead grantor fails at most the in-flight exec, adoption within 120 s | M |
 | **P10 — App** (Darwin, owner) | Settings, transcript note, Mesh Viewer/VM Monitor rows, the resolver conformance, `Delegates` wiring, platform tools through the adapter | Darwin CI: root `--build-tests`, `nucleic-local`; owner: two Macs, one leases the other's Linux VM, then a Linux `hydrangead` leases a Mac's container | M |
@@ -1004,3 +1006,79 @@ sibling in flight), so the suites ran from a container-local copy without them. 
   `servesLanes`, and placement should filter on the canFollowLanes capability.
 - **P8.** Adoption re-attaches the forward lane to the new owner with `ownerChanged` (the follow
   already stops and discards on an owner or generation change); parking (above); the trace ring.
+
+### 8.11 As built: P6/P7 (2026-10-18, uncommitted)
+
+**Completion note.** `WorkspaceExecCompletionNoting` in `HydrangeaWorkspaces/Lease` exposes
+structured `.writeBackPending(host:)` metadata after a held exit completes. Runtime's additive
+`WorkspaceCommandCompletion` carries exit code and optional note. `NucleicWorkspaceExec` renders
+`Write-back pending on <host>.`; `NucleicPlatformTools.runContainerExec` appends it once to the
+tool result, separate from child output. No note is added when the fence lands. P5's fence and
+the 30 s deadline are unchanged.
+
+**Borrower.** `MeshWorkspaceExecProvider` takes the node's client port, a portable-offer builder,
+ranked candidate IDs and a capture-flushing cursor closure. It tries the next candidate on a
+refusal, keeps the grant's lease ID, sends exact `laneOpSeq`, supervises attachment loss and
+releases idempotently. A worktree lease cannot execute with an unavailable cursor.
+`WorkspaceExecAdapter.Providers.remote` handles `noProvider` and typed lease `.capacity` refusals;
+other local errors propagate. Per-lease routing and the additive `ownerGeneration` closure keep
+local paths intact. Remote run endpoints remain P11. The node exposes `workspaceLeaseClient()`,
+`leaseCheckout(of:)` and `leaseExecCursor(for:)`; the last flushes the session lane before reading
+its cursor, capturing edits made in the current tick.
+The cursor call starts a served session lane when needed, so the first command need not race the
+grantor's first follow; the later follow reuses that publisher. An explicit exec cursor, even zero,
+waits for a real applied cursor: absence of the first reset is not applied zero. The existing
+5 s barrier timeout remains unchanged.
+
+**Grantor mount.** `WorkspaceLeaseServer` resolves portable offers. A worktree lease first reserves
+a logical hold: publishing the grant starts the lane follow/reset. At first exec, after the existing
+barrier, it acquires the provider with the lane checkout mounted read/write at the owner's guest
+worktree path (container bind mount or explicit VM virtiofs path). Missing checkout produces typed
+`checkoutUnavailable`, never a command in another directory. Concurrent first execs share one
+acquisition; release waits for in-flight acquisition and releases the provider hold once. Exec
+and release use the actual provider hold. Non-worktree acquisition is immediate. No engine changed.
+
+This reservation is a deliberate lifecycle compromise: the wire hold has logical name/generation
+0 before first acquisition, and first-exec admission can fail after a grant. P8 must replace this
+with an admitted prepared-checkout seam before relying on physical generation/adoption. The server
+refuses adoption today.
+
+**Placement.** Pure `HydrangeaLeasePlacement` in `HydrangeaNode/Lease` reuses standby qualification
+except `cannotOwnSessions`, then requires both lease and lane-follow capabilities, policy opt-in,
+`leasable` capacity, room (or pressure below high), and an acceptable architecture. A new lease
+needs a direct path. Rank: warm logical name for this session, native architecture, RTT (unmeasured
+last), always-on, demanded-class effective load, device ID. A literal scoring table pins order
+under permutations, including a candidate without `canFollowLanes` being skipped. The host folds
+presence/capabilities and held leases into these inputs; no wire kind was added.
+
+**Validation.** SDK build green; 336 tests in 63 suites green (including the existing grantor-table
+tests unmodified and the new P6/P7 tests). Both edited app files pass Swift parsing; the full root
+type-check is assigned to the integrated wave verifier. Protocol ABI 541/541 byte-identical; workspace-lease/v1
+unchanged (`laneOpSeq` already existed; no regeneration); convergence 549/0; purity 180 / 8.
+Linux build/tests use a scratch container, container-local TMPDIR, `-j 2`, `--no-parallel` and the
+zlib/bzip2/lzma/archive/OpenSSL development packages. Concurrent sibling builds exhausted the shared
+filesystem's open-file table; the supervisor authorized a container-local source/dependency/build
+copy. Its disposable manifest retains the requested Node, Workspaces, WorkspaceRuntime and
+Protocol test targets only; unrelated CoreTests compilation consumed minutes and gigabytes,
+and Plugin*Tests also have the known Linux HTTPURLResponse error.
+The source manifests are unchanged. Darwin was not run; VMs were forbidden.
+The supervisor assigned the root `NucleicCore` type-check to the integrated wave verifier;
+this worker reviewed the two app note-rendering regions but did not duplicate the root build.
+SwiftPM 6.3 test discovery still demanded index records with `--disable-index-store`; the
+disposable manifest enables an index-store path on these four test targets only.
+
+### 8.12 What P8 needs after P6/P7
+
+- Replace the logical reservation with an admitted prepared checkout once the replica can adopt
+  a reset as a baseline without writing; preserve the real physical name and engine generation.
+- Fence/adoption: validate the new owner's generation, reset/rebind the warm guest's checkout,
+  reattach lanes and return trace evidence. P6's server refuses adoption until this exists.
+- Park owner edits racing the first reverse reset (P5 currently backs up and overwrites).
+- Implement trace rings and owner ingestion. Byte-exact stdin/output still needs §8.8's separate
+  byte-stream port; ProcessHandle remains line-oriented.
+- P9 drills/P10 app composition supply the resolver, node client/checkout/cursor closures,
+  policy-filtered placement and local capacity-refusal translation. Engines that queue internally
+  must expose admission before the adapter can spill on `.capacity`.
+- Darwin CI: in hydrangea/, `swift build -j 2` and
+  `swift test -j 2 --no-parallel --filter 'Lease|Lane|Placement|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests'`;
+  at root, `swift build --target NucleicCore -j 2`.

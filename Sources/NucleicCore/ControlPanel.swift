@@ -188,12 +188,6 @@ public struct ControlContainerEntry: Sendable, Equatable, Identifiable {
     }
 }
 
-/// One container the manager has materialized during this app run. The manager deliberately keeps
-/// the logical name as its public identity while exposing the physical runtime name for trusted UI.
-/// AppStore uses this narrow read model to attach per-session containers (including Orchestra
-/// workers) to their owning chats in the Systems sidebar. The SDK's inventory row (C1 W5).
-typealias MaterializedContainerEntry = WorkspaceInventoryEntry
-
 /// Outcome of an in-place agent-CLI update (Settings ▸ Control ▸ "Check for updates") for a single
 /// running shared control container. Reports the container's friendly type label, whether the
 /// `npm install -g …@latest` succeeded, and a short detail tail — the resulting CLI versions on

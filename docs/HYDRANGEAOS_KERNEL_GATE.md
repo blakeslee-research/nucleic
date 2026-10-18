@@ -68,7 +68,8 @@ are now values or a delegate:
 
 A golden captured from the pre-move code pins every plan the projection and the coordinator produce
 (`GateGoldenTests`, 576 lines). Pins, the kernel ABI, the vminit RPCs and the vendored client are
-untouched. The Darwin transport (`HydrangeaGateContainerTransport.swift`) stays in the app until D6.
+untouched. X1: both guest engines use the SDK transport `HydrangeaGateGuestTransport` with per-engine
+`LinuxContainerGateDialer` / `MicroVMGateDialer`; the RPCs and wire bytes are unchanged.
 
 **C1 K2 (2026-10-16, uncommitted): the host kernel's gate has a client.** On a hydrangeaOS host
 without KVM, `HostKernelContainerEngine` (in `hydrangea/Sources/HydrangeaWorkspacesLinux/HostKernel/`)

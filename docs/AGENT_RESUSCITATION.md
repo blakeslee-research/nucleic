@@ -60,6 +60,18 @@
 > - **Still open:** B7's redo policy (re-run unless the trace shows network or outside-worktree
 >   writes); pre-spawned backends and the prepared workspace image; the default for decision 5.
 
+> **B6 pre-spawn note (2026-10-18, uncommitted).** The SDK warm-process contract and elected-only
+> policy cover both providers: Codex initializes and resumes its thread without `turn/start`;
+> Claude holds the first stream-json stdin message/EOF and defaults **off** pending real-CLI
+> inertness validation. Promotion authorizes same-process reuse only after the existing claim
+> and credential refresh; B7 still decides when to resume. Demotion, opt-out, loss, changed
+> workspace/native cursor and a configurable idle budget (60 s default) tear down the process.
+> Production pre-spawning remains **prerequisite-gated**: the read-only prepared-lane query
+> reports no native material staged at the final path. Slice 2 must stage it under the standby
+> lease (C5 P8 baseline adoption and continuous Codex rollout delivery). Automatic failover and
+> second-path confirmation are unchanged. See [B6 §9](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md#9-pre-spawn-contract-slice-2026-10-18-uncommitted)
+> for fake evidence, the explicit real-CLI acceptance gate and Linux/Darwin validation.
+
 > **B7 note (2026-10-16, uncommitted): re-run or ask after a takeover.** Record:
 > [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §7](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md).
 > - **Decision** (`HydrangeaRedoPolicy`, pure, in the node): once a takeover is active, a lane

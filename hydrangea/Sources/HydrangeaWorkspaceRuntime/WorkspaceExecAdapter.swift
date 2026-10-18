@@ -32,12 +32,15 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     public struct Providers: Sendable {
         public var containers: (any WorkspaceExecProvider)?
         public var vms: (any WorkspaceExecProvider)?
+        public var remote: (any WorkspaceExecProvider)?
 
         public init(
-            containers: (any WorkspaceExecProvider)? = nil, vms: (any WorkspaceExecProvider)? = nil
+            containers: (any WorkspaceExecProvider)? = nil, vms: (any WorkspaceExecProvider)? = nil,
+            remote: (any WorkspaceExecProvider)? = nil
         ) {
             self.containers = containers
             self.vms = vms
+            self.remote = remote
         }
     }
 
@@ -47,6 +50,8 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     private let hostWorkdir: @Sendable () -> String
     private let lock = NSLock()
     private var leases: [UUID: WorkspaceLease] = [:]
+    private var remoteLeases: Set<UUID> = []
+    private let ownerGeneration: @Sendable (SessionID) async -> UInt64?
 
     /// - Parameters:
     ///   - binder: serves the run's tool endpoint. Without one, workspaces come up with no control
@@ -55,12 +60,14 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     public init(
         launcher: any WorkspaceProcessLauncher, providers: Providers = Providers(),
         binder: (any WorkspaceEndpointBinder)? = nil,
-        hostWorkdir: @escaping @Sendable () -> String = { FileManager.default.currentDirectoryPath }
+        hostWorkdir: @escaping @Sendable () -> String = { FileManager.default.currentDirectoryPath },
+        ownerGeneration: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil }
     ) {
         self.launcher = launcher
         self.providers = providers
         self.binder = binder
         self.hostWorkdir = hostWorkdir
+        self.ownerGeneration = ownerGeneration
     }
 
     /// The lease `prepare` took for `workspace`, while it is held.
@@ -149,10 +156,10 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
                     executable: spec.executable, args: spec.args, cwd: spec.cwd, env: env,
                     stdinMode: spec.stdinMode, removeFromEnvironment: spec.removeFromEnvironment))
         case .container(let container):
-            provider = providers.containers
+            provider = providerForWorkspace(workspace)
             defaultUser = Self.defaultUser(of: container)
         case .vm:
-            provider = providers.vms
+            provider = providerForWorkspace(workspace)
             defaultUser = nil
         }
         guard let provider else {
@@ -171,7 +178,7 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     public func attachRun(
         _ workspace: PreparedWorkspace, onLost: @escaping @Sendable () async -> Void
     ) async -> WorkspaceRunAttachment? {
-        guard let provider = provider(for: workspace.placement), let lease = lease(for: workspace),
+        guard let provider = providerForWorkspace(workspace), let lease = lease(for: workspace),
             let attachment = await provider.attach(lease, onLost: onLost)
         else { return nil }
         return attachment.leaseID == nil
@@ -184,7 +191,7 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     public func attachRun(
         _ workspace: PreparedWorkspace, onLoss: @escaping @Sendable (WorkspaceRunLoss) async -> Void
     ) async -> WorkspaceRunAttachment? {
-        guard let provider = provider(for: workspace.placement), let lease = lease(for: workspace)
+        guard let provider = providerForWorkspace(workspace), let lease = lease(for: workspace)
         else { return nil }
         let attached = AttachmentCell()
         let attachment: WorkspaceRunAttachment?
@@ -214,7 +221,8 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         atUptimeNanos: UInt64?, expectsActivity: Bool?
     ) {
         guard let id = attachment.leaseID, let lease = lock.withLock({ leases[id] }),
-            let provider = provider(for: lease.workspace.workspaceClass)
+            let provider = (lock.withLock { remoteLeases.contains(id) }
+                ? providers.remote : provider(for: lease.workspace.workspaceClass))
                 as? any WorkspaceRunSupervisingProvider
         else { return }
         provider.noteRunActivity(
@@ -222,14 +230,15 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
     }
 
     public func detachRun(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment) async {
-        guard let provider = provider(for: workspace.placement), workspace.leaseID != nil else { return }
+        guard let provider = providerForWorkspace(workspace), workspace.leaseID != nil else { return }
         await provider.detach(attachment)
     }
 
     public func release(_ workspace: PreparedWorkspace, attachment: WorkspaceRunAttachment?) async {
-        guard let provider = provider(for: workspace.placement), let id = workspace.leaseID,
+        guard let provider = providerForWorkspace(workspace), let id = workspace.leaseID,
             let lease = lock.withLock({ leases.removeValue(forKey: id) })
         else { return }
+        lock.withLock { _ = remoteLeases.remove(id) }
         if let attachment { await provider.detach(attachment) }
         await provider.release(lease)
     }
@@ -266,13 +275,29 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         _ spec: WorkspaceSpec, from provider: (any WorkspaceExecProvider)?, session: SessionID,
         endpoint: ToolEndpointLease?
     ) async throws -> WorkspaceAcquisition {
-        guard let provider else { throw WorkspaceExecError.noProvider(spec.workspaceClass) }
         let binding = endpoint.flatMap { lease in
             binder.map { WorkspaceEndpointBinding(binder: $0, endpoint: lease.workspaceEndpoint) }
         }
-        let acquired = try await provider.acquire(
-            spec, for: session, ownerGeneration: nil, endpoint: binding)
+        let generation = await ownerGeneration(session)
+        let acquired: WorkspaceAcquisition
+        var remote = false
+        do {
+            guard let provider else { throw WorkspaceExecError.noProvider(spec.workspaceClass) }
+            acquired = try await provider.acquire(
+                spec, for: session, ownerGeneration: generation, endpoint: binding)
+        } catch {
+            let unavailable: Bool
+            if case WorkspaceExecError.noProvider = error { unavailable = true }
+            else if let refusal = error as? WorkspaceLeaseRefusalError {
+                unavailable = refusal.reason == .capacity
+            } else { unavailable = false }
+            guard unavailable, let fallback = providers.remote else { throw error }
+            acquired = try await fallback.acquire(
+                spec, for: session, ownerGeneration: generation, endpoint: binding)
+            remote = true
+        }
         lock.withLock { leases[acquired.lease.id] = acquired.lease }
+        if remote { lock.withLock { _ = remoteLeases.insert(acquired.lease.id) } }
         // The platform tools (host shells, scratch containers) read the relayed socket's host path.
         if let binding {
             await binding.binder.noteHostShellSocket(
@@ -287,6 +312,13 @@ public final class WorkspaceExecAdapter: HydrangeaWorkspaceExecPort, @unchecked 
         case .container: return providers.containers
         case .vm: return providers.vms
         }
+    }
+
+    private func providerForWorkspace(_ workspace: PreparedWorkspace) -> (any WorkspaceExecProvider)? {
+        if let id = workspace.leaseID, lock.withLock({ remoteLeases.contains(id) }) {
+            return providers.remote
+        }
+        return provider(for: workspace.placement)
     }
 
     private func provider(for workspaceClass: WorkspaceClass) -> (any WorkspaceExecProvider)? {

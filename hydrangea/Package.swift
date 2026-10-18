@@ -274,7 +274,7 @@ let workspacesLinuxTestsTarget: Target = .testTarget(
 let workspacesDarwinTarget: Target = .target(
     name: "HydrangeaWorkspacesDarwin",
     dependencies: [
-        "HydrangeaWorkspaces", "HydrangeaProtocol",
+        "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaRuntime",
         .product(
             name: "Containerization", package: "containerization",
             condition: .when(platforms: [.macOS, .linux])),

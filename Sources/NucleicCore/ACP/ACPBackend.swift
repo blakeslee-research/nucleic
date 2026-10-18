@@ -145,13 +145,14 @@ public actor ACPBackend: AgentBackend {
         macVMManager: MacVMManager? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil
+        host: (any HydrangeaRuntimeHost)? = nil,
+        hostFactory: (any BackendHostFactory)? = nil
     ) {
         self.configuration = configuration
-        self.processHost = processHost
+        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
-        self.host = host
+        self.host = host ?? hostFactory
         self.approvalServerRegistry = approvalServerRegistry
         self.containerManager = containerManager
         self.macVMManager = macVMManager

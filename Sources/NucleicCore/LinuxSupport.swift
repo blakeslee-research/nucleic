@@ -3,9 +3,8 @@ import Foundation
 // Linux substitutes for the Apple-only surface NucleicCore leans on (docs/HYDRANGEA_RUNNER.md
 // §9, CLOUD_RUNTIME §3.1). Everything here is `#if`-gated to compile ONLY where the Apple
 // original is absent, so Darwin builds are untouched. The Windows build (docs/WINDOWS_PORT.md)
-// shares these stand-ins too, with one exception: Windows uses the REAL manager (the SDK's
-// `ContainerWorkspaceManager`, aliased in Container/ContainerManager+Product.swift since the C1 W5
-// move), so the stub `ContainerManager` below is additionally gated `!os(Windows)`.
+// shares these stand-ins too. Containers use the portable `ContainerWorkspaceManager` on every
+// platform (C1 X1); only the Apple engine's value-type mirrors remain here.
 
 // The `os.Logger` shim lives in PortableLogging.swift (shared with the Windows build —
 // docs/WINDOWS_PORT.md §4.3).
@@ -71,153 +70,6 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
             return "Couldn't determine the host gateway address for the container."
         }
     }
-}
-#endif
-
-#if !canImport(Containerization) && !os(Windows)
-/// Linux stand-in for the Apple-containerization sandbox orchestrator. On a runner the
-/// container IS the sandbox (`RunSpec.container` stays nil — CLOUD_RUNTIME §0), so the
-/// service is never enabled and the throwing members are never reached; they exist so the
-/// shared object graph (AppStore, backends, SessionController signatures) compiles unchanged.
-/// Tier-1 session sandboxes on Linux arrive later via the RunnerPool acquire seam
-/// (docs/HYDRANGEA_RUNNER.md §4), not through this type. The pure naming statics mirror the
-/// Darwin originals exactly (same channel defines), so names stay identical cross-platform.
-/// Not compiled on Windows, which uses the real manager (the SDK's `ContainerWorkspaceManager`,
-/// aliased in Container/ContainerManager+Product.swift) over the wslc engine instead
-/// (docs/WINDOWS_PORT.md §3.1).
-public actor ContainerManager {
-    public struct LinuxUnsupported: Error, CustomStringConvertible {
-        public let description = "the Apple-containerization sandbox service does not exist on Linux"
-    }
-
-    // Naming statics — byte-identical to Container/ContainerManager.swift; keep in lockstep.
-    public nonisolated static let channelSuffix: String = {
-        #if NUCLEIC_STABLE
-        return ""
-        #elseif NUCLEIC_RC
-        return "-rc"
-        #elseif NUCLEIC_BETA
-        return "-beta"
-        #elseif NUCLEIC_CANARY
-        return "-canary"
-        #else
-        return "-local"
-        #endif
-    }()
-    public nonisolated static let nonReleaseSuffixes = ["-local", "-canary", "-beta", "-rc"]
-
-    public nonisolated static func ownsContainer(named name: String) -> Bool {
-        channelSuffix.isEmpty
-            ? !nonReleaseSuffixes.contains(where: name.hasSuffix)
-            : name.hasSuffix(channelSuffix)
-    }
-
-    public nonisolated static func containerName(for session: SessionID) -> String {
-        "nucleic-\(session.short.lowercased())\(channelSuffix)"
-    }
-
-    public nonisolated static func agentContainerPrefix(for session: SessionID) -> String {
-        "\(agentContainerNamePrefix)\(session.short.lowercased())-"
-    }
-
-    public nonisolated static let agentContainerNamePrefix = "nucleic-scr-"
-
-    public static let sharedControlContainerName = "nucleic-control" + channelSuffix
-    public static let claudeControlContainerName = "nucleic-control-claude" + channelSuffix
-    public static let codexControlContainerName = "nucleic-control-codex" + channelSuffix
-    public static let xaiControlContainerName = "nucleic-control-xai" + channelSuffix
-    public static let opencodeControlContainerName = "nucleic-control-opencode" + channelSuffix
-    public static let openclawControlContainerName = "nucleic-control-openclaw" + channelSuffix
-    public static let hermesControlContainerName = "nucleic-control-hermes" + channelSuffix
-    public static let cursorControlContainerName = "nucleic-control-cursor" + channelSuffix
-    public static let allSharedControlContainerNames = [
-        sharedControlContainerName, claudeControlContainerName, codexControlContainerName,
-        xaiControlContainerName, opencodeControlContainerName, openclawControlContainerName,
-        hermesControlContainerName, cursorControlContainerName,
-    ]
-
-    public nonisolated static func sharedContainerName(for backend: BackendID, split: Bool) -> String {
-        guard split else { return sharedControlContainerName }
-        switch backend {
-        case .claudeCode: return claudeControlContainerName
-        case .codex, .codexExec: return codexControlContainerName
-        case .grok: return xaiControlContainerName
-        case .opencode: return opencodeControlContainerName
-        case .openclaw: return openclawControlContainerName
-        case .hermes: return hermesControlContainerName
-        case .cursorAgent: return cursorControlContainerName
-        case .acp: return sharedControlContainerName
-        }
-    }
-
-    let onSharedContainerRemoved: @Sendable (String) async -> Void
-
-    public nonisolated var sandboxStorageRoot: URL? { nil }
-    /// The stub reports removals through a closure, not a host delegate.
-    public nonisolated var nucleicHostDelegate: NucleicWorkspaceHostDelegate? { nil }
-
-    public init(onSharedContainerRemoved: @Sendable @escaping (String) async -> Void = { _ in }) {
-        self.onSharedContainerRemoved = onSharedContainerRemoved
-    }
-
-    public func ensureRunning(_ spec: ContainerSpec) async throws
-        -> (name: String, hostGateway: String)
-    {
-        throw LinuxUnsupported()
-    }
-
-    public func exec(
-        name: String, workdir: String, env: [String: String], argv: [String],
-        uid: Int? = nil, gid: Int? = nil
-    ) async throws -> any ProcessHandle {
-        throw LinuxUnsupported()
-    }
-
-    public func finished(name: String) {}
-    public func holdForBackgroundWait(_ session: SessionID) {}
-    public func releaseBackgroundWait(_ session: SessionID) {}
-    public func isRunning(name: String) async -> Bool { false }
-    public func stopAgentContainer(name: String) async {}
-    public func stopAllForRelocation() async {}
-    public func removeAgentContainer(name: String) async -> Bool { false }
-    public func teardown(_ session: SessionID, waitForActive: Bool = false) async -> String? { nil }
-    public func teardownShared() async {}
-    public func controlContainerStatus() async -> (exists: Bool, running: Bool) { (false, false) }
-    public func controlContainers() async -> [ControlContainerEntry] { [] }
-    func materializedContainers() async -> [MaterializedContainerEntry] { [] }
-    public func sampleResourceUsage(name: String) async -> ContainerResourceSample? {
-        _ = name
-        return nil
-    }
-    public func agentContainerSpecs(for session: SessionID) -> [ContainerSpec] {
-        _ = session
-        return []
-    }
-    public func controlContainerUsages(
-        of logicalNames: Set<String>? = nil
-    ) async -> [String: ContainerResourceSample] { [:] }
-    public func controlDownloadProgress() async -> ContainerDownloadProgress? { nil }
-    public func diagnoseContainerKill(name: String) async -> ContainerKillDiagnosis {
-        ContainerKillDiagnosis(containerRunning: false, oomKills: nil, sample: nil)
-    }
-    public func reconcile(activeSessions: [SessionID]) async {}
-    @discardableResult
-    public func pruneUnusedImages(projectImages: Set<String>) async -> Int { 0 }
-    public func reclaimIdleClones(
-        keepSessions: [SessionID], scratchIdleRetention: TimeInterval?
-    ) async {}
-    public func recreateShared() async {}
-    public func restartShared() async {}
-    public func updateAgentCLIs() async -> [AgentCLIUpdateResult] { [] }
-    public func checkImageUpdate() async -> ImageUpdateStatus { .idle }
-    public func prefetchImage() async {}
-    public func reclaimMemoryNow() async {}
-    public func sessionHostGateway() async throws -> String? { nil }
-    public func probeControlPlane(name: String) async -> ContainerEngine.ControlPlaneProbe {
-        .probeFailed("the Apple-containerization sandbox service does not exist on Linux")
-    }
-    public func requestControlPlaneRecovery(name: String) async {}
-    public func requestNetworkRecovery(name: String, hostname: String) async {}
 }
 #endif
 
@@ -372,7 +224,6 @@ public actor MacVMManager {
     public func baseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
     public func linuxBaseStatus() async -> MacVMBaseStatus { MacVMBaseStatus() }
     public func setSurfaceHost(_ host: any MacVMSurfaceHost) async {}
-    public func setEvictionPolicy(_ ranker: @escaping @Sendable ([String]) async -> [String]) async {}
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
         throw LinuxUnsupported()
     }

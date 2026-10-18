@@ -8,7 +8,8 @@ P6's launch wiring and P8's token-proxy move wait for C1's workspace model. *202
 plugin targets hold the pure halves, P9e's SDK registry resolves every backend id with no fallback, and the
 four backends stay app-side. *2026-10-18:* P10 splits provider sign-in (a kit `AgentLoginFlow` on each
 manifest; storage, browser and brokers stay app-side), and the store keeps an unknown backend id instead of
-retargeting it; see
+retargeting it. P11a moves the process host and approval round-trip cores into the SDK, with a defaulted
+host-factory seam; P11b moves the remaining backend implementations. See
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -1813,17 +1814,65 @@ commits. P6 and P8 are M. Everything else is S.
     - `ClaudeCredentialBroker` could drive `ClaudePlugin.manifest.loginFlow` (the kit driver) instead of
       `ClaudeOAuth`; the same holds for Codex and Grok. That is a no-op today and is left for when D1's
       headless refresh needs it.
-- [ ] **P11–P12: not started.**
-  - **P11** brings `HydrangeaRuntimeProcess` and the `MCPApprovalServer` core
-    (`HydrangeaToolEndpointServer`; the Claude PreToolUse route would serve `ClaudeStepBoundary.hookPath`
-    with the plugin's `HookCall`/`HookAnswer`). After it, the hostless backend constructors can take an
-    embedder factory and the four backends can move.
-  - **Before Claude's backend moves:** the proxy's `NUCLEIC_TRANSLATION_*` and queue-label spellings are
-    already host data (P10). They still have to become proxy init parameters when it moves, and its tests
-    need a Linux streaming leg. `StepBoundarySetting` and the spawn-phase env key also need to become host
-    data (see the P10 entry's "For P11" list).
-  - **D1** can make `HydrangeadPluginRegistry` conform to `AgentPluginRegistry` and link the four plugins'
-    manifests.
+- [x] **P11a implementation built (2026-10-18, uncommitted); validation below.**
+  - `git mv Sources/NucleicCore/ProcessHost.swift` →
+    `hydrangea/Sources/HydrangeaRuntime/Host/AgentProcessHost.swift`. The SDK owns spawn, cwd/env,
+    stdin, stdout/stderr framing, `LineSplitter`, `ActivityClock`, exit observation, bounded shutdown,
+    descendant-tree escalation and resource sampling. The app's small `ProcessHost` adapter supplies
+    login-shell PATH/environment policy. The existing Windows process mechanics are available under
+    `Runtime/Host/WindowsProcessSupport.swift`; the app's `Windows/{WindowsSupport,WindowsSignals,
+    ProcessTree}.swift` originals remain because other app process sites use them and their product
+    commentary is app-owned. Platforms without child processes fail explicitly on launch.
+    The Windows broker's synchronous `ChildProcess(spec:)` stays as an app convenience initializer
+    over the public SDK class, preserving environment policy without changing the broker.
+  - `withTimeout` lives in Runtime/Host; `AFMRequestQueue.swift` forwards. WorkspacesDarwin can depend
+    on Runtime without a cycle, so its W5 framing and timeout copies now forward to the SDK originals.
+  - `HydrangeaToolServer.MCPServerCore` owns token/session binding, request/response framing, MCP
+    initialize/ping/list/call dispatch and the approval round-trip. `approve` is the only built-in tool.
+    The existing D1 `ToolEndpointServer` shares the approval schema/round-trip. The app registers its
+    complete product listing and dispatch through `ApprovalServerRegistry.registerHostTools`.
+    Product descriptions, schemas and execution bodies remain byte-identical; listener lifecycle,
+    transport-pressure logging, bridging, product routes and skip behavior remain app-side. The Claude
+    hook consumes the plugin's `HookCall`/`HookAnswer` directly, with app defer wording supplied as data.
+  - `BackendHostFactory: HydrangeaRuntimeHost` adds `makeProcessHost() -> AgentProcessHost`.
+    Credentials, workspace exec and approval/tool-server supply use the inherited ports, avoiding a
+    Runtime → ToolServer cycle. All five backend constructors accept an optional factory; the existing
+    public call shapes and app defaults keep working. Explicit `host` wins for runtime ports; a supplied
+    factory supplies process launch. No spawn/prewarm/promotion regions changed in this slice.
+  - `NucleicToolEndpoint` binds the session to the SDK core without changing its lease construction.
+    The tool-endpoint lease corpus, launch goldens and tool-list expected values remain unchanged.
+    The tool-list golden has Linux-only import compatibility additions; its 104 entries and SHA prefix
+    `625b4866bb83f2f9` remain pinned. Four portable process tests were split into RuntimeTests;
+    new tests cover environment removal, cwd/stdin/stderr, timeout, token isolation/revocation and framing.
+  - Validation: Linux scratch `swift:6.3-noble`, `-j 2`, SDK scratch `hydrangea/.build/a2p11a`, root
+    scratch `.build/a2p11a-root`. The full SDK build passed; all nine new/moved process/MCP tests compiled.
+    The filtered test run stalled under shared container-host pressure before reporting results.
+    The root build initially lacked sqlite headers (installed), then saw the older Runtime module before
+    the final public `ChildProcess` compatibility initializer was added. That stale build was stopped.
+    Per the supervisor, final incremental SDK/root verification and the root golden-test type-checks
+    are deferred to the integrated wave verifier; no passing test-run count is claimed. Intended SDK
+    command: `swift test --package-path hydrangea --scratch-path hydrangea/.build/a2p11a
+    --disable-index-store --disable-xctest -j 2
+    --filter 'Runtime|ToolServer|ProcessHost|Approval|PluginKit|Claude|Codex|Grok|ACP'`.
+    Root: `GIT_CONFIG_COUNT=0 NUCLEIC_CHANNEL=dev swift build --target NucleicCore
+    --scratch-path .build/a2p11a-root --disable-index-store -j 2`.
+    The root manifest gained only the two ToolServer dependencies (applied by the supervisor);
+    SwiftPM's generated Package.resolved originHash is left for supervisor reconciliation.
+    The scratch container was stopped/removed and both build scratch directories were deleted.
+    Purity is unchanged
+    at 180 hits / 8 unclassified (the strict command still exits nonzero for the existing eight);
+    moved code has zero brand hits. Convergence: 549 PASS / 0 DRIFT; 541 ABI fixture files byte-identical.
+  - Darwin (CI only; no VM used): from the root, `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`,
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, then
+    `swift test --no-parallel -j 2 --filter 'ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|RegisteredToolListGolden|BackendLaunchGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary'`;
+    in `hydrangea/`, `swift test -j 2 --filter 'Runtime|ToolServer|ProcessHost|Approval|PluginKit|Claude|Codex|Grok|ACP'`;
+    then `make dev`.
+- [ ] **P11b and P12 remain.** Move the five backend implementations (four plugin families) using the
+  factory seam; retire app-type constructor defaults/fallbacks, the leased-server cast for Claude's
+  hook, and remaining product policy/text. The token-proxy move and its Linux streaming tests remain
+  separate work. `StepBoundarySetting` and the spawn-phase env spelling still need host data before
+  Claude's backend moves (see P10's list above). D1 already links the manifests; it still needs the
+  portable backend constructors to run them.
 
 ## 6. Risks and owner decisions
 

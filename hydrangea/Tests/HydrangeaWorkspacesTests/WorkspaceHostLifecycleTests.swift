@@ -43,6 +43,35 @@ struct WorkspaceHostLifecycleTests {
 
     private struct NoDelegate: WorkspaceHostDelegate {}
 
+    @Test("Control defaults are empty and the VM change stream terminates")
+    func controlDefaults() async throws {
+        let host = BareHost()
+        #expect(host.storageRoots(.all).isEmpty)
+        let status = await host.controlContainerStatus(.containers)
+        #expect(!status.exists && !status.running)
+        #expect(await host.controlContainers(.containers).isEmpty)
+        #expect(await host.controlContainerUsages(.containers, of: nil).isEmpty)
+        #expect(await host.controlDownloadProgress(.containers) == nil)
+        #expect(await host.checkImageUpdate(.containers) == .idle)
+        #expect(await host.pruneUnusedImages(.containers, projectImages: []) == 0)
+        #expect(await host.sampleResourceUsage(.vms, name: "guest") == nil)
+        #expect(await host.captureScreenData(.vms, name: "guest") == nil)
+        #expect(try await host.installApps(.vms, name: "guest", appPaths: []).isEmpty)
+        var snapshots = 0
+        for await entries in await host.vmChanges(.vms) {
+            #expect(entries.isEmpty)
+            snapshots += 1
+        }
+        #expect(snapshots == 1)
+        await host.restartShared(.containers)
+        await host.recreateShared(.containers)
+        await host.teardownShared(.containers)
+        await host.reclaimMemoryNow(.containers)
+        await host.requestControlPlaneRecovery(.containers, name: "guest")
+        await host.suspendIfIdle(.vms, owner: owner)
+        await host.scheduleDoneReap(.vms, owner: owner) { true }
+    }
+
     @Test("the defaults do nothing: empty residue and inventory, a pin that holds nothing")
     func defaults() async {
         let host = BareHost()

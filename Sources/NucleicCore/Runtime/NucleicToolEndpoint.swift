@@ -256,6 +256,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 SkippedServer(name: $0.name, reason: product.registration.reason)
             }
         }
+        await server.bindSession(request.sessionID, token: token)
         entries[token] = Entry(server: server, ownsServer: ownsServer, session: request.sessionID)
         tools = Self.withHostRisks(tools)
 

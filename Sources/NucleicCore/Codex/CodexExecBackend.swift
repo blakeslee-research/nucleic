@@ -107,15 +107,16 @@ public actor CodexExecBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil
+        host: (any HydrangeaRuntimeHost)? = nil,
+        hostFactory: (any BackendHostFactory)? = nil
     ) {
         self.configuration = configuration
-        self.processHost = processHost
+        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
         self.approvals = approvals
         self.containerManager = containerManager
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
-        self.host = host
+        self.host = host ?? hostFactory
         _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
         self.approvalServerRegistry = approvalServerRegistry
     }

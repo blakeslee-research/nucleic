@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaToolServer
 
 /// Vends one shared ``MCPApprovalServer`` per **control container**.
 ///
@@ -34,6 +35,15 @@ public actor ApprovalServerRegistry {
     #endif
 
     public init() {}
+
+    /// Register app tools with the generic MCP dispatcher. Their schemas and policies stay here.
+    static func registerHostTools(
+        on core: inout MCPServerCore, token: String,
+        tools: @escaping @Sendable () async -> [JSONValue],
+        call: @escaping @Sendable (JSONValue, String?, JSONValue?) async -> MCPServerCore.Response
+    ) {
+        core.registerHost(token: token, surface: .init(tools: tools, call: call))
+    }
 
     /// The shared server for `containerName`, created on first use. The caller starts it
     /// (idempotently) and registers its per-session token; teardown only unregisters that token, so

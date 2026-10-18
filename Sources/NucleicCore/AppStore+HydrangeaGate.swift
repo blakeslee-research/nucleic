@@ -49,6 +49,7 @@ extension AppStore {
     /// app's ``NucleicGateDelegate``), and the one consumer of its event sink. Called once from
     /// `activateConflictArbitration()`.
     func activateHydrangeaGate() async {
+        installHydrangeaTraceBrokerFeed()
         guard let coordinator = hydrangeaGateCoordinator else { return }
         await coordinator.install(NucleicGateDelegate(store: self))
         guard await coordinator.claimEventConsumer() else { return }
@@ -112,6 +113,36 @@ extension AppStore {
         }
         observations += Self.hydrangeaTraceKernelObservations(events, fallbackNow: now())
         trace.ingest(observations)
+    }
+
+    // MARK: Broker credential reads (C3 A6)
+
+    /// Route ``BrokerCredentialTap`` deliveries (a credential a broker served to a named session)
+    /// into the trace as `brokerCredentialRead`. Installed once at gate activation; the node is read
+    /// when a delivery arrives, since it may start after this, and with the trace off a delivery
+    /// costs a hop and a flag check. Nothing here sees a credential value.
+    func installHydrangeaTraceBrokerFeed() {
+        BrokerCredentialTap.install { [weak self] sessionID, label, consumer, at in
+            Task { @MainActor [weak self] in
+                self?.feedHydrangeaTrace(
+                    brokerCredentialRead: sessionID, label: label, consumer: consumer, at: at)
+            }
+        }
+    }
+
+    func feedHydrangeaTrace(
+        brokerCredentialRead sessionID: SessionID, label: String, consumer: String, at: Date
+    ) {
+        guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
+        trace.ingest([Self.hydrangeaTraceBrokerObservation(
+            sessionID: sessionID, label: label, consumer: consumer, at: at)])
+    }
+
+    nonisolated static func hydrangeaTraceBrokerObservation(
+        sessionID: SessionID, label: String, consumer: String, at: Date
+    ) -> HydrangeaTraceObservation {
+        .brokerCredentialRead(
+            sessionID: sessionID, label: label, consumer: consumer, atMs: hydrangeaTraceMs(at))
     }
 
     // MARK: Trace evidence (C3 A3)

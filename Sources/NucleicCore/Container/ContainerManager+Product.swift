@@ -5,9 +5,7 @@
 // (hydrangea/Sources/HydrangeaWorkspaces/Container/ContainerWorkspaceManager.swift, moved by the C1 W5
 // move), which reads none of these directly; `ContainerManager` is the app's name for it.
 //
-// Compiled on macOS and Windows (where the real manager runs); Linux builds the LinuxSupport.swift
-// stub instead, which keeps its own statics.
-#if !os(Linux)
+// Compiled on every platform; Linux uses the same portable manager and naming values.
 import Foundation
 import HydrangeaCore
 #if canImport(os)
@@ -41,6 +39,15 @@ extension WorkspaceLog {
 // and the construction proper are `NucleicWorkspaceHost`'s (NucleicWorkspaceHost.swift, C1 D5).
 
 extension ContainerManager {
+    #if os(Linux)
+    /// Preserve the runner's construction shim while sharing the portable policy actor.
+    public init(onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil) {
+        self.init(
+            engine: UnavailableContainerWorkspaceEngine(),
+            host: NucleicWorkspaceHost(onSharedWorkspaceRemoved: onSharedContainerRemoved))
+    }
+    #endif
+
     #if canImport(Containerization)
     /// The app's manager built by a fresh ``NucleicWorkspaceHost`` (C1 D5), for call sites that
     /// build no host themselves (tests and the fakes they drive); the app, headless and hostd build
@@ -281,9 +288,13 @@ extension ContainerManager {
     /// The default image is always kept, whatever the caller passes.
     @discardableResult
     public func pruneUnusedImages(projectImages: Set<String>) async -> Int {
+        #if canImport(Containerization)
         guard let engine = engine as? ContainerEngine else { return 0 }
         return await engine.pruneUnusedImages(
             keeping: projectImages.union([ProjectSandbox.defaultImage]))
+        #else
+        return 0
+        #endif
     }
 
     /// Refresh the npm-based agent CLIs (Codex + Claude Code) **in place** inside every running
@@ -431,4 +442,3 @@ struct SandboxEngineWorkspaceAdapter: ContainerWorkspaceEngine {
 
     func sessionHostGateway() async throws -> String? { try await base.sessionHostGateway() }
 }
-#endif

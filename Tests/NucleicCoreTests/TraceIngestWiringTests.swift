@@ -256,6 +256,34 @@ import Testing
         #expect(heard.all.count == 1)
     }
 
+    // MARK: Broker credential reads (A6)
+
+    @Test func aBrokerServeBecomesOneBrokerCredentialReadInTheNamedSessionsTrace() async throws {
+        let observation = AppStore.hydrangeaTraceBrokerObservation(
+            sessionID: session, label: "claude-oauth-token", consumer: "claude-token-proxy", at: at)
+        guard case .brokerCredentialRead(let sessionID, let label, let consumer, let atMs) = observation
+        else {
+            Issue.record("expected a brokerCredentialRead observation")
+            return
+        }
+        #expect(sessionID == session && label == "claude-oauth-token")
+        #expect(consumer == "claude-token-proxy" && atMs == 1_790_000_000_000)
+
+        let trace = try makeTrace(db: try GRDBMetadataStore(path: nil))
+        trace.ingest([observation])
+        _ = try await trace.quiesce(sessionID: session)
+        let reads = try await trace.storedEvents(sessionID: session)
+            .filter { $0.body.kind == .credentialRead }
+        #expect(reads.count == 1)
+        guard case .credentialRead(let read)? = reads.first?.body else {
+            Issue.record("expected a credentialRead body")
+            return
+        }
+        #expect(read.via == .known(.broker) && read.label == "claude-oauth-token" && read.path == nil)
+        #expect(reads.first?.sessionID == session)
+        #expect(reads.first?.attribution.process?.comm == "claude-token-proxy")
+    }
+
     // MARK: Dual-read (A2)
 
     private func makeTrace(db: GRDBMetadataStore) throws -> HydrangeaNodeTrace {

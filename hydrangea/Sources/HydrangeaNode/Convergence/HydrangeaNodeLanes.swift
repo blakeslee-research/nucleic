@@ -1163,6 +1163,19 @@ actor HydrangeaNodeLanes {
     }
 
     func servedCursor(_ subject: LaneSubject) -> LaneCursor? { served[subject]?.publisher.cursor }
+
+    /// Capture same-tick owner edits before forming the remote command's exact barrier.
+    func leaseExecCursor(_ session: SessionID) async -> UInt64? {
+        let subject = LaneSubject.session(sessionID: session)
+        if served[subject] == nil {
+            guard let worktree = await environment.delegate.sessionWorktree(session),
+                let key = await environment.laneKey(worktree.projectUUID, nil) else { return nil }
+            await startServing(subject, path: worktree.path,
+                               ownerGeneration: worktree.ownerGeneration, key: key)
+        }
+        await flushNow(subject, scope: nil)
+        return served[subject]?.publisher.cursor.opSeq
+    }
     func servedTreeID(_ subject: LaneSubject) -> String? { served[subject]?.publisher.treeID }
     var servedSubjects: Set<LaneSubject> { Set(served.keys) }
 

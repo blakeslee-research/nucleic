@@ -160,13 +160,14 @@ final class LeaseRecordingLiveViews: HydrangeaLiveViewDelegate, @unchecked Senda
 /// link).
 final class LeaseTestChannel: FrameChannel, @unchecked Sendable {
     let peerDescription: String
-    let transport: SyncTransportHint? = .lan
+    let transport: SyncTransportHint?
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
     private var peer: LeaseTestChannel?
 
-    private init(name: String) {
+    private init(name: String, transport: SyncTransportHint) {
         peerDescription = name
+        self.transport = transport
         (stream, continuation) = AsyncStream<Data>.makeStream(bufferingPolicy: .unbounded)
     }
 
@@ -177,9 +178,9 @@ final class LeaseTestChannel: FrameChannel, @unchecked Sendable {
         peer?.continuation.finish()
     }
 
-    static func pair() -> (client: LeaseTestChannel, server: LeaseTestChannel) {
-        let client = LeaseTestChannel(name: "client")
-        let server = LeaseTestChannel(name: "server")
+    static func pair(transport: SyncTransportHint = .lan) -> (client: LeaseTestChannel, server: LeaseTestChannel) {
+        let client = LeaseTestChannel(name: "client", transport: transport)
+        let server = LeaseTestChannel(name: "server", transport: transport)
         client.peer = server
         server.peer = client
         return (client, server)
@@ -330,10 +331,11 @@ struct LeaseTestMesh {
 
     /// Pair and connect a client; its `openView` reaches the adapter's routing.
     func connect(
-        deviceID: String = LeaseNodeFixtures.borrowerID, scope: DeviceScope = .control
+        deviceID: String = LeaseNodeFixtures.borrowerID, scope: DeviceScope = .control,
+        transport: SyncTransportHint = .lan
     ) async throws -> SyncClient {
         let payload = await host.beginPairing()
-        let (clientEnd, serverEnd) = LeaseTestChannel.pair()
+        let (clientEnd, serverEnd) = LeaseTestChannel.pair(transport: transport)
         listener.push(serverEnd)
         let identity = DeviceIdentity()
         let hostStaticKey = payload.hostStaticKey

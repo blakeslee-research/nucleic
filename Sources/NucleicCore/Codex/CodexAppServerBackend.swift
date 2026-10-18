@@ -19,7 +19,7 @@ import HydrangeaPluginCodex
 /// Wire shapes below are source-confirmed against `openai/codex`
 /// (`codex-rs/app-server-protocol`, commit `7a19b14`); byte-level confirmation against a
 /// live `codex` awaits a fixture capture (no `codex` on the dev machine — M3).
-public actor CodexAppServerBackend: AgentBackend {
+public actor CodexAppServerBackend: AgentBackendPrewarm {
     public static let id = BackendID.codex
 
     public nonisolated let capabilities = BackendCapabilities(
@@ -155,15 +155,16 @@ public actor CodexAppServerBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServer: MCPApprovalServer = MCPApprovalServer(),
         approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil
+        host: (any HydrangeaRuntimeHost)? = nil,
+        hostFactory: (any BackendHostFactory)? = nil
     ) {
         self.configuration = configuration
-        self.processHost = processHost
+        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
         self.approvals = approvals
         self.containerManager = containerManager
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
-        self.host = host
+        self.host = host ?? hostFactory
         _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
         self.approvalServerRegistry = approvalServerRegistry
     }
@@ -326,6 +327,7 @@ public actor CodexAppServerBackend: AgentBackend {
     }
 
     public func shutdown() async {
+        if let warm = warmProcess { await discard(warm.handle) }
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
         await teardownTurn()
@@ -347,11 +349,144 @@ public actor CodexAppServerBackend: AgentBackend {
         }
     }
 
+    // B6: a suspended attach shares the ordinary resume loop and its teardown.
+    private struct WarmProcess {
+        let handle: AgentPrewarmHandle
+        let request: AgentPrewarmRequest
+        let nativeBytes: Data
+        let gate: AgentPrewarmGate
+        let task: Task<Void, Never>
+    }
+    private var warmProcess: WarmProcess?
+    private var warmCredentialEnvironment: [String: String]?
+
+    public func prewarm(for request: AgentPrewarmRequest) async throws -> AgentPrewarmHandle {
+        guard true, warmProcess == nil, handle == nil,
+              request.run.sessionID == request.identity.sessionID,
+              request.run.worktree == request.identity.worktree,
+              !request.identity.backendSessionID.isEmpty,
+              let nativeBytes = FileManager.default.contents(atPath: request.identity.nativePath)
+        else { throw AgentPrewarmError.unavailable }
+        let token = AgentPrewarmHandle(identity: request.identity)
+        let gate = AgentPrewarmGate()
+        warmCredentialEnvironment = nil
+        let task = Task {
+            do {
+                if let host {
+                    warmCredentialEnvironment = try await host.credentials.agentEnvironment(
+                        for: Self.id, placement: request.run.container.map { .container($0) } ?? .host)
+                }
+                try Task.checkCancellation()
+            } catch {
+                await gate.finish(error)
+                return
+            }
+            await self.runLoop(run: request.run, resumeThreadID: request.identity.backendSessionID,
+                               continuation: gate.continuation, prewarmGate: gate)
+            await gate.finish()
+        }
+        warmProcess = WarmProcess(
+            handle: token, request: request, nativeBytes: nativeBytes, gate: gate, task: task)
+        do {
+            try await withTaskCancellationHandler {
+                try await gate.waitUntilReady()
+            } onCancel: {
+                Task { await gate.finish(CancellationError()) }
+            }
+            return token
+        } catch {
+            await discard(token)
+            throw error
+        }
+    }
+
+    public func promote(_ token: AgentPrewarmHandle, claimedGeneration: UInt64) async throws {
+        guard let warm = warmProcess, warm.handle == token,
+              token.identity.ownerGeneration < UInt64.max,
+              claimedGeneration == token.identity.ownerGeneration + 1
+        else { throw AgentPrewarmError.stale }
+        guard FileManager.default.contents(atPath: token.identity.nativePath) == warm.nativeBytes
+        else { throw AgentPrewarmError.stale }
+        if let host {
+            let refreshed = try await host.credentials.agentEnvironment(
+                for: Self.id, placement: warm.request.run.container.map { .container($0) } ?? .host)
+            // Environment credentials are immutable in the child. Rotation requires a cold
+            // launch; file/proxy credentials remain refreshable at the same address.
+            guard refreshed == warmCredentialEnvironment else { throw AgentPrewarmError.stale }
+        }
+        guard warmProcess?.handle == token else { throw AgentPrewarmError.stale }
+        try await warm.gate.authorize()
+    }
+
+    public func discardIfIdle(_ token: AgentPrewarmHandle) async {
+        guard let warm = warmProcess, warm.handle == token,
+              await warm.gate.discardIfUnreleased() else { return }
+        await discard(token)
+    }
+
+    public func discard(_ token: AgentPrewarmHandle) async {
+        guard let warm = warmProcess, warm.handle == token else { return }
+        // Keep the slot occupied until teardown finishes, including a late launch completion.
+        await warm.gate.finish(AgentPrewarmError.discarded)
+        warm.task.cancel()
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        await warm.task.value
+        if warmProcess?.handle == token { warmProcess = nil }
+    }
+
+    private func reuseWarmProcess(
+        run: RunSpec, nativeID: String?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async -> Bool {
+        guard let warm = warmProcess else { return false }
+        guard await warm.gate.isAuthorized else {
+            await discard(warm.handle)
+            continuation.finish(throwing: AgentPrewarmError.unclaimed)
+            return true
+        }
+        let previous = warm.request.run
+        guard nativeID == warm.handle.identity.backendSessionID,
+              run.sessionID == previous.sessionID, run.worktree == previous.worktree,
+              run.model == previous.model, run.effort == previous.effort,
+              run.container?.name == previous.container?.name,
+              run.container?.workdir == previous.container?.workdir,
+              run.container?.env == previous.container?.env,
+              run.extraArgs == previous.extraArgs, run.extraEnv == previous.extraEnv,
+              run.allowHostExec == previous.allowHostExec,
+              run.allowMacVMExec == previous.allowMacVMExec,
+              run.allowMacVMComputer == previous.allowMacVMComputer,
+              run.allowLinuxVMExec == previous.allowLinuxVMExec,
+              run.allowLinuxVMComputer == previous.allowLinuxVMComputer,
+              run.allowAgentContainers == previous.allowAgentContainers,
+              run.vmShareRoots == previous.vmShareRoots,
+              run.appendSystemPrompt == previous.appendSystemPrompt,
+              run.autoApprove == previous.autoApprove else {
+            await discard(warm.handle)
+            return false
+        }
+        do {
+            try await warm.gate.release(with: run)
+            for try await event in warm.gate.events { continuation.yield(event) }
+            await warm.task.value
+            if warmProcess?.handle == warm.handle { warmProcess = nil }
+            continuation.finish()
+        } catch {
+            await discard(warm.handle)
+            // An accidental resume before the claim must not turn into a cold launch.
+            continuation.finish(throwing: error)
+        }
+        return true
+    }
+
     private func runLoop(
         run: RunSpec,
         resumeThreadID: String?,
-        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation,
+        prewarmGate: AgentPrewarmGate? = nil
     ) async {
+        if prewarmGate == nil, await reuseWarmProcess(
+            run: run, nativeID: resumeThreadID, continuation: continuation) { return }
         self.continuation = continuation
         self.sessionID = run.sessionID
         self.agentShellWorkdir = run.container?.workdir ?? run.worktree
@@ -544,6 +679,12 @@ public actor CodexAppServerBackend: AgentBackend {
             currentThreadID = threadID
             backendSessionID = threadID
 
+            // thread/resume loads the native state; the same RPC connection waits here before
+            // turn/start. No user-visible events or step tracking precede the ownership claim.
+            let firstInput = if let prewarmGate {
+                try await prewarmGate.holdFirstInput()
+            } else { run }
+
             // Authoritative sessionStarted from the thread response (the started *notification*
             // carries only the provider, not the resolved model id).
             emit(
@@ -572,7 +713,7 @@ public actor CodexAppServerBackend: AgentBackend {
 
             // 5. Start the turn (skip for a re-attach-only resume with no prompt).
             // A step resume (A5) is the exception: its `turn/start` carries `input: []`.
-            if run.prompt.parts.isEmpty && stepResume == nil {
+            if firstInput.prompt.parts.isEmpty && stepResume == nil {
                 finishRun(outcome: .completed)
                 stderrTask.cancel()
                 await teardownTurn()
@@ -581,7 +722,7 @@ public actor CodexAppServerBackend: AgentBackend {
             }
             var turnParams: [String: JSONValue] = [
                 "threadId": .string(threadID),
-                "input": Self.userInput(for: run.prompt),
+                "input": Self.userInput(for: firstInput.prompt),
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
             // `ReasoningEffort` so an unrecognized string can't fail the turn. GPT-6 accepts

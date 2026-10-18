@@ -92,13 +92,14 @@ public actor GrokBuildBackend: AgentBackend {
         containerManager: ContainerManager? = nil,
         macVMManager: MacVMManager? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil
+        host: (any HydrangeaRuntimeHost)? = nil,
+        hostFactory: (any BackendHostFactory)? = nil
     ) {
         self.configuration = configuration
-        self.processHost = processHost
+        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
         self.approvals = approvals
         self.conflictCoordinator = conflictCoordinator
-        self.host = host
+        self.host = host ?? hostFactory
         self.containerManager = containerManager
         self.approvalServerRegistry = approvalServerRegistry
         self.macVMManager = macVMManager

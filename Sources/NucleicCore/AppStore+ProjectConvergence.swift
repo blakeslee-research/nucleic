@@ -102,6 +102,7 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// same eligibility a manual Resuscitate checks), and the standby its owner last named, which
     /// is what tells this Mac to follow its lane (B6).
     public func standbyCandidates() async -> [HydrangeaStandbyCandidate] {
+        await reconcileStandbyPrewarm()
         var result: [HydrangeaStandbyCandidate] = []
         for candidate in (resuscitationCandidates ?? [:]).values {
             let eligibility = await resuscitationEligibility(candidate)
@@ -139,6 +140,63 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// lost), whose republished row carries `leaseGrantorIDs` (`publishedLeaseGrantorIDs`).
     public func standbyAssignmentsChanged(_ sessions: [SessionID]) async {
         for id in sessions { broadcastSessionFacetChange(id) }
+        await reconcileStandbyPrewarm()
+    }
+
+    /// The follower's periodic pass drives both election changes and idle expiry. A lane at a
+    /// temporary path is not a prepared backend workspace. The current node reports unstaged;
+    /// slice 2 will publish final-path/native identities under the standby lease.
+    func reconcileStandbyPrewarm() async {
+        var observations: [AgentPrewarmObservation] = []
+        var identities: [SessionID: AgentPrewarmIdentity] = [:]
+        if let node = hydrangeaNode, let local = hydrangeaOwnerDeviceIDProvider.value() {
+            for candidate in (resuscitationCandidates ?? [:]).values {
+                guard candidate.summary.standbyDeviceID == local,
+                      (try? await database.sessionOwnership(
+                        id: candidate.sessionID, localDeviceID: local))?.ownerDeviceID != local,
+                      candidate.summary.backend != .claudeCode || ClaudePrewarmSettings.enabled,
+                      let material = await node.preparedLaneMaterial(for: candidate.sessionID),
+                      material.nativeFilesStaged, let nativePath = material.nativePath,
+                      let nativeRevision = material.nativeRevision,
+                      let nativeID = material.backendSessionID,
+                      let workspaceGeneration = material.workspaceGeneration else { continue }
+                let identity = AgentPrewarmIdentity(
+                    sessionID: candidate.sessionID, ownerGeneration: candidate.ownership.generation,
+                    workspaceGeneration: workspaceGeneration,
+                    transcriptCursor: candidate.summary.lastSeq, worktree: material.checkoutPath,
+                    nativePath: nativePath, nativeRevision: nativeRevision, backendSessionID: nativeID,
+                    laneCursor: material.laneOpSeq)
+                identities[candidate.sessionID] = identity
+                observations.append(AgentPrewarmObservation(
+                    identity: identity, elected: true,
+                    optedOut: projectOptsOutOfResuscitation(
+                        ProjectID(rawValue: candidate.summary.projectID)),
+                    standbyPresent: true, materialStagedAtFinalPath: true,
+                    lastActivity: candidate.summary.updatedAt))
+            }
+        }
+        hydrangeaPrewarmIdentities = identities
+        await hydrangeaPrewarmPolicy.reconcile(observations, now: now()) { [weak self] identity in
+            try await self?.prepareStandbyBackend(identity)
+        }
+    }
+
+    /// Activation is after the persisted claim. Merely restoring a lane never releases input.
+    func promotedStandbyBackend(for session: Session) async -> (any AgentBackend)? {
+        guard let identity = hydrangeaPrewarmIdentities.removeValue(forKey: session.id),
+              identity.worktree == session.worktreePath,
+              identity.backendSessionID == session.backendSessionID,
+              identity.transcriptCursor == session.lastSeq,
+              let local = hydrangeaOwnerDeviceIDProvider.value(),
+              let owner = try? await database.sessionOwnership(id: session.id, localDeviceID: local),
+              owner.ownerDeviceID == local else {
+            await hydrangeaPrewarmPolicy.discard(session.id)
+            return nil
+        }
+        let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
+        return await hydrangeaPrewarmPolicy.promote(identity, claimedGeneration: owner.generation) {
+            _ = try await credentials.agentEnvironment(for: session.backend, placement: .host)
+        }
     }
 
     /// Each local project's Hydrangea namespace, to the project.
@@ -231,6 +289,16 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     func restoreResuscitatedLane(
         node: HydrangeaNode, request: HydrangeaLaneRestoreRequest
     ) async -> HydrangeaLaneRestore? {
+        // The current adoption renames/restores material. An attach against its old path/cursor
+        // must be discarded before that mutation. Only a verified final-path attach can survive.
+        let material = await node.preparedLaneMaterial(for: request.sessionID)
+        if material?.nativeFilesStaged != true
+            || hydrangeaPrewarmIdentities[request.sessionID]?.worktree != request.worktree.path
+            || hydrangeaPrewarmIdentities[request.sessionID]?.ownerGeneration != request.ownerGeneration
+        {
+            hydrangeaPrewarmIdentities[request.sessionID] = nil
+            await hydrangeaPrewarmPolicy.discard(request.sessionID)
+        }
         guard let restored = await node.promoteSessionLaneRestore(
             request.sessionID, projectRoot: request.projectRoot, worktree: request.worktree,
             branch: request.branch, ownerGeneration: request.ownerGeneration,

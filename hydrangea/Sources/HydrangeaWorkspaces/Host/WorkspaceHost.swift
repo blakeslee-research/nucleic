@@ -37,6 +37,62 @@ public protocol WorkspaceHost: Sendable {
     /// `nil` (the default) for a host that runs no gate.
     var kernelGateCoordinator: HydrangeaGateCoordinator? { get }
 
+    // MARK: Control and VM operations (C1 D6)
+
+    // Embedders retain their presentation values while VM policy moves into the SDK.
+    associatedtype ControlEntry: Sendable = Never
+    associatedtype CLIUpdateResult: Sendable = Never
+    associatedtype MaintenanceInfo: Sendable = Never
+    associatedtype BaseProgress: Sendable = Never
+    associatedtype BaseStatus: Sendable = Never
+    associatedtype VMLogLine: Sendable = Never
+    associatedtype SurfaceHost: Sendable = Never
+
+    /// Local storage belonging to the requested families, for reclamation accounting.
+    func storageRoots(_ families: WorkspaceFamilies) -> [URL]
+    func controlContainerStatus(_ families: WorkspaceFamilies) async -> (exists: Bool, running: Bool)
+    func controlContainers(_ families: WorkspaceFamilies) async -> [ControlEntry]
+    func controlContainerUsages(_ families: WorkspaceFamilies, of names: Set<String>?) async -> [String: WorkspaceUsageSample]
+    func controlDownloadProgress(_ families: WorkspaceFamilies) async -> WorkspaceDownloadProgress?
+    func restartShared(_ families: WorkspaceFamilies) async
+    func recreateShared(_ families: WorkspaceFamilies) async
+    func teardownShared(_ families: WorkspaceFamilies) async
+    func reclaimMemoryNow(_ families: WorkspaceFamilies) async
+    func pruneUnusedImages(_ families: WorkspaceFamilies, projectImages: Set<String>) async -> Int
+    func checkImageUpdate(_ families: WorkspaceFamilies) async -> WorkspaceImageUpdateStatus
+    func updateAgentCLIs(_ families: WorkspaceFamilies) async -> [CLIUpdateResult]
+    func requestControlPlaneRecovery(_ families: WorkspaceFamilies, name: String) async
+    func vmChanges(_ families: WorkspaceFamilies) async -> AsyncStream<[VMEntry]>
+    func baseMaintenanceVM(_ families: WorkspaceFamilies) async -> MaintenanceInfo?
+    func baseProgress(_ families: WorkspaceFamilies) async -> BaseProgress?
+    func baseBuildGuest(_ families: WorkspaceFamilies) async -> WorkspaceGuestOS?
+    func baseImageOSVersion(_ families: WorkspaceFamilies) async -> String?
+    func baseStatus(_ families: WorkspaceFamilies) async -> BaseStatus?
+    func linuxBaseStatus(_ families: WorkspaceFamilies) async -> BaseStatus?
+    func sampleResourceUsage(_ families: WorkspaceFamilies, name: String) async -> WorkspaceUsageSample?
+    func captureScreen(_ families: WorkspaceFamilies, name: String) async -> String?
+    func captureScreenData(_ families: WorkspaceFamilies, name: String) async -> Data?
+    func isWorkingInBackground(_ families: WorkspaceFamilies, name: String) async -> Bool
+    func isWaiting(_ families: WorkspaceFamilies, name: String) async -> Bool
+    func backgroundLog(_ families: WorkspaceFamilies, name: String) async -> [VMLogLine]
+    func suspendIfIdle(_ families: WorkspaceFamilies, owner: SessionID) async
+    func scheduleDoneReap(_ families: WorkspaceFamilies, owner: SessionID, stillDone: @escaping @Sendable () async -> Bool) async
+    func stop(_ families: WorkspaceFamilies, name: String) async
+    func installApps(_ families: WorkspaceFamilies, name: String, appPaths: [String]) async throws -> [String]
+    func installAppsIntoBase(_ families: WorkspaceFamilies, appPaths: [String]) async throws -> [String]
+    func installPackages(_ families: WorkspaceFamilies, name: String, packageIDs: [String]) async throws -> [String]
+    func installPackagesIntoBase(_ families: WorkspaceFamilies, packageIDs: [String]) async throws -> [String]
+    func buildBaseImage(_ families: WorkspaceFamilies, localRestoreImagePath: String?) async throws
+    func deleteBaseImage(_ families: WorkspaceFamilies, includingRestoreImages: Bool, force: Bool) async throws
+    func buildLinuxBaseImage(_ families: WorkspaceFamilies) async throws
+    func deleteLinuxBaseImage(_ families: WorkspaceFamilies, force: Bool) async throws
+    func revalidateBaseMDMPolicy(_ families: WorkspaceFamilies) async throws
+    func forceCancelBaseWork(_ families: WorkspaceFamilies) async -> String
+    func reprovisionStaleBaseImagesIfNeeded(_ families: WorkspaceFamilies) async
+    func presentOperatorAssist(_ families: WorkspaceFamilies, name: String, visible: Bool) async
+    func setBaseProvisionObserver(_ families: WorkspaceFamilies, visible: Bool) async
+    func setSurfaceHost(_ families: WorkspaceFamilies, host: SurfaceHost) async
+
     // MARK: Lifecycle (C1 plan §2.4, D6; defaults in WorkspaceHostLifecycle.swift do nothing)
 
     /// Garbage-collect workspace disk, keeping `keep`'s owners per family (a `nil` family is not

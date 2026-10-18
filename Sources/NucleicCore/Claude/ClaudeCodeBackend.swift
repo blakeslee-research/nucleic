@@ -528,7 +528,7 @@ private final class SpawnBoundaryRace<Value: Sendable>: @unchecked Sendable {
 /// normalizes stdout into `AgentEvent`s, and bridges interactive approvals
 /// through an in-process MCP server + `--permission-prompt-tool`
 /// (ADAPTERS §1; BACKEND_PROTOCOL §7.1).
-public actor ClaudeCodeBackend: AgentBackend {
+public actor ClaudeCodeBackend: AgentBackendPrewarm {
     public static let id = BackendID.claudeCode
 
     public nonisolated let capabilities = BackendCapabilities(
@@ -903,16 +903,17 @@ public actor ClaudeCodeBackend: AgentBackend {
         conflictCoordinator: ConflictCoordinator? = nil,
         approvalServerRegistry: ApprovalServerRegistry? = nil,
         oauthTokenProvider: (@Sendable () async -> String?)? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil
+        host: (any HydrangeaRuntimeHost)? = nil,
+        hostFactory: (any BackendHostFactory)? = nil
     ) {
         self.configuration = configuration
-        self.processHost = processHost
+        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
         self.approvalServer = approvalServer
         self.approvals = approvals
         self.containerManager = containerManager
         self.macVMManager = macVMManager
         self.conflictCoordinator = conflictCoordinator
-        self.host = host
+        self.host = host ?? hostFactory
         self.approvalServerRegistry = approvalServerRegistry
         self.oauthTokenProvider = oauthTokenProvider
     }
@@ -1061,6 +1062,9 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     public func send(_ input: AgentInput) async throws {
+        if let warm = warmProcess, !(await warm.gate.isAuthorized) {
+            throw AgentPrewarmError.unclaimed
+        }
         guard let handle else { throw BackendError.notRunning }
         try handle.writeLine(Self.userMessageLine(for: input))
     }
@@ -1100,6 +1104,7 @@ public actor ClaudeCodeBackend: AgentBackend {
     }
 
     public func shutdown() async {
+        if let warm = warmProcess { await discard(warm.handle) }
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
         if let endpoint = leasedEndpoint, let sessionID {
@@ -1153,6 +1158,11 @@ public actor ClaudeCodeBackend: AgentBackend {
         #if canImport(Network) || os(Linux)
         if let base = hostTokenProxyBaseURL { return base }
         let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
+        // This proxy serves only this backend's session, so its serves are that session's
+        // credential reads (C3 A6): the label and consumer reach the trace, never the token.
+        if let session = sessionID {
+            await proxy.setCredentialServedObserver(Self.brokerObserver(session: session))
+        }
         do {
             let port = try await proxy.start(host: "127.0.0.1")
             let base = "http://127.0.0.1:\(port)"
@@ -1210,6 +1220,37 @@ public actor ClaudeCodeBackend: AgentBackend {
         environment["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
     }
 
+    /// Trace label of a Claude subscription token a broker served to a session.
+    nonisolated static let brokerCredentialLabel = "claude-oauth-token"
+
+    /// The observer a session-bound proxy reports through (C3 A6).
+    nonisolated static func brokerObserver(session: SessionID)
+        -> ClaudeTokenProxy.CredentialServedObserver
+    {
+        { consumer in
+            BrokerCredentialTap.emit(session, label: brokerCredentialLabel, consumer: consumer)
+        }
+    }
+
+    /// `provider` with this session's attribution: a successful read reports the token as served to
+    /// `session`. The container path's shared listener keeps only its FIRST lessee's provider (see
+    /// `ApprovalServerRegistry.acquireTokenProxy`), so only that lessee is attributed; a later
+    /// lessee's requests are unattributed, and the first lessee's trace also records what they read.
+    nonisolated static func brokerAttributed(
+        _ provider: @escaping @Sendable () async -> String?, session: SessionID?
+    ) -> @Sendable () async -> String? {
+        guard let session else { return provider }
+        return {
+            let token = await provider()
+            if let token, !token.isEmpty {
+                BrokerCredentialTap.emit(
+                    session, label: brokerCredentialLabel,
+                    consumer: ClaudeTokenProxy.credentialConsumer)
+            }
+            return token
+        }
+    }
+
     /// Start (once) the session's token proxy on the relayed unix socket for a container run. Returns
     /// whether it's listening — the caller sets `ANTHROPIC_BASE_URL` only then, so a bind failure
     /// leaves `claude` on the static token rather than pointing it at a dead endpoint.
@@ -1236,7 +1277,8 @@ public actor ClaudeCodeBackend: AgentBackend {
         // credentials, as the host-run translation proxy does; no host = the app's own stores.
         let acquired = await approvalServerRegistry.acquireTokenProxy(
             for: containerName, socketPath: socketPath, target: target,
-            credentialPort: host?.credentials, tokenProvider: tokenProvider)
+            credentialPort: host?.credentials,
+            tokenProvider: Self.brokerAttributed(tokenProvider, session: sessionID))
         if acquired { containerTokenProxyLease = requestedLease }
         return acquired
         #else
@@ -1258,11 +1300,146 @@ public actor ClaudeCodeBackend: AgentBackend {
         }
     }
 
+    // B6: a suspended attach shares the ordinary resume loop and its teardown.
+    private struct WarmProcess {
+        let handle: AgentPrewarmHandle
+        let request: AgentPrewarmRequest
+        let nativeBytes: Data
+        let gate: AgentPrewarmGate
+        let task: Task<Void, Never>
+    }
+    private var warmProcess: WarmProcess?
+    private var warmCredentialEnvironment: [String: String]?
+
+    public func prewarm(for request: AgentPrewarmRequest) async throws -> AgentPrewarmHandle {
+        guard ClaudePrewarmSettings.enabled, warmProcess == nil, handle == nil,
+              request.run.sessionID == request.identity.sessionID,
+              request.run.worktree == request.identity.worktree,
+              !request.identity.backendSessionID.isEmpty,
+              let nativeBytes = FileManager.default.contents(atPath: request.identity.nativePath)
+        else { throw AgentPrewarmError.unavailable }
+        let token = AgentPrewarmHandle(identity: request.identity)
+        let gate = AgentPrewarmGate()
+        warmCredentialEnvironment = nil
+        let task = Task {
+            do {
+                if let host {
+                    warmCredentialEnvironment = try await host.credentials.agentEnvironment(
+                        for: Self.id, placement: request.run.container.map { .container($0) } ?? .host)
+                }
+                try Task.checkCancellation()
+            } catch {
+                await gate.finish(error)
+                return
+            }
+            await self.runLoop(run: request.run, resumeArgs: ["--resume", request.identity.backendSessionID],
+                               continuation: gate.continuation, prewarmGate: gate)
+            await gate.finish()
+        }
+        warmProcess = WarmProcess(
+            handle: token, request: request, nativeBytes: nativeBytes, gate: gate, task: task)
+        do {
+            try await withTaskCancellationHandler {
+                try await gate.waitUntilReady()
+            } onCancel: {
+                Task { await gate.finish(CancellationError()) }
+            }
+            return token
+        } catch {
+            await discard(token)
+            throw error
+        }
+    }
+
+    public func promote(_ token: AgentPrewarmHandle, claimedGeneration: UInt64) async throws {
+        guard let warm = warmProcess, warm.handle == token,
+              token.identity.ownerGeneration < UInt64.max,
+              claimedGeneration == token.identity.ownerGeneration + 1
+        else { throw AgentPrewarmError.stale }
+        guard FileManager.default.contents(atPath: token.identity.nativePath) == warm.nativeBytes
+        else { throw AgentPrewarmError.stale }
+        if let host {
+            let refreshed = try await host.credentials.agentEnvironment(
+                for: Self.id, placement: warm.request.run.container.map { .container($0) } ?? .host)
+            // Environment credentials are immutable in the child. Rotation requires a cold
+            // launch; file/proxy credentials remain refreshable at the same address.
+            guard refreshed == warmCredentialEnvironment else { throw AgentPrewarmError.stale }
+        }
+        guard warmProcess?.handle == token else { throw AgentPrewarmError.stale }
+        try await warm.gate.authorize()
+    }
+
+    public func discardIfIdle(_ token: AgentPrewarmHandle) async {
+        guard let warm = warmProcess, warm.handle == token,
+              await warm.gate.discardIfUnreleased() else { return }
+        await discard(token)
+    }
+
+    public func discard(_ token: AgentPrewarmHandle) async {
+        guard let warm = warmProcess, warm.handle == token else { return }
+        // Keep the slot occupied until teardown finishes, including a late launch completion.
+        await warm.gate.finish(AgentPrewarmError.discarded)
+        warm.task.cancel()
+        handle?.sendSignal(SIGKILL)
+        handle?.forceCloseStreams()
+        await warm.task.value
+        if warmProcess?.handle == token { warmProcess = nil }
+    }
+
+    private func reuseWarmProcess(
+        run: RunSpec, nativeID: String?,
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+    ) async -> Bool {
+        guard let warm = warmProcess else { return false }
+        guard await warm.gate.isAuthorized else {
+            await discard(warm.handle)
+            continuation.finish(throwing: AgentPrewarmError.unclaimed)
+            return true
+        }
+        let previous = warm.request.run
+        guard nativeID == warm.handle.identity.backendSessionID,
+              run.sessionID == previous.sessionID, run.worktree == previous.worktree,
+              run.model == previous.model, run.effort == previous.effort,
+              run.container?.name == previous.container?.name,
+              run.container?.workdir == previous.container?.workdir,
+              run.container?.env == previous.container?.env,
+              run.extraArgs == previous.extraArgs, run.extraEnv == previous.extraEnv,
+              run.allowHostExec == previous.allowHostExec,
+              run.allowMacVMExec == previous.allowMacVMExec,
+              run.allowMacVMComputer == previous.allowMacVMComputer,
+              run.allowLinuxVMExec == previous.allowLinuxVMExec,
+              run.allowLinuxVMComputer == previous.allowLinuxVMComputer,
+              run.allowAgentContainers == previous.allowAgentContainers,
+              run.vmShareRoots == previous.vmShareRoots,
+              run.appendSystemPrompt == previous.appendSystemPrompt,
+              run.autoApprove == previous.autoApprove else {
+            await discard(warm.handle)
+            return false
+        }
+        do {
+            try await warm.gate.release(with: run)
+            for try await event in warm.gate.events { continuation.yield(event) }
+            await warm.task.value
+            if warmProcess?.handle == warm.handle { warmProcess = nil }
+            continuation.finish()
+        } catch {
+            await discard(warm.handle)
+            // An accidental resume before the claim must not turn into a cold launch.
+            continuation.finish(throwing: error)
+        }
+        return true
+    }
+
     private func runLoop(
         run: RunSpec,
         resumeArgs: [String],
-        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation
+        continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation,
+        prewarmGate: AgentPrewarmGate? = nil
     ) async {
+        if prewarmGate == nil, await reuseWarmProcess(
+            run: run, nativeID: resumeArgs.count == 2 && resumeArgs.first == "--resume"
+                ? resumeArgs.dropFirst().first : nil,
+            continuation: continuation) { return }
         self.continuation = continuation
         self.sessionID = run.sessionID
         self.agentShellWorkdir = run.container?.workdir ?? run.worktree
@@ -1840,9 +2017,15 @@ public actor ClaudeCodeBackend: AgentBackend {
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
 
+            // Keep stdin open and empty until claimed. Real-CLI inertness is a ship gate;
+            // ClaudePrewarmSettings therefore defaults off (F4 did not test this mode).
+            let firstInput = if let prewarmGate {
+                try await prewarmGate.holdFirstInput()
+            } else { run }
+
             // 3. Initial prompt over stdin (NDJSON user message).
-            if !run.prompt.parts.isEmpty {
-                try handle.writeLine(Self.userMessageLine(for: run.prompt))
+            if !firstInput.prompt.parts.isEmpty {
+                try handle.writeLine(Self.userMessageLine(for: firstInput.prompt))
             }
             if configuration.closeStdinAfterPrompt {
                 handle.closeStdin()

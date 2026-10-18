@@ -2162,6 +2162,34 @@ public actor SessionController {
         }.value
     }
 
+    /// B6 preparation only: no parent merge, status change, user message or backend run.
+    /// The standby uses a private transcript copy so diagnostics cannot write the mirror.
+    func preparedPrewarmRunSpec() async -> RunSpec {
+        let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
+        let briefing = await knowledgeBriefingText()
+        return RunSpec(
+            sessionID: session.id, worktree: worktreePath, prompt: AgentInput(parts: []),
+            model: session.model, effort: resolvedEffort, autoApprove: session.auto,
+            approvalPolicy: .interactive, container: container, allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec, allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers, vmShareRoots: vmShareRoots,
+            orchestraActive: orchestraActive,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers, knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring, obsidianEvents: obsidianEventSink,
+            pullRequestReview: activePullRequestReviewHandlers, monitorEventSink: monitorEventSink,
+            mcp: mcp, appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: briefing))
+    }
+
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.
     public func start(prompt: AgentInput) async {
         guard runTask == nil, !preparingTurn, !switchingEngine else { return }

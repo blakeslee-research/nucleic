@@ -73,6 +73,9 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
     private var suspected: [String: Suspicion] = [:]
     private var heldExits: [HeldExit] = []
 
+    /// Commands waiting for their write-back fence, for runtime diagnostics.
+    public var heldExitCount: Int { heldExits.count }
+
     public init(borrowerDeviceID: String, configuration: WorkspaceLeaseConfiguration = .default) {
         self.borrowerDeviceID = borrowerDeviceID
         self.configuration = configuration

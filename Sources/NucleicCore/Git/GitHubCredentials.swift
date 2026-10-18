@@ -737,6 +737,67 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
     }
 }
 
+/// The credential half of the Hydrangea trace's ingest (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md
+/// A6): a credential a broker handed to **one named session** — the Claude token proxy serving that
+/// session's request, the session-scoped GitHub helper provisioning a host command's key — reported
+/// as a label and a consumer, never the credential. Shared CLI/cache auth reads (the app's own
+/// `gh` bridge, UI reads) carry no session and are deliberately never reported here.
+///
+/// With no handler installed `emit` costs one lock. The handler runs on the emitting thread and must
+/// not block. A session's repeated identical deliveries inside ``coalesceWindow`` collapse to the
+/// first, so a turn's dozens of token-bearing requests are one `credentialRead`, not dozens.
+public enum BrokerCredentialTap {
+    public typealias Handler = @Sendable (SessionID, _ label: String, _ consumer: String, Date) -> Void
+
+    /// Identical (session, label, consumer) deliveries closer together than this are one event.
+    public static let coalesceWindow: TimeInterval = 30
+
+    private struct Key: Hashable {
+        let session: SessionID
+        let label: String
+        let consumer: String
+    }
+
+    private final class Box: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handler: Handler?
+        private var lastEmitted: [Key: Date] = [:]
+
+        func set(_ handler: Handler?) {
+            lock.withLock {
+                self.handler = handler
+                lastEmitted.removeAll()
+            }
+        }
+
+        /// The handler to call for this delivery, or nil when none is installed or it coalesces.
+        func admit(_ key: Key, at: Date) -> Handler? {
+            lock.withLock {
+                guard let handler else { return nil }
+                if let last = lastEmitted[key], at >= last, at.timeIntervalSince(last) < BrokerCredentialTap.coalesceWindow {
+                    return nil
+                }
+                if lastEmitted.count >= 256 {
+                    lastEmitted = lastEmitted.filter { at.timeIntervalSince($0.value) < BrokerCredentialTap.coalesceWindow }
+                }
+                lastEmitted[key] = at
+                return handler
+            }
+        }
+    }
+
+    private static let box = Box()
+
+    public static func install(_ handler: Handler?) { box.set(handler) }
+
+    public static func emit(
+        _ sessionID: SessionID, label: String, consumer: String, at: Date = Date()
+    ) {
+        box.admit(Key(session: sessionID, label: label, consumer: consumer), at: at)?(
+            sessionID, label, consumer, at)
+    }
+}
+
 /// Writes the configured GitHub secret into a sandbox's bind-mounted home and returns the
 /// environment variables that point the container's git/ssh (and `gh`) at it. The only side
 /// effect is writing the secret file(s) under `hostHomeDir`; everything else is a function of
@@ -936,8 +997,14 @@ public enum GitHubCredentialProvisioner {
     /// The caller MUST invoke `cleanup()` once the git command finishes, to shred the temp secret.
     /// Returns an empty env and a no-op cleanup when nothing is configured (mode `.none`/inactive) —
     /// leaving the host git operation to behave exactly as before.
+    ///
+    /// `session` is the explicit session context of a session-scoped delivery (the agent's
+    /// `host_exec`): when the provisioned env carries a credential, one ``BrokerCredentialTap``
+    /// event names that session and which kind of credential (never its value). Nucleic's own
+    /// host git (clone, push, UI) passes no session and reports nothing.
     public static func provisionHost(
-        _ config: GitHubCredentialConfig = .current()
+        _ config: GitHubCredentialConfig = .current(),
+        session: SessionID? = nil
     ) -> (env: [String: String], cleanup: @Sendable () -> Void) {
         guard config.isActive else { return ([:], {}) }
         let dir = (NSTemporaryDirectory() as NSString)
@@ -949,8 +1016,19 @@ public enum GitHubCredentialProvisioner {
         // so the host inherits the same isolation from the user's `~/.ssh/config` / ssh-agent that the
         // sandbox gets, with no extra step here.
         let env = provision(config, hostHomeDir: dir, containerHomeDir: dir)
+        if let session, let label = deliveryLabel(env: env) {
+            BrokerCredentialTap.emit(session, label: label, consumer: "host_exec")
+        }
         let cleanup: @Sendable () -> Void = { try? FileManager.default.removeItem(atPath: dir) }
         return (env, cleanup)
+    }
+
+    /// What a successful `provision` handed a session, as a trace label: the key it pinned git's ssh
+    /// to, or the token it exported. nil when it delivered neither (mode `.none`, a missing secret).
+    static func deliveryLabel(env: [String: String]) -> String? {
+        if env["GIT_SSH_COMMAND"] != nil { return "github-ssh-key" }
+        if env["GH_TOKEN"] != nil || env["GITHUB_TOKEN"] != nil { return "github-token" }
+        return nil
     }
 
     /// Host-side **commit signing**. When signing is in effect for the configured key — always for a

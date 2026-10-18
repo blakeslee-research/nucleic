@@ -160,7 +160,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         guard table.execSent(request) else { throw HydrangeaLeaseClientError.leaseNotHeld }
         let key = ExecKey(leaseID: request.leaseID, execID: request.execID)
         let process = HydrangeaLeaseRemoteProcess(
-            leaseID: request.leaseID, execID: request.execID,
+            leaseID: request.leaseID, execID: request.execID, grantorDeviceID: grantor,
             send: { [weak self] input, blob in try await self?.send(input, blob: blob, to: grantor) })
         commands[key] = Command(grantor: grantor, process: process)
         try await send(.exec(request), to: grantor)
@@ -182,6 +182,8 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     }
 
     nonisolated func events() -> AsyncStream<WorkspaceLeaseClientEvent> { hub.subscribe() }
+
+    func heldExitCount() -> Int { table.heldExitCount }
 
     /// The owner applied the lease's write-back lane through `opSeq` (the lane service feeds it
     /// from its follower of `LaneSubject.lease`): commands whose exit waited for that op complete.
@@ -516,11 +518,12 @@ final class HydrangeaLeaseEventHub: @unchecked Sendable {
 /// A command running on the grantor, as the borrower's tool sees it. `ProcessHandle` is
 /// line-oriented, so the reassembled bytes are split into lines here (an unterminated tail is
 /// delivered at the end), and stdin is sent in order with byte offsets the grantor deduplicates.
-final class HydrangeaLeaseRemoteProcess: ProcessHandle, @unchecked Sendable {
+final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @unchecked Sendable {
     typealias Send = @Sendable (WorkspaceLeaseInput, Data?) async throws -> Void
 
     let leaseID: UUID
     let execID: UUID
+    let grantorDeviceID: String
     let stdoutLines: AsyncThrowingStream<Data, Error>
     let stderrLines: AsyncThrowingStream<Data, Error>
     private let stdoutContinuation: AsyncThrowingStream<Data, Error>.Continuation
@@ -537,9 +540,10 @@ final class HydrangeaLeaseRemoteProcess: ProcessHandle, @unchecked Sendable {
     private var stdinOffset: UInt64 = 0
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(leaseID: UUID, execID: UUID, send: @escaping Send) {
+    init(leaseID: UUID, execID: UUID, grantorDeviceID: String = "grantor", send: @escaping Send) {
         self.leaseID = leaseID
         self.execID = execID
+        self.grantorDeviceID = grantorDeviceID
         (stdoutLines, stdoutContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         (stderrLines, stderrContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         let (ops, opsContinuation) = AsyncStream<(WorkspaceLeaseInput, Data?)>.makeStream()
@@ -552,6 +556,13 @@ final class HydrangeaLeaseRemoteProcess: ProcessHandle, @unchecked Sendable {
     deinit { stdinTask.cancel() }
 
     var processID: Int32 { -1 }
+
+    var completionNote: WorkspaceExecCompletionNote? {
+        lock.withLock {
+            guard completed, failure == nil, exit?.writeBackPending == true else { return nil }
+            return .writeBackPending(host: grantorDeviceID)
+        }
+    }
 
     var isComplete: Bool { lock.withLock { completed } }
 
