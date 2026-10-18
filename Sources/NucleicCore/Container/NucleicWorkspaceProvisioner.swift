@@ -798,7 +798,8 @@ extension ContainerEngine.Configuration {
             gate: host.execGate,
             activityReason: "Nucleic sandbox container running",
             probeHostName: "nucleic",
-            kernelPullHints: .nucleic)
+            kernelPullHints: .nucleic,
+            log: .nucleicContainerHealth)
     }
 }
 

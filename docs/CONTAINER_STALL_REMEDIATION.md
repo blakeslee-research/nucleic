@@ -737,6 +737,23 @@ Capture before restarting where possible:
 
 Do not infer host pool saturation from session count, fd exhaustion from `EMFILE` history, or vminitd throttling from the 80 MiB setting alone. Those require the corresponding live measurements.
 
+### 9.4 Dead, not wedged: the VM process abort (2026-10-16)
+
+Not every "all sessions fail at once" incident is a stall. On 2026-10-16 the shared control container's `com.apple.Virtualization.VirtualMachine` process aborted (`EXC_BREAKPOINT` on queue `com.apple.virtualization.virtio.vsock-device:0`, binary offset `0x4102f4` of the macOS 27.2 26B5101f arm64e slice, UUID `3153FFAE-…`; an identical report exists for 2026-10-14). Disassembly shows the vsock device answering a guest connection request (`VIRTIO_VSOCK_OP_REQUEST`) with `socketpair(AF_UNIX, SOCK_STREAM, 0)`, retrying only `EINTR` and calling `os_crash("FIXME: \"Handle this\" line 1762")` on any other errno. A guest-to-host connection while descriptors are exhausted therefore kills the whole VM.
+
+The descriptor pressure comes from virtio-fs: Virtualization holds one host fd per file or directory the guest has cached from a share, and a guest with free memory never forgets them. Measured 2026-10-17: a scratch VM stat'ing 26k worktree files went from 27 to 26,389 host fds, and `vm.drop_caches=2` in the guest brought it back to 85; with Swift builds running, VM processes held 15k–38k fds and `kern.num_files` was at 57% of `kern.maxfiles`.
+
+Symptoms: the session whose next exec dials the dead VM sees `failed to dial agent` (`VZErrorDomain 3`, "The virtual machine is no longer live"); sessions mid-turn saw only exit `-1`, which is what a failed `wait()` returns. Before the fix nothing observed the stop, so `ensureRunning` kept handing out the dead VM until the app restarted, and the §6 D4 quorum never fired because a dead VM fails dials at once instead of timing out.
+
+What the engine does now (`hydrangea/Sources/HydrangeaWorkspacesDarwin/Container/`):
+
+- **`ContainerVMStopWatch`** becomes each container VM's `VZVirtualMachineDelegate` and can also read `VZVirtualMachine.state` directly (`probeStopped`), which `ensureRunning`, a failed exec and a failed process wait all consult. Host-requested stops (idle stop, restart, the quorum's emergency stop) disarm it first.
+- **`ContainerizationWorkspaceEngine.vmStoppedUnexpectedly`** retires the generation the way `retireEmergencyGeneration` does (registry, vmnet allocation, gate; no `LinuxContainer.stop`) and publishes a `ContainerVMStopEvent` through `ContainerEmergencyLane.unexpectedStops()`. The next `ensureRunning` starts a fresh VM from the kept clone.
+- **`ContainerWorkspaceManager.vmStoppedUnexpectedly`** delivers a retryable restart outcome to every run attached to that generation and acknowledges; the dead generation's process handles hold their exit (up to 5 s) until then, so runs settle on that message, not on `-1`. A handle also writes one stderr notice, which scratch-container execs show.
+- **File-table guardrail** (`ContainerizationWorkspaceEngine+FileTablePressure.swift`): every 15 s while a container is live it reads `kern.num_files`/`kern.maxfiles` and each Virtualization process's descriptor count (`proc_pidinfo`). At 40% of the table or 24,576 fds in one VM process it runs `drop_caches=2` in every guest holding more than 8,192 inodes (spaced 60 s), and logs `file_table` lines to `container.health`; 70% or 65,536 fds is logged as a fault.
+
+To diagnose a recurrence: look for `vm_stopped_unexpectedly` and `file_table` in the `com.nucleic` / `container.health` log, and for `com.apple.Virtualization.VirtualMachine-*.ips` in `~/Library/Logs/DiagnosticReports`.
+
 ---
 
 ## 10. Platform scope beyond macOS
