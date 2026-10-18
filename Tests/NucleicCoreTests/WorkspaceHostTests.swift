@@ -133,4 +133,42 @@ struct WorkspaceHostTests {
         #expect(configuration.activityReason == "Nucleic macOS VM running")
     }
     #endif
+
+    /// The store's host (C1 D6) with no managers wired (tests, host-only setups): every lifecycle
+    /// call is the no-op the store's `containerManager?` / `macVMManager?` calls were.
+    @Test func hostOverNoManagersDoesNothing() async {
+        let host = NucleicWorkspaceHost(managing: nil, macVMManager: nil)
+        let owner = SessionID.generate()
+        #expect(host.containerWorkspaces == nil && host.vmWorkspaces == nil)
+        #expect(await host.teardown(owner: owner, in: .all, waitForActive: false).isEmpty)
+        #expect(await host.inventory(.all) == WorkspaceInventory())
+        await host.reconcile(keep: WorkspaceOwnerKeep(containers: [owner], vms: [owner]))
+        await host.reclaim(.all, keep: [], scratchRetention: nil)
+        await host.stopAllForRelocation(.all)
+        await host.prefetch()
+        #expect(await host.pin(owner).kind == .pin)
+        await host.releasePins(of: owner)
+        // No managers: no VM class and no container count, exactly the old profile.
+        let profile = await host.environmentProfile(inputs: WorkspaceEnvironmentInputs(
+            servesMacVMs: true, servesLinuxVMs: true, countsContainers: true, nativeArch: "arm64",
+            memory: .low, cpuCores: 4))
+        #expect(profile == AppStore.environmentProfile(
+            admission: nil, servesMacVMs: true, servesLinuxVMs: true, runningContainers: nil,
+            nativeArch: "arm64", memory: .low, cpuCores: 4))
+    }
+
+    #if canImport(Containerization)
+    /// The store's host adopts the delegate and gate coordinator of the managers a host built.
+    @Test func hostOverManagersSharesTheirDelegateAndGate() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("workspace-host-managing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let host = NucleicWorkspaceHost()
+        let manager = host.containerManager(engine: host.containerEngine(storageRoot: root))
+        let store = NucleicWorkspaceHost(managing: manager, macVMManager: nil)
+        #expect(store.hostDelegate === host.hostDelegate)
+        #expect(store.gateCoordinator === host.gateCoordinator)
+        #expect(store.containerWorkspaces === manager)
+    }
+    #endif
 }

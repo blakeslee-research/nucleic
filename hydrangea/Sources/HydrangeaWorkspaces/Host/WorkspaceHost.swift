@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Everything one host's workspace managers and engines are built over that belongs to the product
 /// embedding them (C1 plan §5.3, §5.4, slice D5): its naming, its single policy provider, its
@@ -35,6 +36,41 @@ public protocol WorkspaceHost: Sendable {
     /// engine and manager it builds, with the host's gate delegate installed once it can answer.
     /// `nil` (the default) for a host that runs no gate.
     var kernelGateCoordinator: HydrangeaGateCoordinator? { get }
+
+    // MARK: Lifecycle (C1 plan §2.4, D6; defaults in WorkspaceHostLifecycle.swift do nothing)
+
+    /// Garbage-collect workspace disk, keeping `keep`'s owners per family (a `nil` family is not
+    /// reconciled). The families run concurrently.
+    func reconcile(keep: WorkspaceOwnerKeep) async
+
+    /// Tear down `owner`'s workspaces in `families`, containers before VMs; `waitForActive` drains
+    /// in-flight runs first. Returns what could not be removed.
+    func teardown(owner: SessionID, in families: WorkspaceFamilies, waitForActive: Bool) async
+        -> WorkspaceTeardownResidue
+
+    /// Stop every workspace in `families` before the storage under them moves.
+    func stopAllForRelocation(_ families: WorkspaceFamilies) async
+
+    /// Reclaim idle clones in `families` whose owners are not in `keep`; `scratchRetention` is the
+    /// scratch containers' own idle clock (`nil`: scratch reclamation off).
+    func reclaim(_ families: WorkspaceFamilies, keep: [SessionID], scratchRetention: TimeInterval?)
+        async
+
+    /// Fetch the default workspace image when this host does not have it yet (never re-pulls).
+    func prefetch() async
+
+    /// This host's environment profile for its mesh presence card.
+    func environmentProfile(inputs: WorkspaceEnvironmentInputs) async -> EnvironmentProfile
+
+    /// What this host runs now in `families`.
+    func inventory(_ families: WorkspaceFamilies) async -> WorkspaceInventory
+
+    /// Hold every workspace `owner` has on this host through a background wait (a `.pin` lease:
+    /// no idle stop, suspend or reap; nothing is booted). Idempotent per owner.
+    func pin(_ owner: SessionID, ownerGeneration: UInt64?) async -> WorkspacePinLease
+
+    /// Drop `owner`'s pins, so the ordinary idle policy resumes. A no-op for an unpinned owner.
+    func releasePins(of owner: SessionID) async
 }
 
 extension WorkspaceHost {

@@ -70,6 +70,11 @@ public struct NucleicWorkspaceHost: WorkspaceHost {
     /// attaches started containers to it (``gateAttachment(for:)``), and `AppStore` installs its
     /// delegate into it, reaching it through its container manager (`ContainerManager.gateCoordinator`).
     public let gateCoordinator: HydrangeaGateCoordinator
+    /// The container manager the lifecycle calls drive (C1 D6, ``init(managing:macVMManager:)``);
+    /// `nil` on a host that is building its managers, whose lifecycle calls then do nothing.
+    public let containerWorkspaces: ContainerManager?
+    /// The VM manager the lifecycle calls drive; `nil` as for ``containerWorkspaces``.
+    public let vmWorkspaces: MacVMManager?
 
     /// A host whose delegate forwards permanent shared-container removals to
     /// `onSharedWorkspaceRemoved` (the app releases the container-scoped approval server there).
@@ -78,6 +83,28 @@ public struct NucleicWorkspaceHost: WorkspaceHost {
             onSharedWorkspaceRemoved: onSharedWorkspaceRemoved)
         self.gateCoordinator = HydrangeaGateCoordinator(
             naming: .nucleic, policy: { NucleicWorkspaceHost.policy() }, log: .nucleic)
+        self.containerWorkspaces = nil
+        self.vmWorkspaces = nil
+    }
+
+    /// The host behind managers a host value already built (C1 D6): `AppStore` holds the managers,
+    /// not the host, and routes its §2.4 lifecycle calls (reconcile, teardown, relocation,
+    /// reclamation, prefetch, environment profile, inventory, pins) through this. It shares the
+    /// managers' delegate and the container manager's gate coordinator; with no gate (Linux, the
+    /// wslc engine, no manager) it holds a coordinator nothing attaches to, so ask the manager
+    /// (`ContainerManager.gateCoordinator`) for the gate, as the store does.
+    public init(managing containerManager: ContainerManager?, macVMManager: MacVMManager?) {
+        self.hostDelegate = macVMManager?.workspaceHostDelegate
+            ?? containerManager?.nucleicHostDelegate ?? NucleicWorkspaceHostDelegate()
+        #if os(Linux)
+        let gate: HydrangeaGateCoordinator? = nil
+        #else
+        let gate = containerManager?.gateCoordinator
+        #endif
+        self.gateCoordinator = gate ?? HydrangeaGateCoordinator(
+            naming: .nucleic, policy: { NucleicWorkspaceHost.policy() }, log: .nucleic)
+        self.containerWorkspaces = containerManager
+        self.vmWorkspaces = macVMManager
     }
 
     /// The single policy provider: the container settings' policy with the VM settings applied over
@@ -218,6 +245,109 @@ extension MacVMManager {
     public nonisolated var workspaceHostDelegate: NucleicWorkspaceHostDelegate? { nil }
 }
 #endif
+
+// MARK: - Lifecycle (C1 D6, plan §2.4)
+
+// The store's host-wide workspace calls, over the managers ``NucleicWorkspaceHost/init(managing:macVMManager:)``
+// adopted. Each forwards to exactly the manager calls the store used to make, in the same order, so
+// nothing a user sees changes; on Linux and Windows the VM half (and on Linux the container half)
+// reaches the LinuxSupport.swift stubs, which do nothing, as before.
+extension NucleicWorkspaceHost {
+    public func reconcile(keep: WorkspaceOwnerKeep) async {
+        // Concurrent, as launch reconcile always ran the two disk passes.
+        async let containerGC: Void = Self.reconcile(containerWorkspaces, keep: keep.containers)
+        async let vmDiskGC: Void = Self.reconcile(vmWorkspaces, keep: keep.vms)
+        _ = await (containerGC, vmDiskGC)
+    }
+
+    private static func reconcile(_ manager: ContainerManager?, keep: [SessionID]?) async {
+        guard let manager, let keep else { return }
+        await manager.reconcile(activeSessions: keep)
+    }
+
+    private static func reconcile(_ manager: MacVMManager?, keep: [SessionID]?) async {
+        guard let manager, let keep else { return }
+        await manager.reconcile(activeSessions: keep)
+    }
+
+    public func teardown(owner: SessionID, in families: WorkspaceFamilies, waitForActive: Bool)
+        async -> WorkspaceTeardownResidue
+    {
+        var residue = WorkspaceTeardownResidue()
+        if families.contains(.containers) {
+            residue.container = await containerWorkspaces?.teardown(
+                owner, waitForActive: waitForActive)
+        }
+        if families.contains(.vms) {
+            residue.vm = await vmWorkspaces?.teardown(owner, waitForActive: waitForActive)
+        }
+        return residue
+    }
+
+    public func stopAllForRelocation(_ families: WorkspaceFamilies) async {
+        if families.contains(.containers) { await containerWorkspaces?.stopAllForRelocation() }
+        if families.contains(.vms) { await vmWorkspaces?.stopAllForRelocation() }
+    }
+
+    public func reclaim(
+        _ families: WorkspaceFamilies, keep: [SessionID], scratchRetention: TimeInterval?
+    ) async {
+        if families.contains(.containers) {
+            await containerWorkspaces?.reclaimIdleClones(
+                keepSessions: keep, scratchIdleRetention: scratchRetention)
+        }
+        if families.contains(.vms) { await vmWorkspaces?.reclaimIdleClones(keepSessions: keep) }
+    }
+
+    public func prefetch() async {
+        await containerWorkspaces?.prefetchImage()
+    }
+
+    public func inventory(_ families: WorkspaceFamilies) async -> WorkspaceInventory {
+        var inventory = WorkspaceInventory()
+        if families.contains(.containers), let containerWorkspaces {
+            inventory.containers = await containerWorkspaces.materializedContainers()
+        }
+        if families.contains(.vms), let vmWorkspaces {
+            inventory.vms = await vmWorkspaces.runningVMs()
+        }
+        return inventory
+    }
+
+    /// The VM admission read fresh, then the running-container count (a runtime probe, acceptable
+    /// because presence publishes on change, debounced by the node), folded by the store's pure
+    /// rule (`AppStore.environmentProfile(admission:…)`).
+    public func environmentProfile(inputs: WorkspaceEnvironmentInputs) async -> EnvironmentProfile {
+        let admission = await vmWorkspaces?.admission()
+        let containers: Int?
+        if let containerWorkspaces, inputs.countsContainers {
+            containers = await containerWorkspaces.materializedContainers().filter(\.running).count
+        } else {
+            containers = nil
+        }
+        return AppStore.environmentProfile(
+            admission: MacVMManager.isSupported ? admission : nil,
+            servesMacVMs: inputs.servesMacVMs,
+            servesLinuxVMs: inputs.servesLinuxVMs,
+            runningContainers: containers,
+            nativeArch: inputs.nativeArch,
+            memory: inputs.memory,
+            cpuCores: inputs.cpuCores)
+    }
+
+    /// The managers' background-wait marks: the sandbox container (and the owner's scratch boxes)
+    /// and the per-session VM are neither idle-stopped nor auto-killed until released.
+    public func pin(_ owner: SessionID, ownerGeneration: UInt64?) async -> WorkspacePinLease {
+        await containerWorkspaces?.holdForBackgroundWait(owner)
+        await vmWorkspaces?.holdForBackgroundWait(owner)
+        return WorkspacePinLease(owner: owner, ownerGeneration: ownerGeneration, acquiredAt: Date())
+    }
+
+    public func releasePins(of owner: SessionID) async {
+        await containerWorkspaces?.releaseBackgroundWait(owner)
+        await vmWorkspaces?.releaseBackgroundWait(owner)
+    }
+}
 
 // MARK: - Ports
 

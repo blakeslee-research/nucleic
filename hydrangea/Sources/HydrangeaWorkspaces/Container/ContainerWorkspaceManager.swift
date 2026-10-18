@@ -147,6 +147,10 @@ public actor ContainerWorkspaceManager {
     /// host-only setups.
     private let delegate: (any WorkspaceHostDelegate)?
 
+    /// The host delegate this manager reports to, so a host value can be recovered from the
+    /// managers it built (C1 D6). Nil in tests and host-only setups.
+    public nonisolated var hostDelegate: (any WorkspaceHostDelegate)? { delegate }
+
     /// Product steps run each time a container is ready (``WorkspaceProvisioner/onReady``).
     private let provisioner: (any WorkspaceProvisioner)?
 

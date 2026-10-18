@@ -135,6 +135,13 @@ extension ContainerManager {
         #endif
     }
 
+    /// The app's host delegate this manager reports to, when a ``NucleicWorkspaceHost`` built it
+    /// (every app construction path does), so ``NucleicWorkspaceHost/init(managing:macVMManager:)``
+    /// recovers the same one.
+    public nonisolated var nucleicHostDelegate: NucleicWorkspaceHostDelegate? {
+        hostDelegate as? NucleicWorkspaceHostDelegate
+    }
+
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
 
     /// Per-channel suffix appended to every container name on non-release builds, so several

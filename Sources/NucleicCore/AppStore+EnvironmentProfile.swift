@@ -7,25 +7,18 @@ import HydrangeaProtocol
 
 @MainActor
 extension AppStore {
-    /// The profile this host publishes now. Reads the VM admission state fresh; the container
-    /// count is a runtime probe, which is acceptable because presence publishes on change and is
-    /// debounced by the node, never on a timer.
+    /// The profile this host publishes now, from the workspace host (C1 D6): it reads the VM
+    /// admission state fresh and probes the running containers (acceptable because presence
+    /// publishes on change and is debounced by the node, never on a timer), then folds them with
+    /// ``environmentProfile(admission:servesMacVMs:servesLinuxVMs:runningContainers:nativeArch:memory:cpuCores:)``.
     func localEnvironmentProfile() async -> EnvironmentProfile {
-        let admission = await macVMManager?.admission()
-        let containers: Int?
-        if let containerManager, ContainerServiceSettings.agentContainersEnabled {
-            containers = await containerManager.materializedContainers().filter(\.running).count
-        } else {
-            containers = nil
-        }
-        return Self.environmentProfile(
-            admission: MacVMManager.isSupported ? admission : nil,
+        await workspaceHost.environmentProfile(inputs: WorkspaceEnvironmentInputs(
             servesMacVMs: MacVMSettings.exposeByDefault,
             servesLinuxVMs: MacVMSettings.linuxExposeByDefault,
-            runningContainers: containers,
+            countsContainers: ContainerServiceSettings.agentContainersEnabled,
             nativeArch: Self.hostArch,
             memory: HostMemoryPressure.shared.level,
-            cpuCores: ProcessInfo.processInfo.activeProcessorCount)
+            cpuCores: ProcessInfo.processInfo.activeProcessorCount))
     }
 
     /// The profile as a pure function of what the host reports, so its rules are testable.

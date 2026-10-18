@@ -1581,6 +1581,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The macOS-guest VM orchestrator (Apple `Virtualization`), for the `mac_vm_exec` tool and the
     /// Virtual Machines settings panel. `nil` in tests / host-only setups. See docs/MACOS_VM.md.
     let macVMManager: MacVMManager?
+    /// The workspace host over ``containerManager`` and ``macVMManager`` (C1 D6, plan §2.4): the
+    /// store's host-wide workspace calls (reconcile, teardown, relocation, reclamation, prefetch,
+    /// the environment profile, the inventory and background-wait pins) go through it rather than
+    /// naming the managers. Built on first use from the managers, so it shares their delegate and
+    /// gate. Ignored by observation (`@Observable` rejects `lazy` otherwise).
+    @ObservationIgnored lazy var workspaceHost = NucleicWorkspaceHost(
+        managing: containerManager, macVMManager: macVMManager)
     /// Republishes the presence card when VM admission or memory pressure changes, so the mesh's
     /// view of this host's environment profile stays current. Started once by
     /// ``startEnvironmentProfileObservation()``.
@@ -4930,12 +4937,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let vmKeep = active.filter { !Self.isLongDone($0, summaries: summaries, now: now()) }
         let containerKeep = Self.launchContainerKeepIDs(
             owned: owned, summaries: summaries, now: now())
-        // Local bindings so the structured children capture the (Sendable) actor handles.
-        let containerManager = self.containerManager
-        let macVMManager = self.macVMManager
-        async let containerGC: Void? = containerManager?.reconcile(activeSessions: containerKeep)
-        async let vmDiskGC: Void? = macVMManager?.reconcile(activeSessions: vmKeep)
-        _ = await (containerGC, vmDiskGC)
+        // Both families' disk passes, concurrently, through the workspace host (C1 D6).
+        await workspaceHost.reconcile(
+            keep: WorkspaceOwnerKeep(containers: containerKeep, vms: vmKeep))
         // Begin the background base-image asset auto-update check (cheap digest HEADs; gated on the
         // service + preference). Launch is the first check; the loop then re-checks periodically.
         startImageUpdateChecksIfNeeded()
@@ -6717,11 +6721,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// removed into a single user-facing warning. `waitForActive` drains in-flight turns
     /// first (used when disabling sandboxing); pass false to remove immediately.
     private func cleanupProjectContainers(_ id: ProjectID, waitForActive: Bool) async {
-        guard let containerManager else { return }
+        guard containerManager != nil else { return }
         let sessions = (try? await database.loadSessions(projectID: id)) ?? []
         var failed: [String] = []
         for session in sessions {
-            if let name = await containerManager.teardown(session.id, waitForActive: waitForActive) {
+            if let name = await workspaceHost.teardown(
+                owner: session.id, in: .containers, waitForActive: waitForActive
+            ).container {
                 failed.append(name)
             }
             await clearMCPContainerStatus(session.id)
@@ -6874,9 +6880,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// once per process.
     public func prefetchSandboxImageIfNeeded() {
         guard sandboxImagePrefetch == nil, ContainerServiceSettings.serviceEnabled,
-            let containerManager
+            containerManager != nil
         else { return }
-        sandboxImagePrefetch = Task { await containerManager.prefetchImage() }
+        let host = workspaceHost
+        sandboxImagePrefetch = Task { await host.prefetch() }
     }
 
     /// The on-launch sandbox-image fetch, retained so it runs exactly once per process.
@@ -7072,8 +7079,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// The macOS VMs currently running (per-session guests), for the panel's live list.
     public func runningMacVMs() async -> [MacVMEntry] {
-        guard let macVMManager else { return [] }
-        return await macVMManager.runningVMs()
+        guard macVMManager != nil else { return [] }
+        return await workspaceHost.inventory(.vms).vms
     }
 
     /// Change-stream counterpart of ``runningMacVMs()`` — plan item 7's replacement for the UI's
@@ -7454,7 +7461,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 controllers[session.id] = nil
             }
             forgetShipState(session.id)
-            if let name = await containerManager?.teardown(session.id, waitForActive: false) {
+            if let name = await workspaceHost.teardown(
+                owner: session.id, in: .containers, waitForActive: false
+            ).container {
                 failedContainers.append(name)
             }
             await clearMCPContainerStatus(session.id)
@@ -7875,7 +7884,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 controllers[session.id] = nil
             }
             forgetShipState(session.id)
-            if let name = await containerManager?.teardown(session.id, waitForActive: false) {
+            if let name = await workspaceHost.teardown(
+                owner: session.id, in: .containers, waitForActive: false
+            ).container {
                 failedContainers.append(name)
             }
             await clearMCPContainerStatus(session.id)
@@ -12547,8 +12558,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // every per-session sandbox plus every `linux_container` scratch box owned by a loaded chat.
         // Orchestra workers are hidden from the ordinary sidebar but have controllers here, so the
         // same exact-name / session-prefix ownership mapping includes their containers too.
-        if includeSessionContainers, let containerManager {
-            let materialized = await containerManager.materializedContainers()
+        if includeSessionContainers, containerManager != nil {
+            let materialized = await workspaceHost.inventory(.containers).containers
             containerEntries.append(contentsOf: materialized.compactMap { runtime in
                 // Shared containers are already present above with their family label and tallies.
                 guard !ContainerManager.allSharedControlContainerNames.contains(runtime.logicalName)
@@ -12629,7 +12640,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // running set so a stopped VM's last reading doesn't linger.
         var vms: [ControlVMEntry] = []
         if macVMSupported, let macVMManager {
-            let running = await macVMManager.runningVMs()
+            let running = await workspaceHost.inventory(.vms).vms
             let liveNames = Set(running.map(\.name))
             macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
             macVMUsageProbes = macVMUsageProbes.filter { liveNames.contains($0) }
@@ -15877,8 +15888,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         var stopped: [String] = []
         await mutateOpenSession { stopped = await $0.stopBackgroundWatches() }
         guard !stopped.isEmpty else { return }
-        await containerManager?.releaseBackgroundWait(sessionID)
-        await macVMManager?.releaseBackgroundWait(sessionID)
+        await workspaceHost.releasePins(of: sessionID)
         let what = stopped.count == 1
             ? "“\(stopped[0])”"
             : "\(stopped.count) watches (\(stopped.map { "“\($0)”" }.joined(separator: ", ")))"
@@ -16335,13 +16345,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             autoshipPRSuggestions.removeAll(sessionID: id)
             if openSessionID == id { openSessionID = nil }
             // Archiving puts the chat away — free its sandbox container immediately.
-            if let name = await containerManager?.teardown(id, waitForActive: false) {
+            if let name = await workspaceHost.teardown(
+                owner: id, in: .containers, waitForActive: false
+            ).container {
                 reportSandboxCleanupFailures([name])
             }
             await clearMCPContainerStatus(id)
             // …and its guest VM(s): a macOS/Linux VM holds far more host RAM (and a big on-disk
             // clone) than the container, so tear it down now rather than leaking it until launch.
-            if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+            if let vmName = await workspaceHost.teardown(
+                owner: id, in: .vms, waitForActive: false
+            ).vm {
                 reportVMCleanupFailure(vmName)
             }
             await reapSharedControlContainerIfUnused()
@@ -16635,12 +16649,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             do { try await controller.discard(force: true) }
             catch { lastError = "Delete failed: \(error)" }
         }
-        if let name = await containerManager?.teardown(id, waitForActive: false) {
+        if let name = await workspaceHost.teardown(
+            owner: id, in: .containers, waitForActive: false
+        ).container {
             reportSandboxCleanupFailures([name])
         }
         await clearMCPContainerStatus(id)
         // Delete is permanent — remove the chat's guest VM(s) and their on-disk clones too.
-        if let vmName = await macVMManager?.teardown(id, waitForActive: false) {
+        if let vmName = await workspaceHost.teardown(
+            owner: id, in: .vms, waitForActive: false
+        ).vm {
             reportVMCleanupFailure(vmName)
         }
         observers[id]?.cancel()
@@ -17507,8 +17525,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let keep = Self.idleContainerKeepIDs(
             sessions: allSessions, activeProjectIDs: activeProjectIDs, busy: busy,
             openSessionID: openSessionID, cutoff: cloneCutoff)
-        await containerManager?.reclaimIdleClones(
-            keepSessions: keep, scratchIdleRetention: scratchIdleRetention)
+        await workspaceHost.reclaim(
+            .containers, keep: keep, scratchRetention: scratchIdleRetention)
         return keep
     }
 
@@ -18138,15 +18156,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         switch domain {
         case .containers:
-            await containerManager?.stopAllForRelocation()
+            await workspaceHost.stopAllForRelocation(.containers)
         case .virtualMachines:
-            await macVMManager?.stopAllForRelocation()
+            await workspaceHost.stopAllForRelocation(.vms)
         case .hydrangeaStore, .sessions, .projects:
             // A running sandbox bind-mounts the session tree and is the one thing that can still
             // write into it after the controllers are down, so chats and Copies stop containers
             // too. VMs are left alone: they mount worktrees, not these roots, and cutting power to
             // a guest costs the user in-guest state for no gain here.
-            await containerManager?.stopAllForRelocation()
+            await workspaceHost.stopAllForRelocation(.containers)
         }
     }
 
@@ -18248,7 +18266,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         publish("Reclaiming virtual machines…")
         let vmRoot = macVMManager?.storageRoot
         let vmsBefore = await measureAllocatedBytes(vmRoot)
-        await macVMManager?.reclaimIdleClones(keepSessions: keep)
+        await workspaceHost.reclaim(.vms, keep: keep, scratchRetention: nil)
         report.virtualMachineBytesReclaimed =
             max(0, vmsBefore - (await measureAllocatedBytes(vmRoot)))
 
@@ -18597,15 +18615,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     // Keep this session's guest resources alive for the wait: the turn ended, so the
                     // backend already released its per-turn container/VM refs, arming the idle timers.
                     // Pin both so neither the sandbox container nor the per-session VM is idle-stopped
-                    // or auto-killed out from under a session that's only *waiting* to be re-invoked.
-                    await containerManager?.holdForBackgroundWait(sessionID)
-                    await macVMManager?.holdForBackgroundWait(sessionID)
+                    // or auto-killed out from under a session that's only *waiting* to be re-invoked
+                    // (a `.pin` lease on the workspace host, C1 D6).
+                    await workspaceHost.pin(sessionID)
                 } else {
                     // A non-waiting turn end: drop any background-wait pin (the monitor ended, or the
                     // agent did other work), so the normal idle-stop / auto-kill policy resumes. A
                     // no-op when the session was never pinned.
-                    await containerManager?.releaseBackgroundWait(sessionID)
-                    await macVMManager?.releaseBackgroundWait(sessionID)
+                    await workspaceHost.releasePins(of: sessionID)
                     if contextSwitchPreparationTokens[sessionID] == nil {
                         classifyDisposition(sessionID, controller, outcome: finished.outcome)
                     }
@@ -21237,12 +21254,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `sandbox` alone reads `enabled == false` for a Nucleic Control project that only ticked
     /// `perSessionContainers`, so such a chat got a container here that it could never release.
     private func releaseSandboxIfCompleted(_ sessionID: SessionID) async {
-        guard let containerManager, let controller = controllers[sessionID] else { return }
+        guard containerManager != nil, let controller = controllers[sessionID] else { return }
         let session = await controller.snapshot.session
         guard session.lastTurnDisposition == .completed, session.status == .awaitingInput,
               projectsByID[session.projectID]?.effectiveSandbox?.enabled == true
         else { return }
-        if let name = await containerManager.teardown(sessionID, waitForActive: true) {
+        if let name = await workspaceHost.teardown(
+            owner: sessionID, in: .containers, waitForActive: true
+        ).container {
             reportSandboxCleanupFailures([name])
         }
         await clearMCPContainerStatus(sessionID)
@@ -26768,7 +26787,9 @@ extension AppStore: SyncHostBridge {
                 counterpartHostName: destination?.deviceName)
         }
         await controller.shutdown()
-        if let name = await containerManager?.teardown(id, waitForActive: false) {
+        if let name = await workspaceHost.teardown(
+            owner: id, in: .containers, waitForActive: false
+        ).container {
             reportSandboxCleanupFailures([name])
         }
         await clearMCPContainerStatus(id)
@@ -28603,8 +28624,7 @@ extension AppStore: SyncHostBridge {
         }
         let stopped = await controller.stopBackgroundWatches()
         guard !stopped.isEmpty else { return }
-        await containerManager?.releaseBackgroundWait(id)
-        await macVMManager?.releaseBackgroundWait(id)
+        await workspaceHost.releasePins(of: id)
         let what = stopped.count == 1
             ? "“\(stopped[0])”"
             : "\(stopped.count) watches (\(stopped.map { "“\($0)”" }.joined(separator: ", ")))"

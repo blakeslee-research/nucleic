@@ -153,6 +153,8 @@ public actor ContainerManager {
     let onSharedContainerRemoved: @Sendable (String) async -> Void
 
     public nonisolated var sandboxStorageRoot: URL? { nil }
+    /// The stub reports removals through a closure, not a host delegate.
+    public nonisolated var nucleicHostDelegate: NucleicWorkspaceHostDelegate? { nil }
 
     public init(onSharedContainerRemoved: @Sendable @escaping (String) async -> Void = { _ in }) {
         self.onSharedContainerRemoved = onSharedContainerRemoved

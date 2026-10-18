@@ -2,45 +2,56 @@
 import Containerization
 import HydrangeaWorkspaces
 
-/// `HydrangeaGateTransport` over one container VM generation's vendored gate client (vendored
-/// patch #21: `LinuxContainer.setGatePolicy(_:)` / `gateEvents(onBatch:)`), what
-/// ``ContainerizationWorkspaceEngine/gateTransport(name:)`` hands out. The conversion to and from the vendored types
-/// lives only here, so the projection and coordinator stay platform-neutral. It sits with the engine
-/// (C1 D6) and moved with it into this target (W5 move); the Linux microVM engine has its own twin
-/// (`MicroVMGateTransport`) until the two share one.
-struct LinuxContainerGateTransport: HydrangeaGateTransport {
-    let container: LinuxContainer
-    let generationID: String
+/// The kernel gate transport ``ContainerizationWorkspaceEngine/gateTransport(name:)`` hands out: the
+/// SDK's shared ``HydrangeaGateGuestTransport`` over this engine's dialer. The Linux microVM engine
+/// uses the same transport with its own dialer (`MicroVMGateTransport`).
+typealias LinuxContainerGateTransport = HydrangeaGateGuestTransport<LinuxContainerGateDialer>
 
-    func apply(_ plan: HydrangeaGatePlan) async throws -> HydrangeaGateApplyResult {
-        let result = try await container.setGatePolicy(Self.policy(plan))
+extension HydrangeaGateGuestTransport where Dialer == LinuxContainerGateDialer {
+    /// The gate of `container`'s current VM generation, identified by `generationID`.
+    init(container: LinuxContainer, generationID: String) {
+        self.init(dialer: LinuxContainerGateDialer(container: container), generationID: generationID)
+    }
+}
+
+/// One container VM's guest gate through the vendored gate client (vendored patch #21:
+/// `LinuxContainer.setGatePolicy(_:)` / `gateEvents(onBatch:)`, which dial the guest agent over the
+/// Virtualization vsock). The conversion to and from the vendored types lives only here, so the
+/// projection, coordinator and transport stay platform-neutral.
+struct LinuxContainerGateDialer: HydrangeaGateGuestDialer {
+    let container: LinuxContainer
+
+    func applyGatePolicy(_ policy: HydrangeaGateWirePolicy) async throws -> HydrangeaGateApplyResult {
+        let result = try await container.setGatePolicy(Self.policy(policy))
         return HydrangeaGateApplyResult(
             supported: result.supported, registeredSubjects: result.registeredSubjects,
             mode: result.mode)
     }
 
-    func events(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void) async throws {
+    func streamGateEvents(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void)
+        async throws
+    {
         try await container.gateEvents { batch in
             await onBatch(batch.map(Self.raw))
         }
     }
 
-    static func policy(_ plan: HydrangeaGatePlan) -> GatePolicy {
+    static func policy(_ policy: HydrangeaGateWirePolicy) -> GatePolicy {
         let mode: GateMode
-        switch plan.mode {
+        switch policy.mode {
         case .off: mode = .off
         case .observe: mode = .observe
         case .enforce: mode = .enforce
         }
         return GatePolicy(
             mode: mode,
-            roots: plan.roots,
-            rules: plan.rules.map {
+            roots: policy.roots,
+            rules: policy.rules.map {
                 GateRule(
                     subjectID: $0.subjectID, read: $0.read, write: $0.write, enforce: $0.enforce,
                     path: $0.path)
             },
-            bindings: plan.bindings.map {
+            bindings: policy.bindings.map {
                 GateBinding(containerID: $0.containerID, execID: $0.execID, subjectID: $0.subjectID)
             })
     }
