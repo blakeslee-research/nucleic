@@ -164,6 +164,22 @@ extension ContainerKillDiagnosis {
 
 extension ProcessHost: WorkspaceProcessLauncher {}
 
+extension NucleicWorkspaceExec {
+    /// Render once into a tool result after waiting for the command.
+    static func completionNote(for handle: any ProcessHandle) -> String? {
+        completionNote((handle as? any WorkspaceExecCompletionNoting)?.completionNote)
+    }
+
+    static func completionNote(_ completionNote: WorkspaceExecCompletionNote?) -> String? {
+        guard let note = completionNote else {
+            return nil
+        }
+        switch note {
+        case .writeBackPending(let host): return "Write-back pending on \(host)."
+        }
+    }
+}
+
 /// The app's container manager as the adapter's container provider (C1 D5): a lease is the manager's
 /// `ensureRunning` (with the control plane brought up in the platform's order) and its release is
 /// `finished(name:)`, exactly the busy count the backends keep today. The portable
@@ -389,7 +405,8 @@ final class NucleicContainerExecProvider: WorkspaceRunSupervisingProvider, Works
         guard workspace.workspaceClass.isContainer else { return }
         switch recovery {
         case .controlPlane:
-            await manager.requestControlPlaneRecovery(name: workspace.name)
+            await NucleicWorkspaceHost(managing: manager, macVMManager: nil)
+                .requestControlPlaneRecovery(.containers, name: workspace.name)
         case .network(let hostname):
             await manager.requestNetworkRecovery(name: workspace.name, hostname: hostname)
         }

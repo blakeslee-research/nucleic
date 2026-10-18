@@ -64,8 +64,13 @@ extension HydrangeaNode {
     /// The checkout the grantor's lane follower keeps of `session` (the workspace a lease's guest
     /// mounts at the owner's worktree path), once its first reset completed. Nil before then, or
     /// when this node follows no lane of the session.
-    func leaseCheckout(of session: SessionID) async -> URL? {
+    public func leaseCheckout(of session: SessionID) async -> URL? {
         await laneService?.leaseCheckoutTree(session)
+    }
+
+    /// Flush current edits before forming a remote command's lane barrier.
+    public func leaseExecCursor(for session: SessionID) async -> UInt64? {
+        await laneService?.leaseExecCursor(session)
     }
 
     /// The borrower client (`WorkspaceLeaseClient`), built on first need. Nil before this node
@@ -88,6 +93,11 @@ extension HydrangeaNode {
         installLeaseStampHandler()
         leaseBorrower = borrower
         return borrower
+    }
+
+    /// Runtime-facing borrower port; built lazily after this node knows its device identity.
+    public func workspaceLeaseClient() -> (any WorkspaceLeaseClient)? {
+        workspaceLeaseBorrower()
     }
 
     /// What the relay says about a silent grantor's own room (C5 P4): B4's presence probe, as the

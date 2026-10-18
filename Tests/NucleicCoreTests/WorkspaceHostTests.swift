@@ -14,6 +14,57 @@ import HydrangeaWorkspacesDarwin
 /// construction paths the app, headless and hostd use.
 @Suite("Workspace host (C1 D5)")
 struct WorkspaceHostTests {
+    private actor ControlEngine: ContainerWorkspaceEngine {
+        nonisolated let localStorageRoot: URL? = URL(fileURLWithPath: "/tmp/host-control-store")
+        nonisolated let kind: WorkspaceEngineKind = "test.control"
+        private(set) var memoryPasses = 0
+        func probe() async -> WorkspaceHostProfile { WorkspaceHostProfile(offers: []) }
+        func reconcileDisk(keep: WorkspaceKeepSet) async {}
+        func reclaimMemoryNow() async { memoryPasses += 1 }
+        func stopAllForRelocation() async {}
+        func ensureRunning(_ spec: ContainerSpec) async throws -> WorkspaceStarted {
+            WorkspaceStarted(name: spec.name, hostGateway: nil, generation: 0)
+        }
+        func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
+            throw CancellationError()
+        }
+        func runCapturing(name: String, argv: [String], env: [String: String], user: WorkspaceUser)
+            async -> (exitCode: Int32, output: String)? { nil }
+        func stop(name: String) async {}
+        func restart(name: String) async -> Bool { true }
+        func remove(name: String) async -> Bool { true }
+        func isRunning(_ name: String) async -> Bool { false }
+        func containerExists(_ name: String) async -> Bool { false }
+        func list() async -> [String] { [] }
+        func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? { nil }
+        func currentDownloadProgress() async -> WorkspaceDownloadProgress? { nil }
+        func probeControlPlane(name: String) async -> WorkspaceControlPlaneProbe { .responsive }
+        func resetNetwork() async {}
+        func diagnoseKill(name: String) async -> WorkspaceExitDiagnosis {
+            WorkspaceExitDiagnosis(running: false, oomKills: nil, sample: nil)
+        }
+        func removeDefaultRootfs() async {}
+        func prefetchDefaultImage() async {}
+        func checkDefaultImageUpdate() async -> WorkspaceImageUpdateStatus { .upToDate }
+    }
+
+    @Test func controlForwardingKeepsFamilyScopeAndEngineStorage() async {
+        func reclaim<H: WorkspaceHost>(_ host: H, _ families: WorkspaceFamilies) async {
+            await host.reclaimMemoryNow(families)
+        }
+        let engine = ControlEngine()
+        let manager = NucleicWorkspaceHost().containerManager(engine: engine)
+        let host = NucleicWorkspaceHost(managing: manager, macVMManager: nil)
+        #expect(host.storageRoots(.containers) == [engine.localStorageRoot!])
+        #expect(host.storageRoots(.vms).isEmpty)
+        await reclaim(host, .vms)
+        #expect(await engine.memoryPasses == 0)
+        await reclaim(host, .containers)
+        #expect(await engine.memoryPasses == 1)
+        #expect(await host.checkImageUpdate(.vms) == .idle)
+        #expect(await host.checkImageUpdate(.containers) == .upToDate)
+    }
+
     private final class Recorder: @unchecked Sendable {
         private let lock = NSLock()
         private var names: [String] = []
@@ -156,6 +207,39 @@ struct WorkspaceHostTests {
             admission: nil, servesMacVMs: true, servesLinuxVMs: true, runningContainers: nil,
             nativeArch: "arm64", memory: .low, cpuCores: 4))
     }
+
+    @Test func controlHostWithoutManagersPreservesEmptyReadouts() async throws {
+        let host = NucleicWorkspaceHost(managing: nil, macVMManager: nil)
+        #expect(host.storageRoots(.all).isEmpty)
+        #expect(await host.controlContainers(.containers).isEmpty)
+        #expect(await host.controlContainerUsages(.containers, of: nil).isEmpty)
+        #expect(await host.baseMaintenanceVM(.vms) == nil)
+        #expect(await host.baseProgress(.vms) == nil)
+        #expect(await host.baseStatus(.vms) == nil)
+        #expect(await host.captureScreen(.vms, name: "missing") == nil)
+        #expect(await host.backgroundLog(.vms, name: "missing").isEmpty)
+        #expect(try await host.installPackages(.vms, name: "missing", packageIDs: []).isEmpty)
+        // A family outside the requested operation never reaches a manager.
+        #expect(await host.checkImageUpdate(.vms) == .idle)
+        #expect(await host.controlContainers(.vms).isEmpty)
+        await host.restartShared(.vms)
+        await host.stop(.containers, name: "missing")
+    }
+
+    #if os(Linux)
+    @Test func linuxUsesPortableContainerPolicyAndHostNaming() async {
+        let host = NucleicWorkspaceHost()
+        let manager: ContainerWorkspaceManager = host.containerManager()
+        #expect(manager.naming == .nucleic)
+        #expect(manager.nucleicHostDelegate === host.hostDelegate)
+        let managing = NucleicWorkspaceHost(managing: manager, macVMManager: nil)
+        #expect(managing.hostDelegate === host.hostDelegate)
+        #expect(managing.storageRoots(.containers).isEmpty)
+        #expect(await managing.inventory(.containers).containers.isEmpty)
+        #expect(await managing.controlContainers(.containers).isEmpty)
+        #expect(await managing.checkImageUpdate(.containers) == .idle)
+    }
+    #endif
 
     #if canImport(Containerization)
     /// The store's host adopts the delegate and gate coordinator of the managers a host built.

@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; the backend moves and the token-proxy move wait for the hostless fallbacks, A3 and P11) |
+| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18; the backend moves (P11b) and token-proxy move still wait for the remaining app fallbacks and host data) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -409,6 +409,20 @@ Linux: the SDK build and the plugin, login and registry tests pass, and `Nucleic
 Purity, convergence and the corpora are unchanged. Darwin was not run (VMs disabled) and is deferred to CI
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-18 (P11a, uncommitted).* The portable process host moved by `git mv` into
+`HydrangeaRuntime/Host/AgentProcessHost.swift`; the app keeps login-shell environment policy in a small
+adapter. WorkspacesDarwin forwards its W5 framing and timeout copies to the SDK originals. The existing
+`HydrangeaToolServer` now owns the app's MCP framing and approval round-trip through `MCPServerCore`;
+`approve` remains its only built-in tool, with every product tool host-registered. Product listing and
+dispatch bodies are byte-identical. `BackendHostFactory` supplies process launch plus the runtime host's
+credential, execution and tool-endpoint ports; all five backend constructors accept it optionally.
+Lease bytes and golden values are unchanged. Purity remains 180 / 8, with zero brand hits in moved code;
+convergence is 549 PASS / 0 DRIFT. The full Linux SDK build passed and the new tests compiled; test
+execution and final SDK/root incremental verification are deferred to the integrated wave verifier
+after shared container-host pressure prevented further process starts. Darwin is deferred to CI
+(no VM used). P11b moves the backend implementations and resolves their remaining app defaults and host
+spellings ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -458,7 +472,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; picker, iOS, doc todo |
-| B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; Standby Mac picker and monitor `designatedBackup` built 2026-10-16, Darwin not run; open: pre-spawned backend, workspace image, real-hardware run) |
+| B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built, prerequisite-gated on final-path native staging; Claude off pending real-CLI inertness; failover opt-in; open: staging/Codex continuous rollout, workspace image, real hardware; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
@@ -787,6 +801,18 @@ is bounded by the backend resume latency measured in F4.
   summary), closing the gap B6 recorded. B7's ask also has a chat card (§8.2).
 - Darwin: not run (VMs disabled); the models and their tests pass on Linux.
 
+*2026-10-18 (pre-spawn contract slice built, uncommitted;
+[HYDRANGEA_WARM_STANDBY_B6_PLAN.md §9](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+Both adapters implement the SDK warm-process contract. Codex holds after `thread/resume` and
+before `turn/start`; Claude holds stream-json stdin/EOF and defaults off pending real-CLI
+inertness. The elected-only policy owns one process per session, expires idle processes after a
+configurable budget, invalidates changed material and refreshes credentials before claimed
+promotion. App reuse follows the existing ownership CAS and second-path confirmation; B7 still
+controls input. Production spawning is prerequisite-gated: the prepared-lane query reports
+unstaged native material. Slice 2 stages at the final path under the standby lease, depending on
+C5 P8 baseline adoption and continuous Codex rollout delivery. Cold goldens and drill/ABI/trace
+corpora are untouched. Linux validation is in §9.5; Darwin and real two-Mac acceptance are open.
+
 **B7 Redo policy.** Classify the interrupted step from its trace slice (C3): network access or
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool
 can reach the network is treated as "ask".
@@ -822,11 +848,11 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step; 2026-10-17: the W5 move built, uncommitted (manager → `HydrangeaWorkspaces`, engine → new `HydrangeaWorkspacesDarwin`), Darwin root build and container suites green (only the known failure), Linux green; 2026-10-18: D6's lifecycle half (reconcile/teardown/relocation/reclaim/prefetch/environment profile/inventory/`.pin` through `WorkspaceHost`) and X1's `WorkspaceControlPlane` and single gate transport built, uncommitted, Linux green, Darwin SDK green, root Darwin test run owed (a sibling's test file blocks the bundle); D6 still owes the Control buttons/readouts) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step; 2026-10-17: the W5 move built, uncommitted (manager → `HydrangeaWorkspaces`, engine → new `HydrangeaWorkspacesDarwin`), Darwin root build and container suites green (only the known failure), Linux green; 2026-10-18: D6's lifecycle half (reconcile/teardown/relocation/reclaim/prefetch/environment profile/inventory/`.pin` through `WorkspaceHost`) and X1's `WorkspaceControlPlane` and single gate transport built, uncommitted, Linux green, Darwin SDK green, root Darwin test run owed (a sibling's test file blocks the bundle); D6 Control buttons/readouts and VM operations now route through the host; X1 uses the portable manager on Linux and retires two zero-caller declarations; validation recorded in the dated note and C1 plan) |
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, uncommitted, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, uncommitted, Linux green, Darwin not run; next P6 runtime providers, P7 placement) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, uncommitted, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, uncommitted, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, uncommitted, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; next P8 fence, adoption, parking and trace) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1020,22 +1046,39 @@ tests with only the known `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostEx
 the SDK's Darwin suites 109/109. Linux: 397 SDK tests green. Purity 180 / 8 is unchanged. The
 other `AppStore` sites of D6 remain.
 
-*2026-10-18 (D6's lifecycle half and two X1 items built, uncommitted; details in the D6 and X1
-rows and §2.1/§2.4 of the C1 plan).*
-- **Lifecycle on the host.** The SDK `WorkspaceHost` gained defaulted lifecycle requirements:
-  reconcile, teardown, relocation, reclaim, prefetch, environment profile, inventory, and `.pin`
-  leases (the new `WorkspacePinLease`). Each takes a `WorkspaceFamilies` scope, so every site keeps
-  its order. `AppStore` reaches them through a lazy `NucleicWorkspaceHost(managing:macVMManager:)`
-  and no longer calls the managers for those operations. The Control buttons and readouts and the
-  VM-specific operations still call the managers.
-- **`ContainerControlPlane`** is now the SDK's `WorkspaceControlPlane` (app typealias, same errors).
-- **One gate transport.** The two gate transports are one `HydrangeaGateGuestTransport` over
-  per-engine `LinuxContainer` dialers. `HydrangeaWorkspaces` stays free of Containerization.
+*2026-10-18 (D6 lifecycle and Control/VM halves, X1 cleanup; details in the D6/X1 rows
+and §2.1/§2.4 of the C1 plan).*
+- **Lifecycle and Control on the host.** Defaulted `WorkspaceHost` requirements cover lifecycle,
+  inventory, pins, Control buttons/readouts and VM operations, each with its family scope.
+  `NucleicWorkspaceHost` forwards the old manager calls, and reclamation measures host-provided
+  storage roots. The app's existing VM presentation types are associated host values until that
+  manager moves; no duplicate readout model was introduced.
+- **Linux uses the portable manager.** `LinuxSupport.swift` no longer mirrors container policy or
+  naming. The runner's disabled local service is an explicit unavailable engine; a host may inject
+  an SDK engine. Portable targets still have no Containerization dependency.
+- **X1 cleanup.** Retired zero-caller `MaterializedContainerEntry` and deprecated
+  `MacVMManager.setEvictionPolicy` (including its stub mirror); aliases and the legacy spec init
+  with callers remain. `ContainerControlPlane` is the SDK's `WorkspaceControlPlane` with an app
+  alias. Both guest engines use one SDK `HydrangeaGateGuestTransport` over their own dialers;
+  RPCs, wire bytes and the golden expectations are unchanged.
 
-Linux: the SDK filter (481 tests) and NucleicCore are green. Darwin: the SDK package is green (382
-tests). The root build compiles everything except a sibling's untracked
-`UnknownBackendPersistenceTests.swift`, so the root container filter is owed. Purity 180 / 8 is
-unchanged; convergence 549/0.
+Validation for the Control/VM half is recorded in the C1 plan. Purity remains 180 / 8;
+convergence 549/0 and protocol-ABI fixtures 541/541 byte-identical. All three allowed Darwin
+host calls ran: build 1 hit B6's spawn Sendable error and a concurrent source edit (the D6
+forwarding error it also found was corrected); build 2 hit P11a's in-flight `HydrangeaToolServer`
+import/dependency change and an edit during compilation; build 3 hit B6's
+`AppStore+ProjectConvergence.swift:154` private `controllers` access and C5's
+`NucleicPlatformTools.swift:2713` `stderr` redeclaration, plus another concurrent source edit.
+Both requested root test
+filter groups remain unrun because no fresh root bundle linked. Logs are under
+`.build/c1d6b-darwin-{build,build-fix,final-build}.log`. The earlier lifecycle half's Darwin SDK
+run was green (382 tests). Linux live-tree validation encountered C5's in-flight test and shared
+filesystem ENFILE; the supervisor authorized container-local HEAD-plus-slice validation. The SDK
+build passes, its filter passes 482 Swift Testing tests in 123 suites plus 36 XCTest tests, and the
+root `NucleicCore` build and updated host-test type-check pass on an isolated HEAD-plus-slice
+snapshot. Stale vendored modules from the SDK test scratch were removed before the root build;
+no portable dependency or source guard changed. The shared scratch and temporary containers are
+removed after validation. Integrated live-tree gates remain with the wave verifier.
 
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
@@ -1240,6 +1283,16 @@ and the corpora byte-identical.
   suite 9, stable over three runs, and shown to fail with the owner's feed disabled); convergence
   549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux from a HEAD
   snapshot with these hunks. Darwin not run.
+
+*2026-10-18 (C5 P6/P7 built, uncommitted; plan §8.11–§8.12).* Runtime bridges send the flushed
+`laneOpSeq`, mount the grantor's lane checkout at the owner's guest path, and carry a structured
+write-back-pending completion note into the tool result after the 30 s fence wait. Placement
+requires lease serving, lane follow, policy, direct path and capacity, then ranks warm, native,
+RTT, always-on, load and device ID with a pinned table. Worktree guests acquire at first exec
+after the lane reset; P8 must replace the logical reservation before physical guest generation
+and adoption are authoritative. Linux SDK build and 336 tests are green; the app files parse,
+and the root type-check is assigned to the integrated wave verifier. Darwin CI remains owed.
+Corpora unchanged; convergence 549/0 and purity 180 / 8.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:

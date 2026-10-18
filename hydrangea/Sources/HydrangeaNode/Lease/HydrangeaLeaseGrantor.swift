@@ -348,6 +348,12 @@ actor HydrangeaLeaseGrantor {
         if running[key] == nil { running[key] = Running(borrower: borrower) }
     }
 
+    /// Whether a received command is still reserved at its forward-lane barrier.
+    func isExecAwaitingLane(leaseID: UUID, execID: UUID) -> Bool {
+        guard let process = running[ExecKey(leaseID: leaseID, execID: execID)] else { return false }
+        return process.task == nil && !process.ended
+    }
+
     /// The lane checkout applied `opSeq` for `session`: held commands it satisfies run.
     func laneApplied(through opSeq: UInt64, session: SessionID) async {
         for request in table.laneApplied(through: opSeq, session: session, now: clock.now()) {

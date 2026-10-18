@@ -2706,8 +2706,11 @@ actor NucleicPlatformTools {
                 stderr: stderr.isEmpty ? note : stderr + "\n" + note)
         }
 
-        let code = await handle.wait()
-        let (stdout, stderr) = await (out, err)
+        let completion = await WorkspaceCommandCompletion.wait(for: handle)
+        let code = completion.exitCode
+        let (stdout, childStderr) = await (out, err)
+        let completionNote = NucleicWorkspaceExec.completionNote(completion.note)
+        let stderr = completionNote.map { childStderr.isEmpty ? $0 : childStderr + "\n" + $0 } ?? childStderr
         if let source = killedContainerStalls.removeValue(forKey: stallID) {
             let note = Self.stallKillResultNote(
                 location: "Linux container", processScope: "guest process group", source: source)
@@ -2896,7 +2899,9 @@ actor NucleicPlatformTools {
         // unaffected. No-op when no Managed Git credential is configured. GH_CONFIG_DIR is dropped: it
         // carries only `git_protocol: ssh` (no gh auth), and forcing it would break gh's *API* auth when
         // no token is set (gh resolves auth from GH_TOKEN or the host gh login instead); SSH is pinned.
-        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost()
+        // The agent's own host command: the session is the explicit context, so the delivery is
+        // reported to the trace (C3 A6; label and consumer only, never the key).
+        let (gitEnv, gitCleanup) = GitHubCredentialProvisioner.provisionHost(session: sessionID)
         defer { gitCleanup() }
         var env = gitEnv
         env.removeValue(forKey: "GH_CONFIG_DIR")

@@ -378,6 +378,7 @@ extension AppStore {
     /// non-empty. Called once the device identity resolves and again when the set changes. An
     /// empty set installs nothing, so the default build runs no monitor at all.
     func applyHydrangeaAutomaticFailover() async {
+        await reconcileStandbyPrewarm()
         guard let node = hydrangeaNode else { return }
         let ids = automaticFailoverProjectIDs
         if !ids.isEmpty, !hydrangeaAutomaticFailoverInstalled,
@@ -411,6 +412,7 @@ extension AppStore {
     func automaticFailoverObservations(
         localDeviceID: String
     ) async throws -> [HydrangeaResuscitationObservation] {
+        await reconcileStandbyPrewarm()
         var observations: [HydrangeaResuscitationObservation] = []
         let relayReachable = syncActiveTransports.contains(.relay)
         for candidate in (resuscitationCandidates ?? [:]).values {

@@ -8,9 +8,9 @@
 // these directly.
 //
 // Compiled on every platform. The container manager and engine halves follow where their files
-// compile (the real manager everywhere but Linux, the Apple-containerization engine where
+// compile (the portable container manager everywhere, the Apple-containerization engine where
 // `Containerization` imports, the VM manager and engine on macOS only); elsewhere the host builds the
-// LinuxSupport.swift stubs.
+// LinuxSupport.swift VM stubs.
 import Foundation
 import HydrangeaCore
 #if canImport(Containerization)
@@ -173,7 +173,6 @@ extension NucleicWorkspaceHost {
 }
 #endif
 
-#if !os(Linux)
 extension NucleicWorkspaceHost {
     /// The container manager over an SDK engine (the Apple-containerization engine conforms
     /// natively): this host's naming, policy, delegate, provisioner, gate and spawn timeouts.
@@ -188,13 +187,12 @@ extension NucleicWorkspaceHost {
         containerManager(engine: ContainerManager.workspaceEngine(engine))
     }
 }
-#else
+#if os(Linux)
 extension NucleicWorkspaceHost {
-    /// Linux builds the LinuxSupport.swift stub manager, which has no engine seam; it reports
-    /// removals to this host's delegate.
+    /// Runners still run directly in their sandbox; retain the unavailable service until an engine
+    /// is explicitly supplied, using the same portable policy actor as every other host.
     public func containerManager() -> ContainerManager {
-        let delegate = hostDelegate
-        return ContainerManager(onSharedContainerRemoved: { await delegate.sharedWorkspaceRemoved($0) })
+        containerManager(engine: UnavailableContainerWorkspaceEngine())
     }
 }
 #endif
@@ -250,8 +248,8 @@ extension MacVMManager {
 
 // The store's host-wide workspace calls, over the managers ``NucleicWorkspaceHost/init(managing:macVMManager:)``
 // adopted. Each forwards to exactly the manager calls the store used to make, in the same order, so
-// nothing a user sees changes; on Linux and Windows the VM half (and on Linux the container half)
-// reaches the LinuxSupport.swift stubs, which do nothing, as before.
+// nothing a user sees changes; on Linux and Windows the VM half reaches the LinuxSupport.swift
+// stubs, which do nothing, as before.
 extension NucleicWorkspaceHost {
     public func reconcile(keep: WorkspaceOwnerKeep) async {
         // Concurrent, as launch reconcile always ran the two disk passes.
@@ -370,5 +368,192 @@ struct NucleicSpawnTimeoutSource: ContainerSpawnTimeoutSource {
         }
         continuation.onTermination = { _ in relay.cancel() }
         return stream
+    }
+}
+
+// MARK: - Control and VM operations (C1 D6)
+
+extension NucleicWorkspaceHost {
+    public typealias ControlEntry = ControlContainerEntry
+    public typealias CLIUpdateResult = AgentCLIUpdateResult
+    public typealias MaintenanceInfo = MacVMMaintenanceInfo
+    public typealias BaseProgress = MacVMBaseProgress
+    public typealias BaseStatus = MacVMBaseStatus
+    public typealias VMLogLine = MacVMLogLine
+    public typealias SurfaceHost = any MacVMSurfaceHost
+
+    public func storageRoots(_ families: WorkspaceFamilies) -> [URL] {
+        var roots: [URL] = []
+        if families.contains(.containers), let root = containerWorkspaces?.sandboxStorageRoot { roots.append(root) }
+        if families.contains(.vms), let root = vmWorkspaces?.storageRoot { roots.append(root) }
+        return roots
+    }
+    public func controlContainerStatus(_ families: WorkspaceFamilies) async -> (exists: Bool, running: Bool) {
+        guard families.contains(.containers) else { return (false, false) }
+        return await containerWorkspaces?.controlContainerStatus() ?? (false, false)
+    }
+    public func controlContainers(_ families: WorkspaceFamilies) async -> [ControlEntry] {
+        guard families.contains(.containers) else { return [] }
+        return await containerWorkspaces?.controlContainers() ?? []
+    }
+    public func controlContainerUsages(_ families: WorkspaceFamilies, of names: Set<String>?) async -> [String: WorkspaceUsageSample] {
+        guard families.contains(.containers) else { return [:] }
+        return await containerWorkspaces?.controlContainerUsages(of: names) ?? [:]
+    }
+    public func controlDownloadProgress(_ families: WorkspaceFamilies) async -> WorkspaceDownloadProgress? {
+        guard families.contains(.containers) else { return nil }
+        return await containerWorkspaces?.controlDownloadProgress()
+    }
+    public func restartShared(_ families: WorkspaceFamilies) async {
+        guard families.contains(.containers) else { return }
+        await containerWorkspaces?.restartShared()
+    }
+    public func recreateShared(_ families: WorkspaceFamilies) async {
+        guard families.contains(.containers) else { return }
+        await containerWorkspaces?.recreateShared()
+    }
+    public func teardownShared(_ families: WorkspaceFamilies) async {
+        guard families.contains(.containers) else { return }
+        await containerWorkspaces?.teardownShared()
+    }
+    public func reclaimMemoryNow(_ families: WorkspaceFamilies) async {
+        guard families.contains(.containers) else { return }
+        await containerWorkspaces?.reclaimMemoryNow()
+    }
+    public func pruneUnusedImages(_ families: WorkspaceFamilies, projectImages: Set<String>) async -> Int {
+        guard families.contains(.containers) else { return 0 }
+        return await containerWorkspaces?.pruneUnusedImages(projectImages: projectImages) ?? 0
+    }
+    public func checkImageUpdate(_ families: WorkspaceFamilies) async -> WorkspaceImageUpdateStatus {
+        guard families.contains(.containers) else { return .idle }
+        return await containerWorkspaces?.checkImageUpdate() ?? .idle
+    }
+    public func updateAgentCLIs(_ families: WorkspaceFamilies) async -> [CLIUpdateResult] {
+        guard families.contains(.containers) else { return [] }
+        return await containerWorkspaces?.updateAgentCLIs() ?? []
+    }
+    public func requestControlPlaneRecovery(_ families: WorkspaceFamilies, name: String) async {
+        guard families.contains(.containers) else { return }
+        await containerWorkspaces?.requestControlPlaneRecovery(name: name)
+    }
+    public func vmChanges(_ families: WorkspaceFamilies) async -> AsyncStream<[VMEntry]> {
+        guard families.contains(.vms) else { return AsyncStream { $0.yield([]); $0.finish() } }
+        return await vmWorkspaces?.vmChanges() ?? AsyncStream { $0.yield([]); $0.finish() }
+    }
+    public func baseMaintenanceVM(_ families: WorkspaceFamilies) async -> MaintenanceInfo? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.baseMaintenanceVM()
+    }
+    public func baseProgress(_ families: WorkspaceFamilies) async -> BaseProgress? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.baseProgress()
+    }
+    public func baseBuildGuest(_ families: WorkspaceFamilies) async -> WorkspaceGuestOS? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.baseBuildGuest()
+    }
+    public func baseImageOSVersion(_ families: WorkspaceFamilies) async -> String? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.baseImageOSVersion()
+    }
+    public func baseStatus(_ families: WorkspaceFamilies) async -> BaseStatus? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.baseStatus()
+    }
+    public func linuxBaseStatus(_ families: WorkspaceFamilies) async -> BaseStatus? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.linuxBaseStatus()
+    }
+    public func sampleResourceUsage(_ families: WorkspaceFamilies, name: String) async -> WorkspaceUsageSample? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.sampleResourceUsage(name: name)
+    }
+    public func captureScreen(_ families: WorkspaceFamilies, name: String) async -> String? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.captureScreen(name: name)
+    }
+    public func captureScreenData(_ families: WorkspaceFamilies, name: String) async -> Data? {
+        guard families.contains(.vms) else { return nil }
+        return await vmWorkspaces?.captureScreenData(name: name)
+    }
+    public func isWorkingInBackground(_ families: WorkspaceFamilies, name: String) async -> Bool {
+        guard families.contains(.vms) else { return false }
+        return await vmWorkspaces?.isWorkingInBackground(name: name) ?? false
+    }
+    public func isWaiting(_ families: WorkspaceFamilies, name: String) async -> Bool {
+        guard families.contains(.vms) else { return false }
+        return await vmWorkspaces?.isWaiting(name: name) ?? false
+    }
+    public func backgroundLog(_ families: WorkspaceFamilies, name: String) async -> [VMLogLine] {
+        guard families.contains(.vms) else { return [] }
+        return await vmWorkspaces?.backgroundLog(name: name) ?? []
+    }
+    public func suspendIfIdle(_ families: WorkspaceFamilies, owner: SessionID) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.suspendIfIdle(owner)
+    }
+    public func scheduleDoneReap(_ families: WorkspaceFamilies, owner: SessionID, stillDone: @escaping @Sendable () async -> Bool) async {
+        guard families.contains(.vms) else { return  }
+        await vmWorkspaces?.scheduleDoneReap(owner, stillDone: stillDone)
+    }
+    public func stop(_ families: WorkspaceFamilies, name: String) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.stop(name: name)
+    }
+    public func installApps(_ families: WorkspaceFamilies, name: String, appPaths: [String]) async throws -> [String] {
+        guard families.contains(.vms) else { return [] }
+        return try await vmWorkspaces?.installApps(name: name, appPaths: appPaths) ?? []
+    }
+    public func installAppsIntoBase(_ families: WorkspaceFamilies, appPaths: [String]) async throws -> [String] {
+        guard families.contains(.vms) else { return [] }
+        return try await vmWorkspaces?.installAppsIntoBase(appPaths: appPaths) ?? []
+    }
+    public func installPackages(_ families: WorkspaceFamilies, name: String, packageIDs: [String]) async throws -> [String] {
+        guard families.contains(.vms) else { return [] }
+        return try await vmWorkspaces?.installPackages(name: name, packageIDs: packageIDs) ?? []
+    }
+    public func installPackagesIntoBase(_ families: WorkspaceFamilies, packageIDs: [String]) async throws -> [String] {
+        guard families.contains(.vms) else { return [] }
+        return try await vmWorkspaces?.installPackagesIntoBase(packageIDs: packageIDs) ?? []
+    }
+    public func buildBaseImage(_ families: WorkspaceFamilies, localRestoreImagePath: String?) async throws {
+        guard families.contains(.vms) else { return }
+        try await vmWorkspaces?.buildBaseImage(localRestoreImagePath: localRestoreImagePath)
+    }
+    public func deleteBaseImage(_ families: WorkspaceFamilies, includingRestoreImages: Bool, force: Bool) async throws {
+        guard families.contains(.vms) else { return }
+        try await vmWorkspaces?.deleteBaseImage(includingRestoreImages: includingRestoreImages, force: force)
+    }
+    public func buildLinuxBaseImage(_ families: WorkspaceFamilies) async throws {
+        guard families.contains(.vms) else { return }
+        try await vmWorkspaces?.buildLinuxBaseImage()
+    }
+    public func deleteLinuxBaseImage(_ families: WorkspaceFamilies, force: Bool) async throws {
+        guard families.contains(.vms) else { return }
+        try await vmWorkspaces?.deleteLinuxBaseImage(force: force)
+    }
+    public func revalidateBaseMDMPolicy(_ families: WorkspaceFamilies) async throws {
+        guard families.contains(.vms) else { return }
+        _ = try await vmWorkspaces?.revalidateBaseMDMPolicy()
+    }
+    public func forceCancelBaseWork(_ families: WorkspaceFamilies) async -> String {
+        guard families.contains(.vms) else { return "" }
+        return await vmWorkspaces?.forceCancelBaseWork() ?? ""
+    }
+    public func reprovisionStaleBaseImagesIfNeeded(_ families: WorkspaceFamilies) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.reprovisionStaleBaseImagesIfNeeded()
+    }
+    public func presentOperatorAssist(_ families: WorkspaceFamilies, name: String, visible: Bool) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.presentOperatorAssist(name: name, visible: visible)
+    }
+    public func setBaseProvisionObserver(_ families: WorkspaceFamilies, visible: Bool) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.setBaseProvisionObserver(visible: visible)
+    }
+    public func setSurfaceHost(_ families: WorkspaceFamilies, host: SurfaceHost) async {
+        guard families.contains(.vms) else { return }
+        await vmWorkspaces?.setSurfaceHost(host)
     }
 }

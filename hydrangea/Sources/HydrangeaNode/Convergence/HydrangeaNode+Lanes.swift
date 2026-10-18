@@ -43,6 +43,17 @@ public struct HydrangeaLaneRestore: Sendable {
 /// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
 /// mirror store and configuration.
 public extension HydrangeaNode {
+    /// Read-only B6 staging prerequisite. Today's lane is renamed and its native file placed
+    /// during takeover, so it is never safe to attach a provider at the final path yet.
+    /// Slice 2 will report a staged identity under the standby lease, after C5's baseline adopt.
+    func preparedLaneMaterial(for session: SessionID) async -> HydrangeaPreparedLaneMaterial? {
+        guard let service = laneService,
+              let tree = await service.leaseCheckoutTree(session),
+              let seq = await service.leaseCheckoutApplied(session) else { return nil }
+        return HydrangeaPreparedLaneMaterial(
+            checkoutPath: tree.path, laneOpSeq: seq, nativeFilesStaged: false)
+    }
+
     /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
     /// owns: its lane's pending changes go out, then a step fence to every follower (B5 §3.5).
     func noteStepCheckpoint(
@@ -181,6 +192,28 @@ public extension HydrangeaNode {
                 }
             }
         }
+    }
+}
+
+/// Facts only: presence of a lane does not imply a provider can resume it in place.
+public struct HydrangeaPreparedLaneMaterial: Sendable, Equatable {
+    public let checkoutPath: String
+    public let laneOpSeq: UInt64
+    public let nativeFilesStaged: Bool
+    public let nativePath: String?
+    public let nativeRevision: String?
+    public let backendSessionID: String?
+    public let workspaceGeneration: UInt64?
+    public init(checkoutPath: String, laneOpSeq: UInt64, nativeFilesStaged: Bool,
+                nativePath: String? = nil, nativeRevision: String? = nil,
+                backendSessionID: String? = nil, workspaceGeneration: UInt64? = nil) {
+        self.checkoutPath = checkoutPath
+        self.laneOpSeq = laneOpSeq
+        self.nativeFilesStaged = nativeFilesStaged
+        self.nativePath = nativePath
+        self.nativeRevision = nativeRevision
+        self.backendSessionID = backendSessionID
+        self.workspaceGeneration = workspaceGeneration
     }
 }
 

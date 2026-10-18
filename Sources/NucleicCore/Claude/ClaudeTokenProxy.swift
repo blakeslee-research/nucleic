@@ -141,6 +141,18 @@ public actor ClaudeTokenProxy {
         }
     }
 
+    /// Told, with this proxy's consumer label only, each time a request was served a broker token.
+    /// Never given the token (C3 A6). The binder owns session attribution: the proxy has no request
+    /// level session metadata (it does not authenticate inbound requests), so a host proxy built for
+    /// one session binds that session's observer, and nothing else reports.
+    public typealias CredentialServedObserver = @Sendable (_ consumer: String) -> Void
+    public static let credentialConsumer = "claude-token-proxy"
+    private var credentialServed: CredentialServedObserver?
+
+    public func setCredentialServedObserver(_ observer: CredentialServedObserver?) {
+        credentialServed = observer
+    }
+
     private let tokenProvider: TokenProvider
     private let upstream: Upstream
     private let limitPolicy: LimitPolicy
@@ -234,6 +246,7 @@ public actor ClaudeTokenProxy {
         if let bearer = await tokenProvider(), !bearer.isEmpty {
             headers.removeAll { $0.name.caseInsensitiveCompare("authorization") == .orderedSame }
             headers.append((name: "Authorization", value: "Bearer \(bearer)"))
+            credentialServed?(Self.credentialConsumer)
         }
         let forwarded = UpstreamRequest(
             method: request.method, path: request.path, headers: headers, body: request.body)
@@ -304,6 +317,7 @@ public actor ClaudeTokenProxy {
         if let bearer = await tokenProvider(), !bearer.isEmpty {
             headers.removeAll { $0.name.caseInsensitiveCompare("authorization") == .orderedSame }
             headers.append((name: "Authorization", value: "Bearer \(bearer)"))
+            credentialServed?(Self.credentialConsumer)
         }
         let forwarded = UpstreamRequest(
             method: incoming.method, path: incoming.path, headers: headers,

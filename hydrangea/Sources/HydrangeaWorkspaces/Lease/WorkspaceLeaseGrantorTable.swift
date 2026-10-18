@@ -288,7 +288,7 @@ public struct WorkspaceLeaseGrantorTable: Sendable {
         heard(from: entry.borrowerDeviceID, now: now)
         entry = entries[request.leaseID] ?? entry
         guard entry.seen.insert(request.execID).inserted else { return .duplicate }
-        if let wanted = request.laneOpSeq, (laneAppliedOpSeq ?? 0) < wanted {
+        if let wanted = request.laneOpSeq, laneAppliedOpSeq.map({ $0 < wanted }) ?? true {
             let deadline = now.addingTimeInterval(configuration.execBarrier)
             waiting.append(Waiting(request: request, opSeq: wanted, deadline: deadline))
             entries[request.leaseID] = entry

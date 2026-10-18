@@ -2836,6 +2836,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Whether the node's automatic failover monitor has been installed with the app's activation
     /// port (`applyHydrangeaAutomaticFailover`); it installs the first time a project opts in.
     @ObservationIgnored var hydrangeaAutomaticFailoverInstalled = false
+    @ObservationIgnored var hydrangeaPrewarmPolicy = AgentPrewarmPolicy(
+        configuration: .init(idleBudget: UserDefaults.standard.object(
+            forKey: "nucleic.resuscitation.prewarmIdleSeconds") as? Double ?? 60))
+    @ObservationIgnored var hydrangeaPrewarmIdentities: [SessionID: AgentPrewarmIdentity] = [:]
     /// Synchronous main-actor projection of the selected claim authority. This is the safety read
     /// for app guards; node events are only a redundant observable mirror.
     private var transferClaimSnapshot = HydrangeaTransferClaimSnapshot(
@@ -5568,9 +5572,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Nil when the transcript is gone; throws `AgentPluginRegistryError.notInstalled` when no linked
     /// plugin serves the session's backend (A2 P9e).
-    private func reconstructController(
+    func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
-        pendingApprovals: [ApprovalRequest] = []
+        pendingApprovals: [ApprovalRequest] = [], warmedBackend: (any AgentBackend)? = nil
     ) throws -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
         guard let writer = try? TranscriptWriter.appOwned(
@@ -5584,7 +5588,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 sessionID: session.id, path: path, branch: branch,
                 baseSHA: baseSHA, createdAt: session.createdAt)
         }
-        guard let backend = backendFactory(session) else {
+        guard let backend = warmedBackend ?? backendFactory(session) else {
             throw AgentPluginRegistryError.notInstalled(session.backend)
         }
         let orchestra = restoredOrchestraHandlers(for: session, in: project)
@@ -6755,7 +6759,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// host RAM now; the on-disk clone stays, so the chat transparently reboots it on its next turn.
     /// No-op when the VM service isn't wired into this build.
     public func stopControlVM(name: String) async {
-        await macVMManager?.stop(name: name)
+        await workspaceHost.stop(.vms, name: name)
     }
 
     /// Remove Nucleic's shared primary control container once no live, non-archived session
@@ -6765,11 +6769,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// no-op while any control session survives — its bind mounts are stable, so a later
     /// control session simply recreates it. Launch-time `reconcile` is the backstop.
     private func reapSharedControlContainerIfUnused() async {
-        guard let containerManager else { return }
+        guard containerManager != nil else { return }
         let stillUsed = summaries.contains { s in
             !s.archived && (projectsByID[s.projectID]?.usesSharedControlContainer ?? false)
         }
-        if !stillUsed { await containerManager.teardownShared() }
+        if !stillUsed { await workspaceHost.teardownShared(.containers) }
     }
 
     /// Force-rebuild the shared Nucleic Control sandbox (Settings → Control → "Force re-creation"):
@@ -6778,8 +6782,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// service is off or no manager is wired. A control session mid-turn will lose its container
     /// and must retry, so this is a deliberate user action, not automatic.
     public func recreateControlSandbox() async {
-        guard let containerManager else { return }
-        await containerManager.recreateShared()
+        guard containerManager != nil else { return }
+        await workspaceHost.recreateShared(.containers)
     }
 
     /// Restart the shared Nucleic Control container in place. Routine memory reclamation is now
@@ -6788,16 +6792,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// image and instrumentation, just reboots the VM. Skips a container mid-turn. No-op when the
     /// service is off / unwired.
     public func restartControlSandbox() async {
-        guard let containerManager else { return }
-        await containerManager.restartShared()
+        guard containerManager != nil else { return }
+        await workspaceHost.restartShared(.containers)
     }
 
     /// Force an immediate balloon-reclaim pass (Settings → Control → "Reclaim memory now") so idle
     /// guest memory is returned to the host now rather than at the autoballoon loop's next tick.
     /// No-op when the service is off / unwired or memory management is set to Off.
     public func reclaimControlMemory() async {
-        guard let containerManager else { return }
-        await containerManager.reclaimMemoryNow()
+        guard containerManager != nil else { return }
+        await workspaceHost.reclaimMemoryNow(.containers)
     }
 
     /// Check for and apply agent-CLI updates in the running control container(s) (Settings → Control
@@ -6807,8 +6811,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// control container is currently running). Lighter than `recreateControlSandbox`, which re-pulls
     /// the whole base image.
     public func updateControlAgentCLIs() async -> [AgentCLIUpdateResult] {
-        guard let containerManager else { return [] }
-        return await containerManager.updateAgentCLIs()
+        guard containerManager != nil else { return [] }
+        return await workspaceHost.updateAgentCLIs(.containers)
     }
 
     // MARK: - Sandbox base-image asset auto-update
@@ -6822,11 +6826,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// have a verdict.
     @discardableResult
     public func checkForImageUpdate(userInitiated: Bool = false) async -> ImageUpdateStatus {
-        guard let containerManager, ContainerServiceSettings.serviceEnabled else {
+        guard containerManager != nil, ContainerServiceSettings.serviceEnabled else {
             return imageUpdateStatus
         }
         if userInitiated { imageUpdateStatus = .checking }
-        let status = await containerManager.checkImageUpdate()
+        let status = await workspaceHost.checkImageUpdate(.containers)
         imageUpdateStatus = status
         return status
     }
@@ -7049,32 +7053,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The one-time base-image build progress (download / install / provision), for the panel's bar.
     /// `nil` when nothing is building. No-op → `nil` when no manager is wired.
     public func macVMBaseProgress() async -> MacVMBaseProgress? {
-        await macVMManager?.baseProgress()
+        await workspaceHost.baseProgress(.vms)
     }
 
     /// Which guest OS the in-flight base build is for (`nil` when none is / no manager is wired). Lets
     /// the settings panel re-derive whether a macOS or Linux base is building after the user navigates
     /// out of and back into Settings — which resets the panel's view-local flags but not this state.
     public func macVMBaseBuildGuest() async -> GuestOS? {
-        await macVMManager?.baseBuildGuest() ?? nil
+        await workspaceHost.baseBuildGuest(.vms) ?? nil
     }
 
     /// The installed guest macOS version of the base image (e.g. "27.0"), for the panel. `nil` when no
     /// base exists or it lacks version metadata.
     public func macVMBaseOSVersion() async -> String? {
-        await macVMManager?.baseImageOSVersion()
+        await workspaceHost.baseImageOSVersion(.vms)
     }
 
     /// The base image's provisioning status (installed / exec-ready / computer-use-ready), for the
     /// panel — drives the "needs SIP disabled once" guidance and the Recovery button.
     public func macVMBaseStatus() async -> MacVMBaseStatus {
-        await macVMManager?.baseStatus() ?? MacVMBaseStatus()
+        await workspaceHost.baseStatus(.vms) ?? MacVMBaseStatus()
     }
 
     /// Inject the app-layer host-side computer-use surface (VZVirtualMachineView capture + HID),
     /// wired once at app startup so computer use runs SIP-free through the guest's virtual display.
     public func setMacVMSurfaceHost(_ host: any MacVMSurfaceHost) async {
-        await macVMManager?.setSurfaceHost(host)
+        await workspaceHost.setSurfaceHost(.vms, host: host)
     }
 
     /// The macOS VMs currently running (per-session guests), for the panel's live list.
@@ -7088,13 +7092,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// snapshot, then one snapshot per registry transition. A host without the VM service yields
     /// one empty snapshot and finishes, so a consumer degrades to its defensive backstop poll.
     public func macVMChanges() async -> AsyncStream<[MacVMEntry]> {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             return AsyncStream { continuation in
                 continuation.yield([])
                 continuation.finish()
             }
         }
-        return await macVMManager.vmChanges()
+        return await workspaceHost.vmChanges(.vms)
     }
 
     /// Copy the currently-configured "Included apps" (``MacVMSettings/bundledAppPaths``) into every
@@ -7102,17 +7106,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// a short, human-readable summary for the settings panel (how many VMs got the apps, and any
     /// per-VM failures). Never throws — a VM that fails is folded into the summary.
     public func pushIncludedAppsToRunningMacVMs() async -> String {
-        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        guard macVMManager != nil else { return "The macOS VM service isn't available in this build." }
         let apps = MacVMSettings.bundledAppPaths
         guard !apps.isEmpty else { return "No included apps are configured to copy." }
-        let running = await macVMManager.runningVMs()
+        let running = await workspaceHost.inventory(.vms).vms
         guard !running.isEmpty else { return "No macOS VMs are running to copy into." }
 
         var succeeded = 0
         var failures: [String] = []
         for vm in running {
             do {
-                let installed = try await macVMManager.installApps(name: vm.name, appPaths: apps)
+                let installed = try await workspaceHost.installApps(.vms, name: vm.name, appPaths: apps)
                 if !installed.isEmpty { succeeded += 1 }
             } catch {
                 failures.append("\(vm.name): \(error)")
@@ -7136,11 +7140,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// session clone includes them. Returns a short, human-readable summary for the settings panel;
     /// never throws — a failure is folded into the message.
     public func addIncludedAppsToMacVMBase() async -> String {
-        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        guard macVMManager != nil else { return "The macOS VM service isn't available in this build." }
         let apps = MacVMSettings.bundledAppPaths
         guard !apps.isEmpty else { return "No included apps are configured to add." }
         do {
-            let installed = try await macVMManager.installAppsIntoBase(appPaths: apps)
+            let installed = try await workspaceHost.installAppsIntoBase(.vms, appPaths: apps)
             let n = installed.count
             guard n > 0 else { return "No apps were added (the selected bundles no longer exist)." }
             return "Added \(n) app\(n == 1 ? "" : "s") to the base image. New VMs will include "
@@ -7155,17 +7159,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Returns a short, human-readable summary for the settings panel. Never throws — a VM that fails is
     /// folded into the summary.
     public func pushSelectedPackagesToRunningMacVMs() async -> String {
-        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        guard macVMManager != nil else { return "The macOS VM service isn't available in this build." }
         let ids = MacVMSettings.selectedPackageIDs
         guard !ids.isEmpty else { return "No common packages are selected to install." }
-        let running = await macVMManager.runningVMs()
+        let running = await workspaceHost.inventory(.vms).vms
         guard !running.isEmpty else { return "No macOS VMs are running to install into." }
 
         var succeeded = 0
         var failures: [String] = []
         for vm in running {
             do {
-                let installed = try await macVMManager.installPackages(name: vm.name, packageIDs: ids)
+                let installed = try await workspaceHost.installPackages(.vms, name: vm.name, packageIDs: ids)
                 if !installed.isEmpty { succeeded += 1 }
             } catch {
                 failures.append("\(vm.name): \(error)")
@@ -7188,11 +7192,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// rebuild (the engine boots the base briefly, installs them, and powers it off), so every future
     /// session clone includes them. Returns a short, human-readable summary; never throws.
     public func addSelectedPackagesToMacVMBase() async -> String {
-        guard let macVMManager else { return "The macOS VM service isn't available in this build." }
+        guard macVMManager != nil else { return "The macOS VM service isn't available in this build." }
         let ids = MacVMSettings.selectedPackageIDs
         guard !ids.isEmpty else { return "No common packages are selected to add." }
         do {
-            let installed = try await macVMManager.installPackagesIntoBase(packageIDs: ids)
+            let installed = try await workspaceHost.installPackagesIntoBase(.vms, packageIDs: ids)
             let n = installed.count
             guard n > 0 else { return "No packages were installed (none of the selection succeeded)." }
             return "Added \(n) package\(n == 1 ? "" : "s") to the base image. New VMs will include "
@@ -7205,23 +7209,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// The current GUI screenshot (base64 JPEG) of a running per-session macOS VM, for the live monitor
     /// panel. `nil` when the service isn't wired, the VM isn't running, or capture is unavailable.
     public func captureMacVMScreen(name: String) async -> String? {
-        guard let macVMManager else { return nil }
-        return await macVMManager.captureScreen(name: name)
+        guard macVMManager != nil else { return nil }
+        return await workspaceHost.captureScreen(.vms, name: name)
     }
 
     /// Raw JPEG `Data` of a running per-session VM's screen for the live monitor's fast path — skips the
     /// base64 encode/decode round-trip the `String` overload incurs. `nil` when unavailable.
     public func captureMacVMScreenData(name: String) async -> Data? {
-        guard let macVMManager else { return nil }
-        return await macVMManager.captureScreenData(name: name)
+        guard macVMManager != nil else { return nil }
+        return await workspaceHost.captureScreenData(.vms, name: name)
     }
     /// Whether the named per-session VM is running a headless `mac_vm_exec` / `linux_vm_exec` command
     /// right now with no screen-driving computer action in flight — the guest is working but its screen
     /// is static. The live monitor polls this to overlay a "Working in the background…" hint so a frozen
     /// frame doesn't read as a hang. `false` when the service isn't wired.
     public func macVMWorkingInBackground(name: String) async -> Bool {
-        guard let macVMManager else { return false }
-        return await macVMManager.isWorkingInBackground(name: name)
+        guard macVMManager != nil else { return false }
+        return await workspaceHost.isWorkingInBackground(.vms, name: name)
     }
 
     /// Whether the named per-session VM should read as **Waiting…** on the live monitor: powered on but
@@ -7230,8 +7234,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// actions, so the overlay surfaces only when the agent has genuinely stopped driving the guest.
     /// `false` when the service isn't wired.
     public func macVMIsWaiting(name: String) async -> Bool {
-        guard let macVMManager else { return false }
-        return await macVMManager.isWaiting(name: name)
+        guard macVMManager != nil else { return false }
+        return await workspaceHost.isWaiting(.vms, name: name)
     }
 
     /// A rolling tail of the named per-session VM's recent `mac_vm_exec` output — stdout, stderr, and the
@@ -7239,8 +7243,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// while ``macVMWorkingInBackground(name:)`` holds, so a headless-busy guest shows *what* it's running
     /// rather than just a frozen frame. Empty when the service isn't wired or the VM has run nothing.
     public func macVMBackgroundLog(name: String) async -> [MacVMLogLine] {
-        guard let macVMManager else { return [] }
-        return await macVMManager.backgroundLog(name: name)
+        guard macVMManager != nil else { return [] }
+        return await workspaceHost.backgroundLog(.vms, name: name)
     }
 
     /// Show or hide the **operator-assist viewer** for the named session VM — the live, interactive
@@ -7248,7 +7252,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// true` brings it on-screen (over which the walkthrough popup floats); `false` returns it
     /// off-screen once the hand-off is done. No-op when the VM service isn't wired.
     public func presentMacVMOperatorViewer(name: String, visible: Bool) async {
-        await macVMManager?.presentOperatorAssist(name: name, visible: visible)
+        await workspaceHost.presentOperatorAssist(.vms, name: name, visible: visible)
     }
 
     /// Kick off the (long, one-time) golden base-image build: download + install macOS, create the
@@ -7257,13 +7261,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// on an already-installed base it re-runs only provisioning (the "disable SIP, Build again" path).
     /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
     public func buildMacVMBaseImage(localRestoreImagePath: String? = nil) async throws {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
         // Run through a retained child task so ``forceCancelMacVMBaseWork()`` can actually cancel the
         // build, not just clear the engine's flags. The panel awaits this call, so without a handle the
         // only owner of the running build was the caller's own await and a wedged pass was unkillable.
-        let task = Task { try await macVMManager.buildBaseImage(localRestoreImagePath: localRestoreImagePath) }
+        let workspaceHost = workspaceHost
+        let task = Task { try await workspaceHost.buildBaseImage(.vms, localRestoreImagePath: localRestoreImagePath) }
         macVMBaseWorkTask = task
         defer { if macVMBaseWorkTask == task { macVMBaseWorkTask = nil } }
         try await task.value
@@ -7280,8 +7285,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func forceCancelMacVMBaseWork() async -> String {
         macVMBaseWorkTask?.cancel()
         macVMBaseWorkTask = nil
-        guard let macVMManager else { return "The macOS VM service isn't wired in this build." }
-        return await macVMManager.forceCancelBaseWork()
+        guard macVMManager != nil else { return "The macOS VM service isn't wired in this build." }
+        return await workspaceHost.forceCancelBaseWork(.vms)
     }
 
     /// Re-run **only** the mandatory MDM enrollment/policy pass against the already-built base. Minutes
@@ -7290,10 +7295,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// provisioning recipe: the toolchain and readiness passes have not run, so a success here means
     /// "enrollment works now", not "this base is publishable". Throws so the panel can surface it.
     public func revalidateMacVMBaseMDMPolicy() async throws {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
-        try await macVMManager.revalidateBaseMDMPolicy()
+        try await workspaceHost.revalidateBaseMDMPolicy(.vms)
     }
 
     /// Force a re-provision of any engine-built VM base (macOS + Linux) whose provisioning recipe is
@@ -7302,7 +7307,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// background Task in the app's launch sequence). A no-op when the VM service isn't wired, no base
     /// is built, or every base is already current.
     public func reprovisionStaleMacVMBasesIfNeeded() async {
-        await macVMManager?.reprovisionStaleBaseImagesIfNeeded()
+        await workspaceHost.reprovisionStaleBaseImagesIfNeeded(.vms)
     }
 
     /// Delete the built base image so the next ``buildMacVMBaseImage(localRestoreImagePath:)`` reinstalls
@@ -7316,21 +7321,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func deleteMacVMBaseImage(
         includingRestoreImages: Bool, force: Bool = true
     ) async throws {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             throw MacVMError.unavailable("the macOS VM service isn't wired in this build")
         }
         if force {
             macVMBaseWorkTask?.cancel()
             macVMBaseWorkTask = nil
         }
-        try await macVMManager.deleteBaseImage(
+        try await workspaceHost.deleteBaseImage(.vms,
             includingRestoreImages: includingRestoreImages, force: force)
     }
 
     /// Show or hide the diagnostic monitor window for the in-flight base build — a live
     /// `VZVirtualMachineView` of the provisioning guest, for watching a build that's stuck.
     public func setMacVMBaseObserver(visible: Bool) async {
-        await macVMManager?.setBaseProvisionObserver(visible: visible)
+        await workspaceHost.setBaseProvisionObserver(.vms, visible: visible)
     }
 
     // MARK: - Linux VM base image (settings panel)
@@ -7339,18 +7344,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// the settings panel. Shares the build-progress bar with the macOS base via ``macVMBaseProgress()``
     /// (only one base builds at a time).
     public func linuxVMBaseStatus() async -> MacVMBaseStatus {
-        await macVMManager?.linuxBaseStatus() ?? MacVMBaseStatus(os: .linux)
+        await workspaceHost.linuxBaseStatus(.vms) ?? MacVMBaseStatus(os: .linux)
     }
 
     /// Kick off the (long, one-time) golden **Linux** base-image build: download the kernel + rootfs,
     /// assemble the root filesystem in-guest, then provision the minimal Wayland desktop + toolchain.
     /// Progress is polled via ``macVMBaseProgress()``. Throws on failure so the panel can surface it.
     public func buildLinuxVMBaseImage() async throws {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
         }
         // Retained so a wedged Linux build is cancellable too — see ``buildMacVMBaseImage``.
-        let task = Task { try await macVMManager.buildLinuxBaseImage() }
+        let workspaceHost = workspaceHost
+        let task = Task { try await workspaceHost.buildLinuxBaseImage(.vms) }
         macVMBaseWorkTask = task
         defer { if macVMBaseWorkTask == task { macVMBaseWorkTask = nil } }
         try await task.value
@@ -7359,14 +7365,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Delete the built Linux base so the next ``buildLinuxVMBaseImage()`` rebuilds from scratch.
     /// `force` (the panel's default) cancels the in-flight pass first rather than refusing.
     public func deleteLinuxVMBaseImage(force: Bool = true) async throws {
-        guard let macVMManager else {
+        guard macVMManager != nil else {
             throw MacVMError.unavailable("the Linux VM service isn't wired in this build")
         }
         if force {
             macVMBaseWorkTask?.cancel()
             macVMBaseWorkTask = nil
         }
-        try await macVMManager.deleteLinuxBaseImage(force: force)
+        try await workspaceHost.deleteLinuxBaseImage(.vms, force: force)
     }
 
     public func renameProject(_ id: ProjectID, to name: String) async {
@@ -12472,11 +12478,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await refreshContainerDownload()
         var exists = false, running = false
         var containerEntries: [ControlContainerEntry] = []
-        if serviceEnabled, let containerManager {
-            let status = await containerManager.controlContainerStatus()
+        if serviceEnabled, containerManager != nil {
+            let status = await workspaceHost.controlContainerStatus(.containers)
             exists = status.exists
             running = status.running
-            containerEntries = await containerManager.controlContainers()
+            containerEntries = await workspaceHost.controlContainers(.containers)
         } else {
             invalidateControlUsageProbe()
         }
@@ -12639,7 +12645,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // keeps fresh. Only attempted on a host that can run guests; the caches are pruned to the
         // running set so a stopped VM's last reading doesn't linger.
         var vms: [ControlVMEntry] = []
-        if macVMSupported, let macVMManager {
+        if macVMSupported, macVMManager != nil {
             let running = await workspaceHost.inventory(.vms).vms
             let liveNames = Set(running.map(\.name))
             macVMUsageSamples = macVMUsageSamples.filter { liveNames.contains($0.key) }
@@ -12675,7 +12681,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // system-managed — not in the per-session `live` registry — so surface it as its own row
             // (no Observe/Stop, with a live activity note) after the session guests, so the user sees
             // the base is running while apps install.
-            if let m = await macVMManager.baseMaintenanceVM() {
+            if let m = await workspaceHost.baseMaintenanceVM(.vms) {
                 vms.append(ControlVMEntry(
                     sessionID: nil, name: m.name, title: "Base image", os: m.os,
                     status: m.booting ? .booting : .running,
@@ -12697,10 +12703,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// (a probe already in flight for `name` is left to finish), so a slow guest `top` can't pile up a
     /// new probe on every 2 s poll. Mirrors `refreshControlUsageInBackground` for the container.
     private func refreshMacVMUsageInBackground(name: String) {
-        guard !macVMUsageProbes.contains(name), let macVMManager else { return }
+        guard !macVMUsageProbes.contains(name), macVMManager != nil else { return }
+        let workspaceHost = workspaceHost
         macVMUsageProbes.insert(name)
         Task { [weak self] in
-            let sample = await macVMManager.sampleResourceUsage(name: name)
+            let sample = await workspaceHost.sampleResourceUsage(.vms, name: name)
             guard let self else { return }
             if let sample { self.macVMUsageSamples[name] = sample }
             self.macVMUsageProbes.remove(name)
@@ -12781,7 +12788,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// per-container bounds. Request fencing drops an abandoned probe's late result, while `defer`
     /// releases the single-flight latch on success, failure, cancellation, and timeout.
     private func refreshControlUsageInBackground(runningNames: Set<String>) {
-        guard controlUsageProbe == nil, let containerManager else { return }
+        guard controlUsageProbe == nil, containerManager != nil else { return }
+        let workspaceHost = workspaceHost
         controlUsageProbeRequestID += 1
         let requestID = controlUsageProbeRequestID
         controlUsageProbe = Task { [weak self] in
@@ -12794,7 +12802,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             let samples = await Self.withCancellingControlUsageTimeout(
                 Self.controlUsageProbeTimeoutSeconds
             ) {
-                await containerManager.controlContainerUsages(of: runningNames)
+                await workspaceHost.controlContainerUsages(.containers, of: runningNames)
             }
             guard let self, self.controlUsageProbeRequestID == requestID else { return }
             let observedAt = self.now()
@@ -12858,11 +12866,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// open, and a busy chat while its turn waits on the container). Clears the value when the
     /// container service is unavailable or no manager is wired.
     public func refreshContainerDownload() async {
-        guard ContainerServiceSettings.serviceEnabled, let containerManager else {
+        guard ContainerServiceSettings.serviceEnabled, containerManager != nil else {
             if containerDownload != nil { containerDownload = nil }
             return
         }
-        let progress = await containerManager.controlDownloadProgress()
+        let progress = await workspaceHost.controlDownloadProgress(.containers)
         if containerDownload != progress { containerDownload = progress }
     }
 
@@ -17542,7 +17550,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         lastContainerImagePruneAt = now()
         let projectImages = Set(
             projects.compactMap { $0.sandbox.flatMap { $0.enabled ? $0.resolvedImage : nil } })
-        await containerManager?.pruneUnusedImages(projectImages: projectImages)
+        await workspaceHost.pruneUnusedImages(.containers, projectImages: projectImages)
     }
 
     private var lastGitTempObjectSweepAt: Date = .distantPast
@@ -18250,7 +18258,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
         // ── Sandbox containers ──────────────────────────────────────────────────────────────
         publish("Reclaiming sandbox containers…")
-        let containerRoot = containerManager?.sandboxStorageRoot
+        let containerRoot = workspaceHost.storageRoots(.containers).first
         let containersBefore = await measureAllocatedBytes(containerRoot)
         let keep = await reclaimIdleSandboxes(
             cloneCutoff: containerCloneRetentionInterval.map { now().addingTimeInterval(-$0) }
@@ -18264,7 +18272,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The gap the container sweep's landing left open: nothing but launch reconcile has ever
         // deleted a VM clone, and a clone is tens of gigabytes.
         publish("Reclaiming virtual machines…")
-        let vmRoot = macVMManager?.storageRoot
+        let vmRoot = workspaceHost.storageRoots(.vms).first
         let vmsBefore = await measureAllocatedBytes(vmRoot)
         await workspaceHost.reclaim(.vms, keep: keep, scratchRetention: nil)
         report.virtualMachineBytesReclaimed =
@@ -21283,10 +21291,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// trusting a five-minute-old observation (a follow-up turn that never touches a VM would not otherwise
     /// cancel the reap).
     private func suspendVMIfCompleted(_ sessionID: SessionID) async {
-        guard let macVMManager, controllers[sessionID] != nil else { return }
+        guard macVMManager != nil, controllers[sessionID] != nil else { return }
         guard await isChatDone(sessionID) else { return }
-        await macVMManager.suspendIfIdle(sessionID)
-        await macVMManager.scheduleDoneReap(sessionID) { [weak self] in
+        await workspaceHost.suspendIfIdle(.vms, owner: sessionID)
+        await workspaceHost.scheduleDoneReap(.vms, owner: sessionID) { [weak self] in
             guard let self else { return false }
             return await self.isChatDone(sessionID)
         }
@@ -26407,17 +26415,24 @@ extension AppStore: SyncHostBridge {
     /// persisted by the importer's atomic activate.
     func activateTransferredSession(_ session: Session) async {
         guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
+        // Persistence already won the generation CAS. B7 still chooses whether to send input.
+        let warmedBackend = await promotedStandbyBackend(for: session)
         let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
         let reconstructed: SessionController?
         do {
-            reconstructed = try reconstructController(for: session, in: project, events: events)
+            reconstructed = try reconstructController(
+                for: session, in: project, events: events, warmedBackend: warmedBackend)
         } catch {
             // The arrival names a backend this build does not link (A2 P9e): surfaced, not retargeted.
+            await warmedBackend?.shutdown()
             lastError = "\(error)"
             lastErrorSessionID = session.id
             return
         }
-        guard let controller = reconstructed else { return }
+        guard let controller = reconstructed else {
+            await warmedBackend?.shutdown()
+            return
+        }
         controllers[session.id] = controller
         // A session returning to a Mac it once left would otherwise keep its old "Moved to"
         // record here until its first event.
@@ -27017,8 +27032,9 @@ extension AppStore: SyncHostBridge {
         environment.restoreFromLane = { [weak self] request in
             await self?.restoreResuscitatedLane(node: node, request: request)
         }
-        environment.finishLanePromotion = { sessionID, committed in
+        environment.finishLanePromotion = { [weak self] sessionID, committed in
             await node.finishSessionLanePromotion(sessionID, committed: committed)
+            if !committed { await self?.hydrangeaPrewarmPolicy.discard(sessionID) }
         }
         let resuscitator = HydrangeaSessionResuscitator(
             localDeviceID: localDeviceID,
@@ -27027,6 +27043,32 @@ extension AppStore: SyncHostBridge {
             delegate: self,
             environment: environment)
         return resuscitator
+    }
+
+    /// B6 factory: only reachable with material verified at its final path. A private transcript
+    /// copy keeps preparation diagnostics out of the peer's live mirror.
+    func prepareStandbyBackend(_ identity: AgentPrewarmIdentity) async throws
+        -> (any AgentBackendPrewarm, AgentPrewarmRequest)?
+    {
+        guard let candidate = resuscitationCandidates?[identity.sessionID],
+              let project = projectsByID[ProjectID(rawValue: candidate.summary.projectID)],
+              let mirror = await mirrorStore.url(identity.sessionID) else { return nil }
+        var session = Self.remoteSession(from: candidate.summary)
+        session.backendSessionID = identity.backendSessionID
+        session.worktreePath = identity.worktree
+        session.baseSHA = try await GitRunner().checked(["rev-parse", "HEAD"], in: identity.worktree)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let backend = backendFactory(session) as? any AgentBackendPrewarm else { return nil }
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("standby-preparation-\(UUID().uuidString).jsonl")
+        try FileManager.default.copyItem(at: mirror, to: temporary)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        session.transcriptPath = temporary.path
+        let events = try TranscriptReader(url: temporary).read().events
+        guard let controller = try reconstructController(
+            for: session, in: project, events: events, warmedBackend: backend) else { return nil }
+        let run = await controller.preparedPrewarmRunSpec()
+        return (backend, AgentPrewarmRequest(identity: identity, run: run))
     }
 
     /// Whether `deviceID` is gone (AGENT_RESUSCITATION §6.1): this Mac has no live connection to
