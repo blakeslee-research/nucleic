@@ -7,7 +7,8 @@ public enum WorkspaceLeaseLoss: Sendable, Hashable {
     case revoked(WorkspaceLeaseEndReason)
     /// The grantor's epoch changed: it restarted, and every lease it granted before is gone.
     case grantorRestarted
-    /// The grantor was silent past `grantorSilence` and its presence probe confirmed it gone.
+    /// The grantor was silent past `grantorSilence` and either its relay presence probe reported it
+    /// absent, or the probe did not and `grantorSuspectGrace` ran out.
     case grantorUnreachable
     /// The grantor's heartbeat no longer lists the lease (a revoke was missed across a gap).
     case forgotten
@@ -63,7 +64,13 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
     /// The epoch each grantor's channel last named.
     public private(set) var grantorEpochs: [String: String] = [:]
     private var lastHeard: [String: Date] = [:]
-    private var suspected: Set<String> = []
+    /// A grantor silent past `grantorSilence`: since when, and when the last probe was asked.
+    private struct Suspicion: Sendable, Equatable {
+        let since: Date
+        var lastProbe: Date
+    }
+
+    private var suspected: [String: Suspicion] = [:]
     private var heldExits: [HeldExit] = []
 
     public init(borrowerDeviceID: String, configuration: WorkspaceLeaseConfiguration = .default) {
@@ -176,12 +183,20 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
     /// Any frame from `grantor` renews it; a suspected grantor that speaks again is cleared.
     public mutating func heard(from grantor: String, now: Date) {
         lastHeard[grantor] = now
-        suspected.remove(grantor)
+        suspected[grantor] = nil
     }
 
-    /// The presence probe confirmed a suspected grantor gone: its leases are lost.
+    /// How often a suspected grantor's presence is asked again: one silence window, at least 1 s.
+    private var reprobeInterval: TimeInterval { max(1, configuration.grantorSilence) }
+
+    /// Grantors suspected now, sorted.
+    public var suspectedGrantors: [String] { suspected.keys.sorted() }
+
+    /// The relay presence probe reported a suspected grantor gone: its leases are lost. A probe
+    /// that did not (the relay still sees the grantor, or cannot be asked) leaves it suspected:
+    /// ``tick(now:)`` asks again every silence window and gives up at `grantorSuspectGrace`.
     public mutating func confirmLost(grantor: String, now: Date) -> [Effect] {
-        suspected.remove(grantor)
+        suspected[grantor] = nil
         lastHeard[grantor] = nil
         for (id, offer) in pending where offer.grantorDeviceID == grantor { pending[id] = nil }
         return loseAll(from: grantor, .grantorUnreachable)
@@ -204,8 +219,9 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
         return ready
     }
 
-    /// Advance the clock: exits whose write-back did not land in time are delivered as pending,
-    /// and grantors silent past `grantorSilence` are suspected (once each).
+    /// Advance the clock: exits whose write-back did not land in time are delivered as pending;
+    /// grantors silent past `grantorSilence` are suspected and probed, probed again every silence
+    /// window while they stay silent, and lost once suspected for `grantorSuspectGrace`.
     public mutating func tick(now: Date) -> [Effect] {
         var effects: [Effect] = []
         heldExits.removeAll { waiter in
@@ -220,11 +236,21 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
         }
         let grantors = Set(held.values.map(\.lease.grantorDeviceID))
             .union(pending.values.map(\.grantorDeviceID))
-        for grantor in grantors.sorted() where !suspected.contains(grantor) {
+        for grantor in grantors.sorted() {
+            if var suspicion = suspected[grantor] {
+                if now.timeIntervalSince(suspicion.since) >= configuration.grantorSuspectGrace {
+                    effects += giveUp(on: grantor)
+                } else if now.timeIntervalSince(suspicion.lastProbe) >= reprobeInterval {
+                    suspicion.lastProbe = now
+                    suspected[grantor] = suspicion
+                    effects.append(.suspect(grantorDeviceID: grantor))
+                }
+                continue
+            }
             guard let last = lastHeard[grantor],
                 now.timeIntervalSince(last) >= configuration.grantorSilence
             else { continue }
-            suspected.insert(grantor)
+            suspected[grantor] = Suspicion(since: now, lastProbe: now)
             effects.append(.suspect(grantorDeviceID: grantor))
         }
         return effects
@@ -235,8 +261,11 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
         var deadlines = heldExits.map(\.deadline)
         let grantors = Set(held.values.map(\.lease.grantorDeviceID))
             .union(pending.values.map(\.grantorDeviceID))
-        for grantor in grantors where !suspected.contains(grantor) {
-            if let last = lastHeard[grantor] {
+        for grantor in grantors {
+            if let suspicion = suspected[grantor] {
+                deadlines.append(suspicion.since.addingTimeInterval(configuration.grantorSuspectGrace))
+                deadlines.append(suspicion.lastProbe.addingTimeInterval(reprobeInterval))
+            } else if let last = lastHeard[grantor] {
                 deadlines.append(last.addingTimeInterval(configuration.grantorSilence))
             }
         }
@@ -255,6 +284,14 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
         guard let lost = held.removeValue(forKey: leaseID) else { return [] }
         heldExits.removeAll { $0.exit.leaseID == leaseID }
         return [.lost(lost.lease, loss, inFlight: lost.running.sorted { $0.uuidString < $1.uuidString })]
+    }
+
+    /// The suspicion outlasted its grace: the grantor's leases and offers are given up.
+    private mutating func giveUp(on grantor: String) -> [Effect] {
+        suspected[grantor] = nil
+        lastHeard[grantor] = nil
+        for (id, offer) in pending where offer.grantorDeviceID == grantor { pending[id] = nil }
+        return loseAll(from: grantor, .grantorUnreachable)
     }
 
     private mutating func loseAll(from grantor: String, _ loss: WorkspaceLeaseLoss) -> [Effect] {

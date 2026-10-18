@@ -16,6 +16,7 @@ enum HydrangeaLeaseClientError: Error, Sendable, Equatable {
 public final class HydrangeaLeaseGrantorStamps: @unchecked Sendable {
     private let lock = NSLock()
     private var grantors: [SessionID: [String]] = [:]
+    private var changeHandler: (@Sendable ([SessionID]) -> Void)?
 
     public init() {}
 
@@ -24,14 +25,24 @@ public final class HydrangeaLeaseGrantorStamps: @unchecked Sendable {
         lock.withLock { grantors[session] ?? [] }
     }
 
-    /// Replaces the map; returns the sessions whose answer changed, sorted.
+    /// Called, after the new answer is readable, with the sessions whose grantors changed (a
+    /// lease granted, released or lost). The host republishes their summaries from it, as it does
+    /// for `standbyAssignmentsChanged`. Replaces any earlier handler.
+    func onChange(_ handler: (@Sendable ([SessionID]) -> Void)?) {
+        lock.withLock { changeHandler = handler }
+    }
+
+    /// Replaces the map; returns the sessions whose answer changed, sorted, and tells the change
+    /// handler about them.
     @discardableResult
     func replace(_ next: [SessionID: [String]]) -> [SessionID] {
-        lock.withLock {
+        let (changed, handler) = lock.withLock { () -> ([SessionID], (@Sendable ([SessionID]) -> Void)?) in
             let changed = Set(grantors.keys).union(next.keys).filter { grantors[$0] != next[$0] }
             grantors = next.filter { !$0.value.isEmpty }
-            return changed.sorted { $0.rawValue < $1.rawValue }
+            return (changed.sorted { $0.rawValue < $1.rawValue }, changeHandler)
         }
+        if !changed.isEmpty { handler?(changed) }
+        return changed
     }
 }
 
@@ -42,16 +53,26 @@ public final class HydrangeaLeaseGrantorStamps: @unchecked Sendable {
 ///
 /// - every frame renews the grantor, and the first frame's epoch (a heartbeat leads every view)
 ///   tells a restarted grantor from a reconnect;
-/// - output is reassembled per command by offset (`LeaseOutputAssembler`), and every new byte is
+/// - output is reassembled per command by offset (`LeaseOutputAssembler`), and new bytes are
 ///   acknowledged with an `ack{outputs}` input, which frees the grantor's ring and anchors its
-///   re-send after a resync; an empty `ack` every heartbeat interval is the borrower's keepalive;
+///   re-send after a resync. Acks are batched: one per `ackBatchInterval` (50 ms), or sooner once
+///   `ackBatchBytes` (64 KiB) arrived; a command's completion acks at once, and an empty `ack`
+///   every heartbeat interval is the borrower's keepalive;
 /// - a command's exit completes its handle only once its streams reached the exit's lengths, so
 ///   bytes re-sent behind the exit after a resync are never lost;
-/// - a silent grantor is suspected after `grantorSilence` and probed (B4's relay presence probe,
-///   supplied by the host); a failed probe loses its leases.
+/// - a grantor silent for `grantorSilence` is suspected and its presence asked of the relay (B4's
+///   `HydrangeaRelayPresenceProbe`, through the host): only `hostAbsent` loses its leases at once;
+///   a grantor the relay still sees, or a relay that cannot be asked, leaves the lease suspected,
+///   asked again every silence window, until `grantorSuspectGrace` ends it. Any frame clears it.
 actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     typealias Opener = @Sendable (_ grantor: String, _ resume: LiveViewResume?) async throws
         -> LiveView
+    /// The relay's answer for a grantor's own room.
+    typealias Probe = @Sendable (_ grantor: String) async -> HydrangeaRelayPresenceProbeResult
+
+    /// No probe installed: the relay cannot be asked, which is never a reason to give a lease up
+    /// before the grace.
+    static let noProbe: Probe = { _ in .unreachable("no relay presence probe installed") }
 
     private struct ExecKey: Hashable, Sendable {
         let leaseID: UUID
@@ -72,7 +93,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     nonisolated let stamps: HydrangeaLeaseGrantorStamps
     private let opener: Opener
     private let clock: HydrangeaNodeClock
-    private let probe: @Sendable (String) async -> Bool
+    private let probe: Probe
     private var table: WorkspaceLeaseBorrowerTable
     private var channels: [String: Channel] = [:]
     private var opening: [String: Task<Void, any Error>] = [:]
@@ -80,7 +101,11 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     private var offerWaiters: [UUID: CheckedContinuation<MeshWorkspaceLease, any Error>] = [:]
     private var commands: [ExecKey: Command] = [:]
     private var acksOwed: Set<String> = []
+    private var ackBytesOwed: [String: Int] = [:]
+    private var ackTimers: [String: Task<Void, Never>] = [:]
     private var lastAckSent: [String: Date] = [:]
+    private var outputFrames = 0
+    private var outputAcks = 0
     private var timer: Task<Void, Never>?
     private var stopped = false
     private nonisolated let hub = HydrangeaLeaseEventHub()
@@ -89,7 +114,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         deviceID: String, opener: @escaping Opener, clock: HydrangeaNodeClock,
         configuration: WorkspaceLeaseConfiguration = .default,
         stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
-        probe: @escaping @Sendable (String) async -> Bool = { _ in false }
+        probe: @escaping Probe = HydrangeaLeaseBorrower.noProbe
     ) {
         self.opener = opener
         self.clock = clock
@@ -152,6 +177,13 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
 
     nonisolated func events() -> AsyncStream<WorkspaceLeaseClientEvent> { hub.subscribe() }
 
+    /// The owner applied the lease's write-back lane through `opSeq` (C5 P5 feeds it): commands
+    /// whose exit waited for that op complete.
+    func writeBackApplied(leaseID: UUID, through opSeq: UInt64) async {
+        await perform(table.writeBackApplied(leaseID: leaseID, through: opSeq, now: clock.now()))
+        reschedule()
+    }
+
     // MARK: - Observation
 
     func heldLeases() -> [MeshWorkspaceLease] {
@@ -160,10 +192,22 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
 
     func isConnected(to grantor: String) -> Bool { channels[grantor] != nil }
 
+    /// Output frames that delivered new bytes, and the output acks sent for them (keepalives and
+    /// completion acks excluded): the batching's measure.
+    func outputTraffic() -> (frames: Int, acks: Int) { (outputFrames, outputAcks) }
+
+    /// Offers sent and not yet answered.
+    func pendingOfferCount() -> Int { offerWaiters.count }
+
+    /// Grantors the table suspects now, sorted.
+    func suspectedGrantors() -> [String] { table.suspectedGrantors }
+
     func stop() async {
         stopped = true
         timer?.cancel()
         timer = nil
+        for task in ackTimers.values { task.cancel() }
+        ackTimers = [:]
         for channel in channels.values {
             channel.reader.cancel()
             await channel.view.close()
@@ -260,15 +304,45 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
                 stdout: command.assembler.received(.stdout),
                 stderr: command.assembler.received(.stderr))
             acksOwed.insert(grantor)
+            outputFrames += 1
+            let owed = (ackBytesOwed[grantor] ?? 0) + fresh.count
+            ackBytesOwed[grantor] = owed
             commands[key] = command
-            Task { [weak self] in await self?.flushAck(grantor) }
+            let configuration = table.configuration
+            if configuration.ackBatchInterval <= 0 || owed >= configuration.ackBatchBytes {
+                Task { [weak self] in await self?.flushAck(grantor, output: true) }
+            } else {
+                armAckTimer(for: grantor, after: configuration.ackBatchInterval)
+            }
         }
         commands[key] = command
     }
 
-    /// One `ack` carrying every command's position on `grantor`'s channel.
-    private func flushAck(_ grantor: String, keepalive: Bool = false) async {
+    /// The first byte owed starts the batch's clock; the ack goes out when it ends, or earlier at
+    /// `ackBatchBytes`.
+    private func armAckTimer(for grantor: String, after interval: TimeInterval) {
+        guard ackTimers[grantor] == nil else { return }
+        let clock = clock
+        ackTimers[grantor] = Task { [weak self] in
+            do { try await clock.sleep(.milliseconds(Int64((interval * 1000).rounded(.up)))) } catch {
+                return
+            }
+            await self?.ackTimerFired(grantor)
+        }
+    }
+
+    private func ackTimerFired(_ grantor: String) async {
+        ackTimers[grantor] = nil
+        await flushAck(grantor, output: true)
+    }
+
+    /// One `ack` carrying every command's position on `grantor`'s channel. `output` marks the
+    /// batched acknowledgement of new bytes, which the traffic counters count.
+    private func flushAck(_ grantor: String, keepalive: Bool = false, output: Bool = false) async {
         guard acksOwed.remove(grantor) != nil || keepalive else { return }
+        ackBytesOwed[grantor] = nil
+        ackTimers.removeValue(forKey: grantor)?.cancel()
+        if output { outputAcks += 1 }
         let positions = commands.filter { $0.value.grantor == grantor }
             .map { $0.value.assembler.position(leaseID: $0.key.leaseID, execID: $0.key.execID) }
             .sorted { ($0.leaseID.uuidString, $0.execID.uuidString) < ($1.leaseID.uuidString, $1.execID.uuidString) }
@@ -307,15 +381,26 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
             case .trace:
                 break  // The owner's trace ingest is C5 P8.
             case .suspect(let grantor):
-                let alive = await probe(grantor)
-                if alive {
-                    table.heard(from: grantor, now: clock.now())
-                } else {
+                // Only the relay saying the grantor holds no room loses its leases early. Present
+                // (silent on this path only) or unreachable (this Mac's own outage) keep them
+                // suspected: the table asks again, and `grantorSuspectGrace` ends it.
+                if await probe(grantor) == .hostAbsent, table.suspectedGrantors.contains(grantor) {
+                    // (A frame that arrived while the probe was out has cleared the suspicion.)
                     await perform(table.confirmLost(grantor: grantor, now: clock.now()))
                 }
             }
         }
+        failUnansweredOffers()
         restamp()
+    }
+
+    /// An offer whose grantor was given up never gets a grant or a refusal: fail its waiter.
+    private func failUnansweredOffers() {
+        for leaseID in offerWaiters.keys
+        where table.pending[leaseID] == nil && table.held[leaseID] == nil {
+            offerWaiters.removeValue(forKey: leaseID)?
+                .resume(throwing: HydrangeaLeaseClientError.lost(.grantorUnreachable))
+        }
     }
 
     private func failOffer(_ leaseID: UUID, _ error: any Error) {

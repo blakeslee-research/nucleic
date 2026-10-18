@@ -25218,7 +25218,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             ownership: publishedOwnership(for: session),
             // B5 §5.2: the owner names its standby, B6's per-session election (the Standby Mac
             // pinning it); nil (not encoded) without one.
-            standbyDeviceID: publishedStandbyDeviceID(for: session))
+            standbyDeviceID: publishedStandbyDeviceID(for: session),
+            leaseGrantorIDs: publishedLeaseGrantorIDs(for: session))
     }
 
     /// The status a *published* summary carries. A worker parked on Orchestra's concurrency slot

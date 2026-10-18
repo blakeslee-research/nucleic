@@ -793,7 +793,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; next P4 borrower wiring, P7 placement) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, uncommitted, Linux green, Darwin not run; next P5 lanes both ways, P7 placement) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1139,6 +1139,23 @@ live-view channel, with no new wire kind and the corpora byte-identical.
   742 (the one failure reads the root app tree, which the hydrangea-only copy lacks); convergence
   549/0; purity 180 hits, 8 unclassified, unchanged. Validated on a HEAD copy because a sibling's
   in-flight `HydrangeaMesh` file did not build. Darwin not run.
+
+*2026-10-17 (P4 built, uncommitted; plan §8.7).* The borrower is wired to the rest of the node, with
+no new wire kind and the corpora byte-identical.
+- **Probe.** A grantor silent for 15 s is asked of the relay through B4's presence probe (the
+  resuscitation monitor's `relayPresence(of:)`); only `hostAbsent` loses its leases early. Present,
+  or a relay that cannot be asked, leaves the lease suspected, asked again every 15 s, until
+  `grantorSuspectGrace` (120 s) gives it up.
+- **Summary stamp.** `SessionSummary.leaseGrantorIDs` is published from the node's stamps; a lease
+  granted, released or lost republishes the row through `standbyAssignmentsChanged`.
+- **Lane role.** An owner serves `.lease` follows to its stamped grantors (and the host's own lease
+  holders).
+- **Wire.** Tests on the fake mesh cover reconnect with `resume` and a grantor restart (new epoch),
+  with output continuity and the write-back fence. Output acks are batched (one per 50 ms or 64 KiB;
+  500 KB in 22 frames took 5 to 6 acks).
+- Gates: HydrangeaWorkspacesTests, HydrangeaNodeTests and HydrangeaProtocolTests 1478 green on Linux;
+  convergence 549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux.
+  Darwin not run.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:

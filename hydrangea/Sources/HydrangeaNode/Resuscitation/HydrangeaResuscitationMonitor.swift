@@ -240,6 +240,13 @@ public actor HydrangeaResuscitationMonitor {
     /// The qualifier for a peer, if the low-latency tier is installed and has samples for it.
     public func pathQualification(for deviceID: String) -> HydrangeaPathQualifier? { qualifiers[deviceID] }
 
+    /// What the relay says about `deviceID`'s own room, through the very probe the second-path
+    /// confirmation asks (platform plan B4). The lease borrower calls it for a grantor silent on
+    /// its live view (C5 P4): only `.hostAbsent` loses the lease early.
+    public nonisolated func relayPresence(of deviceID: String) async -> HydrangeaRelayPresenceProbeResult {
+        await environment.probe(deviceID)
+    }
+
     public func setPolicy(_ policy: HydrangeaResuscitationPolicy) {
         self.policy = policy
         revision &+= 1

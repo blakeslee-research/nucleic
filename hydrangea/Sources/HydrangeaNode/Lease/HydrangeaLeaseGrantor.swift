@@ -75,6 +75,9 @@ actor HydrangeaLeaseGrantor {
     /// The lane cursor the grantor's checkout of `session` has applied (C5 P5 supplies it); nil
     /// holds a command that names a lane cursor until the barrier expires.
     private let laneApplied: @Sendable (SessionID) async -> UInt64?
+    /// The op seq of the reverse (write-back) lane after a finished command's last write; nil: no
+    /// write-back to wait for (C5 P5 supplies it, through ``setWriteBackCursor(_:)``).
+    private var writeBackCursor: @Sendable (SessionID) async -> UInt64? = { _ in nil }
 
     init(
         deviceID: String, epoch: String = UUID().uuidString.lowercased(),
@@ -136,6 +139,12 @@ actor HydrangeaLeaseGrantor {
         current.kick.finish()
         current.drain.cancel()
         borrowers[borrower]?.channel = nil
+    }
+
+    /// Install the reverse lane's cursor source: every `exit` then names the op the owner must
+    /// have applied before it reports the command done.
+    func setWriteBackCursor(_ cursor: @escaping @Sendable (SessionID) async -> UInt64?) {
+        writeBackCursor = cursor
     }
 
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
@@ -437,10 +446,16 @@ actor HydrangeaLeaseGrantor {
         if live, let ring = borrowers[process.borrower]?.pump.ring(
             leaseID: key.leaseID, execID: key.execID)
         {
+            // The reverse lane's cursor after the command's last write (C5 P5 supplies it): the
+            // owner holds the exit until it applied that op (the write-back fence).
+            var writeBackOpSeq: UInt64?
+            if let session = table.entry(key.leaseID)?.sessionID {
+                writeBackOpSeq = await writeBackCursor(session)
+            }
             let exit = LeaseExecExit(
                 leaseID: key.leaseID, execID: key.execID, exitCode: exitCode,
                 stdoutLength: ring.written(.stdout), stderrLength: ring.written(.stderr),
-                failure: failure)
+                writeBackOpSeq: writeBackOpSeq, failure: failure)
             borrowers[process.borrower]?.outbox.append(Outgoing(event: .exit(exit), after: key))
             kick(process.borrower)
         } else {

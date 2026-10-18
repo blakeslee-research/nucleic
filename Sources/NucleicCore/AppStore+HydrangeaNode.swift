@@ -535,6 +535,19 @@ extension AppStore {
     }
 }
 
+// MARK: - Lease grantors on the summary (C5 P4)
+
+extension AppStore {
+    /// `SessionSummary.leaseGrantorIDs`: the devices lending this chat a workspace (the node's
+    /// borrower stamps), so each learns it may follow the chat's lane as `.lease`. Nil, and so
+    /// not encoded, whenever the chat borrows nothing, which is every summary today. The node
+    /// republishes the row through `standbyAssignmentsChanged` when the answer moves.
+    func publishedLeaseGrantorIDs(for session: Session) -> [String]? {
+        let grantors = hydrangeaNode?.leaseGrantorIDs(for: session.id) ?? []
+        return grantors.isEmpty ? nil : grantors
+    }
+}
+
 extension AppStore {
     public func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
 

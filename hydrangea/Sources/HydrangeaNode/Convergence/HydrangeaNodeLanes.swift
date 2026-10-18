@@ -22,6 +22,9 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     var localDeviceID: @Sendable () -> String?
     /// The "Standby Mac" setting: the standby a session has when its summary names none.
     var standbyDeviceID: @Sendable () async -> String?
+    /// The devices lending this host's session a workspace (`HydrangeaNode.leaseGrantorIDs`, the
+    /// `SessionSummary.leaseGrantorIDs` stamp), which may follow its lane as `.lease` (C5).
+    var leaseGrantorIDs: @Sendable (SessionID) -> [String] = { _ in [] }
     /// The lane key for a project at a key generation, or at its newest held generation when nil;
     /// nil when this host lacks it.
     var laneKey: @Sendable (UUID, UInt64?) async -> HydrangeaLaneKey?
@@ -411,8 +414,13 @@ actor HydrangeaNodeLanes {
                 }
                 authorized = designated == peer.deviceID
             } else if role == .lease {
-                authorized = await environment.delegate.laneLeaseHolders(sessionID)
-                    .contains(peer.deviceID)
+                // The devices this node borrowed from for the session (the stamps on its
+                // summary), and whatever else the host names as holding a lease on it.
+                authorized = environment.leaseGrantorIDs(sessionID).contains(peer.deviceID)
+                if !authorized {
+                    authorized = await environment.delegate.laneLeaseHolders(sessionID)
+                        .contains(peer.deviceID)
+                }
             }
             guard authorized else { return .refused(.notDesignated) }
             projectUUID = worktree.projectUUID

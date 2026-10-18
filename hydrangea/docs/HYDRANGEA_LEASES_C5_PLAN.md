@@ -4,9 +4,11 @@ Status: IN PROGRESS, 2026-10-16. Item C5 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-c-workspaces-and-tracing-second-priority-c2-can-start-now)
 ("L, then XL"; blocked on B5 lanes, which have since landed). The owner decided carriage (§6
 decision 1) and phase-2 scope (decision 2) on 2026-10-16; the other §6 items take their
-recommendations. P1 (wire vocabulary), P2 (lease model) and P3 (the grantor service, with the
-node's borrower client) are built, uncommitted, Linux green, Darwin not run; §8 records them as
-built, with the corrections to the design below (§8.3, §8.5).
+recommendations. P1 (wire vocabulary), P2 (lease model), P3 (the grantor service, with the
+node's borrower client) and P4 (the borrower's wiring: relay presence probe, summary re-stamp,
+`.lease` lane role, ack batching, reconnect and restart tests) are built, uncommitted, Linux green,
+Darwin not run; §8 records them as built, with the corrections to the design below (§8.3, §8.5,
+§8.7).
 
 Inputs:
 
@@ -499,7 +501,7 @@ fake engines and the lane fake mesh. No slice needs a VM except P10. Gates on ev
 | **P1 — Wire vocabulary** (first; **built 2026-10-16**, §8.1) | `hydrangea/Sources/HydrangeaProtocol/Workspace/WorkspaceLeaseMessages.swift` (new); field-only edits: `WireCapabilities.canServeWorkspaceLeases` and `SessionSummary.leaseGrantorIDs` in `…/Sync/WireMessages.swift`, `EnvironmentClassCapacity.leasable` in `…/Sync/MeshCastChannels.swift`, the `.lease` case in `…/Convergence/LaneMessages.swift`; `hydrangea/fixtures/workspace-lease/v1/**` (new); `hydrangea/Tests/HydrangeaProtocolTests/WorkspaceLeaseMessagesTests.swift` (new); `LaneMessagesTests` (new vectors only); `WireMessageTests` (field count 41) | `HydrangeaProtocolTests` green; the new corpus pinned; every existing vector byte-identical (presence default, summary, welcome); purity 0 new | S |
 | **P2 — Lease model** (**built 2026-10-16**, §8.2; files as built there) | `hydrangea/Sources/HydrangeaWorkspaces/Lease/{MeshWorkspaceLease,WorkspaceLeaseSpec,WorkspaceLeaseTable,LeaseExecRing,WorkspaceLeasePorts}.swift` (new); `hydrangea/Tests/HydrangeaWorkspacesTests/WorkspaceLeaseTableTests.swift` (new). Needs P1's DTOs | the state machine on a virtual clock: idempotent offer, fence revoke, orphan → resume, orphan → reap, adopt at `G+1`, epoch mismatch; the ring's back-pressure and replace-from-offset | M |
 | **P3 — Grantor service** (**built 2026-10-16**, §8.5; the directory is `HydrangeaNode/Lease/`, and the node's borrower client landed with it) | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseGrantor,HydrangeaLeaseChannelProducer}.swift` (new); node wiring: the `Delegates.workspaceLeases` slot and `Configuration.leaseServing` in `HydrangeaNodeConfiguration.swift`, namespace routing in `Server/HydrangeaServerBridgeAdapter.swift`, the capability overlay; `hydrangea/Package.swift` (the node → `HydrangeaWorkspaces` edge only) | a `FakeLeaseServing` over the fake mesh: grant/refuse/exec/exit/heartbeat; a forced mux overflow loses no byte; a newer stamp revokes and kills | M |
-| **P4 — Borrower client** (the client itself shipped in P3 as `HydrangeaLeaseBorrower`; P4 is now its wiring, §8.6) | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseClient,HydrangeaLeaseRegistry}.swift` (new); the `laneLeaseHolders` answer and the `leaseGrantorIDs` stamp source (node side only) | two nodes in-process: open, offer, exec round trip, reconnect with resume, grantor silence → lost, epoch change → lost | M |
+| **P4 — Borrower client** (**built 2026-10-17**, §8.7; the client itself shipped in P3 as `HydrangeaLeaseBorrower`; P4 is its wiring, §8.6) | `hydrangea/Sources/HydrangeaNode/Leases/{HydrangeaLeaseClient,HydrangeaLeaseRegistry}.swift` (new); the `laneLeaseHolders` answer and the `leaseGrantorIDs` stamp source (node side only) | two nodes in-process: open, offer, exec round trip, reconnect with resume, grantor silence → lost, epoch change → lost | M |
 | **P5 — Lanes both ways** | `HydrangeaConvergence` (`LaneSubject.lease` in publisher/replica, origin tagging); `HydrangeaNode/Convergence/HydrangeaNodeLanes.swift` (the `.lease(id)` serve arm and the grantor's `.lease` follow placement only) | lane fake mesh: the forward exec barrier, the write-back fence before exit, a conflicting owner edit parks, no echo, relay-only path → `writeBackPending` | L |
 | **P6 — Runtime providers** | `hydrangea/Sources/HydrangeaWorkspaceRuntime/{MeshWorkspaceExecProvider,WorkspaceLeaseServer}.swift` (new); `WorkspaceExecAdapter.swift` (`Providers.remote`, `ownerGeneration(for:)`); `HydrangeaWorkspaces/Lease/WorkspaceExecProvider.swift` (two error cases); the exhaustive-switch arms; `HydrangeaTestSupport/FakeRuntimeHost.swift` (arms only) | the adapter falls through to remote on `noProvider` and on capacity; `PreparedWorkspace.leaseID == grant.id`; a revoke reaches `attachRun(onLoss:)` as a typed loss (the provider is a `WorkspaceRunSupervisingProvider`); release idempotent across hosts; `VMEngineExecProvider` over a fake `VMWorkspaceEngine` as the grantor's provider | M |
 | **P7 — Placement** | `hydrangea/Sources/HydrangeaNode/Leases/HydrangeaLeasePlacement.swift` (new); the presence overlay publishing `leasable` from `leaseServing` | pure table tests: every filter and the rank order; refusal → next candidate | S |
@@ -790,3 +792,92 @@ unclassified, all pre-existing in `HydrangeaProtocol`. Darwin was not run.
   frame batch would halve input traffic on a busy command.
 - **A caller.** Nothing builds the borrower yet in production; P6's `MeshWorkspaceExecProvider` takes
   `HydrangeaNode.workspaceLeaseBorrower()` as its `WorkspaceLeaseClient`.
+
+(All but the caller are built: §8.7.)
+
+### 8.7 As built: P4 (2026-10-17, uncommitted)
+
+Linux only, in scratch containers. No new wire kind; every corpus byte-identical (protocol-abi
+541/541). The wiring only; the production caller is still P6's.
+
+**The probe.** `HydrangeaLeaseBorrower` takes a probe returning B4's
+`HydrangeaRelayPresenceProbeResult` (default: unreachable). The node supplies
+`HydrangeaNode.leaseGrantorPresence(_:)`, which asks the resuscitation monitor through the new
+additive `HydrangeaResuscitationMonitor.relayPresence(of:)`, the very probe its second-path
+confirmation uses (the app's `confirmOwnerGone`). `WorkspaceLeaseBorrowerTable` now keeps a
+suspicion per grantor: 15 s of silence suspects it and asks; only `hostAbsent` calls `confirmLost`.
+`hostPresent` or `unreachable` leaves the lease held and suspected, asked again every silence window
+(15 s), until the new `WorkspaceLeaseConfiguration.grantorSuspectGrace` (120 s, matching the
+grantor's `orphanAfter + orphanGrace`) gives the grantor's leases and unanswered offers up as
+`grantorUnreachable`. Any frame clears the suspicion; a probe that answers `hostAbsent` after a
+frame arrived while it was out is ignored. Offers pending on a given-up grantor now fail their
+waiters (they used to hang). A node with no resuscitation monitor (automatic failover is opt-in)
+cannot ask, so its silent-grantor loss comes only at the grace; see §8.8.
+
+**The re-stamp path.** `HydrangeaLeaseGrantorStamps.onChange` fires after `replace` with the sessions
+whose grantors changed (granted, released, lost, grantor restart, node stop). The node installs it in
+`workspaceLeaseBorrower()` and `startWorkspaceLeases()`; it calls
+`delegates.convergence.standbyAssignmentsChanged(_:)`, the delegate the standby election already
+uses, and **that is the one delivery path (P5 adds no second)**. The app's implementation already
+broadcasts a session facet change; `wireSummary` now passes
+`leaseGrantorIDs: publishedLeaseGrantorIDs(for:)` (new in `AppStore+HydrangeaNode.swift`; nil when
+the chat borrows nothing, so every summary today is byte-identical).
+`HydrangeaNode.leaseGrantorIDs(for:)` is now `public`.
+
+**The lane role.** `HydrangeaNodeLanesEnvironment.leaseGrantorIDs` (defaulted `{ _ in [] }`, set to
+the node's stamps in `makeLanesEnvironment`) feeds the `.lease` arm of lane resolution: a follow with
+`role: .lease` is authorized for a device the stamps name for that session, else for the host's
+`laneLeaseHolders`. The stamp opens `.lease` only (not `.standby`/`.follower`), only for its own
+session, and closes when the lease ends. Serving `LaneSubject.lease(leaseID)` is still P5's.
+
+**Ack batching.** `ackBatchInterval` (50 ms) and `ackBatchBytes` (64 KiB) in
+`WorkspaceLeaseConfiguration`: the first owed byte arms a timer on the node clock, which flushes one
+`ack` with every command's position; owed bytes reaching 64 KiB flush at once; a command's completion
+still acks at once; the empty 5 s keepalive is unchanged; interval 0 restores the per-frame ack.
+Measured: a 500,500-byte burst arrived in 22 to 23 frames and was acknowledged by 5 to 6 acks
+(about 4x fewer than one per frame); three small lines took no ack until the 50 ms elapsed, then one.
+
+**Seams added for P5/P8.** `HydrangeaLeaseGrantor.setWriteBackCursor(_:)`: when set, each `exit`
+carries `writeBackOpSeq` from it (nil today, so no exit waits).
+`HydrangeaLeaseBorrower.writeBackApplied(leaseID:through:)` releases exits held for that op. Both
+are exercised by the wire tests.
+
+**Tests** (Linux; `HydrangeaNodeTests/Lease/` on the fake mesh, `HydrangeaWorkspacesTests/Lease/`):
+- probe: present, then unreachable, then absent loses the lease on the third ask; with no answer the
+  grace ends it unasked, and a pending offer fails; the monitor exposes its probe; a node without one
+  cannot ask;
+- re-stamp: grant, release and fence each republish the session through the convergence delegate;
+  the stamps tell their handler only what changed;
+- batching: the numbers above, plus interval 0;
+- reconnect with resume (a second connection of the same paired device, in IK reconnect mode): the
+  view re-opens with the grantor epoch as `resume`; 100 lines (50 before the drop, 50 written while
+  it was down) arrive once each in order; stdin continues byte-exact; the same lease stays active
+  (one acquire, no release); an exit carrying `writeBackOpSeq 5` is held until
+  `writeBackApplied(4)` then `(5)` completes it with its exit code;
+- grantor restart (service stopped, connection dropped, a new grantor boots): the re-opened view's
+  epoch differs, the lease is lost `grantorRestarted`, the 30 delivered lines stay exactly once, the
+  exit held for the write-back is never delivered (`wait()` is -1), the old process released its
+  guest, and a new offer is granted under the new epoch with output from offset 0;
+- lanes: a stamped grantor is served `.lease`, nobody else and no other role; the host's holders
+  still count; clearing the stamps or stamping another session refuses again;
+- table: suspicion, re-ask cadence, grace, hearing clears it, the knobs and their clamps.
+
+Gates: HydrangeaWorkspacesTests, HydrangeaNodeTests and HydrangeaProtocolTests 1478 tests in 173
+suites, all green (the lease suites 27 tests, stable over three runs); convergence 549 PASS / 0
+DRIFT; purity 180 hits, 8 unclassified, unchanged; the root `NucleicCore` builds on Linux
+(swift:6.3-noble) from a HEAD snapshot with only these hunks laid over it. The shared tree's plugin
+test targets did not compile (a sibling in flight), so the suites ran from a container-local copy
+without them. Darwin not run.
+
+### 8.8 What P5 needs
+
+- Serve `LaneSubject.lease(leaseID)` on the grantor side and the grantor's `.lease` follow of the
+  session lane (the authorization is in place); call `HydrangeaLeaseGrantor.laneApplied(through:session:)`
+  from the lane follower and `setWriteBackCursor` from the reverse lane's publisher.
+- Feed `HydrangeaLeaseBorrower.writeBackApplied(leaseID:through:)` from the owner's applied
+  reverse-lane cursor; after `writeBackWait` (30 s) the table already reports the exit
+  `writeBackPending`.
+- Re-stamp is `standbyAssignmentsChanged`; do not add a second callback.
+- Give the borrower's probe a host-supplied source for a node without a resuscitation monitor
+  (`AppStore.confirmOwnerGone` is the ready one).
+- P6: build the borrower from `HydrangeaNode.workspaceLeaseBorrower()`; byte-exact output and stdin.

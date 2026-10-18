@@ -48,18 +48,48 @@ extension HydrangeaNode {
                 }
                 return try await self.openLeaseChannel(on: grantor, resume: resume)
             },
-            clock: serverDependencies.clock, stamps: leaseGrantorStamps)
+            clock: serverDependencies.clock, stamps: leaseGrantorStamps,
+            probe: { [weak self] grantor in
+                await self?.leaseGrantorPresence(grantor) ?? .unreachable("node unavailable")
+            })
+        installLeaseStampHandler()
         leaseBorrower = borrower
         return borrower
     }
 
+    /// What the relay says about a silent grantor's own room (C5 P4): B4's presence probe, as the
+    /// host supplied it to the resuscitation monitor, whose second-path confirmation asks the
+    /// same. Without an installed monitor the relay cannot be asked, and a silent grantor's
+    /// leases are given up only when `grantorSuspectGrace` runs out.
+    func leaseGrantorPresence(_ grantor: String) async -> HydrangeaRelayPresenceProbeResult {
+        guard let monitor = resuscitationMonitor else {
+            return .unreachable("no resuscitation monitor installed")
+        }
+        return await monitor.relayPresence(of: grantor)
+    }
+
+    /// Republish a session's summary when its lease grantors change (granted, released, lost):
+    /// the host stamps `SessionSummary.leaseGrantorIDs` from ``leaseGrantorIDs(for:)``. It rides
+    /// the delegate the standby election already uses, whose `standbyAssignmentsChanged` is
+    /// exactly "republish these sessions' summaries".
+    private func installLeaseStampHandler() {
+        leaseGrantorStamps.onChange { [weak self] sessions in
+            Task { await self?.leaseGrantorsChanged(sessions) }
+        }
+    }
+
+    func leaseGrantorsChanged(_ sessions: [SessionID]) async {
+        await delegates.convergence?.standbyAssignmentsChanged(sessions)
+    }
+
     /// The devices granting `sessionID`'s live leases (`SessionSummary.leaseGrantorIDs`). Never
     /// awaits, so the host can stamp it on a summary it builds synchronously.
-    nonisolated func leaseGrantorIDs(for sessionID: SessionID) -> [String] {
+    public nonisolated func leaseGrantorIDs(for sessionID: SessionID) -> [String] {
         leaseGrantorStamps.grantorIDs(for: sessionID)
     }
 
     func startWorkspaceLeases() async {
+        installLeaseStampHandler()
         _ = workspaceLeaseGrantor()
     }
 

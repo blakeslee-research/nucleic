@@ -197,6 +197,73 @@ final class LeaseTestListener: SyncListener, @unchecked Sendable {
     func stop() { lock.withLock { continuation }?.finish() }
 }
 
+/// The client a borrower's lease views open on, swappable between connections; it records every
+/// `resume` the borrower passed.
+final class LeaseClientBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: SyncClient
+    private var resumeLog: [LiveViewResume?] = []
+
+    init(_ client: SyncClient) { current = client }
+
+    func set(_ client: SyncClient) { lock.withLock { current = client } }
+    /// Every open so far: nil for the first, the resume point for each re-open.
+    var resumes: [LiveViewResume?] { lock.withLock { resumeLog } }
+
+    func open(resume: LiveViewResume?) async throws -> LiveView {
+        let client = lock.withLock { () -> SyncClient in
+            resumeLog.append(resume)
+            return current
+        }
+        return try await client.openView(
+            namespace: WorkspaceLeaseChannel.namespace, params: .object([
+                "channelVersion": .number(Double(WorkspaceLeaseChannel.currentVersion)),
+            ]), resume: resume)
+    }
+}
+
+/// How each paired device connects again: its identity and the host's pinned key.
+final class LeaseConnectionLedger: @unchecked Sendable {
+    typealias Maker = @Sendable (LeaseTestChannel) -> SyncClient
+    private let lock = NSLock()
+    private var makers: [String: Maker] = [:]
+
+    func remember(_ deviceID: String, _ maker: @escaping Maker) {
+        lock.withLock { makers[deviceID] = maker }
+    }
+    func maker(for deviceID: String) -> Maker? { lock.withLock { makers[deviceID] } }
+}
+
+/// The convergence delegate's `standbyAssignmentsChanged`, which is also the lease re-stamp
+/// callback: records the sessions the node asked the host to republish.
+final class LeaseRestampRecorder: HydrangeaConvergenceHostDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls: [[SessionID]] = []
+    var republished: [[SessionID]] { lock.withLock { calls } }
+
+    func convergenceProjects() async -> [HydrangeaConvergenceProject] { [] }
+    func standbyAssignmentsChanged(_ sessions: [SessionID]) async {
+        lock.withLock { calls.append(sessions) }
+    }
+}
+
+/// Scripted relay presence answers for the borrower's probe: the n-th probe gets the n-th result,
+/// the last one repeating.
+actor LeaseProbeScript {
+    private var results: [HydrangeaRelayPresenceProbeResult]
+    private(set) var grantors: [String] = []
+
+    init(_ results: [HydrangeaRelayPresenceProbeResult]) { self.results = results }
+
+    func answer(for grantor: String) -> HydrangeaRelayPresenceProbeResult {
+        grantors.append(grantor)
+        return results[min(grantors.count, results.count) - 1]
+    }
+
+    var count: Int { grantors.count }
+    func replace(_ next: [HydrangeaRelayPresenceProbeResult]) { results = next }
+}
+
 extension HydrangeaNode {
     /// The grantor service, as the SDK routing builds it.
     func leaseGrantorForTesting() -> HydrangeaLeaseGrantor? { workspaceLeaseGrantor() }
@@ -211,12 +278,14 @@ struct LeaseTestMesh {
     let host: SyncHost
     let listener: LeaseTestListener
     let hostLiveViews: LeaseRecordingLiveViews
+    let ledger = LeaseConnectionLedger()
 
     /// `leaseServing` and `serving` decide the node's lease role; `hostLiveViews` makes the host
     /// side serve live views of its own, so a non-SDK namespace reaches it.
     static func make(
         leaseServing: Set<WorkspaceClass> = [.linuxVM, .sessionContainer],
-        serving: FakeLeaseServing? = FakeLeaseServing(), hostServesLiveViews: Bool = true
+        serving: FakeLeaseServing? = FakeLeaseServing(), hostServesLiveViews: Bool = true,
+        convergence: (any HydrangeaConvergenceHostDelegate)? = nil
     ) async throws -> LeaseTestMesh {
         let clock = HydrangeaDrillVirtualClock(start: LeaseNodeFixtures.t0)
         let host = NodeTestHostDelegate()
@@ -230,6 +299,7 @@ struct LeaseTestMesh {
         var delegates = HydrangeaNode.Delegates(
             hostObservation: host, durability: NodeTestEmptyDurabilityDataSource(), dispatch: nil)
         delegates.workspaceLeases = serving
+        delegates.convergence = convergence
         var config = HydrangeaNode.Configuration(
             hostName: "Lease Grantor", selfKind: .mac,
             transports: TransportSelection(enabled: [], directPathEnabled: false),
@@ -259,11 +329,33 @@ struct LeaseTestMesh {
         let payload = await host.beginPairing()
         let (clientEnd, serverEnd) = LeaseTestChannel.pair()
         listener.push(serverEnd)
+        let identity = DeviceIdentity()
+        let hostStaticKey = payload.hostStaticKey
+        ledger.remember(deviceID) { channel in
+            SyncClient(
+                channel: channel, identity: identity, hostStaticKey: hostStaticKey,
+                mode: .reconnect, deviceID: deviceID, deviceLabel: "Device \(deviceID)",
+                scopeClaim: scope, clientCaps: WireClientCapabilities(canReceiveLiveViews: true))
+        }
         let client = SyncClient(
-            channel: clientEnd, identity: DeviceIdentity(), hostStaticKey: payload.hostStaticKey,
+            channel: clientEnd, identity: identity, hostStaticKey: hostStaticKey,
             mode: .pair(secret: payload.pairingSecret), deviceID: deviceID,
             deviceLabel: "Device \(deviceID)", scopeClaim: scope,
             clientCaps: WireClientCapabilities(canReceiveLiveViews: true))
+        return try await ready(client)
+    }
+
+    /// A paired device connecting again (a new connection, the same identity), as after a drop.
+    func reconnect(deviceID: String = LeaseNodeFixtures.borrowerID) async throws -> SyncClient {
+        guard let make = ledger.maker(for: deviceID) else {
+            throw LeaseTestFailure("\(deviceID) never paired")
+        }
+        let (clientEnd, serverEnd) = LeaseTestChannel.pair()
+        listener.push(serverEnd)
+        return try await ready(make(clientEnd))
+    }
+
+    private func ready(_ client: SyncClient) async throws -> SyncClient {
         let events = await client.start()
         let ready = Task {
             for await event in events { if case .ready = event { return true } }
@@ -280,18 +372,24 @@ struct LeaseTestMesh {
 
     /// A borrower client whose channel to the grantor is a view on `client`.
     func borrower(
-        over client: SyncClient, probe: @escaping @Sendable (String) async -> Bool = { _ in false },
-        configuration: WorkspaceLeaseConfiguration = .default
+        over client: SyncClient, probe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
+        configuration: WorkspaceLeaseConfiguration = .default,
+        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps()
+    ) -> HydrangeaLeaseBorrower {
+        borrower(via: LeaseClientBox(client), probe: probe, configuration: configuration, stamps: stamps)
+    }
+
+    /// A borrower whose channel opens on whichever client `box` holds, so a test can drop the
+    /// connection and re-open the lease view on a new one.
+    func borrower(
+        via box: LeaseClientBox, probe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
+        configuration: WorkspaceLeaseConfiguration = .default,
+        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps()
     ) -> HydrangeaLeaseBorrower {
         HydrangeaLeaseBorrower(
             deviceID: LeaseNodeFixtures.borrowerID,
-            opener: { _, resume in
-                try await client.openView(
-                    namespace: WorkspaceLeaseChannel.namespace, params: .object([
-                        "channelVersion": .number(Double(WorkspaceLeaseChannel.currentVersion)),
-                    ]), resume: resume)
-            },
-            clock: clock.nodeClock, configuration: configuration, probe: probe)
+            opener: { _, resume in try await box.open(resume: resume) },
+            clock: clock.nodeClock, configuration: configuration, stamps: stamps, probe: probe)
     }
 
     func grantor() async throws -> HydrangeaLeaseGrantor {

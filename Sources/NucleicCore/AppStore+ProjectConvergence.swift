@@ -134,7 +134,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     }
 
     /// The node's election moved these chats' standbys: republish their rows, so the new standby
-    /// reads its name on the summary and starts following, and the old one lets go.
+    /// reads its name on the summary and starts following, and the old one lets go. It is also
+    /// the one callback for a chat's lease grantors moving (C5 P4: a lease granted, released or
+    /// lost), whose republished row carries `leaseGrantorIDs` (`publishedLeaseGrantorIDs`).
     public func standbyAssignmentsChanged(_ sessions: [SessionID]) async {
         for id in sessions { broadcastSessionFacetChange(id) }
     }
