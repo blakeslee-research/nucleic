@@ -3,7 +3,7 @@
 Status: IN PROGRESS, 2026-10-17. The plan was PROPOSED and slice 1 built on 2026-10-16 (committed
 in fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
 host-kernel rung; the old "plugins run" slice is now 4). Slice 7 (packaging) was built on
-2026-10-17, uncommitted, Linux only. Item D1 of
+2026-10-17, committed in d1095f98f, Linux only. Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -49,11 +49,11 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | **1** | SDK tool server core; `hydrangead` shell-only skeleton (WorkspaceHost, binder, adapter, registry, node, config, `--check`, control v0) | built 2026-10-16, committed fb553c68a, Linux green |
 | **2** | Control endpoint v1: the SDK surface over the CBOR envelope, its own version and corpus, `SO_PEERCRED`/`LOCAL_PEERCRED` auth; node control scope (pairing approvals, input, starts) | built 2026-10-16, uncommitted, Linux green (§3.5) |
 | **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
-| **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, uncommitted, Linux green; Darwin not run (§3.11) |
+| **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, committed in fdb386d96, Linux green; Darwin not run (§3.11) |
 | 4b | Plugins run: backend constructors as A2 P11 moves them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P11 (§5) |
 | 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
-| **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, uncommitted, Linux green; Darwin and a running systemd not run (§3.9) |
+| **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, committed in d1095f98f, Linux green; Darwin and a running systemd not run (§3.9) |
 
 L2's microVM engine needs no slice of its own: when it lands, the daemon fills `LinuxHostEngines.microVM`
 the way slice 3 fills `hostKernel`, behind the same container provider.

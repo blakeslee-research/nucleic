@@ -1,6 +1,6 @@
 # Hydrangea C3: the trace model
 
-Status: **plan, 2026-10-13; T1–T3, N1–N6, A1 and A2 landed 2026-10-14 (N2–N4 are committed as 4c017d583; the rest is uncommitted). Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6 and G1.** Implementation plan for item C3 of
+Status: **plan, 2026-10-13; T1–T3, N1–N6, A1 and A2 landed 2026-10-14 (N2–N4 are committed as 4c017d583; the rest is uncommitted). Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6 and G1. A6's session-scoped broker reads built 2026-10-19 (see A6).** Implementation plan for item C3 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > `HydrangeaTrace` events: agent step, shell command (`hydrashell-observe`), process exec, file
@@ -1564,6 +1564,47 @@ observable at any moment.
 - Scope: only the credential-broker serve sites (token proxy, gh helper), with one ingest call each.
 - Accept when: a token served to a session appears as a `credentialRead(via: broker)` in that
   session's trace.
+- **As built 2026-10-19 (committed in 92eab9d5e0; Darwin tests left to CI).** Owner decision 2026-10-18: A6
+  covers only credential deliveries with explicit session context; shared CLI/cache auth reads
+  (the app's `gh` bridge, UI reads, the app's own host git) stay untraced.
+  - **Wire.** Unchanged. `brokerCredentialRead(sessionID, label, consumer, atMs)` and its node
+    mapping (`credentialRead`, `via: broker`, process `comm` = consumer, no path) already existed;
+    `HydrangeaNodeTraceTests` gained a test that it lands in the named session only. Trace and
+    protocol-abi corpora are byte-identical.
+  - **The tap.** `BrokerCredentialTap` (in `GitHubCredentials.swift`, SessionTraceTap-style, one
+    process-wide handler, one lock when none is installed). It carries session, label, consumer and
+    time, never a value. Identical (session, label, consumer) deliveries inside 30 s coalesce to the
+    first, so a turn's many token-bearing requests are one event. `AppStore.activateHydrangeaGate`
+    installs it (`installHydrangeaTraceBrokerFeed`); the handler hops to the main actor and
+    ingests only while the trace is enabled.
+  - **Emission sites.**
+    1. `ClaudeTokenProxy` (both serve paths) calls an optional `credentialServed` observer, with its
+       consumer label `claude-token-proxy`, after a non-empty bearer replaced `Authorization`.
+       API-key mode (no bearer) and an unbound proxy report nothing. The proxy has no request-level
+       session metadata (it does not authenticate inbound requests), so attribution is by binding.
+    2. Host proxy: `ClaudeCodeBackend.ensureHostTokenProxyBaseURL` binds the backend's `sessionID`
+       to the observer right after construction; the proxy is per session.
+    3. Container proxy: `startContainerTokenProxy` wraps the token provider
+       (`brokerAttributed`) so a successful read reports for the backend's session.
+    4. `GitHubCredentialProvisioner.provisionHost(_:session:)` reports `github-token` or
+       `github-ssh-key` (consumer `host_exec`) when a session is passed and the env carries a
+       credential; `NucleicPlatformTools.runOnHost` passes its session. Nucleic's own host git
+       passes none. The container-side `provision` (spec-time file write in SessionController) is
+       not a read and is not instrumented.
+  - **Limitation.** The container proxy is one listener per container, and
+    `ApprovalServerRegistry.acquireTokenProxy` keeps only the first lessee's token provider. Only
+    that first lessee is attributed, and its trace also records tokens served to later lessees'
+    requests; later lessees are unattributed. Fix path: per-lessee attribution in
+    `acquireTokenProxy` when P11b reshapes the registry. `BrokerCredentialAttributionTests` pins
+    that the first lessee is attributed.
+  - **Tests.** `BrokerCredentialAttributionTests` (new, serial suite: tap delivery and coalescing;
+    proxy serve reports consumer only and never the token; no report without a token or binding;
+    bound host proxy; first-lessee wrapper; GitHub label never the value; no event for global or
+    unconfigured reads), `TraceIngestWiringTests` (observation shape and a session-scoped
+    `credentialRead` in a node trace), `HydrangeaNodeTraceTests` (broker mapping, other session
+    empty). Run on Linux: the `HydrangeaNodeTraceTests` and `ProtocolABIFixture` filter passed
+    (42 tests) and `NucleicCore` builds; the NucleicCoreTests above are Darwin-only.
+  - **Darwin.** `swift test --filter 'BrokerCredentialAttribution|TraceIngestWiring|ClaudeTokenProxy|GitHubCredentials'`.
 
 ### Waits for C1 (engine-side capture)
 

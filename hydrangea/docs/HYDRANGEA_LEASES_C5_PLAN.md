@@ -8,10 +8,10 @@ recommendations. P1 (wire vocabulary), P2 (lease model), P3 (the grantor service
 node's borrower client), P4 (the borrower's wiring: relay presence probe, summary re-stamp,
 `.lease` lane role, ack batching, reconnect and restart tests) and P5 (lanes both ways: the grantor
 follows the session lane and serves the write-back lane, the exit held for the owner's applied
-cursor, the host's presence probe source) are built, uncommitted, Linux green, Darwin not run; §8
+cursor, the host's presence probe source) are built, Linux green, Darwin not run (P1 to P3 uncommitted; P4 committed in 05992e114, P5 in d58292093); §8
 records them as built, with the corrections to the design below (§8.3, §8.5, §8.7, §8.9).
-P6's runtime bridges, mounts, exact cursor and completion note, and P7's placement are built
-uncommitted in §8.11; §8.12 records the prepared-checkout/adoption/parking/trace work for P8.
+P6's runtime bridges, mounts, exact cursor and completion note, and P7's placement are built,
+committed in 92eab9d5e0, in §8.11; §8.12 records the prepared-checkout/adoption/parking/trace work for P8.
 
 Inputs:
 
@@ -798,7 +798,7 @@ unclassified, all pre-existing in `HydrangeaProtocol`. Darwin was not run.
 
 (All but the caller are built: §8.7.)
 
-### 8.7 As built: P4 (2026-10-17, uncommitted)
+### 8.7 As built: P4 (2026-10-17, committed in 05992e114)
 
 Linux only, in scratch containers. No new wire kind; every corpus byte-identical (protocol-abi
 541/541). The wiring only; the production caller is still P6's.
@@ -885,7 +885,7 @@ without them. Darwin not run.
   (`AppStore.confirmOwnerGone` is the ready one).
 - P6: build the borrower from `HydrangeaNode.workspaceLeaseBorrower()`; byte-exact output and stdin.
 
-### 8.9 As built: P5 (2026-10-18, uncommitted)
+### 8.9 As built: P5 (2026-10-18, committed in d58292093)
 
 Linux only, in scratch containers. No new wire kind (`laneFollow`, `laneAck`, `laneFrame` and the
 lease live view only); every corpus byte-identical (protocol-abi 541/541). No `HydrangeaConvergence`
@@ -1007,7 +1007,7 @@ sibling in flight), so the suites ran from a container-local copy without them. 
 - **P8.** Adoption re-attaches the forward lane to the new owner with `ownerChanged` (the follow
   already stops and discards on an owner or generation change); parking (above); the trace ring.
 
-### 8.11 As built: P6/P7 (2026-10-18, uncommitted)
+### 8.11 As built: P6/P7 (2026-10-18, committed in 92eab9d5e0)
 
 **Completion note.** `WorkspaceExecCompletionNoting` in `HydrangeaWorkspaces/Lease` exposes
 structured `.writeBackPending(host:)` metadata after a held exit completes. Runtime's additive

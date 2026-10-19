@@ -1567,7 +1567,7 @@ commits. P6 and P8 are M. Everything else is S.
     naming `ACPDecoder`, `GrokCommandLine`, `GrokHookConfig`, `GrokMCPConfig`, `ToolSearchOutput` and
     `GrokToolNames` will then need explicit imports. Retiring the `GrokMCPConfig+Nucleic` launch-spec helpers
     waits on `MCPLaunchSpec` leaving the tests.
-- [~] **P9d Claude plugin target: landed 2026-10-17, uncommitted; the backend stays app-side.**
+- [~] **P9d Claude plugin target: landed 2026-10-17, committed in 315a2077b; the backend stays app-side.**
   `hydrangea/Plugins/HydrangeaPluginClaude` depends on the kit, runtime and protocol, plus swift-crypto off Apple
   platforms for the step boundary's transcript SHA-256 (the same condition as Codex). It has a library product
   and `HydrangeaPluginClaudeTests`. The root `Package.swift` links it into `NucleicCore` and `NucleicCoreTests`.
@@ -1612,7 +1612,7 @@ commits. P6 and P8 are M. Everything else is S.
       proxy-lease half of `ApprovalServerRegistry` also waits on C1 D5/P6 (P8).
     - `Claude/MCPApprovalServer.swift` and `Claude/ApprovalServerRegistry.swift`: owner decision 1 (P11).
     - `Claude/ClaudeOAuth.swift`, `ClaudeCredentialBroker.swift` and `ClaudeLoginKeychain.swift`: P10.
-- [~] **P9e Registry fold, nil-safe factory, re-exports dropped: landed 2026-10-17, uncommitted.**
+- [~] **P9e Registry fold, nil-safe factory, re-exports dropped: landed 2026-10-17, committed in 315a2077b.**
   - [x] **SDK registry.** This lives in the kit (`Plugin/AgentPluginRegistry.swift`), not
     `HydrangeaRuntime`, because it builds on the kit's `AgentPluginManifest`. `LinkedAgentPlugin` pairs a
     manifest with its factory. `AgentPluginAvailability` is `.installed(plugin:)` or `.notInstalled(id)`.
@@ -1675,7 +1675,7 @@ commits. P6 and P8 are M. Everything else is S.
     was not in this slice's write scope; it needs its own slice to keep an unknown id and surface it through
     the same `notInstalled` path. *Done in P10 (2026-10-18).* `SessionController` needed no change, because it receives its backend from
     the factory.
-- [~] **P10 Provider sign-in split, and the unknown-backend fix: landed 2026-10-18, uncommitted.** The owner
+- [~] **P10 Provider sign-in split, and the unknown-backend fix: landed 2026-10-18, committed in 789e4a663.** The owner
   allowed the pure parts of provider login to move within A2.
   - [x] **Kit protocol** (`HydrangeaPluginKit/Plugin/AgentLoginFlow.swift`, additive). `AgentLoginFlow` has:
     - `credentialKind`;
@@ -1814,7 +1814,7 @@ commits. P6 and P8 are M. Everything else is S.
     - `ClaudeCredentialBroker` could drive `ClaudePlugin.manifest.loginFlow` (the kit driver) instead of
       `ClaudeOAuth`; the same holds for Codex and Grok. That is a no-op today and is left for when D1's
       headless refresh needs it.
-- [x] **P11a implementation built (2026-10-18, uncommitted); validation below.**
+- [x] **P11a implementation built (2026-10-18, committed in 92eab9d5e0); validation below.**
   - `git mv Sources/NucleicCore/ProcessHost.swift` →
     `hydrangea/Sources/HydrangeaRuntime/Host/AgentProcessHost.swift`. The SDK owns spawn, cwd/env,
     stdin, stdout/stderr framing, `LineSplitter`, `ActivityClock`, exit observation, bounded shutdown,
@@ -1858,6 +1858,13 @@ commits. P6 and P8 are M. Everything else is S.
     --scratch-path .build/a2p11a-root --disable-index-store -j 2`.
     The root manifest gained only the two ToolServer dependencies (applied by the supervisor);
     SwiftPM's generated Package.resolved originHash is left for supervisor reconciliation.
+  - **Finding (wave 20 verifier, Linux):** corelibs-Foundation's `FileHandle.readabilityHandler` never
+    delivers the final chunk or EOF (a 300 KB `sh` pipeline stalled at 270,336 bytes with the child
+    exited), so the moved `ChildProcess.lineStream` hung `largeLineIsNotTruncatedAndStreamContinues` and
+    `environmentPolicyRemovalsCwdAndStdio`. Fixed: under `#if os(Linux)` the stream reads with blocking
+    `availableData` on a detached thread into the same `LineSplitter`/`ActivityClock`, flushing the
+    partial tail at EOF; the Darwin `readabilityHandler` path is unchanged. Linux RuntimeTests then pass
+    126/126 and every AgentProcessHost/ProcessHostPolicy test carries `.timeLimit(.minutes(1))`.
     The scratch container was stopped/removed and both build scratch directories were deleted.
     Purity is unchanged
     at 180 hits / 8 unclassified (the strict command still exits nonzero for the existing eight);

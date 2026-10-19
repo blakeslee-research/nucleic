@@ -1,6 +1,6 @@
 # Hydrangea B6: Warm standby
 
-Status: **pre-spawn contract slice built, uncommitted, 2026-10-18 (§9).** Both Claude and Codex
+Status: **pre-spawn contract slice built, committed in 92eab9d5e0, 2026-10-18 (§9).** Both Claude and Codex
 have inert-attach/promotion adapters and the elected-only policy. Production spawning remains
 prerequisite-gated: the lane has not staged native material at the final workspace path. The
 election, second-path confirmation, `.lane` source and drills remain as built. Still open: §6/§9.4.
@@ -437,7 +437,7 @@ without a standby on the summary.
 - **Still open:** a look at the three views on a Mac (Settings pane layout, the card under its
   note, the sheet), and the phone.
 
-## 9. Pre-spawn contract slice (2026-10-18, uncommitted)
+## 9. Pre-spawn contract slice (2026-10-18, committed in 92eab9d5e0)
 
 ### 9.1 Contract and policy
 
