@@ -6,8 +6,24 @@ import Testing
 /// An engine with a retained emergency lane, the way the container manager sees one (C1 W5): only
 /// the lane is real; the rest of the container protocol is inert.
 private actor LaneEngine: ContainerEmergencyLane {
-    private let live = ContainerEmergencyGeneration(generation: 3, handleID: UUID())
+    let live = ContainerEmergencyGeneration(generation: 3, handleID: UUID())
     private(set) var retired: [ContainerEmergencyGeneration] = []
+    private var stopSubscribers: [AsyncStream<ContainerVMStopEvent>.Continuation] = []
+
+    func unexpectedStops() -> AsyncStream<ContainerVMStopEvent> {
+        let (stream, continuation) = AsyncStream<ContainerVMStopEvent>.makeStream()
+        stopSubscribers.append(continuation)
+        return stream
+    }
+
+    /// Publish a stop of the live generation the way the Darwin engine does once it has retired it.
+    func publishStop(reason: String, acknowledge: @escaping @Sendable () -> Void) -> Int {
+        let event = ContainerVMStopEvent(
+            containerName: "box", generation: live, reason: reason, occurredAt: Date(),
+            acknowledge: acknowledge)
+        stopSubscribers.forEach { $0.yield(event) }
+        return stopSubscribers.count
+    }
 
     nonisolated var kind: WorkspaceEngineKind { "test.lane" }
     func probe() async -> WorkspaceHostProfile { WorkspaceHostProfile(offers: []) }
@@ -82,6 +98,67 @@ struct ContainerRecoveryPortTests {
         #expect(!lane.requestEmergencyStop(name: "box", generation: stale))
         #expect(await lane.retireEmergencyGeneration(name: "box", generation: generation, force: false))
         #expect(await lane.restart(name: "box"))
+    }
+
+    @Test("an unexpected VM stop tells every attached run it may retry, then acknowledges")
+    func unexpectedStopReachesAttachedRuns() async throws {
+        let engine = LaneEngine()
+        let naming = WorkspaceNaming(
+            prefix: "acme", channelSuffix: "-beta",
+            nonReleaseSuffixes: ["-local", "-canary", "-beta", "-rc"])
+        let manager = ContainerWorkspaceManager(
+            engine: engine, naming: naming, policy: { WorkspacePolicy() })
+        let (outcomes, delivered) = AsyncStream<ContainerRestartOutcome>.makeStream()
+        var registrations: [ContainerAttachedRunRegistration] = []
+        for session in ["S1", "S2"] {
+            let registration = try #require(
+                await manager.registerContainerAttachedRun(
+                    sessionID: SessionID(rawValue: session), containerName: "box",
+                    deliverRestartOutcome: { delivered.yield($0) }))
+            registrations.append(registration)
+        }
+
+        let (acks, acknowledged) = AsyncStream<Void>.makeStream()
+        let subscribers = await engine.publishStop(
+            reason: "Virtualization stopped the VM with an error") { acknowledged.yield() }
+        #expect(subscribers == 1)
+
+        var received: [ContainerRestartOutcome] = []
+        for await outcome in outcomes {
+            received.append(outcome)
+            if received.count == 2 { break }
+        }
+        #expect(Set(received.map(\.registrationID)) == Set(registrations.map(\.id)))
+        let live = await engine.live
+        for outcome in received {
+            #expect(outcome.containerName == "box")
+            #expect(outcome.generation == live.generation && outcome.handleID == live.handleID)
+            #expect(outcome.activityEpoch == nil)
+            #expect(outcome.message.contains("stopped unexpectedly"))
+            #expect(outcome.message.contains("every session running in it (2)"))
+            #expect(outcome.message.contains("safe to retry"))
+            #expect(outcome.message.contains("Virtualization stopped the VM with an error"))
+        }
+        var ackIterator = acks.makeAsyncIterator()
+        _ = await ackIterator.next()
+
+        // The dead generation's runs are gone: unregistering is a no-op, and a second stop report
+        // for the same generation delivers nothing but is still acknowledged.
+        await manager.unregisterContainerAttachedRun(registrations[0])
+        _ = await engine.publishStop(reason: "again") { acknowledged.yield() }
+        _ = await ackIterator.next()
+        delivered.finish()
+        var late = 0
+        for await _ in outcomes { late += 1 }
+        #expect(late == 0)
+    }
+
+    @Test("one run reads as this turn, several as every session in the container")
+    func unexpectedStopMessageScope() {
+        let one = ContainerWorkspaceManager.unexpectedStopMessage(reason: "r", attachedSessions: 1)
+        #expect(one.contains("this turn was interrupted") && one.hasSuffix("(r)"))
+        let many = ContainerWorkspaceManager.unexpectedStopMessage(reason: "r", attachedSessions: 3)
+        #expect(many.contains("every session running in it (3) was interrupted"))
     }
 
     @Test("the cancelling timeout returns the value in time and nil past the deadline")

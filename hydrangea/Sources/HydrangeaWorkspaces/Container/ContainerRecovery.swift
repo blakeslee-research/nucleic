@@ -109,11 +109,43 @@ public enum FreshChannelPingResult: Sendable {
     case staleGeneration
 }
 
+/// A container VM generation that stopped without the host asking it to: the hypervisor process
+/// crashed, the guest powered itself off, or the guest kernel panicked. The engine has already
+/// retired the generation when this is published, so the next start creates a fresh VM; every run
+/// still attached to it is gone. `containerName` is the name the engine runs it under.
+public struct ContainerVMStopEvent: Sendable {
+    public let containerName: String
+    public let generation: ContainerEmergencyGeneration
+    /// The hypervisor's account of the stop, in its own words (for diagnostics and the message the
+    /// interrupted runs show).
+    public let reason: String
+    public let occurredAt: Date
+    /// Call once every attached run has been told. Until then (bounded by the engine), the dead
+    /// generation's process handles hold back their exit, so a run settles on the subscriber's
+    /// message rather than on a bare failed-wait status.
+    public let acknowledge: @Sendable () -> Void
+
+    public init(
+        containerName: String, generation: ContainerEmergencyGeneration, reason: String,
+        occurredAt: Date, acknowledge: @escaping @Sendable () -> Void
+    ) {
+        self.containerName = containerName
+        self.generation = generation
+        self.reason = reason
+        self.occurredAt = occurredAt
+        self.acknowledge = acknowledge
+    }
+}
+
 /// An engine's independent recovery lane for a confirmed-dead container (C1 W5): lock-backed reads
 /// and a hard stop that never queue behind the engine's own lifecycle work, which may itself be
 /// wedged. The manager drives its emergency-replacement quorum through this; an engine without one
 /// (no retained VM handle) simply does not conform, and the quorum never fires for it.
 public protocol ContainerEmergencyLane: ContainerWorkspaceEngine {
+    /// Every generation that stops on its own from now on, already retired by the engine. Unlike
+    /// the quorum's evidence this needs no correlation: the hypervisor reported the stop. Each call
+    /// returns a new subscription. Default: an engine that cannot observe stops publishes none.
+    func unexpectedStops() async -> AsyncStream<ContainerVMStopEvent>
     /// The current retained identity for `name`; no guest RPC.
     func emergencyGeneration(name: String) -> ContainerEmergencyGeneration?
     /// One liveness RPC on a brand-new channel, bounded by `deadline` per step.
@@ -131,6 +163,12 @@ public protocol ContainerEmergencyLane: ContainerWorkspaceEngine {
     func retireEmergencyGeneration(
         name: String, generation: ContainerEmergencyGeneration, force: Bool
     ) async -> Bool
+}
+
+extension ContainerEmergencyLane {
+    public func unexpectedStops() async -> AsyncStream<ContainerVMStopEvent> {
+        AsyncStream { $0.finish() }
+    }
 }
 
 /// A container agent spawn that overran a phase deadline, as the host's spawn watchdog reports it.

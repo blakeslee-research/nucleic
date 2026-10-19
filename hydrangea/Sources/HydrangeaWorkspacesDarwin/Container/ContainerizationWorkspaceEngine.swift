@@ -23,6 +23,10 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
     case rootfsBuildFailed(String)
     /// The container VM failed to create/start. Carries the underlying message.
     case startFailed(String)
+    /// The container's VM stopped without the host asking (the hypervisor process crashed, or the
+    /// guest powered off or panicked). The engine has retired it; the next start creates a fresh
+    /// one. Carries the name and the hypervisor's reason.
+    case vmStopped(String, String)
     /// Couldn't determine the host-gateway address for the container's network interface.
     case gatewayUnavailable
 
@@ -38,6 +42,9 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
             return "Failed to build the sandbox root filesystem: \(msg)"
         case let .startFailed(msg):
             return "Failed to start the container VM: \(msg)"
+        case let .vmStopped(name, reason):
+            return "The VM behind container \"\(name)\" stopped unexpectedly (\(reason)). It is "
+                + "recreated on the next turn; send the message again."
         case .gatewayUnavailable:
             return "Couldn't determine the host gateway address for the container."
         }
@@ -56,6 +63,8 @@ private final class ContainerEmergencyRegistry: @unchecked Sendable {
         let handle: EmergencyVMHandle
         let vm: VZVirtualMachineInstance
         let container: LinuxContainer
+        /// Disarmed by the emergency stop, which delivers its own outcomes.
+        let stopWatch: ContainerVMStopWatch
     }
 
     private let lock = NSLock()
@@ -149,6 +158,8 @@ public actor ContainerizationWorkspaceEngine {
         let emergencyHandle: EmergencyVMHandle
         /// Direct VM reference used only to open a brand-new, deadline-bound health channel.
         let recoveryVM: VZVirtualMachineInstance
+        /// Reports this generation stopping on its own; disarmed before any host-requested stop.
+        let stopWatch: ContainerVMStopWatch
         /// True when the rootfs clone was freshly created (so seeding must run); false when an
         /// existing clone was reused (idle-restart / relaunch — instrumentation already installed).
         let freshlyCloned: Bool
@@ -159,6 +170,11 @@ public actor ContainerizationWorkspaceEngine {
         /// loop can fully deflate the balloon (target → ceiling) when a `statistics()` read fails,
         /// rather than leaving the guest pinned at a stale, inflated target it can never recover from.
         let memoryCeilingBytes: UInt64
+
+        var generation: ContainerEmergencyGeneration {
+            ContainerEmergencyGeneration(
+                generation: emergencyHandle.generation, handleID: emergencyHandle.id)
+        }
     }
 
     /// On-disk root for engine artifacts (rootfs cache, per-container clones, image content store).
@@ -209,6 +225,19 @@ public actor ContainerizationWorkspaceEngine {
     /// balloon from its working set. Started lazily when the first balloon-enabled container comes
     /// up; cancelled when none remain. `nil` when not running.
     private var balloonLoop: Task<Void, Never>?
+    /// Subscribers to ``unexpectedStops()`` (the container manager), keyed for removal.
+    private var unexpectedStopSubscribers: [UUID: AsyncStream<ContainerVMStopEvent>.Continuation] = [:]
+    /// How long a dead generation's process handles hold their exit while the subscribers tell the
+    /// attached runs (``ContainerVMStopEvent/acknowledge``).
+    static let unexpectedStopSettleTimeout: Duration = .seconds(5)
+    /// How long a direct VM-state read may take before it counts as "live" (see
+    /// ``ContainerVMStopWatch/probeStopped(deadline:)``).
+    static let vmStateProbeDeadline: Duration = .milliseconds(500)
+    /// The host file-table pressure loop (ContainerizationWorkspaceEngine+FileTablePressure.swift);
+    /// `nil` when no container is live.
+    var fileTablePressureLoop: Task<Void, Never>?
+    /// When the pressure loop last dropped guest caches, so relief is spaced out.
+    var lastFileTableRelief: ContinuousClock.Instant?
     /// Lazily-built image store for pulling the sandbox base image.
     private var imageStore: ImageStore?
     /// Lazily-built NAT network; `var` because `createInterface` mutates it.
@@ -254,6 +283,8 @@ public actor ContainerizationWorkspaceEngine {
         public var probeHostName: String
         /// What a failed kernel pull tells the user to do, in the host's words.
         public var kernelPullHints: KernelPullHints
+        /// Where the engine reports VM stops it did not ask for and host file-table pressure.
+        public var log: WorkspaceLog
 
         public init(
             artifacts: WorkspaceArtifacts, naming: WorkspaceNaming,
@@ -263,8 +294,10 @@ public actor ContainerizationWorkspaceEngine {
             policy: @escaping @Sendable () -> WorkspacePolicy,
             gate: (any WorkspaceExecGate)? = nil,
             activityReason: String, probeHostName: String,
-            kernelPullHints: KernelPullHints = .generic
+            kernelPullHints: KernelPullHints = .generic,
+            log: WorkspaceLog = .silent
         ) {
+            self.log = log
             self.artifacts = artifacts
             self.naming = naming
             self.guestContract = guestContract
@@ -664,7 +697,17 @@ public actor ContainerizationWorkspaceEngine {
     {
         lastSpec[spec.name] = spec
         if let existing = live[spec.name] {
-            return (spec.name, existing.gateway)
+            // A VM that stopped on its own stays in `live` until its stop is handled. Handing it out
+            // made every later turn fail dialing a dead agent, so check it and replace it instead.
+            guard await existing.stopWatch.probeStopped(deadline: Self.vmStateProbeDeadline) else {
+                return (spec.name, existing.gateway)
+            }
+            await vmStoppedUnexpectedly(
+                name: spec.name, generation: existing.generation,
+                reason: existing.stopWatch.stopReason ?? "the VM stopped")
+            if let replacement = live[spec.name] {
+                return (spec.name, replacement.gateway)
+            }
         }
         // Join an already-running start for this name instead of racing it. A failed start is not
         // cached: the joiner sees the same error, and the next `ensureRunning` starts fresh.
@@ -806,14 +849,26 @@ public actor ContainerizationWorkspaceEngine {
             return vm
         }
         let emergencyHandle = recoveryVM.emergencyStopHandle(generation: container.generation)
+        let generation = ContainerEmergencyGeneration(
+            generation: emergencyHandle.generation, handleID: emergencyHandle.id)
+        let name = spec.name
+        let stopWatch = ContainerVMStopWatch(vm: recoveryVM) { [weak self] reason in
+            Task {
+                await self?.vmStoppedUnexpectedly(name: name, generation: generation, reason: reason)
+            }
+        }
         emergencyVMs.install(
-            .init(handle: emergencyHandle, vm: recoveryVM, container: container), name: spec.name)
+            .init(handle: emergencyHandle, vm: recoveryVM, container: container, stopWatch: stopWatch),
+            name: spec.name)
         live[spec.name] = LiveContainer(
             container: container, gateway: gateway, emergencyHandle: emergencyHandle,
-            recoveryVM: recoveryVM, freshlyCloned: freshlyCloned, balloon: balloon,
-            memoryCeilingBytes: memoryBytes)
+            recoveryVM: recoveryVM, stopWatch: stopWatch, freshlyCloned: freshlyCloned,
+            balloon: balloon, memoryCeilingBytes: memoryBytes)
         syncBackgroundActivity()
         if balloon != nil { startBalloonLoopIfNeeded() }
+        startFileTablePressureLoopIfNeeded()
+        // Installed after `live` is published, so a stop reported at once finds its entry.
+        await stopWatch.install()
 
         // Seed a fresh clone, and also re-seed a reused clone whose seed an update has superseded
         // (`needsSeed` — see `instanceRootfs`). The host's seed is idempotent (the app's reinstalls
@@ -842,9 +897,29 @@ public actor ContainerizationWorkspaceEngine {
     /// Phases are reported through ``WorkspaceExec/report(_:generation:)`` with this VM's generation;
     /// an attributed exec is bound to its session's gate subject first. `exec.user` nil runs as root.
     /// The engine always pipes stdin (`exec.stdin` is not consulted).
+    ///
+    /// A failure against a VM that has stopped on its own retires that generation and throws
+    /// ``ContainerError/vmStopped(_:_:)``, rather than the transport error the dead VM produced
+    /// ("failed to dial agent"), so the next start recreates it.
     public func exec(_ name: String, _ exec: WorkspaceExec) async throws -> any ProcessHandle {
         guard let live = live[name] else { throw ContainerError.notRunning(name) }
+        do {
+            return try await startExec(name, exec, on: live)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard await live.stopWatch.probeStopped(deadline: Self.vmStateProbeDeadline) else {
+                throw error
+            }
+            let reason = live.stopWatch.stopReason ?? "the VM stopped"
+            await vmStoppedUnexpectedly(name: name, generation: live.generation, reason: reason)
+            throw ContainerError.vmStopped(name, reason)
+        }
+    }
 
+    private func startExec(
+        _ name: String, _ exec: WorkspaceExec, on live: LiveContainer
+    ) async throws -> any ProcessHandle {
         let childEnvironment = exec.env
         let argv = exec.argv
         let workdir = exec.workdir
@@ -907,7 +982,8 @@ public actor ContainerizationWorkspaceEngine {
             try Task.checkCancellation()
             return ContainerizedProcessHandle(
                 process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
-                stdoutLines: outStream, stderrLines: errStream)
+                stdoutLines: outStream, stderrLines: errStream, stopWatch: live.stopWatch,
+                settleTimeout: Self.unexpectedStopSettleTimeout)
         } onCancel: {
             stdin.finish()
             try? outWriter.close()
@@ -960,6 +1036,7 @@ public actor ContainerizationWorkspaceEngine {
         guard let entry = live[name] else { return }
         let emergencyGeneration = ContainerEmergencyGeneration(
             generation: entry.emergencyHandle.generation, handleID: entry.emergencyHandle.id)
+        entry.stopWatch.disarm()
         try? await entry.container.stop()
         // A late graceful stop from the retired generation must not erase a replacement which was
         // published while this await was suspended.
@@ -1077,6 +1154,8 @@ public actor ContainerizationWorkspaceEngine {
         name: String, generation: ContainerEmergencyGeneration
     ) -> Bool {
         guard let entry = emergencyVMs.entry(name: name, generation: generation) else { return false }
+        // The quorum delivers its own outcomes for this stop; it must not also read as unexpected.
+        entry.stopWatch.disarm()
         // Kill admission before the lock-free VZ request is enqueued. Every exec which reserved
         // this generation but has not committed will now fail with `staleGeneration`.
         entry.container.markGenerationDead()
@@ -1107,6 +1186,55 @@ public actor ContainerizationWorkspaceEngine {
         try? network?.releaseInterface(name)
         syncBackgroundActivity()
         return true
+    }
+
+    // MARK: - Unexpected VM stops
+
+    /// A new subscription to every generation that stops on its own (see ``ContainerVMStopWatch``).
+    public func unexpectedStops() -> AsyncStream<ContainerVMStopEvent> {
+        let (stream, continuation) = AsyncStream<ContainerVMStopEvent>.makeStream()
+        let id = UUID()
+        unexpectedStopSubscribers[id] = continuation
+        continuation.onTermination = { [weak self] _ in
+            Task { await self?.removeUnexpectedStopSubscriber(id) }
+        }
+        return stream
+    }
+
+    private func removeUnexpectedStopSubscriber(_ id: UUID) {
+        unexpectedStopSubscribers[id] = nil
+    }
+
+    /// Retire a generation whose VM stopped without the host asking, then tell the subscribers.
+    /// Idempotent per generation: the delegate callback, a failed exec and `ensureRunning` may all
+    /// get here for the same stop, and only the call that still finds the generation live acts.
+    ///
+    /// Retiring follows ``retireEmergencyGeneration(name:generation:force:)``: no
+    /// `LinuxContainer.stop` on the way (it would queue guest RPCs against a VM that is gone), just
+    /// the registry, the vmnet allocation and the gate. The rootfs clone and `lastSpec` remain, so
+    /// the next `ensureRunning` recreates the container from disk without re-seeding.
+    func vmStoppedUnexpectedly(
+        name: String, generation: ContainerEmergencyGeneration, reason: String
+    ) async {
+        guard let entry = live[name], entry.generation == generation else { return }
+        configuration.log.fault(
+            "vm_stopped_unexpectedly container=\(name, privacy: .public) generation=\(generation.generation, privacy: .public) reason=\(reason, privacy: .public) subscribers=\(unexpectedStopSubscribers.count, privacy: .public)")
+        entry.container.markGenerationDead()
+        live[name] = nil
+        emergencyVMs.remove(name: name, generation: generation)
+        try? network?.releaseInterface(name)
+        syncBackgroundActivity()
+
+        let stopWatch = entry.stopWatch
+        if unexpectedStopSubscribers.isEmpty {
+            stopWatch.latch.settle()
+        } else {
+            let event = ContainerVMStopEvent(
+                containerName: name, generation: generation, reason: reason, occurredAt: Date(),
+                acknowledge: { stopWatch.latch.settle() })
+            for continuation in unexpectedStopSubscribers.values { continuation.yield(event) }
+        }
+        await configuration.gate?.containerStopped(name)
     }
 
     /// Rebuild the one vmnet NAT shared by every container in this app process. A normal container

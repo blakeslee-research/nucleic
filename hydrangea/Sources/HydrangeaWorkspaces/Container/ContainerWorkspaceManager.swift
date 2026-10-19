@@ -952,6 +952,16 @@ public actor ContainerWorkspaceManager {
     private func startSpawnTimeoutObservationIfNeeded() async {
         guard !observingSpawnTimeouts else { return }
         observingSpawnTimeouts = true
+        // Unexpected VM stops are subscribed at the same first use: both feed recovery, and the
+        // subscription is in place before the first start can publish one.
+        if let lane = emergencyLane {
+            let stops = await lane.unexpectedStops()
+            Task { [weak self] in
+                for await event in stops {
+                    await self?.vmStoppedUnexpectedly(event)
+                }
+            }
+        }
         guard let spawnTimeouts else { return }
         let stream = await spawnTimeouts.spawnTimeouts()
         Task { [weak self] in
@@ -968,6 +978,61 @@ public actor ContainerWorkspaceManager {
     private func emergencyGeneration(for logicalName: String) async -> ContainerEmergencyGeneration? {
         guard let engine = emergencyLane else { return nil }
         return engine.emergencyGeneration(name: physical(logicalName))
+    }
+
+    /// The engine has already retired a generation whose VM stopped on its own (the hypervisor
+    /// crashed, or the guest powered off or panicked). Unlike the quorum below there is nothing to
+    /// correlate or confirm and nothing to stop: tell every run attached to that generation that its
+    /// turn was interrupted and is safe to retry, drop the generation's health state, and
+    /// acknowledge so the engine releases the dead VM's held process exits. Nothing is restarted
+    /// here; the next turn's `ensureRunning` starts a fresh VM.
+    func vmStoppedUnexpectedly(_ event: ContainerVMStopEvent) async {
+        defer { event.acknowledge() }
+        let logical = physicalNames.first { $0.value == event.containerName }?.key
+            ?? event.containerName
+        let key = GenerationKey(containerName: logical, generation: event.generation)
+        // Late lease exhaustions, spawn timeouts and probes for the dead generation are ignored.
+        retiringGenerations.insert(key)
+        let runs = attachedRuns.removeValue(forKey: key).map { Array($0.values) } ?? []
+        leaseExhaustions[key] = nil
+        silenceSuspectGenerations.remove(key)
+        silenceIncidentWindows[key] = nil
+        silenceOutcomeDeliveredRuns[key] = nil
+        interimQuorum[key] = nil
+        log.fault(
+            "generation_health event=vm_stopped_unexpectedly container=\(logical, privacy: .public) physical=\(event.containerName, privacy: .public) generation=\(event.generation.generation, privacy: .public) attached_sessions=\(runs.count, privacy: .public) reason=\(event.reason, privacy: .public)")
+        guard !runs.isEmpty else { return }
+
+        let message = Self.unexpectedStopMessage(reason: event.reason, attachedSessions: runs.count)
+        let barrier = ContainerOutcomeDeliveryBarrier(count: runs.count)
+        let deliveries = runs.map { run in
+            Task {
+                await run.deliverRestartOutcome(ContainerRestartOutcome(
+                    containerName: logical, generation: event.generation.generation,
+                    handleID: event.generation.handleID, registrationID: run.id,
+                    activityEpoch: nil, message: message))
+                barrier.acknowledge()
+            }
+        }
+        let deadline = ContinuousClock.now.advanced(by: Self.unexpectedStopDeliveryDeadline)
+        if !(await barrier.wait(until: deadline)) {
+            deliveries.forEach { $0.cancel() }
+            log.error(
+                "vm_stopped_unexpectedly outcome_delivery deadline container=\(logical, privacy: .public) generation=\(event.generation.generation, privacy: .public)")
+        }
+    }
+
+    /// Inside the engine's hold on the dead generation's process exits (5 s in the Darwin engine),
+    /// so the acknowledgment normally lands before a held exit is released.
+    nonisolated static let unexpectedStopDeliveryDeadline: Duration = .seconds(3)
+
+    /// What an interrupted run shows when its container VM stopped on its own.
+    public nonisolated static func unexpectedStopMessage(reason: String, attachedSessions: Int) -> String {
+        let scope = attachedSessions > 1
+            ? "every session running in it (\(attachedSessions)) was interrupted"
+            : "this turn was interrupted"
+        return "The sandbox container's VM stopped unexpectedly, so \(scope). This turn is safe to "
+            + "retry: the container is recreated on the next message. (\(reason))"
     }
 
     private func recordSpawnTimeout(_ event: ContainerSpawnTimeoutEvent) async {

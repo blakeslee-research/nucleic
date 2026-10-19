@@ -48,13 +48,21 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     /// handing in the same stdin reader, stdout/stderr line streams, and the ``StreamWriter``s that
     /// were attached to the process configuration. Spins up the exit waiter immediately so `wait()`
     /// is cheap to await repeatedly.
+    ///
+    /// `stopWatch` is the VM generation's (``ContainerVMStopWatch``). When the wait fails because
+    /// that VM stopped on its own, the handle writes one stderr line saying so (a tool that drains
+    /// stderr, like a scratch-container exec, shows it), then holds the exit for up to
+    /// `settleTimeout` while the container manager tells the attached run. The run then settles on
+    /// the manager's retryable message instead of reporting a bare `-1`.
     init(
         process: LinuxProcess,
         stdin: StreamReader,
         stdoutWriter: StreamWriter,
         stderrWriter: StreamWriter,
         stdoutLines: AsyncThrowingStream<Data, Error>,
-        stderrLines: AsyncThrowingStream<Data, Error>
+        stderrLines: AsyncThrowingStream<Data, Error>,
+        stopWatch: ContainerVMStopWatch? = nil,
+        settleTimeout: Duration = .seconds(5)
     ) {
         self.process = process
         self.stdin = stdin
@@ -69,7 +77,23 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
         // line and FINISHES the line streams. Without this the backend's `for await stdoutLines`
         // loop would never end (it relies on EOF, exactly like the host `ChildProcess` path).
         self.exitTask = Task {
-            let status = try? await process.wait()
+            let status: ExitStatus?
+            do {
+                status = try await process.wait()
+            } catch {
+                status = nil
+                if let stopWatch,
+                    await stopWatch.probeStopped(
+                        deadline: ContainerizationWorkspaceEngine.vmStateProbeDeadline)
+                {
+                    stderrWriter.appendNotice(
+                        "The container's VM stopped unexpectedly ("
+                            + (stopWatch.stopReason ?? "the VM stopped")
+                            + "), interrupting every process in it. Run it again; the container is "
+                            + "recreated on the next start.")
+                    await stopWatch.latch.waitSettled(timeout: settleTimeout)
+                }
+            }
             try? stdoutWriter.close()
             try? stderrWriter.close()
             // Release the guest exec and its per-exec agent connection now that the process has exited
@@ -181,6 +205,13 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
     func close() throws {
         if let rest = splitter.drain() { continuation.yield(rest) }
         continuation.finish()
+    }
+
+    /// Emit one host-authored line after whatever the guest wrote (its partial last line first, so
+    /// the two never merge). For notices about the process's fate that only the host knows.
+    func appendNotice(_ text: String) {
+        if let rest = splitter.drain() { continuation.yield(rest) }
+        continuation.yield(Data(text.utf8))
     }
 }
 
