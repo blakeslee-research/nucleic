@@ -271,6 +271,14 @@ import Testing
 
         let trace = try makeTrace(db: try GRDBMetadataStore(path: nil))
         trace.ingest([observation])
+        // `ingest` only queues the batch for the node's drain task, so wait for the read to land first.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            let landed = try await trace.storedEvents(sessionID: session)
+                .contains { $0.body.kind == .credentialRead }
+            if landed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
         _ = try await trace.quiesce(sessionID: session)
         let reads = try await trace.storedEvents(sessionID: session)
             .filter { $0.body.kind == .credentialRead }

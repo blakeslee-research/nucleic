@@ -32,6 +32,15 @@ struct BackendPrewarmContractTests {
     private func contents(_ name: String, in dir: URL) -> String {
         (try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8)) ?? ""
     }
+    /// The fake writes its argv asynchronously after launch, and truncates before writing, so poll for every flag.
+    private func awaitArguments(in dir: URL, containing flags: [String]) async {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while ContinuousClock.now < deadline {
+            let text = contents("arguments", in: dir)
+            if flags.allSatisfy({ text.contains($0) }) { return }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
 
     private let codex = #"""
     #!/bin/sh
@@ -111,7 +120,7 @@ struct BackendPrewarmContractTests {
         let backend = ClaudeCodeBackend(configuration: .init(executable: try script(source, in: dir)))
         let r = request(dir)
         let handle = try await backend.prewarm(for: r)
-        try await Task.sleep(for: .milliseconds(100))
+        await awaitArguments(in: dir, containing: ["--resume\nthread-1", "--input-format\nstream-json"])
         #expect(contents("activity", in: dir).isEmpty)
         #expect(contents("input", in: dir).isEmpty)
         #expect(contents("arguments", in: dir).contains("--resume\nthread-1"))
