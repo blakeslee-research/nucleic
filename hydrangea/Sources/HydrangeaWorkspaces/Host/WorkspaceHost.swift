@@ -127,6 +127,30 @@ public protocol WorkspaceHost: Sendable {
 
     /// Drop `owner`'s pins, so the ordinary idle policy resumes. A no-op for an unpinned owner.
     func releasePins(of owner: SessionID) async
+
+    // MARK: Routing (C1 X1: A2 P6, M3, A5; defaults in WorkspaceHostRouting.swift serve nothing)
+
+    /// The `.vm` placement's exec provider over this host's VM workspaces, under the host's own
+    /// admission and idle policy; `nil` (the default) when this host serves no `.vm` placement.
+    func vmExecProvider() -> (any WorkspaceExecProvider)?
+
+    /// The strings every macOS base this host builds is written with (M3); `nil` (the default) for
+    /// a host that builds no macOS base.
+    var macOSBaseImageBranding: MacOSBaseImageBranding? { get }
+
+    /// The macOS base-image pipeline's host port (the user's choices, secrets and UI hand-offs) for
+    /// the VMs in `families`; `nil` (the default) when no VM family here builds a macOS base.
+    func macOSBaseImageHost(_ families: WorkspaceFamilies) -> (any MacOSBaseImageHostPort)?
+
+    /// Where the VMs in `families` get a ready base bundle; `nil` (the default) without a VM family.
+    func baseImageProvisioner(_ families: WorkspaceFamilies) -> (any VMBaseImageProvisioner)?
+
+    /// The kernel gate transport of container `name`'s current guest generation (a logical name,
+    /// as the store holds it), whose ``HydrangeaGateTransport/records(onRecords:)`` stream carries
+    /// the resolver and binding records C3 A5 ingests beside the event batches; `nil` (the default)
+    /// when no workspace in `families` by that name runs a gate.
+    func gateTransport(_ families: WorkspaceFamilies, name: String) async
+        -> (any HydrangeaGateTransport)?
 }
 
 extension WorkspaceHost {

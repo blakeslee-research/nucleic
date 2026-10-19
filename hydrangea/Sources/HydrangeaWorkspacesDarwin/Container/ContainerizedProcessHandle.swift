@@ -2,6 +2,8 @@
 import Foundation
 import Containerization
 import HydrangeaWorkspaces
+import class HydrangeaRuntime.ActivityClock
+import class HydrangeaRuntime.LineSplitter
 
 /// Bridges a containerization-framework `LinuxProcess` (a process running inside the guest VM,
 /// with stdio carried over vsock) onto the existing ``ProcessHandle`` contract — the same

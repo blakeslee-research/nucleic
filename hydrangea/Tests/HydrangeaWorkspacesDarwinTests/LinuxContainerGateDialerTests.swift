@@ -36,5 +36,25 @@ struct LinuxContainerGateDialerTests {
             seq: 3, subjectID: 7, cgroupID: 9, dropped: 1, pid: 42, kind: .write,
             action: .unknown(12), aux: 2, comm: "sh", path: "/w/a"))
     }
+
+    @Test("vendored stream records map onto the SDK's records (C3 A5 seam)")
+    func records() {
+        let event = GateEvent(
+            seq: 4, subjectID: 7, cgroupID: 9, dropped: 0, pid: 42, kind: .connect,
+            action: .observed, aux: 0, comm: "curl", path: "93.184.215.14:443")
+        #expect(LinuxContainerGateDialer.record(.events([event])) == .events([
+            LinuxContainerGateDialer.raw(event)
+        ]))
+        #expect(LinuxContainerGateDialer.record(.resolver(GateResolverRecord(
+            afterSeq: 3, qname: "example.com", qtype: 1, cnameChain: ["edge.example.net"],
+            addresses: ["93.184.215.14"], ttlSeconds: 60, rcode: 0)))
+            == .resolver(HydrangeaGateResolverRecord(
+                afterSeq: 3, qname: "example.com", qtype: 1, cnameChain: ["edge.example.net"],
+                addresses: ["93.184.215.14"], ttlSeconds: 60, rcode: 0)))
+        #expect(LinuxContainerGateDialer.record(.binding(GateBindingRecord(
+            containerID: "box", execID: "e1", cgroupID: 9, subjectID: 7)))
+            == .binding(HydrangeaGateBindingRecord(
+                containerID: "box", execID: "e1", cgroupID: 9, subjectID: 7)))
+    }
 }
 #endif

@@ -26,6 +26,11 @@ public protocol HydrangeaGateTransport: Sendable {
     func apply(_ plan: HydrangeaGatePlan) async throws -> HydrangeaGateApplyResult
     /// Stream event batches until the guest ends the stream or the task is cancelled.
     func events(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void) async throws
+    /// Stream the whole record stream (event batches, resolver answers, cgroup bindings) in the
+    /// guest's order, until it ends or the task is cancelled (C3 A5; defaulted in
+    /// HydrangeaGateRecords.swift to the event batches alone).
+    func records(onRecords: @Sendable @escaping ([HydrangeaGateStreamRecord]) async -> Void)
+        async throws
 }
 
 /// Per-container gate availability, the container's `gate:` diagnostic.

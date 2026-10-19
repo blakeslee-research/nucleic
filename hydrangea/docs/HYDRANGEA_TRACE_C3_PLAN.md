@@ -1558,6 +1558,24 @@ observable at any moment.
   - in a real container, `curl https://example.com` yields a `networkConnect` with
     `hostname: example.com` and basis `exactAnswer`;
   - sessions that share a subject get `precision: exact`.
+- **Workspace-side seam (built 2026-10-19 by C1 X1; the ingest and the publish remain A5's).**
+  The gate files moved into the SDK (C1 W3/W5), so A5's "decode the records" scope now lands on
+  these seams rather than `HydrangeaGateContainerTransport.swift`:
+  - `HydrangeaGateStreamRecord` (`.events`, `.resolver(HydrangeaGateResolverRecord)`,
+    `.binding(HydrangeaGateBindingRecord)`), in `HydrangeaWorkspaces/Gate/HydrangeaGateRecords.swift`,
+    field for field the vendored patch #22 types.
+  - `HydrangeaGateTransport.records(onRecords:)` and `HydrangeaGateGuestDialer.streamGateRecords`,
+    both defaulted to the event batches alone; the Darwin dialer
+    (`HydrangeaWorkspacesDarwin/Gate/LinuxContainerGateTransport.swift`) implements it over
+    `LinuxContainer.gateRecords(onRecord:)`.
+  - `WorkspaceHost.gateTransport(_:name:)` (by logical name; `NucleicWorkspaceHost` answers with
+    the container engine's transport for the manager's physical name) and the convenience
+    `WorkspaceHost.gateRecords(_:name:onRecords:)`.
+  - Nothing subscribes yet: the coordinator still reads `events(onBatch:)`, `capture` is not set on
+    the engine's DNS, and the trace ingests nothing new. A5 switches the coordinator (or the store's
+    feed) to `records`, adds the binding table and sets `capture`, after the `-nucleic7` publish.
+    Tests: `WorkspaceHostRoutingTests` (fake-fed record order through the host, defaults) and the
+    Darwin dialer's record mapping in `LinuxContainerGateDialerTests`.
 
 **A6. Broker credential reads.**
 - Depends on A1.

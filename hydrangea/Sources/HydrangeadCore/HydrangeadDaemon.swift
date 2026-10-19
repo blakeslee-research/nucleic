@@ -118,6 +118,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                 gateAttachment: host.gateAttachment(for: hostKernel.engine))
             containerProvider = provider
             providers.containers = provider
+            host.adopt(containers: hostKernel.engine, provider: provider)
         }
         #endif
         self.containerProvider = containerProvider

@@ -38,6 +38,11 @@ public protocol HydrangeaGateGuestDialer: Sendable {
     /// is cancelled.
     func streamGateEvents(onBatch: @Sendable @escaping ([HydrangeaGateRawEvent]) async -> Void)
         async throws
+    /// Stream the guest gate's whole record stream (vendored patch #22's `gateRecords`: event
+    /// batches, resolver answers, cgroup bindings) in order. Defaulted to the event batches alone.
+    func streamGateRecords(
+        onRecords: @Sendable @escaping ([HydrangeaGateStreamRecord]) async -> Void
+    ) async throws
 }
 
 /// The kernel gate transport of one guest generation, shared by every engine whose guests run the
@@ -61,5 +66,11 @@ public struct HydrangeaGateGuestTransport<Dialer: HydrangeaGateGuestDialer>: Hyd
         async throws
     {
         try await dialer.streamGateEvents(onBatch: onBatch)
+    }
+
+    public func records(onRecords: @Sendable @escaping ([HydrangeaGateStreamRecord]) async -> Void)
+        async throws
+    {
+        try await dialer.streamGateRecords(onRecords: onRecords)
     }
 }

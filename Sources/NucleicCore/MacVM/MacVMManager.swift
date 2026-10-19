@@ -780,6 +780,15 @@ public actor MacVMManager {
     /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
     public nonisolated var storageRoot: URL { engine.storageRoot }
 
+    /// The engine's base-image host port, for ``NucleicWorkspaceHost/macOSBaseImageHost(_:)``
+    /// (C1 M3 routing).
+    public nonisolated var baseImageHost: NucleicMacOSBaseImageHost { engine.baseImageHost }
+
+    /// The engine's base-image provisioner, for ``NucleicWorkspaceHost/baseImageProvisioner(_:)``.
+    public nonisolated var baseImageProvisioner: any VMBaseImageProvisioner {
+        engine.baseImageProvisioner
+    }
+
     /// Power off every VM this process is running, so the VM storage root can be moved out from
     /// under the engine.
     ///

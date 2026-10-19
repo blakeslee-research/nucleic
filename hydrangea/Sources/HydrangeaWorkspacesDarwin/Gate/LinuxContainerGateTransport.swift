@@ -36,6 +36,31 @@ struct LinuxContainerGateDialer: HydrangeaGateGuestDialer {
         }
     }
 
+    /// The whole record stream (vendored patch #22's `LinuxContainer.gateRecords(onRecord:)`), for C3
+    /// A5. Nothing subscribes to it yet: the coordinator still reads ``streamGateEvents(onBatch:)``.
+    func streamGateRecords(
+        onRecords: @Sendable @escaping ([HydrangeaGateStreamRecord]) async -> Void
+    ) async throws {
+        try await container.gateRecords { records in
+            await onRecords(records.map(Self.record))
+        }
+    }
+
+    static func record(_ r: GateStreamRecord) -> HydrangeaGateStreamRecord {
+        switch r {
+        case .events(let batch):
+            return .events(batch.map(Self.raw))
+        case .resolver(let a):
+            return .resolver(HydrangeaGateResolverRecord(
+                afterSeq: a.afterSeq, qname: a.qname, qtype: a.qtype, cnameChain: a.cnameChain,
+                addresses: a.addresses, ttlSeconds: a.ttlSeconds, rcode: a.rcode))
+        case .binding(let b):
+            return .binding(HydrangeaGateBindingRecord(
+                containerID: b.containerID, execID: b.execID, cgroupID: b.cgroupID,
+                subjectID: b.subjectID))
+        }
+    }
+
     static func policy(_ policy: HydrangeaGateWirePolicy) -> GatePolicy {
         let mode: GateMode
         switch policy.mode {

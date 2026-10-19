@@ -1080,6 +1080,31 @@ snapshot. Stale vendored modules from the SDK test scratch were removed before t
 no portable dependency or source guard changed. The shared scratch and temporary containers are
 removed after validation. Integrated live-tree gates remain with the wave verifier.
 
+*2026-10-19 (D6's remaining integrations and the rest of X1, uncommitted; details in the D6 items
+(9)–(12), M3 and X1 rows and the dated note of the C1 plan).* No behaviour change.
+- **`.vm` through the host (A2 P6).** `NucleicRuntimeHost` passes its VM manager; the exec
+  adapter's `.vm` provider comes from the new `WorkspaceHost.vmExecProvider()`. No product path
+  builds a `.vm` placement yet, and the tool endpoint still refuses one.
+- **M3 routing entry.** `WorkspaceHost` supplies the macOS base branding, host port and
+  provisioner, and `HydrangeaWorkspacesMDM` gained host-taking `MDMServerController` entry points.
+  The pipeline move, base build and UAMDM remain (after D4; owner-gated).
+- **C3 A5 seam.** SDK gate stream records, a defaulted `records(onRecords:)` on the transport, the
+  Darwin dialer over `LinuxContainer.gateRecords`, and `WorkspaceHost.gateTransport(_:name:)` /
+  `gateRecords`. Nothing subscribes yet; the ingest and the `-nucleic7` publish are A5's.
+- **`hydrangead` lifecycle.** `HydrangeadWorkspaceHost` drives reconcile, teardown, relocation,
+  reclaim, prefetch, inventory and pins over the rung-2 engine the daemon adopts; a shell-only
+  daemon keeps the defaults.
+- **X1.** The Darwin `LineSplitter`/`ActivityClock`/`withTimeout` forwarders are deleted (scoped
+  imports of `HydrangeaRuntime`). Every remaining alias and the legacy spec init have callers; the
+  `NucleicMDM` shim (callers in five MacVM files, `mdm-spike`, a golden test) and the
+  Darwin/microVM process-handle twins (platform-exclusive targets) wait for M3 and D4.
+
+Linux: SDK build green; `Workspace|Container|Gate|Seam|MDM|Hydrangead` 474 + 46 XCTest pass except
+one source-inspection test that needs the `.git` marker the container copy omitted; root
+`NucleicCore` build and the host-test type-check green. Darwin: the SDK workspace, Darwin and MDM
+targets compiled; the root build stopped in P11b's in-flight `HydrangeaPluginClaude/ClaudeCodeBackend.swift`,
+so the root filters remain owed. Purity 180 / 8, convergence 549/0, protocol-ABI 541/541.
+
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
 gate rules; fix `ensureKernel` caching (it doesn't key on `ProjectSandbox.kernelImage`). User

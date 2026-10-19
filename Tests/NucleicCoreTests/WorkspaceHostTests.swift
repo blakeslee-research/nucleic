@@ -255,4 +255,36 @@ struct WorkspaceHostTests {
         #expect(store.containerWorkspaces === manager)
     }
     #endif
+
+    /// The routing requirements (C1 X1) with no managers: no `.vm` provider and no gate transport.
+    @Test func routingWithoutManagersServesNothing() async {
+        let host = NucleicWorkspaceHost(managing: nil, macVMManager: nil)
+        #expect(host.vmExecProvider() == nil)
+        #expect(await host.gateTransport(.containers, name: "missing") == nil)
+        #expect(host.macOSBaseImageHost(.vms) == nil)
+        #expect(host.baseImageProvisioner(.vms) == nil)
+        #if os(macOS)
+        #expect(host.macOSBaseImageBranding == MacVMEngine.baseImageBranding)
+        #else
+        #expect(host.macOSBaseImageBranding == nil)
+        #endif
+    }
+
+    #if os(macOS)
+    /// Over a VM manager the host serves `.vm` (A2 P6) and the base pipeline's inputs (M3), for the
+    /// VM family only.
+    @Test func routingOverAVMManagerServesTheVMFamily() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("workspace-host-routing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let builder = NucleicWorkspaceHost()
+        let manager = builder.macVMManager(engine: builder.macVMEngine(storageRoot: root))
+        let host = NucleicWorkspaceHost(managing: nil, macVMManager: manager)
+        #expect(host.vmExecProvider() is MacVMWorkspaceExecProvider)
+        #expect(host.macOSBaseImageHost(.vms) is NucleicMacOSBaseImageHost)
+        #expect(host.macOSBaseImageHost(.containers) == nil)
+        #expect(host.baseImageProvisioner(.vms) is NucleicVMBaseImageProvisioner)
+        #expect(host.baseImageProvisioner(.containers) == nil)
+    }
+    #endif
 }

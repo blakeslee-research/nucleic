@@ -9,6 +9,7 @@ import ContainerizationOCI
 import ContainerizationExtras
 import HydrangeaWorkspaces
 import NIOPosix
+import func HydrangeaRuntime.withTimeout
 
 /// Errors surfaced from the in-process container engine.
 public enum ContainerError: Error, Sendable, CustomStringConvertible {

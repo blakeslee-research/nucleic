@@ -28,7 +28,8 @@ import HydrangeaWorkspaceRuntime
 /// on the backend's own ``ProcessHost`` until A2 P11.
 ///
 /// The SDK's errors become ``BackendError/spawnFailed(_:)`` with the same wording as before. A `.vm`
-/// placement fails as a spawn failure until the VM manager serves one (D4/D6).
+/// placement is served by the workspace host's VM provider when a VM manager is wired (C1 X1), and
+/// fails as a spawn failure without one.
 public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked Sendable {
     /// The SDK adapter every call goes through.
     public let adapter: WorkspaceExecAdapter
@@ -37,7 +38,8 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
     ///   - containerManager: nil for hosts with no sandbox; a containerized placement then throws.
     ///   - endpoint: the endpoint whose leases bind a container's control socket. Without it a
     ///     container is brought up with no control plane, as the registry-less backend paths do.
-    ///   - macVMManager: serves the `.vm` placement through the VM manager's admission and idle
+    ///   - macVMManager: serves the `.vm` placement through the workspace host over this manager
+    ///     (`NucleicWorkspaceHost.vmExecProvider()`, C1 X1), under the manager's admission and idle
     ///     policy (C1 D6, `MacVMWorkspaceExecProvider`); nil (or off macOS) leaves `.vm` unserved.
     public init(
         processHost: ProcessHost = ProcessHost(), containerManager: ContainerManager?,
@@ -47,7 +49,9 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
             launcher: processHost,
             providers: WorkspaceExecAdapter.Providers(
                 containers: containerManager.map { NucleicContainerExecProvider(manager: $0) },
-                vms: macVMManager.flatMap { NucleicWorkspaceHost.vmExecProvider(manager: $0) }),
+                vms: macVMManager.flatMap {
+                    NucleicWorkspaceHost(managing: nil, macVMManager: $0).vmExecProvider()
+                }),
             binder: endpoint.map { NucleicEndpointBinder(endpoint: $0) })
     }
 

@@ -557,3 +557,44 @@ extension NucleicWorkspaceHost {
         await vmWorkspaces?.setSurfaceHost(host)
     }
 }
+
+// MARK: - Routing (C1 X1: A2 P6, M3, A5)
+
+extension NucleicWorkspaceHost {
+    /// The `.vm` placement's provider over ``vmWorkspaces`` (``vmExecProvider(manager:)``): `nil` on a
+    /// building host, and off macOS, where the stub serves no VM.
+    public func vmExecProvider() -> (any WorkspaceExecProvider)? {
+        vmWorkspaces.flatMap { Self.vmExecProvider(manager: $0) }
+    }
+
+    /// The container's current guest gate, by logical name: the container engine's own transport
+    /// for the manager's physical name of `name`, the one the coordinator subscribes to. The store
+    /// does not subscribe to its records yet; that is C3 A5's ingest.
+    public func gateTransport(_ families: WorkspaceFamilies, name: String) async
+        -> (any HydrangeaGateTransport)?
+    {
+        guard families.contains(.containers), let manager = containerWorkspaces else { return nil }
+        return await manager.engine.gateTransport(name: manager.physicalName(of: name))
+    }
+}
+
+#if os(macOS)
+extension NucleicWorkspaceHost {
+    /// Nucleic's base-image strings (``MacVMEngine/baseImageBranding``, pinned by the golden corpus).
+    public var macOSBaseImageBranding: MacOSBaseImageBranding? { MacVMEngine.baseImageBranding }
+
+    /// The VM engine's base-image host port (``MacVMEngine/baseImageHost``).
+    public func macOSBaseImageHost(_ families: WorkspaceFamilies) -> (any MacOSBaseImageHostPort)? {
+        guard families.contains(.vms) else { return nil }
+        return vmWorkspaces?.baseImageHost
+    }
+
+    /// The VM engine's base-image provisioner (``MacVMEngine/baseImageProvisioner``).
+    public func baseImageProvisioner(_ families: WorkspaceFamilies)
+        -> (any VMBaseImageProvisioner)?
+    {
+        guard families.contains(.vms) else { return nil }
+        return vmWorkspaces?.baseImageProvisioner
+    }
+}
+#endif
