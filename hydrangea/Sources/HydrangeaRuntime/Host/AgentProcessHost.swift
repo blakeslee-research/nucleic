@@ -325,6 +325,26 @@ public final class ChildProcess: ProcessHandle, @unchecked Sendable {
     private static func lineStream(
         from handle: FileHandle, activity: ActivityClock
     ) -> AsyncThrowingStream<Data, Error> {
+        #if os(Linux)
+        // corelibs-Foundation's `readabilityHandler` never delivers the last chunk or EOF on Linux
+        // (a 300 KB pipeline stalled at 270,336 bytes with the child already exited), so read the
+        // pipe with blocking `availableData` calls on a dedicated thread. Same framing as the
+        // Darwin path below: every chunk bumps `activity`, the trailing partial line is flushed at
+        // EOF, and the stream finishes exactly once.
+        AsyncThrowingStream { continuation in
+            let splitter = LineSplitter()
+            Thread.detachNewThread {
+                while true {
+                    let chunk = handle.availableData
+                    if chunk.isEmpty { break }  // EOF
+                    activity.bump()
+                    for line in splitter.push(chunk) { continuation.yield(line) }
+                }
+                if let rest = splitter.drain() { continuation.yield(rest) }
+                continuation.finish()
+            }
+        }
+        #else
         AsyncThrowingStream { continuation in
             // Chunked reads via `readabilityHandler` rather than `FileHandle.bytes`:
             // the byte-by-byte `AsyncBytes` sequence terminates early / drops data on
@@ -346,6 +366,7 @@ public final class ChildProcess: ProcessHandle, @unchecked Sendable {
             }
             continuation.onTermination = { _ in handle.readabilityHandler = nil }
         }
+        #endif
     }
 
     public func writeLine(_ data: Data) throws {

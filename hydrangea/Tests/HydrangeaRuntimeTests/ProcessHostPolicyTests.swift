@@ -4,7 +4,7 @@ import Testing
 
 @Suite struct ProcessHostPolicyTests {
     #if !os(Windows)
-    @Test func environmentPolicyRemovalsCwdAndStdio() async throws {
+    @Test(.timeLimit(.minutes(1))) func environmentPolicyRemovalsCwdAndStdio() async throws {
         let host = AgentProcessHost { environment in
             environment.merging(["PROCESS_HOST_REMOVED": "secret", "PROCESS_HOST_ADDED": "value"]) { _, new in new }
         }
@@ -25,7 +25,7 @@ import Testing
     }
     #endif
 
-    @Test func abandoningTimeoutAndNoTimeout() async {
+    @Test(.timeLimit(.minutes(1))) func abandoningTimeoutAndNoTimeout() async {
         let late: Int? = await withTimeout(0.01) {
             try? await Task.sleep(nanoseconds: 100_000_000)
             return 1
