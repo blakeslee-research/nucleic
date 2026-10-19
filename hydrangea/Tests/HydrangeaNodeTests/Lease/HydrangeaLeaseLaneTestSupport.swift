@@ -79,9 +79,11 @@ struct LeaseLaneMesh {
 
     /// `grantorIsStandby`: the grantor is also the session's standby, so its one follow of the
     /// session lane is the standby's and the lease shares it.
+    /// `holdWriteBack`: while it reads true the owner follows no write-back lane (C5 P8's
+    /// first-reset adoption tests let the guest and the owner both write first).
     static func make(
         presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil,
-        grantorIsStandby: Bool = false
+        grantorIsStandby: Bool = false, holdWriteBack: LeaseBox<Bool>? = nil
     ) async throws -> LeaseLaneMesh {
         let lease = try await LeaseTestMesh.make(presenceProbe: presenceProbe)
         let clock = lease.clock
@@ -137,7 +139,7 @@ struct LeaseLaneMesh {
         ownerEnvironment.leaseGrantorIDs = { stamps.grantorIDs(for: $0) }
         // The borrower half of `HydrangeaNode.leaseLanePort()`, over the test's borrower.
         ownerEnvironment.leaseLanes = HydrangeaLeaseLanePort(
-            borrowed: { await borrower.laneBorrows() },
+            borrowed: { holdWriteBack?.value == true ? [] : await borrower.laneBorrows() },
             writeBackApplied: { leaseID, opSeq in
                 await borrower.writeBackApplied(leaseID: leaseID, through: opSeq)
             })

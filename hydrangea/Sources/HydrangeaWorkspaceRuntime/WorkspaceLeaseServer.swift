@@ -8,8 +8,13 @@ public enum WorkspaceLeaseRuntimeError: Error, Sendable, Equatable {
     case invalidWorktree
 }
 
-/// Grantor's local-provider bridge. Acquisition is deferred for worktree leases: publishing the
-/// grant starts the forward lane, whose reset must finish before the guest can mount its checkout.
+/// Grantor's local-provider bridge. A worktree lease whose checkout is already there (the grantor
+/// follows the session's lane as its standby, or for an earlier lease) is acquired at once with
+/// the checkout mounted: the prepared checkout (C5 P8), and the grant carries the provider's own
+/// hold. Otherwise acquisition is deferred: publishing the grant starts the forward lane, whose
+/// reset must finish before the guest can mount its checkout; the grantor then calls `prepare` as
+/// soon as the lane reports the checkout, and the first command acquires only if that has not
+/// happened (or failed).
 public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
     public nonisolated let leasableClasses: Set<WorkspaceClass>
     private let resolver: any WorkspaceLeaseSpecResolver
@@ -56,6 +61,16 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
             entries[local.id] = Entry(offer: offer, resolution: resolution, provider: provider, local: local)
             return (local, resolution)
         }
+        if let worktree = offer.spec.worktree, let tree = await checkout(worktree.sessionID) {
+            // The prepared checkout: no reset to wait for, so no deferral and no logical hold.
+            let spec = try Self.mount(resolution.spec, tree: tree, guestPath: worktree.guestPath)
+            let local = try await provider.acquire(
+                spec, for: offer.sessionID, ownerGeneration: offer.ownerGeneration, kind: .run)
+            entries[local.id] = Entry(offer: offer, resolution: resolution, provider: provider, local: local)
+            return (local, WorkspaceLeaseResolution(
+                spec: spec, architecture: resolution.architecture, emulated: resolution.emulated,
+                guestWorktreePath: worktree.guestPath))
+        }
         let hold = WorkspaceLease(
             id: offer.leaseID, workspace: WorkspaceID(name: offer.spec.logicalName, workspaceClass: kind),
             physicalName: offer.spec.logicalName, generation: 0, owner: offer.sessionID,
@@ -68,37 +83,51 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
 
     public func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
         guard let entry = entries[lease.id] else { throw WorkspaceExecError.unknownLease }
-        let local: WorkspaceLease
-        if let existing = entry.local { local = existing }
-        else {
-            let task: Task<WorkspaceLease, Error>
-            if let existing = entry.acquiring { task = existing }
-            else {
-                let checkout = self.checkout
-                task = Task {
-                    var spec = entry.resolution.spec
-                    if let worktree = entry.offer.spec.worktree {
-                        guard let tree = await checkout(worktree.sessionID) else {
-                            throw WorkspaceLeaseRuntimeError.checkoutUnavailable(worktree.sessionID)
-                        }
-                        spec = try Self.mount(spec, tree: tree, guestPath: worktree.guestPath)
-                    }
-                    return try await entry.provider.acquire(
-                        spec, for: lease.owner, ownerGeneration: lease.ownerGeneration, kind: .run)
-                }
-                entries[lease.id]?.acquiring = task
-            }
-            do { local = try await task.value }
-            catch {
-                entries[lease.id]?.acquiring = nil
-                throw error
-            }
-            guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
-            entries[lease.id]?.local = local
-            entries[lease.id]?.acquiring = nil
-        }
+        let local = try await acquired(lease)
         guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
         return try await entry.provider.exec(exec, in: local)
+    }
+
+    /// The grantor's lane reported the checkout (C5 P8): acquire a deferred workspace now, so the
+    /// first command finds it held. A failure is left for that command to retry and report.
+    public func prepare(_ lease: WorkspaceLease) async {
+        guard let entry = entries[lease.id], entry.local == nil, entry.offer.spec.worktree != nil
+        else { return }
+        _ = try? await acquired(lease)
+    }
+
+    /// The provider's hold for `lease`, acquiring it (once, shared by concurrent callers) when the
+    /// lease's acquisition was deferred.
+    private func acquired(_ lease: WorkspaceLease) async throws -> WorkspaceLease {
+        guard let entry = entries[lease.id] else { throw WorkspaceExecError.unknownLease }
+        if let existing = entry.local { return existing }
+        let task: Task<WorkspaceLease, Error>
+        if let existing = entry.acquiring { task = existing }
+        else {
+            let checkout = self.checkout
+            task = Task {
+                var spec = entry.resolution.spec
+                if let worktree = entry.offer.spec.worktree {
+                    guard let tree = await checkout(worktree.sessionID) else {
+                        throw WorkspaceLeaseRuntimeError.checkoutUnavailable(worktree.sessionID)
+                    }
+                    spec = try Self.mount(spec, tree: tree, guestPath: worktree.guestPath)
+                }
+                return try await entry.provider.acquire(
+                    spec, for: lease.owner, ownerGeneration: lease.ownerGeneration, kind: .run)
+            }
+            entries[lease.id]?.acquiring = task
+        }
+        let local: WorkspaceLease
+        do { local = try await task.value }
+        catch {
+            entries[lease.id]?.acquiring = nil
+            throw error
+        }
+        guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
+        entries[lease.id]?.local = local
+        entries[lease.id]?.acquiring = nil
+        return local
     }
 
     public func release(_ lease: WorkspaceLease) async {

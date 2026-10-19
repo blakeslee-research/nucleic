@@ -1300,6 +1300,22 @@ and adoption are authoritative. Linux SDK build and 336 tests are green; the app
 and the root type-check is assigned to the integrated wave verifier. Darwin CI remains owed.
 Corpora unchanged; convergence 549/0 and purity 180 / 8.
 
+*2026-10-19 (C5 P8 first half built, uncommitted; plan §8.13–§8.14).* `LaneReplicaOptions.parkRoot`
+(off by default) adopts a reset and every op three ways against a caller-set baseline: the lane's
+changes are written, the tree's own stay, and a path both changed is parked (the lane's version set
+aside, the cursor moving on). The owner's write-back lane uses it against the owner's published
+state, which joins the baseline as the grantor acks it, so a guest write concurrent with an owner
+edit parks with its lease, grantor and op seq, listed and discarded through
+`HydrangeaNode.parkedEdits`/`discardParkedEdit`; `lease-backups/` is retired. The grantor captures
+the write-back lane before applying forward ops and holds them (5 s at most) while a re-attaching
+owner lacks it. A grantor already holding the checkout acquires the guest at the grant; otherwise
+`WorkspaceLeaseServing.prepare` acquires it when the lane reports the checkout, before the first
+command; `preparedLaneMaterial` reads in one step with epoch, owner and generation for B6 slice 2.
+No wire change; corpora unchanged; convergence 549/0; purity 180 / 8 outside a sibling's in-flight
+plugin file. Linux: 247 convergence/workspaces/runtime and 119 lease/lane/parked/convergence node
+tests green, mutation-checked. Open: fenced-lease adoption, trace rings, a residual cross-connection
+reorder race, the app's provenance display, Darwin CI.
+
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
 microVM snapshot and live migration (cloud-hypervisor), VZ saved state (configuration-exact;

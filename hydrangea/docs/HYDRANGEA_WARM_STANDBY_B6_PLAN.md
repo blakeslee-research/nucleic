@@ -507,6 +507,20 @@ The prepared-lane query must return an atomic generation/cursor/native revision,
 must revalidate it after quiescing lane changes. A process attaches to the final path before
 promotion; renaming a checkout after attach is not treated as reuse.
 
+*2026-10-19: the C5 P8 half of the prerequisite is built* ([C5 plan §8.13](HYDRANGEA_LEASES_C5_PLAN.md)).
+`LaneReplicaOptions.parkRoot` adopts a reset (and every op) into an existing tree without writing
+over a local version that differs from the baseline the caller set with
+`LaneReplica.adoptBaseline(_:replacing:)`: such a path keeps its version and the lane's is set
+aside under `<parkRoot>/<stamp>/<path>` and reported in `LaneReceipt.parked`; the cursor moves on.
+`preparedLaneMaterial(for:)` now reads in one step and adds `laneEpoch`, `ownerDeviceID` and
+`ownerGeneration`; `nativeFilesStaged` (false) and `workspaceGeneration` (nil) remain slice 2's to
+fill. Slice 2 can assume a standby lane opened over the final path need not start empty; it
+still has to choose that lane's baseline (a baseline read from the tree itself makes every local
+version "known", so the lane overwrites it; to keep local versions the baseline must be the common
+ancestor), place the tree there (`laneCheckoutPath`), and close the Codex native-rollout gap. Parking does
+not notify the undo journal: a parked path's baseline moves but nothing is journalled, so a
+standby that both journals and parks must treat rollback across a parked path as unavailable.
+
 Real-CLI two-Mac acceptance must pin both CLI versions and record process IDs and timestamps:
 
 1. Claude: with a real F4 deferred `PreToolUse` transcript, leave this exact stream-json attach's

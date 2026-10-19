@@ -83,6 +83,8 @@ actor HydrangeaLeaseGrantor {
     /// What the lane service needs of each lease it granted: the owner's session, project and
     /// generation. Read through ``laneGrants()``, which drops the ended ones.
     private var laneInfo: [UUID: HydrangeaLeaseLaneGrant] = [:]
+    /// Worktree leases whose workspace the host was asked to prepare (`prepareCheckouts`).
+    private var prepared: Set<UUID> = []
 
     init(
         deviceID: String, epoch: String = UUID().uuidString.lowercased(),
@@ -164,6 +166,7 @@ actor HydrangeaLeaseGrantor {
     func laneGrants() -> [HydrangeaLeaseLaneGrant] {
         for leaseID in laneInfo.keys where table.entry(leaseID)?.isLive != true {
             laneInfo[leaseID] = nil
+            prepared.remove(leaseID)
         }
         return laneInfo.values.sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
     }
@@ -354,14 +357,30 @@ actor HydrangeaLeaseGrantor {
         return process.task == nil && !process.ended
     }
 
-    /// The lane checkout applied `opSeq` for `session`: held commands it satisfies run.
+    /// The lane checkout applied `opSeq` for `session`: held commands it satisfies run, and the
+    /// session's worktree leases not yet prepared have their workspace acquired now (P8).
     func laneApplied(through opSeq: UInt64, session: SessionID) async {
         for request in table.laneApplied(through: opSeq, session: session, now: clock.now()) {
             if let borrower = table.entry(request.leaseID)?.borrowerDeviceID {
                 start(request, borrower: borrower)
             }
         }
+        prepareCheckouts(session)
         reschedule()
+    }
+
+    /// The prepared-checkout seam (C5 P8): the checkout a worktree lease mounts exists once the
+    /// lane reports it, so the host may acquire the guest with it before the first command
+    /// (`WorkspaceLeaseServing.prepare`) instead of at it. Once per lease, off this actor: a guest
+    /// that takes long to boot holds neither the lane service nor the grantor.
+    private func prepareCheckouts(_ session: SessionID) {
+        for (leaseID, info) in laneInfo where info.sessionID == session && !prepared.contains(leaseID) {
+            guard let entry = table.entry(leaseID), entry.isLive else { continue }
+            prepared.insert(leaseID)
+            let hold = entry.localHold
+            let serving = serving
+            Task { await serving.prepare(hold) }
+        }
     }
 
     private func start(_ request: LeaseExecRequest, borrower: String) {

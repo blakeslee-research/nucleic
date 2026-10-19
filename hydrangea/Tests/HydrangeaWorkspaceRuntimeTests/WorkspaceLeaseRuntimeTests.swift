@@ -89,7 +89,7 @@ private actor Losses {
         defer { try? FileManager.default.removeItem(at: tree) }
         try "grantor checkout".write(to: tree.appendingPathComponent("visible.txt"), atomically: true, encoding: .utf8)
         let server = WorkspaceLeaseServer(leasableClasses: [.linuxVM], resolver: Resolver(),
-            provider: { _ in provider }, checkout: { _ in tree })
+            provider: { _ in provider }, checkout: { [calls = CheckoutCalls(tree)] _ in await calls.next() })
         let (lease, resolution) = try await server.acquire(offer(), adopting: nil)
         #expect(await provider.specs.isEmpty)
         #expect(resolution.guestWorktreePath == "/owner/work")
@@ -158,5 +158,84 @@ private actor Losses {
         #expect(await remote.attach(lease, onLost: {}) == nil)
         await remote.release(lease)
         #expect(await client.released.isEmpty)
+    }
+
+    // MARK: - C5 P8: the prepared checkout
+
+    @Test func stagedCheckoutIsAcquiredAtTheGrant() async throws {
+        let provider = Provider()
+        let tree = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tree) }
+        try "staged".write(to: tree.appendingPathComponent("visible.txt"), atomically: true, encoding: .utf8)
+        let server = WorkspaceLeaseServer(leasableClasses: [.linuxVM], resolver: Resolver(),
+            provider: { _ in provider }, checkout: { _ in tree })
+        let (lease, resolution) = try await server.acquire(offer(), adopting: nil)
+        // No deferral and no logical hold: the grant carries the provider's own.
+        #expect(lease.physicalName == "physical")
+        #expect(lease.generation == 9)
+        #expect(resolution.guestWorktreePath == "/owner/work")
+        let specs = await provider.specs
+        guard case .vm(let guest) = try #require(specs.first) else { Issue.record("expected VM"); return }
+        #expect(guest.mounts == [.init(host: tree.path, name: "lease-checkout", readOnly: false,
+                                     recreateHostPath: false, guestPath: "/owner/work")])
+        await server.prepare(lease)
+        _ = try await server.exec(.init(argv: ["pwd"], workdir: "/owner/work"), in: lease)
+        #expect(await provider.specs.count == 1, "acquired once")
+        #expect(await provider.execLeases == [lease.id])
+        #expect(await provider.observedFile == "staged")
+        await server.release(lease)
+        #expect(await provider.released == [lease.id])
+    }
+
+    @Test func prepareAcquiresADeferredLeaseBeforeTheFirstCommand() async throws {
+        let provider = Provider()
+        let tree = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tree) }
+        try "after reset".write(to: tree.appendingPathComponent("visible.txt"), atomically: true, encoding: .utf8)
+        let calls = CheckoutCalls(tree)
+        let server = WorkspaceLeaseServer(leasableClasses: [.linuxVM], resolver: Resolver(),
+            provider: { _ in provider }, checkout: { _ in await calls.next() })
+        let (lease, _) = try await server.acquire(offer(), adopting: nil)
+        #expect(await provider.specs.isEmpty, "deferred: the checkout was not there yet")
+        #expect(lease.generation == 0)
+        // The lane reports the checkout: the guest is acquired now, not at the first command.
+        await server.prepare(lease)
+        #expect(await provider.specs.count == 1)
+        await server.prepare(lease)
+        _ = try await server.exec(.init(argv: ["pwd"], workdir: "/owner/work"), in: lease)
+        #expect(await provider.specs.count == 1, "the command found it held")
+        #expect(await provider.observedFile == "after reset")
+        #expect(await provider.execLeases.first != lease.id, "the provider's hold, not the logical one")
+        await server.release(lease)
+        await server.release(lease)
+        #expect(await provider.released.count == 1)
+    }
+
+    @Test func aFailedPrepareLeavesTheFirstCommandToReport() async throws {
+        let provider = Provider()
+        let server = WorkspaceLeaseServer(leasableClasses: [.linuxVM], resolver: Resolver(),
+            provider: { _ in provider }, checkout: { _ in nil })
+        let (lease, _) = try await server.acquire(offer(), adopting: nil)
+        await server.prepare(lease)
+        #expect(await provider.specs.isEmpty)
+        await #expect(throws: WorkspaceLeaseRuntimeError.checkoutUnavailable(session)) {
+            _ = try await server.exec(.init(argv: ["pwd"], workdir: "/owner/work"), in: lease)
+        }
+        await server.release(lease)
+        #expect(await provider.released.isEmpty)
+    }
+}
+
+/// A grantor checkout that is not there at the first ask (the lane's first reset is running) and
+/// is from then on.
+private actor CheckoutCalls {
+    let tree: URL
+    private var asked = 0
+    init(_ tree: URL) { self.tree = tree }
+    func next() -> URL? {
+        asked += 1
+        return asked == 1 ? nil : tree
     }
 }

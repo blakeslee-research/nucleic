@@ -8,10 +8,13 @@ recommendations. P1 (wire vocabulary), P2 (lease model), P3 (the grantor service
 node's borrower client), P4 (the borrower's wiring: relay presence probe, summary re-stamp,
 `.lease` lane role, ack batching, reconnect and restart tests) and P5 (lanes both ways: the grantor
 follows the session lane and serves the write-back lane, the exit held for the owner's applied
-cursor, the host's presence probe source) are built, Linux green, Darwin not run (P1 to P3 uncommitted; P4 committed in 05992e114, P5 in d58292093); §8
+cursor, the host's presence probe source) are built, Linux green, Darwin not run (P1 and P2 committed in 4e51c7142, P3 in a59a63070; P4 committed in 05992e114, P5 in d58292093); §8
 records them as built, with the corrections to the design below (§8.3, §8.5, §8.7, §8.9).
 P6's runtime bridges, mounts, exact cursor and completion note, and P7's placement are built,
 committed in 92eab9d5e0, in §8.11; §8.12 records the prepared-checkout/adoption/parking/trace work for P8.
+P8's first half (the adopt-as-baseline replica option, write-back conflict parking with provenance,
+the prepared checkout) is built, 2026-10-19, uncommitted, Linux green, Darwin not run: §8.13; what
+remains before C5 is done is §8.14.
 
 Inputs:
 
@@ -1071,9 +1074,11 @@ disposable manifest enables an index-store path on these four test targets only.
 
 - Replace the logical reservation with an admitted prepared checkout once the replica can adopt
   a reset as a baseline without writing; preserve the real physical name and engine generation.
+  *(Built in §8.13 where the checkout is already there; the logical hold stays the fallback.)*
 - Fence/adoption: validate the new owner's generation, reset/rebind the warm guest's checkout,
   reattach lanes and return trace evidence. P6's server refuses adoption until this exists.
 - Park owner edits racing the first reverse reset (P5 currently backs up and overwrites).
+  *(Built in §8.13; `lease-backups/` is retired.)*
 - Implement trace rings and owner ingestion. Byte-exact stdin/output still needs §8.8's separate
   byte-stream port; ProcessHandle remains line-oriented.
 - P9 drills/P10 app composition supply the resolver, node client/checkout/cursor closures,
@@ -1082,3 +1087,133 @@ disposable manifest enables an index-store path on these four test targets only.
 - Darwin CI: in hydrangea/, `swift build -j 2` and
   `swift test -j 2 --no-parallel --filter 'Lease|Lane|Placement|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests'`;
   at root, `swift build --target NucleicCore -j 2`.
+
+### 8.13 As built: P8, adoption, parking, the prepared checkout (2026-10-19, uncommitted)
+
+Linux only, in a scratch container. No new wire kind and no new wire field: every corpus is
+byte-identical (protocol-abi 541/541; `workspace-lease/v1` unchanged, not regenerated).
+
+**The engine option (`HydrangeaConvergence`).** `LaneReplicaOptions.parkRoot` (nil, the default,
+is off; additive, so the B5 engine and its tests are untouched) makes a replica *adopt* what it
+receives into a tree its owner also edits. It never overwrites, removes or renames over the tree's
+own version of a path when that version is neither the replica's baseline (what it last knew
+there) nor what the lane puts there now. Such a path is parked: the tree keeps its version, the
+lane's entry becomes the baseline as if applied (the cursor moves on, so a parked path holds no
+exit), and the lane's version is set aside whole (temp file and rename) under
+`<parkRoot>/<stamp>/<path>`. The receipt reports each one (`LaneReceipt.parked`: path, the lane's
+entry or nil for a removal, the op seq or the reset's position, the aside path). A reset is adopted
+the same way, path by path, so a first reset writes only what the lane changed against the
+baseline. `LaneReplica.adoptBaseline(_:replacing:)` sets the baseline from outside without
+touching the tree: the caller gives its own published state, which makes the comparison
+three-way. A rename over a colliding destination (or from a gone or colliding source) becomes a
+removal plus a write, each parked on its own; its bytes come from the source while it is still
+the lane's version, else from the cache, else the chunks are asked for before anything changes.
+
+**Parking (`HydrangeaNode`).** The owner's write-back replica now uses `parkRoot`
+(`<convergence>/lease-parked/<leaseID>/`) instead of P5's `backupRoot`; `lease-backups/` is
+retired.
+- *Baseline.* Before the first attach (and before any attach after a reset-required re-attach,
+  which now waits for the same gate instead of attaching at once) the lane service sets the
+  baseline to the owner's session-lane capturer entries, i.e. what the owner has published, which
+  the gate guarantees the grantor's checkout holds. It deliberately does not capture first: an
+  owner edit not yet published is exactly what differs from the baseline and must be kept.
+  After that, every tick and before every write-back frame, a version the owner publishes joins
+  the baseline once the grantor has acked the session-lane op that carried it (per path, stamped
+  with the owner's cursor when seen). So a guest write based on the owner's edit (the agent edits,
+  then runs a formatter remotely) applies, and a guest write concurrent with it parks.
+- *Grantor ordering.* Before the grantor applies forward ops (or a reset) to a lease checkout, it
+  captures that checkout's write-back lane and waits until those frames have been handed to the
+  owner's sink (new per-outbox counters). The owner thus sees a guest write that an owner op is
+  about to replace before it can see the forward ack, and a guest write is never lost unseen under
+  an owner op. When the owner has followed the write-back lane in its current epoch but not acked
+  all of it (re-attaching after a partition), the forward frame is held, unapplied and unacked, and
+  replayed from the cursor on the next pass, for at most 5 s (`writeBackHoldLimit`, the barrier's
+  deadline) so a write-back follower that never returns cannot wedge the checkout.
+- *Records.* `HydrangeaLeaseParkedEdits` (`Lease/`) keeps `parked.json` beside the aside copies,
+  per lease, outside the lane state that goes with the lease: a record outlives the lease and a
+  restart. Provenance is `HydrangeaParkedEditLease` (lease id, grantor device, session, write-back
+  op seq). It is recorded before the frame is acked.
+- *B5 §10's surface.* `HydrangeaNode.parkedEdits()` also lists write-back conflicts, whatever
+  the implicit-lock setting, one entry per path with the newest provenance in the new
+  `HydrangeaParkedEdit.lease` (`holder` is the grantor; `copies` counts aside copies).
+  `discardParkedEdit` falls back to them: for a write-back conflict the owner's version is the one
+  already in the worktree and stays, and the parked guest versions and their copies go.
+  `retryParkedEdits` is implicit-lock only.
+
+**The prepared checkout.** `WorkspaceLeaseServing.prepare(_:)` (additive, default no-op):
+- `WorkspaceLeaseServer.acquire` acquires at once, with the checkout mounted, when the grantor
+  already holds the session's checkout (it follows the lane as the standby, or for an earlier
+  lease): no logical hold, so the grant carries the provider's physical name and generation.
+- Otherwise it defers as in P6 (logical hold, generation 0), and the grantor calls `prepare` once
+  per lease the first time the lane reports the checkout applied (`laneApplied`), off its actor:
+  the guest is acquired before the first command, which finds it held. A failed prepare leaves
+  the first command to acquire and report as before (`checkoutUnavailable`).
+- B6's read-only query is the same seam, extended rather than duplicated:
+  `HydrangeaNode.preparedLaneMaterial(for:)` now reads the checkout in one actor step
+  (`HydrangeaNodeLanes.preparedCheckout`) and adds `laneEpoch`, `ownerDeviceID` and
+  `ownerGeneration` to the path and op seq, so a caller can revalidate exactly what it staged.
+  `nativeFilesStaged` stays false and `workspaceGeneration` nil: those are B6 slice 2's.
+`leaseExecCursor` was not changed.
+
+**Tests.**
+- `HydrangeaConvergenceTests/LaneAdoptAsBaselineTests.swift` (4): a first reset adopted three
+  ways (the lane's changes written, the owner's kept, a both-changed path and an owner removal
+  parked with their aside copies, `filesWritten` exact, no temp file); later ops park only what
+  collides and the rest applies, a parked removal keeps nothing aside, a baseline moved to the
+  owner's version lets the next guest write apply; a rename over the owner's file parks the
+  destination; off by default.
+- `HydrangeaNodeTests/Lease/HydrangeaLeaseP8MeshTests.swift` (6) on the lease fake mesh:
+  adoption leaves a differing owner file untouched and parks the guest's (the harness's new
+  `holdWriteBack` lets both sides write before the first reset); a guest write colliding with an
+  owner edit parks with provenance (lease, grantor, session, op seq within the fence) while a
+  non-colliding write and an edit-then-format both apply, the exit is not held, the node surface
+  lists and discards it; after a partition a collision parks and the held forward frame lands
+  after; a prepared checkout is prepared once and the first command naming the owner's exact
+  cursor starts with no virtual time passing; a grantor restart mid-parking leaves the owner's
+  versions, no guest output and no temp file, drops the lane state and keeps the parked record,
+  which a fresh registry reads back.
+- `HydrangeaWorkspaceRuntimeTests/WorkspaceLeaseRuntimeTests.swift` (3 new, 1 changed): a staged
+  checkout is acquired at the grant; `prepare` acquires a deferred lease before the first
+  command; a failed prepare leaves the command to report. `guestMountAndProviderHold` now gets a
+  checkout that appears after the grant, so it still pins the deferral and the mount.
+- Mutation checks: with parking off in the engine, the three parking mesh tests and two engine
+  tests fail and the rest pass; with the baseline refresh off, the edit-then-format step parks;
+  with `prepareCheckouts` off, the prepared test fails; with the forward hold off, the partition
+  test fails. The P8 suite (before the partition test joined it) was stable over three runs.
+
+**Gates.** SDK build green. `HydrangeaConvergenceTests`, `HydrangeaWorkspacesTests` and
+`HydrangeaWorkspaceRuntimeTests`: 247 tests in 40 suites; `HydrangeaNodeTests` filtered
+`Lease|Lane|Parked|Convergence`: 119 tests in 27 suites; all green, rerun on a fresh copy of the
+final tree. Convergence 549 PASS / 0 DRIFT.
+Purity: no hit in any file P8 touched; 180 hits, 8 unclassified with the in-flight
+`Plugins/HydrangeaPluginClaude/ClaudeCodeBackend.swift` (a sibling's, 87 unclassified) set aside.
+No app file changed and the node API change is additive, so `NucleicCore` was not rebuilt.
+Linux run from a container-local copy (swift:6.3-noble, the archive/compression/SSL/SQLite
+development packages, `-j 2`, `--no-parallel`) whose disposable manifest keeps only the four
+test targets. Darwin not run: in hydrangea/, `swift build -j 2` and
+`swift test -j 2 --no-parallel --filter 'LaneAdoptAsBaseline|Lease|Lane|Parked|Convergence|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests'`;
+at root, `swift build --target NucleicCore -j 2`.
+
+### 8.14 What remains for C5 to be done
+
+- **P8, second half.** Fence/adoption of a fenced lease: validate the new owner's generation,
+  re-attach the forward lane to the new owner (the follow already stops on `ownerChanged`),
+  reset and rebind the warm guest's checkout (`WorkspaceLeaseServer` still refuses `adopting`),
+  and return the undelivered trace ring for B7's redo. Trace rings and owner ingestion.
+- **Residual ordering race.** On a real wire the grantor's frames (its server connection) and
+  its acks (its client connection) can still reorder after the grantor has handed a write-back
+  frame off: an owner edit and a concurrent guest write to the same path could then be applied
+  guest-wins with no park. Closing it needs a causal stamp on write-back ops (the forward cursor
+  the checkout had applied, or the op's base digest): a lane wire field, a reviewed exception.
+- **Grantor-side protection when no owner follows.** A guest write the write-back lane never
+  captured before a forward op replaced it is lost if the write-back lane is not served at all
+  then (the owner has not followed yet and no command finished); P8 covers it only once the lane
+  is served. The forward hold also costs up to one pass (1 s) after a fresh guest write on a slow
+  ack path.
+- **App display.** The parked-edit panel shows a write-back conflict as "held by <grantor>" with
+  a working Discard; showing the provenance (lease, op, "guest version") needs `ParkedEdit` in
+  `Sources/NucleicCore/ParkedEditsModel.swift` to carry `HydrangeaParkedEditLease` (P10).
+- **The completion note** does not say that a command's write-back parked something.
+- **Byte-exact stdin/output** (§8.8's byte-stream port; `ProcessHandle` is line-oriented).
+- **P9 drills, P10 app composition** (resolver, client/checkout/cursor closures, policy-filtered
+  placement, capacity refusal), **P11 run leases**, and Darwin CI for P1 to P8.

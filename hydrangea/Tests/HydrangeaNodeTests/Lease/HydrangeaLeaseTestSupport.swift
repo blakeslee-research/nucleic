@@ -140,6 +140,12 @@ final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
     }
 
     func release(_ lease: WorkspaceLease) async { lock.withLock { releasedHolds.append(lease) } }
+
+    private var preparedHolds: [WorkspaceLease] = []
+    /// The holds the grantor asked to prepare (C5 P8), in order.
+    var prepared: [WorkspaceLease] { lock.withLock { preparedHolds } }
+
+    func prepare(_ lease: WorkspaceLease) async { lock.withLock { preparedHolds.append(lease) } }
 }
 
 /// Records every `openLiveView` the host side is asked for (to prove SDK views never reach it).
