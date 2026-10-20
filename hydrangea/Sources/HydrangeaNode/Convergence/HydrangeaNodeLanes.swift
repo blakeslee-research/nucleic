@@ -326,6 +326,16 @@ actor HydrangeaNodeLanes {
     /// frame being applied to a checkout (keyed by the checkout's path): the causal stamp's
     /// write-back half, sent once the frame has landed.
     private var writeBackStampsBeforeApply: [String: [UUID: LaneCursor]] = [:]
+    /// Grantor (C5, the lost-write gap, plan §8.17): the paths whose guest version a forward frame
+    /// replaced before the owner ever followed the write-back lane. The guest's version stays in the
+    /// lane's shadow (its bytes in the op log), withheld from capture, until the owner's first
+    /// reset is acked: that reset then carries it, and the owner parks it.
+    private var leasePreserved: [LaneSubject: Set<String>] = [:]
+    /// The paths the guest changed in an unfollowed write-back lane, withheld from capture only
+    /// while a forward frame is being applied to its tree (the frame's receipt settles them).
+    private var leaseProvisional: [LaneSubject: Set<String>] = [:]
+    /// Leases whose write-back lane was started when their checkout first became ready.
+    private var leaseLanesStarted: Set<UUID> = []
     private var cache: LaneChunkCache?
     private var promotions: [SessionID: HydrangeaLanePromotion] = [:]
     private var lastStreamed: Set<SessionID>?
@@ -644,13 +654,24 @@ actor HydrangeaNodeLanes {
     /// frame, since an exit can arrive after the lane it waits for has been applied for a while.
     private func reportLeaseProgress() async {
         guard let port = environment.leaseLanes else { return }
-        let granted = Set(await port.grants().map(\.sessionID))
+        let grants = await port.grants()
+        let granted = Set(grants.map(\.sessionID))
+        maintainGuestWritePreservation()
         for (subject, follow) in followed where !follow.frozen && follow.replica.cursor != nil
             && !follow.replica.isResetting
         {
             guard let opSeq = follow.replica.cursor?.opSeq else { continue }
             switch subject {
             case .session(let session) where granted.contains(session):
+                // The write-back lane is served from the moment the checkout is ready, before any
+                // command can write in it: the guest's writes are then ops in the lane's log, and a
+                // forward frame that would replace one finds it captured (§8.17).
+                for grant in grants where grant.sessionID == session
+                    && !leaseLanesStarted.contains(grant.leaseID)
+                {
+                    leaseLanesStarted.insert(grant.leaseID)
+                    _ = await startLeaseWriteBackLane(grant.leaseID)
+                }
                 // The standby's lane is the lease's checkout when this host is both.
                 await port.laneApplied(session, opSeq)
                 if follow.role != .lease {
@@ -747,20 +768,71 @@ actor HydrangeaNodeLanes {
     /// did not change is not written, an owner change the guest did not touch stays, and a path
     /// both changed is parked. No capture first: an owner edit not yet published is exactly what
     /// differs from the baseline, and must be kept. False when the grantor is not caught up.
-    private func seedWriteBackBaseline(_ subject: LaneSubject) -> Bool {
-        guard let session = followed[subject]?.writeBackSession else { return false }
+    ///
+    /// An owner edit the grantor's causal stamps do not vouch for (§8.17) is left out of the
+    /// baseline, as a version that matches nothing, until the reset has been applied: the guest may
+    /// have written the path before it saw the edit and the grantor kept that version for this
+    /// reset to carry, so the reset must find the owner's version and the guest's both unlike the
+    /// baseline and park the guest's, not apply it over the edit.
+    private func seedWriteBackBaseline(_ subject: LaneSubject) async -> Bool {
+        guard case .lease(let leaseID) = subject, let session = followed[subject]?.writeBackSession
+        else { return false }
         let sessionSubject = LaneSubject.session(sessionID: session)
+        guard let before = followed[subject], before.replica.cursor == nil,
+            before.replica.options.parkRoot != nil, writeBackAttachReady(before),
+            let ready = served[sessionSubject]
+        else { return false }
+        // What the grantor's stamps say about each path's newest published op (asked before the
+        // baseline is read, so nothing suspends between reading it and setting it).
+        let epoch = ready.publisher.cursor.epoch
+        var newest: [String: UInt64] = [:]
+        var covers: [UInt64: HydrangeaLeaseCausalCover] = [:]
+        if let port = environment.leaseLanes, let records = ready.publisher.log.records(after: 0),
+            await port.writeBackCover(leaseID, LaneCursor(epoch: epoch, opSeq: 0)) != .unstamped
+        {
+            for record in records { for path in record.op.paths { newest[path] = record.opSeq } }
+            for opSeq in Set(newest.values) {
+                covers[opSeq] = await port.writeBackCover(
+                    leaseID, LaneCursor(epoch: epoch, opSeq: opSeq))
+            }
+        }
         guard let follow = followed[subject], follow.replica.cursor == nil,
             follow.replica.options.parkRoot != nil, writeBackAttachReady(follow),
-            let stream = served[sessionSubject]
+            let stream = served[sessionSubject], stream.publisher.cursor.epoch == epoch
         else { return false }
+        let now = environment.clock.now()
+        if covers.values.contains(.awaiting),
+            now.timeIntervalSince(writeBackStampHeldSince[subject] ?? now)
+                < Self.writeBackStampHoldLimit
+        {
+            // A stamp still on the lease channel (its events ride the mux's flush ticks).
+            if writeBackStampHeldSince[subject] == nil { writeBackStampHeldSince[subject] = now }
+            return false
+        }
+        writeBackStampHeldSince[subject] = nil
         let published = stream.publisher.capturer.entries
-        follow.replica.adoptBaseline(published.mapValues { $0 as LaneEntry? }, replacing: true)
+        var baseline = published.mapValues { $0 as LaneEntry? }
+        var pending: [String: PendingBaseline] = [:]
+        for (path, opSeq) in newest {
+            switch covers[opSeq] ?? .awaiting {
+            case .unstamped: continue
+            case .requires(let needed) where needed.opSeq == 0: continue
+            case .requires, .awaiting: break
+            }
+            baseline[path] = Self.unvouchedBaseline
+            pending[path] = PendingBaseline(entry: published[path], opSeq: opSeq)
+        }
+        follow.replica.adoptBaseline(baseline, replacing: true)
         followed[subject]?.published = published
-        followed[subject]?.publishedEpoch = stream.publisher.cursor.epoch
-        followed[subject]?.pendingBaseline = [:]
+        followed[subject]?.publishedEpoch = epoch
+        followed[subject]?.pendingBaseline = pending
         return true
     }
+
+    /// A baseline entry no version of a path is equal to: the owner's edit to the path is not yet
+    /// vouched for by the grantor's stamps.
+    private static let unvouchedBaseline = LaneEntry(
+        kind: .file, size: 0, digest: "unvouched-owner-edit", chunks: [])
 
     /// Moves a write-back lane's baseline with the owner's own edits: a version the owner published
     /// joins it once the grantor acked the session-lane op that carried it (its checkout has it,
@@ -867,9 +939,9 @@ actor HydrangeaNodeLanes {
     ///
     /// Each lane's position after the flush is recorded under the tree, for the causal stamp
     /// (`noteLeaseApplied`) the grantor sends once the forward frame has landed. A write-back lane
-    /// nobody serves yet (no command has finished) is not started here: its history would be
-    /// compacted at the owner's first follow, so capturing the guest's write into it protects
-    /// nothing (§8.14, still open).
+    /// is served from the moment its checkout is ready (`reportLeaseProgress`), so the guest's writes
+    /// are always in its log here; for a lane the owner has never followed, the paths the guest
+    /// changed are also withheld from capture until the frame has landed (§8.17).
     private func flushWriteBackBeforeApply(_ tree: URL) async -> Bool {
         let path = tree.path
         let lanes = served.compactMap { subject, stream -> LaneSubject? in
@@ -879,12 +951,19 @@ actor HydrangeaNodeLanes {
         var ownerHasAll = true
         var stamped: [UUID: LaneCursor] = [:]
         for subject in lanes {
+            leaseProvisional[subject] = nil
             _ = takePending(subject)
             await flushNow(subject, scope: nil)
             await waitForOutboxes(subject)
             if case .lease(let leaseID) = subject, let cursor = served[subject]?.publisher.cursor {
                 stamped[leaseID] = cursor
             }
+            // No follower has ever taken this lane (§8.17): what the guest wrote is now in its log,
+            // but the owner's first follow is a reset to the lane's state, so a guest version the
+            // frame is about to replace is kept in the shadow (withheld) until the frame has landed
+            // and `settleGuestWritePreservation` decides which it replaced.
+            let atRisk = unfollowedGuestPaths(subject)
+            leaseProvisional[subject] = atRisk.isEmpty ? nil : atRisk
             guard let cursor = served[subject]?.publisher.cursor, let acked = writeBackAcks[subject],
                 acked.epoch == cursor.epoch
             else { continue }
@@ -899,6 +978,66 @@ actor HydrangeaNodeLanes {
     /// not wedge the checkout.
     static let writeBackHoldLimit: TimeInterval = 5
 
+    // MARK: - Guest-write preservation (C5, plan §8.17)
+
+    /// The paths the guest changed in `subject`'s write-back lane when no owner follower has ever
+    /// taken it: every path with an op in its log (the lane is served from before the first
+    /// command, so the log holds all the guest wrote). Empty once the owner follows (the ordinary
+    /// P8/P9 hand-off covers it then), or when the ring no longer reaches back to the start.
+    private func unfollowedGuestPaths(_ subject: LaneSubject) -> Set<String> {
+        guard case .lease = subject, let stream = served[subject], stream.publisher.isEmpty,
+            writeBackAcks[subject] == nil, let records = stream.publisher.log.records(after: 0)
+        else { return [] }
+        return Set(records.flatMap { $0.op.paths })
+    }
+
+    /// A forward frame has landed in `tree` (or was held): of the paths withheld for it, the ones it
+    /// replaced with a version other than the guest's stay preserved (the shadow keeps the guest's
+    /// version and the lane withholds the path); the rest are captured again.
+    private func settleGuestWritePreservation(_ tree: URL, touched: [String: String?]?) {
+        for subject in Array(leaseProvisional.keys) {
+            guard let stream = served[subject], stream.path == tree.path else { continue }
+            let candidates = leaseProvisional.removeValue(forKey: subject) ?? []
+            guard let touched else { continue }
+            let shadow = stream.publisher.capturer.entries
+            var kept = leasePreserved[subject] ?? []
+            for path in candidates {
+                guard let landed = touched[path] else { continue }
+                if shadow[path]?.digest != landed { kept.insert(path) }
+            }
+            leasePreserved[subject] = kept.isEmpty ? nil : kept
+        }
+    }
+
+    /// Per tick: a preserved path is released once the owner's reset of the lane is acked (it then
+    /// holds the guest's version), dropped with its lane, and dropped when the guest's bytes are no
+    /// longer held to serve (an owner could not finish a reset that names them).
+    private func maintainGuestWritePreservation() {
+        for subject in Array(leasePreserved.keys) {
+            guard let stream = served[subject] else {
+                leasePreserved[subject] = nil
+                continue
+            }
+            if stream.publisher.followers.values.contains(where: { $0.resetOpSeq == nil }) {
+                leasePreserved[subject] = nil
+                continue
+            }
+            let shadow = stream.publisher.capturer.entries
+            let held = (leasePreserved[subject] ?? []).filter { path in
+                (shadow[path]?.chunks ?? []).allSatisfy {
+                    stream.publisher.log.chunk($0) != nil
+                        || stream.publisher.capturer.chunkBytes($0) != nil
+                }
+            }
+            leasePreserved[subject] = held.isEmpty ? nil : held
+        }
+    }
+
+    /// What is kept for a write-back lane now. Read by tests.
+    func preservedGuestPaths(_ leaseID: UUID) -> Set<String> {
+        leasePreserved[.lease(leaseID: leaseID)] ?? []
+    }
+
     /// Records what a write-back frame parked, with its provenance, before the frame is acked.
     private func recordLeaseParked(_ subject: LaneSubject, _ parked: [LaneParked]) async {
         guard case .lease(let leaseID) = subject, !parked.isEmpty, let follow = followed[subject],
@@ -906,7 +1045,8 @@ actor HydrangeaNodeLanes {
         else { return }
         leaseParked.add(
             parked, leaseID: leaseID, grantorDeviceID: follow.owner, sessionID: session,
-            namespace: follow.projectUUID, at: environment.clock.now())
+            namespace: follow.projectUUID, ownerGeneration: follow.ownerGeneration,
+            at: environment.clock.now())
         stats.leaseParked += parked.count
         await environment.log(
             "lanes: \(Self.describe(subject)) parked the guest's version of "
@@ -1242,6 +1382,12 @@ actor HydrangeaNodeLanes {
         {
             withheld = await locks.authorize(changed).parked
             guard served[subject] != nil else { return }
+        }
+        // A leased workspace's write-back lane keeps a guest version a forward frame replaced
+        // (C5 §8.17) in its shadow until the owner's first reset has carried it.
+        if case .lease = subject {
+            withheld.formUnion(leasePreserved[subject] ?? [])
+            withheld.formUnion(leaseProvisional[subject] ?? [])
         }
         let frames = served[subject]?.publisher.publish(
             listing, withholding: withheld, now: environment.clock.now()) ?? [:]
@@ -1681,7 +1827,7 @@ actor HydrangeaNodeLanes {
                 continue
             }
             if case .lease = subject, !follow.attached, follow.replica.cursor == nil {
-                guard seedWriteBackBaseline(subject) else { continue }
+                guard await seedWriteBackBaseline(subject) else { continue }
             }
             await refreshWriteBackBaseline(subject)
             if !follow.attached {
@@ -1837,6 +1983,7 @@ actor HydrangeaNodeLanes {
                 // Not applied, not acked: the next pass re-attaches from the cursor and replays.
                 if forwardHeldSince[frame.subject] == nil { forwardHeldSince[frame.subject] = now }
                 followed[frame.subject]?.attached = false
+                settleGuestWritePreservation(follow.replica.treeRoot, touched: nil)
                 return
             }
         }
@@ -1861,6 +2008,9 @@ actor HydrangeaNodeLanes {
         let receipt = follow.replica.receive(frame, sealer: sealer) { accepted in
             guard streaming, let wanted = accepted.transcriptSeq else { return true }
             return heldNow >= wanted
+        }
+        if case .session = frame.subject, !leaseProvisional.isEmpty {
+            settleGuestWritePreservation(follow.replica.treeRoot, touched: receipt.touched)
         }
         if let reason = receipt.ended {
             followed[frame.subject]?.attached = false

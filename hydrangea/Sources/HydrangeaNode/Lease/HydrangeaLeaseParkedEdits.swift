@@ -18,12 +18,19 @@ public struct HydrangeaParkedEditLease: Sendable, Equatable, Codable {
     public var sessionID: SessionID
     /// The write-back lane's op that carried it (a reset's position for a reset).
     public var opSeq: UInt64
+    /// The owner generation the lease was granted under (C5 §8.17); nil in a record written before
+    /// it was kept, and for an owner with no generation.
+    public var ownerGeneration: UInt64?
 
-    public init(leaseID: UUID, grantorDeviceID: String, sessionID: SessionID, opSeq: UInt64) {
+    public init(
+        leaseID: UUID, grantorDeviceID: String, sessionID: SessionID, opSeq: UInt64,
+        ownerGeneration: UInt64? = nil
+    ) {
         self.leaseID = leaseID
         self.grantorDeviceID = grantorDeviceID
         self.sessionID = sessionID
         self.opSeq = opSeq
+        self.ownerGeneration = ownerGeneration
     }
 }
 
@@ -68,7 +75,7 @@ struct HydrangeaLeaseParkedEdits {
     /// Records what a write-back frame parked; written before the caller acks the frame.
     mutating func add(
         _ parked: [LaneParked], leaseID: UUID, grantorDeviceID: String, sessionID: SessionID,
-        namespace: UUID, at now: Date
+        namespace: UUID, ownerGeneration: UInt64? = nil, at now: Date
     ) {
         guard !parked.isEmpty else { return }
         load()
@@ -78,7 +85,7 @@ struct HydrangeaLeaseParkedEdits {
                 namespace: namespace, path: item.path,
                 provenance: HydrangeaParkedEditLease(
                     leaseID: leaseID, grantorDeviceID: grantorDeviceID, sessionID: sessionID,
-                    opSeq: item.opSeq),
+                    opSeq: item.opSeq, ownerGeneration: ownerGeneration),
                 since: now, aside: item.aside))
         }
         byLease?[leaseID] = records

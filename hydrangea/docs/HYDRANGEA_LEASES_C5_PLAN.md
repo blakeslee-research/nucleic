@@ -1362,15 +1362,210 @@ at the root: `swift build --target NucleicCore -j 2` and
 - **Trace rings**: the grantor's bounded ring of undelivered trace events, their ingest into the
   owner's trace under its fence, and their return to B7's redo on adoption.
 - **Byte-stream port** (§8.8): `ProcessHandle` is line-oriented, so output and stdin are re-lined.
-- **Unprotected before the owner follows the write-back lane.** A guest write that a forward op
-  replaces before the owner has ever followed that lane (and before any command ended) is lost
-  unseen: serving the lane earlier does not help, since the owner's first follow resets to the lane's
-  current state, not its history. Closing it needs the grantor to set the guest's version aside
-  before the op lands. The forward hold also costs up to one pass (1 s) after a fresh guest write on
-  a slow ack path.
+- ~~**Unprotected before the owner follows the write-back lane.**~~ **Closed 2026-10-20 (§8.17):** the
+  grantor keeps the guest's version in the lane's shadow until the owner's first reset is acked,
+  and the owner parks it. The forward hold still costs up to one pass (1 s) after a fresh guest
+  write on a slow ack path.
 - **App**: Settings (serve per class, the borrower's per-project setting), the grantor's
   `WorkspaceLeaseSpecResolver` and `Delegates.workspaceLeases`, the Mesh Viewer and VM Monitor rows,
   the VM tools (`mac_vm_exec`/`linux_vm_exec`) through the same router, a transcript spill note ("ran
   on Desk Mac: no free slot here"), and per-peer `canServeWorkspaceLeases` from the client (the
   placement presumes it from the card).
 - **Darwin CI** for P1 to P10 and the root `NucleicCore` type-check of the files in §8.15.
+
+### 8.17 As built: a guest write replaced before the owner follows the write-back lane (2026-10-20, uncommitted)
+
+Closes the gap §8.14 and §8.16 named. Linux only, in a scratch container. No new wire kind and no
+new wire field: `workspace-lease/v1` is unchanged (not regenerated), `protocol-abi` 541/541, convergence
+549 PASS / 0 DRIFT, purity 180 hits / 8 unclassified. No engine change was needed: the alternatives
+(a `LaneReplica` cursor setter, or a `LanePublisher` that replays history for a nil cursor) were not
+used.
+
+**The problem, exactly.** The owner's first follow of a write-back lane is a reset to the lane's
+state at its tip, never its history, and its adoption is three-way against a baseline taken at the
+first attach (everything the owner published and the grantor acked). A guest write that a forward
+op then replaced was therefore gone from the lane's state, and, because the baseline already held the
+owner's edit, indistinguishable from "the guest did not touch it".
+
+**The preservation path (grantor).** Everything is local to the grantor and costs a flush and a
+set of path names, never a wait.
+1. *The lane is served from the moment the checkout is ready.* `reportLeaseProgress` starts each
+   lease's write-back lane (`startLeaseWriteBackLane`) the first time the checkout reports applied,
+   before `laneApplied` releases a command. The shadow is the pristine checkout, so every later guest
+   write is an op in the lane's log, its bytes in the log's chunk store.
+2. *Before a forward frame lands* (`flushWriteBackBeforeApply`, unchanged ordering and hold), the
+   lane is flushed as before. For a lane **no owner follower has ever taken** (no follower attached,
+   no ack ever received) the paths with an op in its log (`unfollowedGuestPaths`) are also put in
+   `leaseProvisional`, which `capture(_:scope:)` withholds (`LaneCapturer.capture(withholding:)`:
+   the shadow keeps the guest's entry and emits no op).
+3. *When the frame has landed* (`settleGuestWritePreservation`, called right after
+   `replica.receive`, with the receipt's `touched`), each withheld path whose landed digest differs
+   from the guest's shadow digest (a replacement, or a deletion, either way) becomes
+   `leasePreserved`; the rest are captured again at the next pass. A frame that is held, or ignored
+   (a stale owner generation returns at the top of `receive`), settles nothing and preserves nothing.
+   The apply echo (`noteEchoes`) is still noted, which only sets `applied`, not the shadow.
+4. *Release* (`maintainGuestWritePreservation`, every tick): once a follower of the lane has its
+   reset acked (`resetOpSeq == nil`), once the lane is gone, or, per path, when the guest's chunk
+   bytes are no longer in the op log or on disk (an owner could not finish a reset naming them).
+   After release the next capture finds the disk equal to the echo and emits nothing.
+
+So the owner's first reset lists the path with the guest's entry, and the guest's bytes are served
+from the log's chunk store exactly as for any reset.
+
+**The owner's half.** `seedWriteBackBaseline` (async now) no longer takes every published edit as
+vouched for. For each path whose newest op in the owner's session-lane log the grantor's causal stamp
+(§8.15) does not cover, i.e. `requires(cursor)` with a non-zero write-back position, or `awaiting`
+past `writeBackStampHoldLimit` (3 s; an `awaiting` stamp holds the attach up to that), the baseline
+holds `unvouchedBaseline` (a file entry no version equals) and the path's real entry goes to
+`pendingBaseline` at that op. `refreshWriteBackBaseline` moves it into the baseline once the grantor
+acked the op and the owner has applied the write-back lane through the stamp, as it already did for
+later edits. At the reset the replica then sees the owner's version, the guest's version and the
+baseline all different, and parks the guest's. An owner deletion of the path parks the same way (the
+guest's version is set aside, the deletion stays). A path the guest did not touch is unchanged: the
+owner's version equals the lane's, which is not a collision whatever the baseline.
+
+**Provenance.** The park is an ordinary write-back park: `recordLeaseParked` records lease, grantor,
+session and the lane position the reset carried, and now also the owner generation
+(`HydrangeaParkedEditLease.ownerGeneration`, optional, encoded only when present, so old
+`parked.json` files still decode and a lease with no generation encodes as before). It appears in
+`HydrangeaNode.parkedEdits()` / Parked Edits with the same row as any other write-back conflict,
+discards the same way, and is listed once.
+
+**Bounds.** The forward lane is never stalled: the preservation adds no await on the owner and no
+hold; the existing `writeBackHoldLimit` (5 s) and `writeBackStampHoldLimit` (3 s) are not widened,
+and the only new hold is the stamp wait at the owner's first attach, inside the same 3 s. Memory is
+the guest's bytes in the lane's op log (its existing ring, 4,096 ops and 64 MiB); a preserved path
+whose bytes were evicted is dropped, not served.
+
+**Residuals.** (1) A grantor restart loses the in-memory preservation, as it loses the lane state and
+the lease. (2) The condition is "no follower has ever taken this lane"; an owner that followed, was
+acked, and then lapsed is covered by cursor replay within the ring, and falls back to the old
+behaviour if the ring no longer reaches back. (3) A path the guest wrote before the owner's late
+first follow, with an owner edit whose stamp is non-zero, parks the guest's version even when the
+guest had seen the edit (safe, not lossy; the owner's first follow is rare, and parking never loses).
+(4) A path withheld while the guest keeps writing it is recaptured only at release (the owner's reset
+shows the version that was replaced; the later write streams after).
+
+**Tests (Linux).** `HydrangeaLeaseP11GapMeshTests` (8): a replaced guest write is kept, then parked
+with provenance (lease, grantor, session, owner generation) and the aside copy when the owner follows,
+listed once through the node surface; a concurrent unpublished owner edit stays and an unreplaced
+write still applies; a forward deletion keeps the guest's version while the owner's deletion stays;
+write-back frames held on the wire still park (the forward lane keeps flowing); a stale-generation
+frame is rejected, captures nothing, preserves nothing twice; later owner edits land inside six
+virtual seconds while a version is kept and the checkout ends level with the owner's lane; a following
+owner needs no preservation; the old `parked.json` record decodes. Mutation check: with
+`unfollowedGuestPaths` forced empty the six preservation tests fail and the follower test passes.
+The P4/P5/P8/P9 mesh suites and the four lease drills pass unchanged.
+
+Darwin, from `hydrangea/`: `swift build -j 2` and `swift test -j 2 --no-parallel --filter
+'Lease|Lane|Parked|Drill|Placement|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests|WorkspaceLeaseMessagesTests'`;
+at the root: `swift build --target NucleicCore -j 2` and `swift test --filter
+'NucleicLeasedWorkspacesTests|ParkedEditsModelTests'`.
+
+### 8.18 As built: trace rings and their ingest (2026-10-20, uncommitted)
+
+Closes §8.16's trace-ring item (§1.8 is the design). Linux only, in a scratch container
+(`swift:6.3-noble`, `-j 2`, `--no-parallel`, a container-local copy with the plugin, MDM,
+Linux/Darwin-engine, ToolServer and `hydrangead` targets left out). No new wire kind. **Two additive
+optional keys, no corpus change:** `LeaseChannelAck.trace` (a list of `{leaseID, through}`, encoded
+only when non-empty) and `WorkspaceLeaseGrant.traceThrough` (encoded only when set). `LeaseTraceBatch`
+is unchanged: the ring position rides each event's own `seq` (`generation` 0, the form the wire
+already pins in `event-trace.json`; the owner's producer assigns the real position when it records
+the event). With the keys unset every `workspace-lease/v1` byte is the same, so the corpus was **not
+regenerated** (no `HYDRANGEA_UPDATE_WORKSPACE_LEASE_FIXTURES=1` run); the two keys are pinned by a
+round-trip test in `HydrangeaWorkspacesTests` (`wireIsAdditive`), since a corpus vector would also
+move the pinned file set in `HydrangeaProtocolTests/WorkspaceLeaseMessagesTests.swift`. `protocol-abi`
+541/541 byte-identical, convergence 549 PASS / 0 DRIFT, purity 180 hits / 8 unclassified.
+
+**The ring** (`HydrangeaWorkspaces/Lease/LeaseTraceRing.swift`, a pure value type, one per lease).
+- *Bounds:* 256 events and 256 KiB of encoded events (the tail's bounds). Past either the oldest are
+  dropped to make room, and the dropped run is replaced by **one loss marker**: a `gap` event
+  (`deliverySink`, source `ingest`) that keeps the ring position of the last event it stands for,
+  counts what it replaced (`count`, `fromMs`, `toMs`) and carries that event's placement. Later
+  overflows fold into the same marker, which leads the ring and is never itself dropped, so a lost
+  event is never silent. B7 reads a gap in a step's window as unknown evidence.
+- *Send:* `nextChunk()` hands out unsent events in chunks of at most 64 events / 32 KiB;
+  `rewind()` makes everything unacknowledged unsent again; `acknowledge(through:)` discards.
+- *Adoption:* `renumber()` numbers the events afresh from 1 (the adopting lease's receiver has
+  ingested nothing from it, and a run starting past the old acknowledged position would read as
+  having a hole).
+- *Receiver:* `LeaseTraceRing.fresh(in:after:)` drops what was ingested and sorts; a run that starts
+  past `done + 1` with no leading marker gets an explicit marker of its own for the hole.
+
+**The grantor** (`HydrangeaLeaseGrantor`, the trace section at the end of the actor and eight call
+sites). `noteTrace(leaseID:events:)` (the host's feed; `HydrangeaNode.noteLeaseTrace`) takes events
+for a **live** lease only, rewrites them to the lease's owner session and appends them to its ring.
+`flush` emits one chunk per lease per pass **only while the sink has credit** (so a congested view
+never queues unbounded trace), as `trace` event frames (never coalesced or dropped by the mux), each
+batch carrying the lease's `ownerGeneration`. The ring is sent again from the acknowledged position
+on a re-opened view (`attach`), after a mux resync, and when a sent run stays unacknowledged for a
+heartbeat interval (the owner may not have been able to ingest it yet). `ack.trace` discards what the
+owner ingested; an emptied ring stays for the lease's life so its numbering goes on. A fenced lease
+keeps its ring (it is the evidence for the lease that adopts the guest) and takes no new events
+(decision 7: the guest belongs to a superseded owner); every other end drops it.
+
+**The owner's fence** (`HydrangeaLeaseBorrower` `.trace` arm and `HydrangeaNodeTrace.ingestLeaseTrace`,
+`HydrangeaNode/Trace/HydrangeaNodeTrace+Lease.swift`).
+- The borrower table already drops a batch whose `ownerGeneration` is not the held lease's. The
+  borrower then deduplicates by ring position (`traceIngested`), records the fresh events through the
+  node's trace and acknowledges **only what the trace settled** (`recorded`, or `discarded` for a
+  disabled trace); a refusal is not acknowledged, so the grantor keeps the events. A run ingested
+  before (a lost ack) is acknowledged again without being recorded twice.
+- `ingestLeaseTrace(sessionID:ownerGeneration:events:)` refuses a batch below the generation this host
+  produces the session under (`staleGeneration`, recorded nowhere, however it arrived), one above it
+  (`generationNotOpen`: the context refreshes on a timer), a session this host does not own or cannot
+  produce (`notOwned`), and a chain it cannot read (`unreadable`). Otherwise the producer records the
+  events on this host's chain at its generation, with the grantor's host and environment attribution
+  kept (the guest's `linuxVM`/`macVM` environment, `host` the grantor).
+- *Placement is by event time, not arrival time.* The live step clock places an event by the steps
+  open when it arrives; a lease's trace arrives later, and after a takeover to a clock that never saw
+  the step. So each event is placed by the clock as of its own `atMs`: the agent events already in
+  the session's trace (a followed owner's tail included, `snapshot`) are replayed on a fresh
+  `HydrangeaTraceStepClock` and its window rules answer (`HydrangeaLeaseTracePlacement`).
+
+**Adoption and B7.** At an adopting grant (`adoptTrace`, taken before the grantor's first
+suspension) the fenced lease's ring becomes the new lease's, renumbered and unsent, and the grant
+carries `traceThrough` (the ring's tip). The events and the loss marker, if any, follow the grant on
+the new lease with the new owner's generation. The adopting borrower waits for them with
+`awaitAdoptedTrace` (`HydrangeaNode.awaitAdoptedLeaseTrace`): true once everything the grant promised
+is in the owner's trace (at once when it promised nothing), false if the lease ends or the node
+clock passes the timeout. B7's decision after that reads the interrupted step by the guest's
+evidence. This ring is **not** B5's standby lane tail: `LaneFrame.traceTail` is unchanged.
+
+| Takeover (step 1 interrupted on the guest) | B7 decision |
+|---|---|
+| ring held an internet connect | `ask [networkReach]`, the connect's event id as evidence |
+| ring held only a worktree write and the guest's `environment` | `rerun` |
+| no trace from the grantor at all | `ask [traceUnavailable]` |
+| 300 clean events through a 256-event ring | `ask [traceUnavailable]` (the marker is a gap; the attach event was lost) |
+| overflowed ring whose surviving tail has a connect | `ask` including `networkReach` |
+| dead owner took 3 events, 2 unacknowledged | the new owner records exactly 2, no marker, and asks `networkReach` (one was a connect) |
+
+**Found by the tests.** (1) Dropping a ring when its last event was acknowledged reset the lease's
+numbering to 1, so the next events were all deduplicated away by the owner, silently. The ring is kept
+for the lease's life. (2) A ring adopted after a partial acknowledgement began at a position past the
+new receiver's cursor, which read as a hole and produced a false loss marker. Adoption renumbers.
+
+**Residuals.** (1) The ring is memory only: a grantor restart (a new epoch ends the lease anyway)
+loses it. (2) The owner's and the grantor's wall clocks place events: skew within the late grace
+(1.5 s) of a step boundary can land an event on the neighbouring step. (3) A superseded owner keeps
+refusing (not acknowledging) a ring, so the grantor resends it once per heartbeat interval until the
+fence ends that lease; bounded by the ring. (4) What feeds `noteLeaseTrace` on a real grantor, the
+gate coordinator's events for the leased guest with `environment = linuxVM/macVM` and the guest's
+`environment` event, is the app's composition (§8.16, App).
+
+**Tests (Linux).** `LeaseTraceRingTests` (HydrangeaWorkspacesTests, 13): numbering, chunking, ack,
+rewind, overflow by count and by bytes, folding into one marker, an oversize event, the marker's
+acknowledgement, the receiver's dedupe and explicit holes, renumbering, the additive wire keys.
+`HydrangeaLeaseTraceRingTests` (HydrangeaNodeTests, on the lease fake mesh, 13): delivery and
+acknowledgement; an unknown lease and an empty batch; a dropped connection and resync returning all
+five undelivered events once and in order; 300 events through the cap delivering the marker (count
+45) and the newest 255; a fenced lease taking no trace; the ingest's fence (stale, ahead, not owned,
+disabled) against a real `HydrangeaNodeTrace`; placement by event time after the turn ended; the
+takeovers above through adoption into B7's real evaluator. Mutation checks: skipping the generation
+compare fails the fence test; ignoring `ack.trace` fails every drain assertion and the
+partial-delivery test. `Lease|Trace|Redo|WorkspaceLeaseMessages|Drill` filtered: 430 tests in 71
+suites pass.
+
+Darwin, from `hydrangea/`: `swift build -j 2` and `swift test -j 2 --no-parallel --filter
+'Lease|Trace|Redo|WorkspaceLeaseMessages'`.

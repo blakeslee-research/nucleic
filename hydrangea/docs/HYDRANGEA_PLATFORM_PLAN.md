@@ -908,7 +908,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; A6 session-scoped broker reads built 2026-10-19 (committed in 92eab9d5e0; Darwin tests left to CI); A3 gate roots/credential rules built and tested 2026-10-20 (real-container acceptance and the engine's agent-pid call open); open: A5 DNS wiring (waits on the `-nucleic7` publish); recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; remaining: P11 run leases, trace rings, the byte-stream port, the app's Settings and grantor resolver, Darwin CI) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; a guest write replaced by a forward op before the owner follows the write-back lane is kept and parked (plan §8.17, 2026-10-20, uncommitted, Linux green); trace rings (the grantor's bounded ring with an explicit loss marker, the owner's fenced ingest, the undelivered trace returned to B7's redo on adoption; plan §8.18, 2026-10-20, uncommitted, Linux green); remaining: P11 run leases, the byte-stream port, the app's Settings and grantor resolver and trace feed, Darwin CI) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1439,6 +1439,36 @@ Parked Edits. Linux: the hydrangea package's 2925 tests pass but one that reads 
 convergence 549/0, purity 180 / 8. Open: P11 run leases, trace rings, the byte-stream port, the
 app's Settings and grantor resolver, a guest write replaced before the owner ever follows the
 write-back lane, Darwin CI and the root `NucleicCore` type-check.
+
+*2026-10-20 (C5's lost-write gap closed, uncommitted; plan §8.17).* A guest write that a forward op
+replaces before the owner has ever followed the write-back lane is no longer lost. The grantor serves
+the write-back lane from the moment the checkout is ready, so guest writes are ops in its log; for a
+lane no owner has taken, the paths the guest changed are withheld from capture across the forward
+frame and, where it replaced one, the guest's entry stays in the lane's shadow (bytes in the op log)
+until the owner's first reset is acked. The owner leaves an edit the grantor's causal stamp does not
+vouch for out of its first-attach baseline, so that reset parks the guest's version with the usual
+lease provenance (now with the owner generation, an optional key in the parked record). No wire kind
+or field, corpora unchanged (`workspace-lease/v1`, `protocol-abi` 541/541), no engine change;
+convergence 549/0, purity 180 / 8. Linux: eight new mesh tests, mutation-checked, and the P4/P5/P8/P9
+suites and lease drills unchanged. Open: as above, minus this item.
+
+*2026-10-20 (C5 trace rings built, uncommitted; plan §8.18).* The grantor keeps each live lease's
+undelivered trace events in a bounded ring (256 events / 256 KiB, the tail's bounds); a ring that
+overflows drops its oldest and leads with one explicit loss marker (a `gap`) counting them, so a loss
+is never silent. The events ride the lease channel as `trace` frames only while the view has credit,
+are sent again after a reconnect, a resync or a heartbeat without an ack, and are discarded when the
+owner acknowledges ingesting them. The owner records them in its own trace for the session under its
+fence generation (a batch below it is refused, a disabled trace discards them), placing each by when
+it happened, not by when it arrived. A fenced lease keeps its ring; the lease that adopts the guest
+inherits it, renumbered, and the grant names where it ends, so the new owner waits for it
+(`awaitAdoptedLeaseTrace`) and B7's redo then reads the interrupted step by the grantor's evidence: a
+connect asks `networkReach`, clean events re-run, a lost or absent trace asks `traceUnavailable`.
+This is not B5's standby lane tail (`LaneFrame.traceTail` is unchanged). Two additive optional keys
+(`LeaseChannelAck.trace`, `WorkspaceLeaseGrant.traceThrough`), no new wire kind, `workspace-lease/v1`
+and `protocol-abi` (541/541) byte-identical; convergence 549/0, purity 180 / 8. Linux: 26 new tests
+(the ring, the wire keys, the lease fake mesh against a real `HydrangeaNodeTrace` and B7's real
+evaluator), mutation-checked; 430 lease, trace, redo and drill tests pass. Open: the app feeding
+`HydrangeaNode.noteLeaseTrace` from the grantor's gate coordinator, Darwin CI.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
