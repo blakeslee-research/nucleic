@@ -209,10 +209,10 @@ extension FakeAgents {
                             TextChunk(messageID: "m\(cursor)", text: "t\(cursor)", isPartial: false)))),
                 for: id)
         }
-        // Appending past twice the backlog trimmed the file already.
+        // Nothing is trimmed: the file holds all ten.
         let lines = try String(contentsOf: store.eventsURL(id), encoding: .utf8)
             .split(separator: "\n")
-        #expect(lines.count <= 6)
+        #expect(lines.count == 10)
         // A crash cut the last line short.
         let handle = try FileHandle(forWritingTo: store.eventsURL(id))
         try handle.seekToEnd()
@@ -223,11 +223,14 @@ extension FakeAgents {
         #expect(loaded.map(\.session.sessionID) == [id, awkward])
         let first = try #require(loaded.first)
         #expect(first.session == session)
-        #expect(first.events.map(\.cursor) == [8, 9, 10], "the latest three events, in order")
-        // The file was rewritten to what was kept.
+        #expect(first.events.map(\.cursor) == [8, 9, 10], "the newest three events, in order")
+        #expect(first.lastCursor == 10)
+        // The torn record is gone from the file; the whole transcript stays and is served from disk.
         let again = HydrangeadSessionStore(directory: directory, backlog: 3, onFailure: { _ in })
         #expect(again.load().first?.events.map(\.cursor) == [8, 9, 10])
-        #expect(try String(contentsOf: store.eventsURL(id), encoding: .utf8).split(separator: "\n").count == 3)
+        #expect(try String(contentsOf: store.eventsURL(id), encoding: .utf8).split(separator: "\n").count == 10)
+        #expect(again.events(id, after: 0, limit: 100).map(\.cursor) == Array(1...10))
+        #expect(again.events(id, after: 4, limit: 3).map(\.cursor) == [5, 6, 7])
         // Private to the daemon.
         let mode = try FileManager.default.attributesOfItem(atPath: store.recordURL(id).path)[.posixPermissions]
             as? Int
@@ -237,6 +240,197 @@ extension FakeAgents {
         #expect(directoryMode == 0o700)
         store.remove(id)
         #expect(again.load().map(\.session.sessionID) == [awkward])
+    }
+
+    static func event(_ id: SessionID, _ cursor: Int) -> ControlSessionEvent {
+        ControlSessionEvent(
+            cursor: UInt64(cursor),
+            event: AgentEvent(
+                sessionID: id, seq: UInt64(cursor), at: Date(timeIntervalSince1970: 1_700_000_000),
+                backend: .codexExec, nativeType: nil,
+                kind: .assistantText(
+                    TextChunk(messageID: "m\(cursor)", text: "t\(cursor)", isPartial: false))))
+    }
+
+    static func scratch() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("hyd-store-\(UUID().uuidString.prefix(8).lowercased())")
+    }
+
+    // MARK: Full transcript
+
+    @Test("the whole transcript is on disk: reads from 0 and from any cursor are complete, in order and duplicate-free, across a restart")
+    func storeServesAnyCursor() throws {
+        let directory = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = SessionID(rawValue: "S-long")
+        let store = HydrangeadSessionStore(directory: directory, backlog: 4, onFailure: { _ in })
+        store.save(
+            HydrangeadStoredSession(sessionID: id, backend: .codexExec, worktree: "/w", startedAt: Date()))
+        // Well past the backlog and across several index strides, with one reopen in the middle.
+        let total = HydrangeadSessionStore.indexStride * 5 + 17
+        for cursor in 1...200 { store.append(Self.event(id, cursor), for: id) }
+        let reopened = HydrangeadSessionStore(directory: directory, backlog: 4, onFailure: { _ in })
+        let loaded = try #require(reopened.load().first)
+        #expect(loaded.events.map(\.cursor) == [197, 198, 199, 200], "the ring is only the newest four")
+        #expect(loaded.lastCursor == 200)
+        for cursor in 201...total + 100 { reopened.append(Self.event(id, cursor), for: id) }
+        let last = UInt64(total + 100)
+
+        let again = HydrangeadSessionStore(directory: directory, backlog: 4, onFailure: { _ in })
+        #expect(again.load().first?.lastCursor == last)
+        #expect(again.firstCursor(id) == 1)
+        func readAll(_ store: HydrangeadSessionStore, from: UInt64, pageSize: Int) -> [UInt64] {
+            var cursors: [UInt64] = []
+            var after = from
+            while true {
+                let page = store.events(id, after: after, limit: pageSize)
+                guard let end = page.last else { return cursors }
+                cursors += page.map(\.cursor)
+                after = end.cursor
+            }
+        }
+        for store in [reopened, again] {
+            #expect(readAll(store, from: 0, pageSize: 1000) == Array(1...last))
+            #expect(readAll(store, from: 0, pageSize: 7) == Array(1...last))
+            // Cursors on, just before and just after an index entry, and the last.
+            for from in [63, 64, 65, 127, 128, 190, 333, last - 1] as [UInt64] {
+                #expect(readAll(store, from: from, pageSize: 25) == Array((from + 1)...last), "from \(from)")
+            }
+            #expect(store.events(id, after: last, limit: 10).isEmpty)
+        }
+    }
+
+    @Test("a record a crash cut short is dropped on load with a log line, and later appends and reads are clean")
+    func partialTailIsRepaired() throws {
+        let directory = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = SessionID(rawValue: "S-torn")
+        final class Log: @unchecked Sendable {
+            let lock = NSLock()
+            var lines: [String] = []
+        }
+        let log = Log()
+        let make = {
+            HydrangeadSessionStore(
+                directory: directory, backlog: 8,
+                onFailure: { message in log.lock.withLock { log.lines.append(message) } })
+        }
+        let store = make()
+        store.save(
+            HydrangeadStoredSession(sessionID: id, backend: .codexExec, worktree: "/w", startedAt: Date()))
+        for cursor in 1...5 { store.append(Self.event(id, cursor), for: id) }
+        let handle = try FileHandle(forWritingTo: store.eventsURL(id))
+        try handle.seekToEnd()
+        // Half of a sixth record, and no newline.
+        let torn = try ProtocolJSON.encode(Self.event(id, 6))
+        try handle.write(contentsOf: torn.prefix(torn.count / 2))
+        try handle.close()
+        let sizeBefore = try #require(
+            try FileManager.default.attributesOfItem(atPath: store.eventsURL(id).path)[.size] as? NSNumber)
+
+        let restarted = make()
+        let loaded = try #require(restarted.load().first)
+        #expect(loaded.events.map(\.cursor) == [1, 2, 3, 4, 5])
+        #expect(loaded.lastCursor == 5)
+        let sizeAfter = try #require(
+            try FileManager.default.attributesOfItem(atPath: store.eventsURL(id).path)[.size] as? NSNumber)
+        #expect(sizeAfter.intValue < sizeBefore.intValue, "the torn tail was cut off")
+        #expect(log.lock.withLock { log.lines.contains { $0.contains("partial last record") } })
+        // The next append lands on a clean line, and everything reads back whole.
+        restarted.append(Self.event(id, 6), for: id)
+        restarted.append(Self.event(id, 7), for: id)
+        #expect(restarted.events(id, after: 0, limit: 100).map(\.cursor) == Array(1...7))
+        #expect(make().load().first?.events.map(\.cursor) == Array(1...7))
+        #expect(
+            try String(contentsOf: store.eventsURL(id), encoding: .utf8).split(separator: "\n").count == 7)
+    }
+
+    @Test("a record removed takes its whole transcript with it")
+    func removalDeletesTranscript() throws {
+        let directory = Self.scratch()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = SessionID(rawValue: "S-gone")
+        let store = HydrangeadSessionStore(directory: directory, backlog: 2, onFailure: { _ in })
+        store.save(
+            HydrangeadStoredSession(sessionID: id, backend: .codexExec, worktree: "/w", startedAt: Date()))
+        for cursor in 1...30 { store.append(Self.event(id, cursor), for: id) }
+        #expect(FileManager.default.fileExists(atPath: store.eventsURL(id).path))
+        store.remove(id)
+        #expect(!FileManager.default.fileExists(atPath: store.eventsURL(id).path))
+        #expect(!FileManager.default.fileExists(atPath: store.recordURL(id).path))
+        #expect(store.events(id, after: 0, limit: 10).isEmpty && store.firstCursor(id) == nil)
+        #expect(store.load().isEmpty)
+    }
+
+    @Test("a session's transcript outlives the event ring and a restart: any cursor reads whole, no `missed`, cursors keep climbing")
+    func transcriptBeyondTheRing() async throws {
+        let agents = try FakeAgents.Directory()
+        let (first, configuration, root) = try Self.fixture(agents: agents) { $0.sessions.eventBacklog = 3 }
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try await first.start()
+        let id = SessionID(rawValue: "S-deep")
+        _ = try await first.sessionController.start(
+            ControlSessionStart(
+                sessionID: id, backend: .codexExec, input: AgentInput(text: "one"), workdir: agents.url.path))
+        _ = try await first.sessionController.readRuns(id, runs: 1)
+        try await first.sessionController.send(id, AgentInput(text: "two"))
+        let live = try await first.sessionController.readRuns(id, runs: 2)
+        #expect(live.count > 3, "more events than the ring holds")
+        // Live: a reader at 0 is served from disk, whole.
+        let liveRead = try await first.sessionController.events(
+            ControlSessionEventsRequest(sessionID: id, after: 0))
+        #expect(liveRead.events.map(\.cursor) == live.map(\.cursor) && liveRead.missed == nil)
+        await first.stop()
+
+        let second = HydrangeadDaemon(configuration: configuration)
+        try await second.start()
+        defer { Task { await second.stop() } }
+        let controller = second.sessionController
+        try await controller.send(id, AgentInput(text: "three"))
+        let all = try await controller.readRuns(id, runs: 3)
+        #expect(all.map(\.cursor) == Array(1...UInt64(all.count)), "monotonic, gap-free across the restart")
+        #expect(Array(all.prefix(live.count)) == live)
+        #expect(Self.texts(all) == ["pong 1", "pong 2", "pong 3"])
+
+        // From the start and from a middle cursor, in small pages: complete and duplicate-free.
+        let middle = all[all.count / 2].cursor
+        for (from, expected) in [(UInt64(0), all), (middle, Array(all.filter { $0.cursor > middle }))] {
+            var cursor = from
+            var got: [ControlSessionEvent] = []
+            while true {
+                let page = try await controller.events(
+                    ControlSessionEventsRequest(sessionID: id, after: cursor, limit: 2))
+                #expect(page.missed == nil, "the transcript holds every cursor")
+                guard !page.events.isEmpty else { break }
+                got += page.events
+                cursor = page.next
+            }
+            #expect(got == expected, "from \(from)")
+        }
+        // The node's transcript answers from disk too.
+        let transcript = try #require(await controller.transcript(id, afterSeq: 0))
+        #expect(transcript == all.map(\.event))
+        let tail = try #require(await controller.transcript(id, afterSeq: all[all.count - 2].event.seq))
+        #expect(tail.count == 1)
+
+        // Stopping keeps the finished transcript readable, here and after another restart; starting
+        // a new session under the same id replaces it and removes the old transcript.
+        #expect(await controller.stop(id))
+        await second.stop()
+        let third = HydrangeadDaemon(configuration: configuration)
+        try await third.start()
+        defer { Task { await third.stop() } }
+        let finished = try await third.sessionController.events(
+            ControlSessionEventsRequest(sessionID: id, after: 0, limit: 1000))
+        #expect(finished.events == all && finished.finished && finished.missed == nil)
+        _ = try await third.sessionController.start(
+            ControlSessionStart(
+                sessionID: id, backend: .codexExec, input: AgentInput(text: "fresh"),
+                workdir: agents.url.path))
+        let fresh = try await third.sessionController.readRuns(id, runs: 1)
+        #expect(fresh.first?.cursor == 1, "the old transcript went with the old session")
+        _ = await third.sessionController.stop(id)
     }
 
     // MARK: Restart

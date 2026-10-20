@@ -940,7 +940,7 @@ the secrets directory, no change to `HydrangeaNode/Persistence`):
 | File | Holds | Written |
 |---|---|---|
 | `<id>.session.json` | `HydrangeadStoredSession`: id, backend, working directory, model, effort, title, the provider's session id, start and finish times | at start, when the provider's session id arrives, at stop (atomic replace) |
-| `<id>.events.jsonl` | the session's `ControlSessionEvent`s under their daemon cursors | one appended line per event; trimmed to `sessions.eventBacklog` at twice that and on every read |
+| `<id>.events.jsonl` | the session's `ControlSessionEvent`s under their daemon cursors | one appended line per event; the complete transcript, never trimmed (§3.16) |
 
 (Files 0600; an id is percent-encoded into the name, so it can never name a path.) The cursor to
 continue from is the last stored event's plus one, so cursors stay monotonic across a restart.
@@ -954,7 +954,7 @@ continue from is the last stored event's plus one, so cursors stay monotonic acr
   it had one), with the stored model and effort. A record whose backend this build no longer links
   returns `unavailable`.
 - A turn that was running at shutdown and the inputs queued behind it are not carried over; events
-  before the restart are those the backlog kept. At most 64 finished sessions are kept (the existing
+  before the restart stay readable from their cursors (§3.16). At most 64 finished sessions are kept (the existing
   cap), the oldest dropped from the store too.
 
 **3. The node lists the daemon's sessions** (`HydrangeadNodeObservation`). It now holds the session
@@ -1039,6 +1039,56 @@ unrelated test targets dropped as in §3.13.
 - Darwin, in `hydrangea/`: `swift build --product hydrangead -j 2`; `swift test --no-parallel -j 2
   --filter 'Hydrangead|HydrangeaToolServer|ControlFixture|ControlEnvelope'`. The rung-2 tests are
   Linux-only (`#if os(Linux)`); the rest run as they are.
+
+### 3.16 The durable transcript (built 2026-10-20, after slice 5)
+
+Policy (supervisor's default; the owner may still choose a cap): the complete transcript is retained
+until the session is removed; `sessions.eventBacklog` bounds only the in-memory ring.
+
+**Storage.** `<id>.events.jsonl` is append-only and untrimmed. Per transcript the store keeps, in
+memory, a sparse index of (cursor, byte offset) every 64 events plus the file's whole-line size, first
+and last cursor. `load()` scans each file once (256 KiB chunks, nothing but the newest `backlog`
+events retained) to build it and returns that tail as the controller's ring; the cursor to continue
+from is the last stored cursor plus one, so cursors stay monotonic across restarts.
+
+**Read.** `HydrangeadSessionController.events` serves from the ring when the reader's cursor is inside
+it; when `after + 1` is below the ring's first cursor it asks `store.events(id, after:, limit:)`,
+which seeks to the last index entry at or before `after + 1` and scans forward, so a read costs at
+most one stride of lines plus the page, wherever it starts. `transcript(_:afterSeq:)` (the node's
+`transcriptBatch`) pages the same way when the ring does not reach back to the start of the file.
+`missed` is now computed from the first event actually returned: it appears only when the cursor
+predates what disk holds (a gap after a failed write, or a store-less daemon's ring), which a
+session retained until removal does not otherwise produce.
+
+**Crash repair.** A final record without its newline (a crash mid-append) is dropped on load, the
+file truncated back to the last whole line, and a line named to stderr
+(`dropped a N-byte partial last record`). Appends also write at the whole-line size, so a cut record
+can never be glued to. A corrupt record in the middle is skipped and named; the rest stand.
+
+**Removal.** `store.remove` deletes the record and the transcript. The controller calls it when a
+start reuses a finished id, when the oldest finished sessions are dropped past 64
+(`maxFinishedLogs`), and when a stop forgets a session restored for a backend the build no longer
+serves. A `stop` of a live or resumable session finishes it and keeps its transcript readable (late
+readers and a restart still see it) until one of those; deleting at the stop itself would take the
+final events from a reader parked on the session.
+
+**Disk growth.** One file per session, one line per event; no per-session or global byte cap. The
+steady state is bounded by 64 finished transcripts plus the live and resumable ones (a resumable
+session that nobody stops is kept indefinitely). A long agent session is typically MBs, not GBs, but
+`/var/lib/hydrangead` should be sized for it and an operator removes space by stopping sessions. An
+index of 64-event stride costs 16 bytes per 64 events in memory.
+
+**Wire.** No body gained a field (`missed`, `next`, `finished` already existed); the
+`hydrangead-control/v1` corpus is byte-identical.
+
+**Tests** (`HydrangeadDurableSessionTests`): `storeRoundTrip` (changed: the file keeps all ten, a
+torn tail is cut), `storeServesAnyCursor` (365 events across several strides and reopens; reads from
+0, on/before/after index entries and the last cursor, in pages of 7, 25 and 1000: complete, ordered,
+duplicate-free), `partialTailIsRepaired` (half a record without a newline; dropped with the log line,
+the file shrinks, later appends and reads are whole), `removalDeletesTranscript`,
+`transcriptBeyondTheRing` (backlog 3, three turns across two restarts: any cursor reads whole in
+pages of 2, no `missed`, cursors 1…n, the node transcript from disk, stop then restart still reads
+finished, a new start under the id begins at cursor 1).
 
 ## 4. Findings
 
@@ -1240,7 +1290,7 @@ unrelated test targets dropped as in §3.13.
     forgot the sessions. The session table and the latest `sessions.eventBacklog` events of each
     are now on disk under the node's rooted persistence, and a restart brings them back
     `resumable`. What is still lost is a turn that was running and the inputs queued behind it,
-    and events past the backlog (a durable transcript is still D2's store work).
+    (events past the backlog were lost until the durable transcript, §3.16).
 27. **One process per turn means `AgentBackend.send` is unused.** None of the five backends takes a
     follow-up mid-turn (`followUpWhileRunning` is false for all), so the controller queues and
     resumes. If a backend gains mid-turn input, the controller's queue is where it would be used.
@@ -1292,9 +1342,12 @@ slice (§3.14). What is left:
   but the OAuth kinds still answer nil from the credential port, and a headless host has no browser
   to log in with. Until the SDK's login and refresh land, a subscription login on the service
   account needs the provider's `*_HOME`-style variables in the unit.
-- **A durable transcript.** The store keeps the latest `sessions.eventBacklog` events per session
-  (§3.14), so a late reader that asks from `afterSeq: 0` gets the ring, not the whole transcript. The
-  node's `transcriptBatch` answers from the same ring. The full transcript is D2's store work.
+- **Transcript policy.** The store keeps each session's complete transcript until the session is
+  removed (§3.16). That is the supervisor's default pending the owner's call (platform plan open
+  decision 6: retain until removal, or a per-session cap with a truncation marker); a cap would be a
+  rewrite step in the store, since reads already tolerate a first cursor above 1 and report `missed`.
+  The store has no size cap of its own: disk use is bounded by the 64 finished sessions kept plus the
+  live ones.
 - **Other plugins' container branches.** Only `codexExec` was run in a session container under real
   crun (§3.15). The Claude, Codex app-server, Grok and ACP container branches read a spec the daemon
   now hands them (the same `ContainerSpec`), but each expects its CLI in the image and was not
@@ -1330,8 +1383,8 @@ slice (§3.14). What is left:
     own gated container on rung 2 (§3.14), and a control client follows it with `sessionEvents`;
     a paired app sees it through the node's session summaries; a restart keeps it. This is the
     software half of D2's runner switch, now built. What D2 still needs from it:
-    - a durable transcript beside the node's store, so a late reader is not limited to the event
-      ring (§5);
+    - (built, §3.16) a durable transcript beside the node's store, so a late reader is not limited
+      to the event ring;
     - the old runner control plane's client moved from v0 to the v1 `sessionStart`, `sessionInput`,
       `sessionEvents`, `approvals`, `approvalResolve` and `sessionStop` verbs (`sessions` now also
       reports `resumable`);

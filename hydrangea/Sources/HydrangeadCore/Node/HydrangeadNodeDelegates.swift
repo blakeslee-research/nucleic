@@ -32,8 +32,8 @@ struct HydrangeadNodeObservation: HydrangeaHostObservationDelegate {
     func dashboardSnapshot() async -> DashboardSnapshot { .empty }
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
 
-    /// What the log still holds of the session. The log is bounded by `sessions.eventBacklog`, so a
-    /// peer that asks from sequence 0 gets the latest events, not the whole transcript.
+    /// The session's events past `afterSeq`. The in-memory log is bounded by `sessions.eventBacklog`
+    /// but the stored transcript is complete, so a peer that asks from sequence 0 gets all of it.
     func transcriptBatch(_ id: SessionID, afterSeq: UInt64) async -> HydrangeaTranscriptBatch? {
         guard let events = await controller?.transcript(id, afterSeq: afterSeq) else { return nil }
         return HydrangeaTranscriptBatch(header: nil, revertEpoch: nil, events: events)

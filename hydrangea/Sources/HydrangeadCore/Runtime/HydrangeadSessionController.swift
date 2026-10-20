@@ -27,11 +27,12 @@ import HydrangeadControl
 /// - `stop` interrupts and shuts the backend down, denies the session's waiting approvals, ends its
 ///   tool-server leases and finishes the log, so a reader parked on it returns `finished`.
 /// - **Restarts.** With a ``HydrangeadSessionStore`` the session table (id, backend, working
-///   directory, model, the provider's session id) and the latest `eventBacklog` events of each
-///   session are on disk. A daemon that goes down (``stopAll()``, or a crash) leaves its sessions
+///   directory, model, the provider's session id) and each session's complete transcript are on
+///   disk (the in-memory log keeps the latest `eventBacklog`; a read from before them is served from
+///   the transcript, until the session is removed). A daemon that goes down (``stopAll()``, or a crash) leaves its sessions
 ///   resumable rather than finished; ``rehydrate()`` puts them back on the next start with no agent
 ///   process, under the `resumable` state, and the next input resumes the provider's session with a
-///   `ResumeSpec`. Events from before the restart are those the backlog kept; a turn that was
+///   `ResumeSpec`. Events from before the restart stay readable from their cursors; a turn that was
 ///   running, and the inputs queued behind it, are not carried over.
 /// - **Placement.** With a ``HydrangeadSessionPlacement`` (the daemon is on the host-kernel rung) a
 ///   session's agent runs in the session's container, leased and exec'd through the container
@@ -469,11 +470,16 @@ public actor HydrangeadSessionController {
                 code: .unknownSession, message: "no session \(id.rawValue) with events on this host",
                 sessionID: id)
         }
-        let pending = log.events.filter { $0.cursor > after }
-        let page = Array(pending.prefix(limit))
+        var page: [ControlSessionEvent] = []
+        if let store, let first = log.events.first, first.cursor > after + 1 {
+            // The reader is behind the in-memory ring: the stored transcript holds the rest.
+            page = store.events(id, after: after, limit: limit)
+        }
+        if page.isEmpty { page = Array(log.events.filter { $0.cursor > after }.prefix(limit)) }
         var missed: UInt64?
-        if let first = log.events.first, first.cursor > after + 1 {
-            // The backlog moved past some events this reader never saw.
+        if let first = page.first, first.cursor > after + 1 {
+            // The cursor predates what is held. The stored transcript is complete until its session
+            // is removed, so this is a gap after a failed write or a store-less daemon's backlog.
             missed = first.cursor - 1 - after
         }
         let next = page.last?.cursor ?? after
@@ -674,11 +680,25 @@ public actor HydrangeadSessionController {
             pendingApprovals: pending.filter { $0.sessionID == id }, cursor: summary.lastSeq)
     }
 
-    /// The events of `id` the log still holds with a provider sequence past `afterSeq`; nil for a
-    /// session with no log. A log is bounded by `sessions.eventBacklog`, so a reader that asks from
-    /// 0 gets only what is held.
+    /// The events of `id` with a provider sequence past `afterSeq`; nil for a session with no log.
+    /// The in-memory ring holds the newest `sessions.eventBacklog`; when it does not reach back to
+    /// the start of the stored transcript, the transcript is read from disk, so a reader that asks
+    /// from 0 gets the whole session.
     public func transcript(_ id: SessionID, afterSeq: UInt64) -> [AgentEvent]? {
         guard let log = logs[id] else { return nil }
+        if let store, let ring = log.events.first, let diskStart = store.firstCursor(id),
+            diskStart < ring.cursor, afterSeq < ring.event.seq
+        {
+            var events: [AgentEvent] = []
+            var after = diskStart - 1
+            while true {
+                let page = store.events(id, after: after, limit: Self.maxEventLimit)
+                guard let last = page.last else { break }
+                events.append(contentsOf: page.map(\.event).filter { $0.seq > afterSeq })
+                after = last.cursor
+            }
+            return events
+        }
         return log.events.map(\.event).filter { $0.seq > afterSeq }
     }
 

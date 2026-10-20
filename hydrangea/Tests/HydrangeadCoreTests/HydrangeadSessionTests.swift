@@ -348,7 +348,7 @@ extension HydrangeadSessionController {
         }
     }
 
-    @Test("a read waits for the next event and a stop releases it; the backlog drops the oldest and says so")
+    @Test("a read waits for the next event and a stop releases it; a backlog smaller than the log reads on from disk")
     func waitingAndBacklog() async throws {
         let agents = try FakeAgents.Directory()
         let codex = try agents.install("codex", script: FakeAgents.codexExec)
@@ -373,10 +373,10 @@ extension HydrangeadSessionController {
 
         _ = try await controller.readRuns(id, runs: 1)
         let all = try await controller.events(ControlSessionEventsRequest(sessionID: id, after: 0))
-        #expect(all.events.count == 2, "the backlog keeps the latest two")
-        let missed = try #require(all.missed)
-        #expect(missed > 0)
-        #expect(all.events.first?.cursor == missed + 1)
+        // The in-memory ring holds two, but the stored transcript serves the rest: nothing missed.
+        #expect(all.events.count > 2, "the transcript on disk reaches past the ring")
+        #expect(all.missed == nil)
+        #expect(all.events.map(\.cursor) == Array(1...UInt64(all.events.count)))
         #expect(all.events.last?.event.kind.tag == "runFinished")
 
         // A reader parked on a quiet session is released by the stop with finished set.

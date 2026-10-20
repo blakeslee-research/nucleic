@@ -475,9 +475,9 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             .appendingPathComponent("secrets", isDirectory: true)
     }
 
-    /// Where the daemon keeps its session table and the latest `sessions.eventBacklog` events of
-    /// each session (the `hydrangea/` subtree of the node's store root), so sessions survive a
-    /// restart. 0600 files in a 0700 directory.
+    /// Where the daemon keeps its session table and each session's complete event transcript (the
+    /// `hydrangea/` subtree of the node's store root), so sessions survive a restart.
+    /// `sessions.eventBacklog` bounds only the in-memory ring. 0600 files in a 0700 directory.
     public var sessionsDirectory: URL {
         HydrangeaPersistencePaths(durabilityStoreRoot: nodeStoreRoot).hydrangeaRoot
             .appendingPathComponent("sessions", isDirectory: true)

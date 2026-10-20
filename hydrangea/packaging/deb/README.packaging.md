@@ -33,12 +33,18 @@ The kinds are `anthropic-api-key`, `openai-api-key` and `xai-api-key`; the daemo
 the provider's own variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`) for every agent
 process it starts, whether on the host or in a session container, on a first turn or a resumed one.
 
-Sessions survive a restart (`systemctl restart hydrangead`, a crash, a reboot). Their table and the
-latest `sessions.eventBacklog` events of each live in `/var/lib/hydrangead/node/hydrangea/sessions/`;
-after the restart `hydrangead control sessions` lists them `resumable`, their events read from the
-same cursors, and the next `hydrangead control input <session> <text>` resumes the provider's
-session. A turn that was running when the daemon stopped, and inputs queued behind it, are not
-carried over. `hydrangead control stop <session>` ends a session for good.
+Sessions survive a restart (`systemctl restart hydrangead`, a crash, a reboot). Their table and each
+session's complete event transcript live in `/var/lib/hydrangead/node/hydrangea/sessions/`
+(`<id>.session.json`, `<id>.events.jsonl`); after the restart `hydrangead control sessions` lists them
+`resumable`, `hydrangead control events <session>` reads any cursor, from 0 on, from the same
+cursors, and the next `hydrangead control input <session> <text>` resumes the provider's session.
+`sessions.eventBacklog` bounds only the in-memory window of recent events, not the transcript on
+disk. A turn that was running when the daemon stopped, and inputs queued behind it, are not
+carried over. `hydrangead control stop <session>` ends a session for good; its transcript stays
+readable until the daemon drops the oldest finished sessions (it keeps 64), which deletes it. The
+transcript grows with the session (an event is a few hundred bytes to some kilobytes of text), so
+`/var/lib/hydrangead` needs room for active and finished sessions; a record cut short by a crash is
+dropped on the next start, with a line in the journal.
 
 ## Rung 2
 
