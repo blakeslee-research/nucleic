@@ -48,6 +48,9 @@ public enum ControlRequest: Sendable, Equatable {
     case sessionStart(ControlSessionStart)
     case sessionInput(ControlSessionInput)
     case sessionStop(ControlSessionStop)
+    /// Read a running session's events on from a cursor, optionally waiting for one (added to v1 by
+    /// D1 slice 4b; a daemon lists it in `welcome.verbs`).
+    case sessionEvents(ControlSessionEventsRequest)
     /// A tag this build does not know (a newer client); the daemon answers `unknownVerb`.
     case unknown(String)
 
@@ -57,6 +60,7 @@ public enum ControlRequest: Sendable, Equatable {
         "approvalResolve", "pairingOpen", "pairingClose", "pairingRequests", "pairingRespond",
         "pairingJoin", "pairedDevices", "pairedDeviceRevoke", "sessions", "sessionStart",
         "sessionInput", "sessionStop",
+        "sessionEvents",
     ]
 
     public var tag: String {
@@ -80,6 +84,7 @@ public enum ControlRequest: Sendable, Equatable {
         case .sessionStart: return "sessionStart"
         case .sessionInput: return "sessionInput"
         case .sessionStop: return "sessionStop"
+        case .sessionEvents: return "sessionEvents"
         case .unknown(let tag): return tag
         }
     }
@@ -108,6 +113,8 @@ public enum ControlReply: Sendable, Equatable {
     /// The session took the input.
     case inputAccepted
     case sessionStopped(ControlSessionStopped)
+    /// The events of a running session past a cursor (the answer to the `sessionEvents` request).
+    case sessionEvents(ControlSessionEvents)
     case error(ControlError)
     /// A tag this build does not know (a newer daemon).
     case unknown(String)
@@ -117,6 +124,7 @@ public enum ControlReply: Sendable, Equatable {
         "approvalResolved", "pairingWindow", "done", "pairingRequests", "pairingResponded",
         "pairingJoined", "pairedDevices", "pairedDeviceRevoked", "sessions", "sessionStarted",
         "inputAccepted", "sessionStopped", "error",
+        "sessionEvents",
     ]
 
     public var tag: String {
@@ -140,6 +148,7 @@ public enum ControlReply: Sendable, Equatable {
         case .sessionStarted: return "sessionStarted"
         case .inputAccepted: return "inputAccepted"
         case .sessionStopped: return "sessionStopped"
+        case .sessionEvents: return "sessionEvents"
         case .error: return "error"
         case .unknown(let tag): return tag
         }
@@ -180,6 +189,7 @@ extension ControlRequestFrame: Codable {
         case "sessionStart": request = .sessionStart(try body(ControlSessionStart.self))
         case "sessionInput": request = .sessionInput(try body(ControlSessionInput.self))
         case "sessionStop": request = .sessionStop(try body(ControlSessionStop.self))
+        case "sessionEvents": request = .sessionEvents(try body(ControlSessionEventsRequest.self))
         default: request = .unknown(tag)
         }
     }
@@ -200,6 +210,7 @@ extension ControlRequestFrame: Codable {
         case .sessionStart(let body): try c.encode(body, forKey: .body)
         case .sessionInput(let body): try c.encode(body, forKey: .body)
         case .sessionStop(let body): try c.encode(body, forKey: .body)
+        case .sessionEvents(let body): try c.encode(body, forKey: .body)
         case .ping, .status, .check, .approvals, .pairingOpen, .pairingRequests, .pairedDevices,
             .sessions, .unknown:
             break
@@ -235,6 +246,7 @@ extension ControlReplyFrame: Codable {
         case "sessionStarted": reply = .sessionStarted(try body(ControlSessionStarted.self))
         case "inputAccepted": reply = .inputAccepted
         case "sessionStopped": reply = .sessionStopped(try body(ControlSessionStopped.self))
+        case "sessionEvents": reply = .sessionEvents(try body(ControlSessionEvents.self))
         case "error": reply = .error(try body(ControlError.self))
         default: reply = .unknown(tag)
         }
@@ -261,6 +273,7 @@ extension ControlReplyFrame: Codable {
         case .sessions(let body): try c.encode(body, forKey: .body)
         case .sessionStarted(let body): try c.encode(body, forKey: .body)
         case .sessionStopped(let body): try c.encode(body, forKey: .body)
+        case .sessionEvents(let body): try c.encode(body, forKey: .body)
         case .error(let body): try c.encode(body, forKey: .body)
         case .pong, .done, .inputAccepted, .unknown:
             break

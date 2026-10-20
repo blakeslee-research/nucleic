@@ -73,17 +73,63 @@ public final class HydrangeadApprovalBrokers: @unchecked Sendable {
     }
 }
 
-/// Credentials a headless host holds. Slice 1 holds none: provider login and OAuth refresh move
-/// into the SDK later in D1 (A2 P10), so every backend reads its own ambient environment.
+/// Credentials a headless host holds: static provider keys in the node's rooted secrets directory
+/// (`HydrangeadConfiguration.secretsDirectory`, 0600 files in a 0700 directory), one file per kind
+/// named `credential.<kind>` and holding the key as UTF-8 text. With no directory, or no file, the
+/// port holds nothing and every backend reads its own ambient environment and CLI login, which is
+/// what a daemon without provider login (A2 P10, slice 5) does. Refresh tokens are never read: OAuth
+/// kinds answer nil until the SDK's login and refresh land.
 public struct HydrangeadCredentialPort: HydrangeaCredentialPort {
-    public init() {}
+    /// The rooted secrets directory, or nil for a port that holds nothing.
+    public let directory: URL?
+
+    public init(directory: URL? = nil) {
+        self.directory = directory
+    }
+
+    /// The file a kind's key lives in.
+    public func url(for kind: CredentialKind) -> URL? {
+        directory?.appendingPathComponent("credential.\(kind.rawValue.replacingOccurrences(of: "/", with: "_"))")
+    }
+
     public func freshAccessToken(_ kind: CredentialKind) async -> String? { nil }
+
+    public func secret(_ kind: CredentialKind) async -> String? {
+        guard let url = url(for: kind), let data = try? Data(contentsOf: url),
+            let text = String(data: data, encoding: .utf8)
+        else { return nil }
+        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return key.isEmpty ? nil : key
+    }
+
+    /// The provider's own API-key variable for the backend, when a key is stored for it. The
+    /// variable names are the providers' (their CLIs read them), not the host's.
     public func agentEnvironment(for backend: BackendID, placement: WorkspacePlacement) async throws
         -> [String: String]
     {
-        [:]
+        let variable: (CredentialKind, String)?
+        switch backend {
+        case .claudeCode: variable = (.anthropicAPIKey, "ANTHROPIC_API_KEY")
+        case .codex, .codexExec: variable = (.openAIAPIKey, "OPENAI_API_KEY")
+        case .grok: variable = (.xaiAPIKey, "XAI_API_KEY")
+        case .opencode, .hermes, .cursorAgent, .openclaw, .acp: variable = nil
+        }
+        guard let (kind, name) = variable, let key = await secret(kind) else { return [:] }
+        return [name: key]
     }
+
     public func subscriptionPlan(_ kind: CredentialKind) async -> String? { nil }
+}
+
+/// Where the daemon's runtime host writes backend diagnostics: its standard error, one line each,
+/// prefixed the way the rest of the daemon's lines are. `debug` lines are dropped.
+public struct HydrangeadLogSink: HydrangeaLogSink {
+    public init() {}
+
+    public func log(_ level: HydrangeaLogLevel, _ message: String) {
+        guard level != .debug else { return }
+        FileHandle.standardError.write(Data("hydrangead: plugin: \(level.rawValue): \(message)\n".utf8))
+    }
 }
 
 /// Termination with escalation. Stall detection is not run yet (it needs the process sampler A2

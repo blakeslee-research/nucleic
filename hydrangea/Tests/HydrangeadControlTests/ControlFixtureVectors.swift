@@ -67,6 +67,11 @@ enum ControlFixtureVectors {
                     sessionID: session,
                     input: AgentInput(parts: [.text("continue"), .context(label: "note", body: "ci is red")])))),
         .init(id: 18, request: .sessionStop(ControlSessionStop(sessionID: session))),
+        .init(
+            id: 19,
+            request: .sessionEvents(
+                ControlSessionEventsRequest(
+                    sessionID: session, after: 12, waitSeconds: 25, limit: 100))),
     ]
 
     static let replies: [ControlReplyFrame] = [
@@ -154,5 +159,26 @@ enum ControlFixtureVectors {
         .init(id: 17, reply: .inputAccepted),
         .init(id: 18, reply: .sessionStopped(ControlSessionStopped(stopped: true))),
         .init(id: 16, reply: .error(.notInstalled(.codex, session: session))),
+        .init(
+            id: 19,
+            reply: .sessionEvents(
+                ControlSessionEvents(
+                    sessionID: session,
+                    events: [
+                        ControlSessionEvent(
+                            cursor: 13,
+                            event: AgentEvent(
+                                sessionID: session, seq: 3, at: at, backend: .codexExec,
+                                nativeType: "item.completed",
+                                kind: .assistantText(
+                                    TextChunk(messageID: "m-1", text: "pong", isPartial: false)))),
+                        ControlSessionEvent(
+                            cursor: 14,
+                            event: AgentEvent(
+                                sessionID: session, seq: 4, at: at, backend: .codexExec,
+                                nativeType: nil,
+                                kind: .runFinished(RunFinished(outcome: .completed)))),
+                    ],
+                    next: 14, finished: true, missed: 2))),
     ]
 }

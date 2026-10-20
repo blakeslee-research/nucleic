@@ -20,8 +20,8 @@ is the `HydrangeadControl` module. It is a local API with its own compatibility 
 
 ## Layout
 
-- `request/<tag>.cbor.hex`: one vector per request tag (19).
-- `reply/<tag>.cbor.hex`: one vector per reply tag (20).
+- `request/<tag>.cbor.hex`: one vector per request tag (20).
+- `reply/<tag>.cbor.hex`: one vector per reply tag (21).
 - Each vector has a `.json` twin: the same frame through `ProtocolJSON`, with sorted keys,
   `Data` as base64 and dates as seconds since 2001.
 

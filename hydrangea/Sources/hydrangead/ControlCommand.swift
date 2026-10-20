@@ -11,6 +11,7 @@ let controlUsage = """
     usage: hydrangead control [--config <path> | --socket <path>] <verb> [arguments]
       status | check | ping
       sessions | start <backend> [text] | input <session> <text> | stop <session>
+      events <session> [after [wait-seconds]] | follow <session>
       lease <session> <backend> | release <token>
       approvals | approve <approval> | deny <approval> [reason]
       pair open | pair close <window> | pair requests | pair accept <request> |
@@ -41,6 +42,9 @@ enum ControlCommand {
             }
         }
         let words = Array(arguments)
+        if words.count == 2, words[0] == "follow" {
+            return await follow(SessionID(rawValue: words[1]), path: path)
+        }
         guard let request = request(words) else { return usageFailure(nil) }
         do {
             let client = try await HydrangeadControlClient.connect(
@@ -56,6 +60,35 @@ enum ControlCommand {
             default:
                 print(try render(reply))
                 return 0
+            }
+        } catch let error as ControlError {
+            return failure("\(error.code.rawValue): \(error.message)", code: 1)
+        } catch {
+            return failure(String(describing: error), code: 1)
+        }
+    }
+
+    /// Print a session's events, one JSON object per line (`{"cursor": n, "event": {...}}`), reading
+    /// on with a long wait until the session ends.
+    static func follow(_ session: SessionID, path: String) async -> Int32 {
+        do {
+            let client = try await HydrangeadControlClient.connect(
+                path: path, client: "hydrangead control")
+            defer { client.close() }
+            var cursor: UInt64 = 0
+            while true {
+                let page = try await client.sessionEvents(session, after: cursor, waitSeconds: 30)
+                for entry in page.events {
+                    let data = try ProtocolJSON.encode(
+                        entry, wireDialect: HydrangeadControlAPI.wireDialect)
+                    print(String(decoding: data, as: UTF8.self))
+                }
+                if let missed = page.missed {
+                    FileHandle.standardError.write(
+                        Data("hydrangead: \(missed) events were dropped before this point\n".utf8))
+                }
+                cursor = page.next
+                if page.finished { return 0 }
             }
         } catch let error as ControlError {
             return failure("\(error.code.rawValue): \(error.message)", code: 1)
@@ -81,6 +114,13 @@ enum ControlCommand {
                 ControlSessionInput(
                     sessionID: SessionID(rawValue: words[1]), input: AgentInput(text: text(2))))
         case ("stop", 2): return .sessionStop(ControlSessionStop(sessionID: SessionID(rawValue: words[1])))
+        case ("events", 2...4):
+            let after = words.count > 2 ? UInt64(words[2]) : nil
+            let wait = words.count > 3 ? Double(words[3]) : nil
+            if (words.count > 2 && after == nil) || (words.count > 3 && wait == nil) { return nil }
+            return .sessionEvents(
+                ControlSessionEventsRequest(
+                    sessionID: SessionID(rawValue: words[1]), after: after, waitSeconds: wait))
         case ("lease", 3):
             guard let backend = BackendID(rawValue: words[2]) else { return nil }
             return .leaseOpen(ControlLeaseOpen(sessionID: SessionID(rawValue: words[1]), backend: backend))

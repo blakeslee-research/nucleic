@@ -123,7 +123,7 @@ import Testing
 }
 
 @Suite struct HydrangeadPluginRegistryTests {
-    @Test("the four plugin manifests are linked, serve all nine ids once, and build nothing yet")
+    @Test("manifests linked without constructors serve all nine ids once and build nothing")
     func manifestsLinkedNothingRunnable() {
         let registry = HydrangeadPluginRegistry()
         #expect(registry.plugins.map(\.name) == ["claude", "codex", "grok", "acp"])
@@ -165,9 +165,10 @@ import Testing
         #expect(registry.backend(.codexExec) == nil)
     }
 
-    @Test("a session start for every linked id answers notInstalled with the SDK text and that id")
+    @Test("a session start for every id the registry cannot build answers notInstalled with the SDK text and that id")
     func startPathPerBackend() async throws {
-        let daemon = HydrangeadDaemon(configuration: HydrangeadConfiguration())
+        let daemon = HydrangeadDaemon(
+            configuration: HydrangeadConfiguration(), plugins: HydrangeadPluginRegistry())
         for id in HydrangeadPluginRegistry.allBackends {
             let session = SessionID(rawValue: "S-\(id.rawValue)")
             do {
@@ -213,7 +214,7 @@ import Testing
         #expect(text.contains("offer host: engine"))
         #expect(text.contains("claudeCode: claudeCode is not installed on this host"))
         #expect(text.contains(
-            "linked claude: serves [claudeCode], not available: backend constructor lands with A2 P11"))
+            "linked claude: serves [claudeCode], not available: linked without a backend constructor"))
         #expect(text.contains("linked codex: serves [codex, codexExec], not available"))
         #expect(text.contains("linked grok: serves [grok], not available"))
         #expect(text.contains(

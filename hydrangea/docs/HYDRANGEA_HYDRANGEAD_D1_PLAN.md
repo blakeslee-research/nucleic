@@ -1,9 +1,10 @@
 # Hydrangea D1: `hydrangead`
 
-Status: IN PROGRESS, 2026-10-17. The plan was PROPOSED and slice 1 built on 2026-10-16 (committed
+Status: IN PROGRESS, 2026-10-20. The plan was PROPOSED and slice 1 built on 2026-10-16 (committed
 in fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
 host-kernel rung; the old "plugins run" slice is now 4). Slice 7 (packaging) was built on
-2026-10-17, committed in d1095f98f, Linux only. Item D1 of
+2026-10-17, committed in d1095f98f, Linux only. Slice 4a (plugins linked) was built on 2026-10-18
+(fdb386d96) and slice 4b (plugins run) on 2026-10-20, uncommitted, Linux only. Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -50,7 +51,7 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | **2** | Control endpoint v1: the SDK surface over the CBOR envelope, its own version and corpus, `SO_PEERCRED`/`LOCAL_PEERCRED` auth; node control scope (pairing approvals, input, starts) | built 2026-10-16, uncommitted, Linux green (§3.5) |
 | **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
 | **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, committed in fdb386d96, Linux green; Darwin not run (§3.11) |
-| 4b | Plugins run: backend constructors as A2 P11 moves them, a daemon session controller (start/resume/send/stop through `AgentBackend`), sessions on the node's observation surface, the session's container spec built from the rung | todo, waits for A2 P11 (§5) |
+| **4b** | Plugins run (host side): the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm (start, queued follow-ups by resume, interrupt, stop) streaming `AgentEvent`s over control v1 (one additive verb, `sessionEvents`), approvals on the existing verbs | built 2026-10-20, uncommitted, Linux green; Darwin not run (§3.12, §3.13). Left from the original 4b: the container placement on rung 2 and sessions on the node's observation surface (§5) |
 | 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
 | **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, committed in d1095f98f, Linux green; Darwin and a running systemd not run (§3.9) |
@@ -752,6 +753,167 @@ HydrangeaToolServerTests + `HydrangeaLANPortPersistenceTests` (3) + the rooted-p
 (`HTTPURLResponse` without FoundationNetworking), so the run was in a snapshot without those files.
 Purity 180 / 8, convergence 549 / 0, protocol-abi and control corpora unchanged. Darwin not run.
 
+### 3.12 Slice 4b as built (2026-10-20): plugins run
+
+A2 P11b (359493253) moved the five backends into their plugins behind `AgentBackendHost`. Slice 4b
+builds what `hydrangead` hands them and what runs them. The daemon carries no product data: the host
+data is the plugins' plain defaults plus the configuration file.
+
+**The factory.** `HydrangeadBackendHostFactory` (Runtime/) is a `BackendHostFactory` over the daemon's
+`HydrangeadRuntimeHost`:
+
+- the runtime host is the daemon's own: per-session `InMemoryApprovalBroker`s (`HydrangeadApprovalBrokers`),
+  the generic approval policy, the SDK `ToolEndpointServer` as endpoint and approval server, the
+  `WorkspaceExecAdapter`, and the process supervision;
+- credentials are a `HydrangeadCredentialPort` over the node's rooted secrets directory
+  (`HydrangeadConfiguration.secretsDirectory` = `<stateDirectory>/node/hydrangea/secrets`, the rooted
+  layout of slice 7). A file `credential.<kind>` holds a static key (`anthropic-api-key`,
+  `openai-api-key`, `xai-api-key`); `agentEnvironment` maps it to the provider's own variable
+  (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`). OAuth kinds answer nil until slice 5;
+- the log sink is `HydrangeadLogSink` (standard error, `hydrangead: plugin: <level>: <line>`);
+- the host policy is data: `AgentHostPolicy(gatedServerName: toolEndpoint.serverName, clientName:
+  "hydrangead")`, step boundaries off, no scope guard, no lock system for ask-time edits, the
+  backends' own wording. With these defaults Claude keeps its own CLI credentials (no model proxy)
+  and runs without step boundaries, and derives its permission tool from the lease as
+  `mcp__<serverName>__approve`, which the daemon's tool server serves;
+- `agentHost(for: session)` is the `AgentBackendHost` a backend gets: the factory as runtime host,
+  the session's broker from `approvals(for:)`, no adoption seam (the tool server already raises
+  cards on that broker, so a card a backend raises is the card the control socket lists, and an
+  answer from the control socket resolves the broker the backend's `respond` resolves).
+
+*Deviation from the P11b report:* host runs launch through the daemon's `HydrangeadHostLauncher`
+(`posix_spawn` + `addclosefrom_np`, §3.2) instead of the factory's Foundation `AgentProcessHost`,
+by using `AgentBackendHost.init(runtime:hostRuns:…)` rather than `init(factory:…)`.
+`HydrangeadHostLauncher` conforms to `AgentHostRunLauncher`. The reason is the same one the launcher
+exists: an agent CLI that leaves a helper behind (an MCP server, a shell job) must not keep the
+daemon's exit watch from firing. `makeProcessHost()` still returns an `AgentProcessHost` for code
+written against the factory shape.
+
+**The registry.** `HydrangeadPluginRegistry` links the four plugins as `LinkedAgentPlugin`s whose
+constructors are the P11b ones:
+
+| Plugin | Constructor, per id |
+|---|---|
+| Claude | `ClaudeCodeBackend(configuration: .init(), backendHost: host, hostData: ClaudeHostData())` |
+| Codex | `codexExec`: `CodexExecBackend(…, hostData: CodexHostData())`; `codex`: `CodexAppServerBackend(…)` |
+| Grok | `GrokBuildBackend(…, hostData: GrokHostData())` |
+| ACP | the built-in `ACPAgent` for the id, else `ACPAgent.custom(executable:arguments:)` from the configuration; `ACPBackend(…, hostData: ACPHostData())` |
+
+`LinkedAgentPlugin.Factory` is `(BackendID) -> any AgentBackend`, so the constructors are built per
+session: `bound(to: session)` returns the registry with closures that capture that session. The
+registry the daemon holds for availability and `--check` is bound to a placeholder session; the
+session controller binds a fresh one per start. `init(host:settings:log:)` is the daemon's;
+`init(log:)` (four manifests, no constructor) and `unlinked()` stay for embedders and tests, and
+`HydrangeadDaemon.init(plugins:)` takes an optional registry that defaults to the real one. The
+pending text is now "not available: linked without a backend constructor".
+
+**Configuration** (all optional, all inert by default):
+
+```json
+"sessions": { "eventBacklog": 2048 },
+"plugins": {
+  "executables": { "codexExec": "/opt/codex/bin/codex" },
+  "acp": { "executable": "my-agent", "arguments": "--stdio" }
+}
+```
+
+`plugins.executables` maps a backend id to the command its plugin runs (a name on `PATH` or an
+absolute path); without an entry the plugin's default (`claude`, `codex`, `grok`, `opencode`, …) runs.
+`plugins.acp` is the catch-all `acp` agent. Both are validated (an unknown id or an empty command is
+a configuration error). The packaged `config.json` files are unchanged: a default install runs the
+plugins' own commands from the service's `PATH`.
+
+**The controller's installed arm** (`HydrangeadSessionController`):
+
+- `start` makes the backend for the session, records it in the session table with its worktree (the
+  request's `workdir`, else `workdir`; it must exist, else `invalidRequest`), and begins the opening
+  turn when the request carries input. Without input the session sits idle until its first `send`.
+  The agent runs on the host (`.host` placement; see §5 for the container placement).
+- Every backend runs one process per turn (`followUpWhileRunning` is false for all five), so the
+  first turn is `start(RunSpec)` and every later one `resume(ResumeSpec)` on the native session id
+  the first `sessionStarted` reported. `send` therefore begins a turn when the session is idle and
+  queues the input (at most 32, else `failed`) when one is running; the next turn starts when the
+  stream of the current one ends. `AgentBackend.send(_:)` is not used: it exists for backends that
+  take input mid-turn, and none of the five does. An attachment part is refused with
+  `invalidRequest` (the host folds attachments into text before a backend sees them, and this host
+  does not do so yet).
+- Every `AgentEvent` is filed in a per-session log under a cursor of the daemon's own (monotonic
+  from 1, independent of the provider-stamped `seq`), `sessions.eventBacklog` events deep. A stream
+  that throws files an `error` event. The log is closed by `stop`, after which it stays readable
+  (the 64 most recent finished sessions' logs are kept).
+- `interrupt` and `skipToolCall` reach the backend (the node's `interrupt` and `skipToolCall`
+  now call them; a skip needs a tool call the session has open). `stop` interrupts and shuts the
+  backend down, drops the queue, denies the session's waiting approvals, ends its tool-server leases
+  and finishes the log. `HydrangeadDaemon.stop()` stops every running session first.
+- A session leased by an out-of-process client still has no backend in the daemon: input to it
+  answers `failed` ("leased to an out-of-process client").
+
+**Control v1: one additive verb, `sessionEvents`.** The brief asked for events over the existing
+verbs. None carries a stream (a reply answers one request), so the daemon serves a *read from a
+cursor*, which is what the D1 plan's §5 had anticipated ("an additive verb… announced in
+`welcome.verbs`"):
+
+- request `sessionEvents {sessionID, after?, waitSeconds?, limit?}`; reply `sessionEvents {sessionID,
+  events: [{cursor, event}], next, finished, missed?}`. `waitSeconds` (capped at 60) parks the read
+  until an event past `after` exists or the session ends; requests run concurrently on a
+  connection, so a parked read blocks nothing. `limit` defaults to 256, at most 1024. `missed` is
+  present only when the backlog moved past events the reader had not seen. `finished` means no more
+  will come.
+- It stays version 1: a new tag listed in `welcome.verbs`, and bodies whose optionals are omitted
+  when absent. `ControlRequest.tags` and `ControlReply.tags` gained `sessionEvents` at the end.
+- **Corpus:** 4 new vectors (`request/sessionEvents`, `reply/sessionEvents`, each `.cbor.hex` and
+  `.json`). **One existing vector changed:** `reply/welcome`, because its `verbs` list is derived
+  from `ControlRequest.tags` and gained the tag. The other 76 vectors are byte-identical. Regenerated
+  with `HYDRANGEA_UPDATE_HYDRANGEAD_CONTROL_FIXTURES=1`; the README counts are now 20 requests and
+  21 replies. `protocol-abi` is untouched.
+- `HydrangeadControlClient.sessionEvents(_:after:waitSeconds:limit:)`; `hydrangead control events
+  <session> [after [wait-seconds]]` (one read) and `hydrangead control follow <session>` (prints each
+  event as a JSON line until the session ends).
+
+**Approvals** use the existing verbs unchanged. `approvals` lists every broker's outstanding cards
+(oldest first) and `approvalResolve` resolves on whichever broker holds the id; the cards a backend
+raises are on the session's broker (above).
+
+### 3.13 Validation (slice 4b)
+
+Linux, scratch `swift:6.3-noble` container, container-local copy, `-j 2`, `--no-parallel`. The
+whole-package test bundle cannot link (the sibling `*OAuthTests`, §3.11), so the run is a
+container-local package declaring the Hydrangead, ToolServer and Convergence test targets only.
+
+- `swift build --product hydrangead` and `--build-tests` build clean.
+- **Tests:** 14 new in `HydrangeadSessionTests` / `HydrangeadPluginConfigurationTests` /
+  `HydrangeadPurityTests`, plus the existing suites adapted (the ones that count on an absent backend
+  now build the daemon over `HydrangeadPluginRegistry()`): 102 tests in 24 suites over
+  `Hydrangead|HydrangeaToolServer|ControlFixture|ControlEnvelope`, three runs clean:
+  - the registry's real factories build all nine ids (and the right backend type for the other
+    plugins' ids); an unlinked registry still answers `notInstalled` with the SDK text; `--check`
+    reports the plugins installed;
+  - a `codex exec` session over a shell fake: events carry cursors 1…n, the second turn runs
+    `exec resume <thread>`, a follow-up sent mid-turn is queued, a start with no input waits, the
+    refusals (`invalidRequest`: duplicate id, missing workdir, attachment), a parked read returns on
+    the first event and is released by `stop` with `finished`, the backlog drops the oldest and
+    reports `missed`;
+  - the same over the real control socket from a `HydrangeadControlClient`;
+  - a Claude session whose fake CLI calls the leased server's `approve` tool: the card appears on
+    `approvals`, `approvalResolve` answers it, the fake sees `allow`, the turn replays a recorded
+    capture and finishes, and the argv carries `--permission-prompt-tool mcp__<serverName>__approve`;
+  - an ACP session over a Python JSON-RPC fake: the host run leases the daemon's tool server (the
+    server is named in `session/new`), the second turn is `session/load`, and stop releases the lease;
+  - the credential port reads `credential.<kind>` and nothing else;
+  - the purity test: no brand or product stem (`tools/hydrangea-purity`'s list plus `nucleic`)
+    appears in `Sources/HydrangeadCore` or `Sources/hydrangead` outside comments, except the two
+    delegate requirements the SDK spells (§3.3).
+- **Real-binary end to end** (the debug `hydrangead`, a fake `codex` shell script first on `PATH`,
+  `hydrangead control` as the client): `--check` reports the four plugins and all nine ids
+  installed; `control start codexExec "say pong"` answers a session id; `control events` returns
+  the cursors 1–5 (`sessionStarted` with the native id `thread-e2e-1`, `assistantText` `pong 1`,
+  `turnCompleted`, `runFinished` completed); `control input` runs `exec resume thread-e2e-1`
+  (`pong 2`, cursors up to 10); `control follow` printed all 10 events and exited 0 when `control
+  stop` finished the session; `sessions` shows `running`, then `finished`; SIGTERM stops the daemon
+  (exit 0).
+- Purity 180 / 8 (unchanged), convergence 549 PASS / 0 DRIFT with `protocol-abi` 541/541 byte-identical.
+  Darwin not run.
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -925,19 +1087,41 @@ Purity 180 / 8, convergence 549 / 0, protocol-abi and control corpora unchanged.
     persistence the rooted runtime does not cover, in `Server/`, outside slice 7's scope. Likewise
     the other `UserDefaults.standard` readers in `HydrangeaMesh` (tailnet transport set, relay
     access, wide-area discovery) are not rooted; none of them is on the headless path today.
+23. **Events needed a verb the brief did not list (slice 4b).** The control protocol had no
+    stream and no verb a backend's events could ride, and a reply answers one request. A
+    read-from-cursor verb (`sessionEvents`, §3.12) is the smallest addition that serves a follower
+    with one request in flight; it is additive and stays version 1, but it did change one existing
+    vector: `reply/welcome`, whose `verbs` list is derived from the tag list. A true server push
+    (an `event` reply tag with the subscription's id) would be a larger change to the client, which
+    owns one reply per request id, and was not needed.
+24. **Host runs use the daemon's launcher, not the factory's process host (slice 4b).** The P11b
+    report builds the backend host with `init(factory:…)`, which launches through the factory's
+    `AgentProcessHost` (Foundation `Process`). The daemon uses `init(runtime:hostRuns:…)` with
+    `HydrangeadHostLauncher` so an agent CLI that leaves a helper behind cannot hold the daemon's
+    exit watch open (the corelibs `Process` socket gotcha, §3.2). `makeProcessHost()` is kept for
+    the factory shape. If P11 later gives the SDK one process host with that property, the daemon
+    can drop its launcher.
+25. **A stored provider key does not reach a cold host run (slice 4b).** The credential port is
+    wired and reads `credential.<kind>` from the rooted secrets directory, but the backends consult
+    `credentials.agentEnvironment` only on their prewarm paths (Claude, Codex app-server); a cold
+    host run starts the CLI with the daemon's own environment, so it uses the CLI's login or a key
+    in the service's environment. How a stored key (or an OAuth login) reaches a run is slice 5's
+    (A2 P10). The packaged service account has no home, so a CLI login there needs
+    `CLAUDE_CONFIG_DIR`/`CODEX_HOME`-style variables in the unit until then.
+26. **Sessions do not survive a daemon restart (slice 4b).** The running sessions, their queues and
+    their event logs are in memory; a restart ends the agents (the daemon stops them) and forgets
+    the sessions, though a client holding the provider's session id could `resume` it. A durable
+    session store is D2's migration work.
+27. **One process per turn means `AgentBackend.send` is unused.** None of the five backends takes a
+    follow-up mid-turn (`followUpWhileRunning` is false for all), so the controller queues and
+    resumes. If a backend gains mid-turn input, the controller's queue is where it would be used.
 
-## 5. What slice 4b needs (from slices 2, 3 and 4a)
+## 5. What remains after slice 4b
 
-- **From A2 P11:** backend constructors that name no app type (`AgentBackend` over the runtime
-  host), each wrapped in its plugin's `LinkedAgentPlugin` so the daemon moves it from `pending` to
-  `linking`. Until then the registry's `pending` list is the whole of the daemon's backend story.
-- **The `installed` arm of `HydrangeadSessionController`.** `start` should make the backend
-  (`HydrangeadPluginRegistry.makeBackend` over the runtime host), lease the tool endpoint, launch
-  through `host.workspaces`, and answer `sessionStarted`. `send` should deliver to it, and `stop`
-  should end it. `requireDeliverable` already routes the node's `interrupt` and `skipToolCall`.
-  Every verb and error code slice 4 needs exists in v1; the `running` state is already in the
-  session list.
-- **A container placement on rung 2.** The controller builds a `ContainerSpec` for each session:
+Slice 4b built the host side of "plugins run" (§3.12). Left from the original slice-4 list:
+
+- **A container placement on rung 2.** Sessions run on the host (`.host`). The controller should
+  build a `ContainerSpec` for each session when the ladder chose rung 2:
   - its name from `host.naming.sessionContainer(for:)`, the image from `workspaces.image`, the
     worktree mounted at its identical path, `role: .sessionContainer`;
   - `relayedSockets: [.init(name: "control", hostPath: <short path>)]`, with the path short enough
@@ -948,10 +1132,15 @@ Purity 180 / 8, convergence 549 / 0, protocol-abi and control corpora unchanged.
 
   The provider, the gate attachment, the bind-before-start order and the stale-mount handling are
   in place (finding 12). On the shell-only rung the same code runs with `.host`.
-- **Session observation.** `HydrangeadNodeObservation` still returns no sessions. Slice 4 fills
-  `sessionSummaries`, `sessionSnapshot` and `transcriptBatch` from the controller. A control-socket
-  event stream would be an additive verb (`subscribe`, announced in `welcome.verbs`), with an
-  `event` reply tag that older clients decode as unknown.
+- **Session observation.** `HydrangeadNodeObservation` still returns no sessions, so a paired peer
+  can start, feed, interrupt and stop a session (the node's control scope reaches the controller)
+  but not see it. `sessionSummaries`, `sessionSnapshot` and `transcriptBatch` should be filled from
+  the controller's per-session log, which already holds the `AgentEvent`s in order. The log keeps
+  only the latest `sessions.eventBacklog` events, so a transcript batch from `afterSeq: 0` needs a
+  durable transcript (D2's store work), not this ring.
+- **Credentials into a cold run** (finding 25) and **provider login**: slice 5.
+- **Host tools** (`host_exec`, monitors, scratch containers) as SDK host tools: slice 6. The plugins'
+  leases advertise only `approve` until then.
 - **Gate events to the trace.** The daemon drains the coordinator's event stream and counts it
   (`gateEventsSeen`). When the daemon records traces, the drain becomes the sink that maps
   `HydrangeaGateEvent`s to `HydrangeaTrace` observations.
@@ -959,17 +1148,26 @@ Purity 180 / 8, convergence 549 / 0, protocol-abi and control corpora unchanged.
   session's checkout. Enforcement needs a lock domain, which is a product concern.
 - **One image.** `workspaces.rootfsDirectories` / `imageLayouts` name a rootfs today; the shared pull
   and cache arrive with L2 (the engine's `HostKernelRootfsSource` is the seam).
-- **No protocol change is expected.** If one is needed, add the tag, list it in
-  `ControlRequest.tags` and `welcome.verbs`, and regenerate the corpus. The pin test fails until
-  the vector exists.
+- **Protocol.** Slice 4b added `sessionEvents` (§3.12). If another change is needed, add the tag,
+  list it in `ControlRequest.tags` and `welcome.verbs`, and regenerate the corpus; the pin test
+  fails until the vector exists. Mind that `reply/welcome` follows the tag list.
 
 ## 6. What D2 and D3 need from D1
 
 - **D2 (retire the old daemon):** D2 needs:
   - slice 2's control v1, now built: the runner control plane's client links `HydrangeadControl`;
   - slice 3 (built): the runner's containers run on rung 2 under crun, gated by the host kernel;
-  - slice 4, so dispatched chats execute;
-  - slice 5, which puts the runner credential vault on the SDK credential port;
+  - slice 4 (host side built in 4b): a dispatched chat runs on a plugin backend and a control client
+    follows it with `sessionEvents`. What D2 still needs from it:
+    - the rung-2 container placement (§5), so runner chats execute inside the gated container
+      rather than on the host;
+    - sessions on the node's observation surface, so a paired app sees what a runner runs (§5);
+    - a durable session and transcript store beside the node's store, so a restart does not forget
+      sessions (finding 26) and a late reader is not limited to the event ring;
+    - the old runner control plane's client moved from v0 to the v1 `sessionStart`, `sessionInput`,
+      `sessionEvents`, `approvals`, `approvalResolve` and `sessionStop` verbs;
+  - slice 5, which puts the runner credential vault on the SDK credential port and gets a stored
+    key or login into a cold run (finding 25);
   - slice 7 (built): the image switches to the `.deb`. What remains for D2 on the package side:
     - publish it to the hydrangeaOS apt repository (signing and the repository layout are not part
       of the build script) and build `amd64` as well as the `arm64` that was built;

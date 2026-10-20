@@ -20,8 +20,9 @@ import HydrangeaWorkspacesLinux
 ///   hydrangeaOS host kernel with the gate, the daemon as uid 0 in the kernel's writer cgroup,
 ///   `crun` installed), a ``HydrangeadContainerExecProvider`` over K2's host-kernel engine.
 ///   Everywhere else the daemon is shell-only and runs as any user.
-/// - A ``HydrangeadRuntimeHost`` tying the ports together for plugin backends, and the
-///   ``HydrangeadPluginRegistry`` (every backend not installed until A2 P9).
+/// - A ``HydrangeadRuntimeHost`` tying the ports together for plugin backends (slice 4b), the
+///   ``HydrangeadBackendHostFactory`` over it, and the ``HydrangeadPluginRegistry`` linking the four
+///   plugins with a per-session constructor each.
 /// - A headless `HydrangeaNode` with the ``HydrangeadNodeControl`` scope, built and started by
 ///   ``start()``.
 /// - The ``HydrangeadSessionController`` behind starts and input from the control socket and peers.
@@ -48,6 +49,9 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     public let hostKernel: HydrangeadHostKernel
     #endif
     public let runtimeHost: HydrangeadRuntimeHost
+    /// What a plugin backend is built from: the runtime host, the host-run launcher, a log sink and
+    /// the host policy.
+    public let backendHostFactory: HydrangeadBackendHostFactory
     public let plugins: HydrangeadPluginRegistry
     public let sessionController: HydrangeadSessionController
     public let pairing: HydrangeadPairingRequests
@@ -64,7 +68,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
 
     public init(
         configuration: HydrangeadConfiguration, configurationPath: String? = nil,
-        plugins: HydrangeadPluginRegistry = HydrangeadPluginRegistry(),
+        plugins: HydrangeadPluginRegistry? = nil,
         tokenSource: (@Sendable () -> String)? = nil,
         peerCredentials: any HydrangeadPeerCredentialSource = HydrangeadSystemPeerCredentials()
     ) {
@@ -122,18 +126,30 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         }
         #endif
         self.containerProvider = containerProvider
+        let hostLauncher = HydrangeadHostLauncher()
         let workspaces = WorkspaceExecAdapter(
-            launcher: HydrangeadHostLauncher(), providers: providers, binder: binder,
+            launcher: hostLauncher, providers: providers, binder: binder,
             hostWorkdir: { workdir })
         self.workspaces = workspaces
-        self.runtimeHost = HydrangeadRuntimeHost(
-            brokers: brokers, approvalPolicy: policy, credentials: HydrangeadCredentialPort(),
+        let runtimeHost = HydrangeadRuntimeHost(
+            brokers: brokers, approvalPolicy: policy,
+            credentials: HydrangeadCredentialPort(directory: configuration.secretsDirectory),
             workspaces: workspaces, toolEndpoint: server,
             supervision: HydrangeadProcessSupervision())
+        self.runtimeHost = runtimeHost
+        let hostFactory = HydrangeadBackendHostFactory(
+            runtime: runtimeHost, hostRuns: hostLauncher, log: HydrangeadLogSink(),
+            endpointServerName: endpoint.serverName)
+        self.backendHostFactory = hostFactory
+        let plugins =
+            plugins
+            ?? HydrangeadPluginRegistry(
+                host: hostFactory, settings: configuration.plugins, log: HydrangeadLogSink())
         self.plugins = plugins
         self.sessionController = HydrangeadSessionController(
             sessions: sessions, plugins: plugins, brokers: brokers, toolServer: server,
-            maxUnavailable: configuration.sessions.maxUnavailable)
+            maxUnavailable: configuration.sessions.maxUnavailable, workdir: workdir,
+            eventBacklog: configuration.sessions.eventBacklog)
         self.pairing = HydrangeadPairingRequests()
         self.nodeControl = HydrangeadNodeControl(
             pairing: pairing, brokers: brokers, controller: sessionController,
@@ -230,6 +246,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         let (control, legacy, node) = lock.withLock { (self.control, self.legacyControl, self.node) }
         control?.stop()
         legacy?.stop()
+        // The agents the daemon runs end with it, and their logs close for any reader still parked.
+        await sessionController.stopAll()
         // Containers do not outlive the daemon that gates them: their subjects would stay
         // registered in the kernel with nobody to unbind them.
         #if os(Linux)

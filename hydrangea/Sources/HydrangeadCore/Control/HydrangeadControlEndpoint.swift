@@ -223,6 +223,8 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
         case .sessionStop(let stop):
             return .sessionStopped(
                 ControlSessionStopped(stopped: await daemon.sessionController.stop(stop.sessionID)))
+        case .sessionEvents(let read):
+            return .sessionEvents(try await daemon.sessionController.events(read))
         case .unknown(let tag):
             throw ControlError(code: .unknownVerb, message: "this daemon does not serve \(tag)")
         }

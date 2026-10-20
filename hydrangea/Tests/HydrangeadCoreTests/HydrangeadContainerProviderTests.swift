@@ -301,7 +301,9 @@ final class LostFlag: @unchecked Sendable {
         var (configuration, root) = HydrangeadDaemonTests.temporaryConfiguration()
         configuration.sessions.maxUnavailable = 3
         defer { try? FileManager.default.removeItem(atPath: root) }
-        let daemon = HydrangeadDaemon(configuration: configuration)
+        // Plugins linked without constructors: every backend is absent, which is what the cap is for.
+        let daemon = HydrangeadDaemon(
+            configuration: configuration, plugins: HydrangeadPluginRegistry())
         _ = try await daemon.leaseForClient(session: SessionID(rawValue: "L-1"), backend: .codex)
         for index in 1...5 {
             let request = ControlSessionStart(
@@ -339,7 +341,8 @@ final class LostFlag: @unchecked Sendable {
         var (configuration, root) = HydrangeadDaemonTests.temporaryConfiguration()
         configuration.sessions.maxUnavailable = 0
         defer { try? FileManager.default.removeItem(atPath: root) }
-        let daemon = HydrangeadDaemon(configuration: configuration)
+        let daemon = HydrangeadDaemon(
+            configuration: configuration, plugins: HydrangeadPluginRegistry())
         await #expect(throws: ControlError.self) {
             _ = try await daemon.sessionController.start(
                 ControlSessionStart(sessionID: SessionID(rawValue: "S-0"), backend: .grok))

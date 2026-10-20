@@ -1373,7 +1373,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, committed in d1095f98f, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked; slice 4a built 2026-10-18, committed in fdb386d96, Linux green: the registry on the SDK's `AgentPluginRegistry` linking the four plugin manifests (no backend constructor until A2 P11), `--check` plugin report, rooted LAN-port persistence) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, committed in d1095f98f, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked; slice 4a built 2026-10-18, committed in fdb386d96, Linux green: the registry on the SDK's `AgentPluginRegistry` linking the four plugin manifests (no backend constructor until A2 P11), `--check` plugin report, rooted LAN-port persistence; slice 4b built 2026-10-20, uncommitted, Linux green: plugins run, i.e. the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm streaming `AgentEvent`s over the additive control verb `sessionEvents`, approvals on the existing verbs, a real-binary e2e on a fake CLI; left: the rung-2 container placement and node-side session observation) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1528,6 +1528,29 @@ targets and reports their availability; backends still do not run (A2 P11).
   below the rooted node's directory when `persistenceRoot` is set (a defaulted
   `HydrangeaLANPortStore`); the app's path still uses the user defaults.
 - Purity 180/8, convergence 549/0. Darwin not run.
+
+*2026-10-20 (slice 4b built, uncommitted; D1 plan §3.12–§3.13).* `hydrangead` runs the agent plugins:
+a session started over the control socket (or by a paired peer) runs on a real plugin backend, and a
+client follows its events.
+
+- **Host.** `HydrangeadBackendHostFactory` is a `BackendHostFactory` over the daemon's runtime host
+  (per-session approval brokers, the SDK tool server as endpoint and approval server, a credential
+  port over the rooted secrets, the workspace adapter). `HydrangeadPluginRegistry` links Claude,
+  Codex, Grok and ACP as `LinkedAgentPlugin`s whose constructors are built per session, from the
+  plugins' plain host data plus `plugins.*` in the configuration file. Host runs launch through the
+  daemon's `posix_spawn` launcher.
+- **Sessions.** `HydrangeadSessionController`'s installed arm starts a backend, runs a turn per
+  process (start, then resume on the native id; follow-ups queue while a turn runs), interrupts,
+  and stops. Every `AgentEvent` is filed under a daemon cursor and read with the new control verb
+  `sessionEvents` (a read from a cursor that can wait), `hydrangead control events|follow`.
+  Approvals a backend raises are on the existing `approvals` / `approvalResolve` verbs.
+- **Protocol.** `sessionEvents` is an additive v1 tag: 4 new corpus vectors and one changed
+  (`reply/welcome`, whose verb list is derived); the other 76 and `protocol-abi` are byte-identical.
+- **Validation.** Linux: 102 tests in 24 suites (including real plugin backends over shell and
+  Python fake CLIs, a Claude approval round trip, a purity test of `HydrangeadCore`), and a real
+  `hydrangead` binary driven by `hydrangead control` against a fake `codex`. Purity 180/8,
+  convergence 549/0. Darwin not run. Left: the rung-2 container placement, node-side session
+  observation, and a stored provider key into a cold run (slice 5).
 
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;

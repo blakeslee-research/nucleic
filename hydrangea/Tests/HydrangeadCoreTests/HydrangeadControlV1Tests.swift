@@ -77,19 +77,22 @@ struct FixedPeerCredentials: HydrangeadPeerCredentialSource {
 @Suite(.serialized) struct HydrangeadControlV1Tests {
     static func daemon(
         _ configure: (inout HydrangeadConfiguration) -> Void = { _ in },
-        peer: (any HydrangeadPeerCredentialSource)? = nil
+        peer: (any HydrangeadPeerCredentialSource)? = nil,
+        plugins: HydrangeadPluginRegistry? = nil
     ) -> (HydrangeadDaemon, HydrangeadConfiguration, String) {
         var (configuration, root) = HydrangeadDaemonTests.temporaryConfiguration()
         configure(&configuration)
         let daemon = HydrangeadDaemon(
-            configuration: configuration,
+            configuration: configuration, plugins: plugins,
             peerCredentials: peer ?? HydrangeadSystemPeerCredentials())
         return (daemon, configuration, root)
     }
 
     @Test("v1 end to end: handshake, status, a lease's approval round trip, sessions, pairing requests")
     func endToEnd() async throws {
-        let (daemon, configuration, root) = Self.daemon()
+        // Plugins linked without constructors, so every backend answers notInstalled; the installed
+        // arm is HydrangeadSessionTests'.
+        let (daemon, configuration, root) = Self.daemon(plugins: HydrangeadPluginRegistry())
         defer { try? FileManager.default.removeItem(atPath: root) }
         try await daemon.start()
         defer { Task { await daemon.stop() } }

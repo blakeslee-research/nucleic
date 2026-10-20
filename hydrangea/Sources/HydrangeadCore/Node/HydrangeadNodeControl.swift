@@ -33,8 +33,9 @@ public actor HydrangeadPairingRequests {
 
 /// The daemon's node control scope (D1 slice 2): what a paired peer may make this host do. Pairing
 /// confirmations wait in ``HydrangeadPairingRequests`` for the control socket; approvals resolve on
-/// the session brokers; input and starts go through the ``HydrangeadSessionController`` (so they
-/// answer `notInstalled(backend)` until the plugins run). Every other act names itself as
+/// the session brokers; input, interrupts and starts go through the ``HydrangeadSessionController``
+/// (which runs a plugin backend, or answers `notInstalled(backend)` for one this host lacks). Every
+/// other act names itself as
 /// unsupported on this host rather than succeeding silently.
 struct HydrangeadNodeControl: HydrangeaHostControlDelegate {
     let pairing: HydrangeadPairingRequests
@@ -74,11 +75,11 @@ struct HydrangeadNodeControl: HydrangeaHostControlDelegate {
     }
 
     func interrupt(_ id: SessionID, reason: String?) async throws {
-        try await controller.requireDeliverable(id)
+        try await controller.interrupt(id)
     }
 
     func skipToolCall(_ id: SessionID, toolCallID: String) async throws {
-        try await controller.requireDeliverable(id)
+        try await controller.skipToolCall(id, toolCallID: toolCallID)
     }
 
     func startChat(_ request: StartChatRequest) async throws {

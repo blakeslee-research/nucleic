@@ -18,7 +18,8 @@ import HydrangeaWorkspaces
 ///   "toolEndpoint": { "serverName": "hydrangea", "tokenEnvVar": "HYDRANGEA_MCP_TOKEN" },
 ///   "node": { "kind": "cloud", "transports": [], "inboundPairingPolicy": "requireApproval" },
 ///   "control": { "allowedGroups": ["hydrangead"], "legacyV0": false },
-///   "sessions": { "defaultBackend": "claudeCode", "maxUnavailable": 32 },
+///   "sessions": { "defaultBackend": "claudeCode", "maxUnavailable": 32, "eventBacklog": 2048 },
+///   "plugins": { "executables": { "codexExec": "/opt/codex/bin/codex" }, "acp": { "executable": "my-agent", "arguments": "--stdio" } },
 ///   "workspaces": { "cgroupParent": "/hydrangea.workspaces", "writerCgroup": "/system.slice/hydrangead.service" }
 /// }
 /// ```
@@ -176,19 +177,25 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     /// Sessions a peer or the control socket starts.
     public struct Sessions: Codable, Sendable, Equatable {
         public static let defaultMaxUnavailable = 32
+        public static let defaultEventBacklog = 2048
 
         /// The backend a peer's start runs on when its model names none.
         public var defaultBackend: BackendID = .claudeCode
         /// How many `unavailable` records (a start whose backend this host does not hold) the
         /// daemon keeps; past it the oldest are reaped, so a start loop cannot grow the table.
         public var maxUnavailable: Int = Sessions.defaultMaxUnavailable
+        /// How many of a running session's most recent events the daemon keeps for control clients
+        /// (`sessionEvents`); a client that falls further behind is told the cursor it resumes at.
+        public var eventBacklog: Int = Sessions.defaultEventBacklog
 
         public init(
             defaultBackend: BackendID = .claudeCode,
-            maxUnavailable: Int = Sessions.defaultMaxUnavailable
+            maxUnavailable: Int = Sessions.defaultMaxUnavailable,
+            eventBacklog: Int = Sessions.defaultEventBacklog
         ) {
             self.defaultBackend = defaultBackend
             self.maxUnavailable = maxUnavailable
+            self.eventBacklog = eventBacklog
         }
 
         public init(from decoder: any Decoder) throws {
@@ -197,6 +204,48 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
                 ?? .claudeCode
             maxUnavailable = try c.decodeIfPresent(Int.self, forKey: .maxUnavailable)
                 ?? Sessions.defaultMaxUnavailable
+            eventBacklog = try c.decodeIfPresent(Int.self, forKey: .eventBacklog)
+                ?? Sessions.defaultEventBacklog
+        }
+    }
+
+    /// The agent plugins' host data: the values a plugin's backend needs from its host that the
+    /// daemon does not know (D1 slice 4b). The daemon carries no product data, so this is all there
+    /// is, and every field is optional.
+    public struct Plugins: Codable, Sendable, Equatable {
+        /// The catch-all ACP agent (backend id `acp`): its executable and argument string
+        /// (shell-style quoting, handed to the process directly).
+        public struct ACPAgentSettings: Codable, Sendable, Equatable {
+            public var executable: String?
+            public var arguments: String = ""
+
+            public init(executable: String? = nil, arguments: String = "") {
+                self.executable = executable
+                self.arguments = arguments
+            }
+
+            public init(from decoder: any Decoder) throws {
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                executable = try c.decodeIfPresent(String.self, forKey: .executable)
+                arguments = try c.decodeIfPresent(String.self, forKey: .arguments) ?? ""
+            }
+        }
+
+        /// Executable (a name on `PATH` or an absolute path) per backend id (`claudeCode`, `codex`,
+        /// `codexExec`, `grok`, `opencode`, `openclaw`, `hermes`, `cursorAgent`, `acp`). A backend
+        /// with no entry runs its plugin's default command.
+        public var executables: [String: String] = [:]
+        public var acp: ACPAgentSettings = ACPAgentSettings()
+
+        public init(executables: [String: String] = [:], acp: ACPAgentSettings = ACPAgentSettings()) {
+            self.executables = executables
+            self.acp = acp
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            executables = try c.decodeIfPresent([String: String].self, forKey: .executables) ?? [:]
+            acp = try c.decodeIfPresent(ACPAgentSettings.self, forKey: .acp) ?? ACPAgentSettings()
         }
     }
 
@@ -279,6 +328,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var control: Control
     public var sessions: Sessions
     public var workspaces: Workspaces
+    public var plugins: Plugins
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
@@ -287,7 +337,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         naming: Naming = Naming(), policy: Policy = Policy(),
         toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
         control: Control = Control(), sessions: Sessions = Sessions(),
-        workspaces: Workspaces = Workspaces()
+        workspaces: Workspaces = Workspaces(), plugins: Plugins = Plugins()
     ) {
         self.version = Self.currentVersion
         self.hostName = hostName
@@ -302,6 +352,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         self.control = control
         self.sessions = sessions
         self.workspaces = workspaces
+        self.plugins = plugins
     }
 
     public init(from decoder: any Decoder) throws {
@@ -328,7 +379,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             control: try c.decodeIfPresent(Control.self, forKey: .control) ?? Control(),
             sessions: try c.decodeIfPresent(Sessions.self, forKey: .sessions) ?? Sessions(),
             workspaces: try c.decodeIfPresent(Workspaces.self, forKey: .workspaces)
-                ?? Workspaces())
+                ?? Workspaces(),
+            plugins: try c.decodeIfPresent(Plugins.self, forKey: .plugins) ?? Plugins())
         try validate()
     }
 
@@ -369,6 +421,14 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             throw HydrangeadConfigurationError.invalid(
                 "sessions.maxUnavailable", String(sessions.maxUnavailable))
         }
+        guard sessions.eventBacklog >= 1 else {
+            throw HydrangeadConfigurationError.invalid(
+                "sessions.eventBacklog", String(sessions.eventBacklog))
+        }
+        for (backend, executable) in plugins.executables
+        where BackendID(rawValue: backend) == nil || executable.isEmpty {
+            throw HydrangeadConfigurationError.invalid("plugins.executables", backend)
+        }
         guard workspaces.cgroupParent.hasPrefix("/"), workspaces.cgroupParent != "/" else {
             throw HydrangeadConfigurationError.invalid(
                 "workspaces.cgroupParent", workspaces.cgroupParent)
@@ -405,6 +465,14 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     /// The slice-1 API's socket, served only with `control.legacyV0`.
     public var legacyControlSocketPath: String {
         (runtimeDirectory as NSString).appendingPathComponent("control-v0.sock")
+    }
+
+    /// The secrets directory of the node's rooted persistence (the `hydrangea/` subtree of the
+    /// store root): 0600 files in a 0700 directory, one per account. The daemon's credential port
+    /// reads its provider keys from here.
+    public var secretsDirectory: URL {
+        HydrangeaPersistencePaths(durabilityStoreRoot: nodeStoreRoot).hydrangeaRoot
+            .appendingPathComponent("secrets", isDirectory: true)
     }
 
     /// The node's durable store.
