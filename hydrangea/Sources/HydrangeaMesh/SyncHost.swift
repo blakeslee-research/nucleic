@@ -39,6 +39,11 @@ public actor SyncHost {
     /// link is never falsely dropped; slightly above the client's own 55s deadline so the client
     /// reconnects first and this is the backstop. Tests shrink it.
     private let connectionLivenessDeadline: Duration
+    /// How many unwritten outbound bytes a connection may queue before it is closed as a slow
+    /// consumer (see `ConnectionHandler`'s outbound backpressure). Well above a healthy Mac
+    /// peer's shard-serving window (4 frames of up to 16 MiB). Tests shrink it.
+    public static let defaultOutboundBacklogLimit = 128 * 1024 * 1024
+    private let outboundBacklogLimit: Int
     /// An owning node supplies an explicit policy. Legacy callers omit it and retain the ambient
     /// `DirectPathSetting` behavior byte-for-byte.
     private let directPathEnabled: Bool?
@@ -131,7 +136,8 @@ public actor SyncHost {
         reconnectNudgeGrace: Duration = .seconds(3),
         connectionLivenessDeadline: Duration = .seconds(60),
         directPathEnabled: Bool? = nil,
-        refusesV2Offers: Bool? = nil
+        refusesV2Offers: Bool? = nil,
+        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -141,6 +147,7 @@ public actor SyncHost {
         self.dedupGrace = dedupGrace
         self.reconnectNudgeGrace = reconnectNudgeGrace
         self.connectionLivenessDeadline = connectionLivenessDeadline
+        self.outboundBacklogLimit = outboundBacklogLimit
         self.directPathEnabled = directPathEnabled
         self.refusesV2Offers = refusesV2Offers ?? HydrangeaCutoverActivation.v2Refused
     }
@@ -210,7 +217,8 @@ public actor SyncHost {
             connection: channel, bridge: bridge,
             identity: identity, store: store, host: self,
             livenessDeadline: connectionLivenessDeadline,
-            refusesV2Offers: refusesV2Offers)
+            refusesV2Offers: refusesV2Offers,
+            outboundBacklogLimit: outboundBacklogLimit)
         Task { await handler.run() }
     }
 
