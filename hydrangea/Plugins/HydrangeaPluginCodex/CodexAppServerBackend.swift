@@ -122,9 +122,9 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     private var agentShellWorkdir: String?
     private var provisionalSeq: UInt64 = 0
     private var interruptRequested = false
-    /// Nucleic-owned auto policy for the active turn; provider auto-review is never used.
+    /// Host-owned auto policy for the active turn; provider auto-review is never used.
     private var autoApprove = false
-    /// User MCP server identities whose calls are already approval-gated by Nucleic's proxy.
+    /// User MCP server identities whose calls are already approval-gated by the host's proxy.
     private var bridgedMCPServerNames: Set<String> = []
     private var terminating = false
     private var sawRunFinished = false
@@ -556,7 +556,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 env.merge(lease.hookEnv) { _, new in new }
                 // The edit gate (docs/LOCKING.md §4.6) rides in the lease's `preToolUse`. Codex has no
                 // client-side choke point for its internal `apply_patch` — it applies a patch without
-                // asking whenever the write stays in its writable roots, which under Nucleic is always
+                // asking whenever the write stays in its writable roots, which under the host is always
                 // — so the `item/fileChange/requestApproval` arbitration below never fired and Codex
                 // edits landed unlocked. The container's root-owned managed config points every codex
                 // here instead, and this handler is where the edit acquires its locks. Registered for
@@ -567,7 +567,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 // Point Codex at the leased MCP server (streamable HTTP over the in-guest control
                 // bridge — the same endpoint Claude uses — bearer token via env var so it stays off
                 // disk) with the server's tools pre-approved, and strip Codex's own review layer:
-                // Nucleic already gates every one of these tools. See CodexGateOwnership.
+                // the host already gates every one of these tools. See CodexGateOwnership.
                 env[lease.tokenEnvVar] = lease.token
                 let rendered = MCPClientConfig.codexArgs(lease, hostServer: true, exec: false)
                 let mcpArgs = CodexGateOwnership.launchArgs + rendered.args

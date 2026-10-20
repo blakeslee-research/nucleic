@@ -357,7 +357,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         /// Pass `--strict-mcp-config` so the child uses ONLY our `--mcp-config`
         /// (the approval server) and ignores the host's global MCP servers/plugins.
         /// The M0 live capture showed the spawned CLI otherwise inherits the user's
-        /// Cloudflare/Stripe/etc. plugin tools — undesirable for a hermetic Nucleic
+        /// Cloudflare/Stripe/etc. plugin tools — undesirable for a hermetic host
         /// session (M0 finding 7). Default on.
         public var strictMCPConfig: Bool
         /// Optional curated settings (inline JSON or a file path) passed via
@@ -435,7 +435,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     ///   pinned to Node's max delay (~24.8 days, the largest `setTimeout` accepts before it wraps).
     ///   The unbounded per-call wait does NOT strand server-side work when the run dies first:
     ///   `teardownRun()`'s token unregister (and any connection close) cancels the approval
-    ///   server's in-flight handler tasks — most importantly parked/running `nucleic_worker`
+    ///   server's in-flight handler tasks — most importantly the host's parked/running worker
     ///   spawns, which would otherwise hold Orchestra worker slots for a dead supervisor.
     ///
     /// * `MCP_TIMEOUT` — the initial server *connection/handshake*, which involves no human. Pinning
@@ -457,7 +457,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// it elapses the run prints "Background tasks still running … terminating", KILLS those tasks, and
     /// exits — their work is abandoned, never folded in, so the parent never sees it.
     ///
-    /// Nucleic closes stdin on every turn (``Configuration/closeStdinAfterPrompt``), which is the
+    /// The host closes stdin on every turn (``Configuration/closeStdinAfterPrompt``), which is the
     /// `inputClosed` state that arms that wind-down, and its Orchestra fan-out parents routinely spawn
     /// subagents that run far longer than 10 minutes. So we pin this to `0` (wait indefinitely) — the
     /// value the CLI's own message recommends. A runaway subagent is instead bounded by the user's Stop
@@ -502,14 +502,14 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// it injects into the model context immediately after a tool-result message. For Fable, the
     /// server-provided text begins "First privately list …"; Fable's own safeguard then rejects the
     /// next request as `reasoning_extraction`. Orchestra makes this especially visible because each
-    /// `nucleic_supervise` response is a tool result, but neither Orchestra's prompt nor the tool
+    /// supervise response is a tool result, but neither Orchestra's prompt nor the tool
     /// payload contains that instruction — the CLI adds it after receiving the payload.
     ///
     /// In Claude Code 2.1.236+ (verified through 2.1.241), the resolver treats `0` as an explicit
     /// boolean-false override and returns no reminder. Keep this value non-empty: an earlier empty
-    /// override was present in Nucleic's launch dictionary but was not reliable across real container
+    /// override was present in the host's launch dictionary but was not reliable across real container
     /// process launches, and a fresh Fable session consequently received the reminder again. Pin the
-    /// non-empty override on every Nucleic-launched Claude process so a server-side client-data
+    /// non-empty override on every host-launched Claude process so a server-side client-data
     /// assignment cannot inject an instruction that the selected model refuses. This preserves the
     /// requested Fable model; it is not fallback routing. An explicit ``RunSpec/extraEnv`` still wins
     /// for diagnostics.
@@ -650,21 +650,21 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
     }
 
-    /// Kill every armed `nucleic_monitor` watch because the *user* said so (``AgentBackend/stopArmedMonitors()``).
+    /// Kill every armed watch of the host's monitor tool because the *user* said so (``AgentBackend/stopArmedMonitors()``).
     /// Returns each stopped watch's description.
     public func stopArmedMonitors() async -> [String] {
         guard let endpoint = leasedEndpoint, let sessionID else { return [] }
         return await endpoint.stopArmedMonitors(session: sessionID)
     }
 
-    /// Whether a `nucleic_monitor` watch is armed for this session. The watches belong to the leased
+    /// Whether a watch of the host's monitor tool is armed for this session. The watches belong to the leased
     /// tools, so a backend that has not leased any has none.
     private func monitorsArmed() async -> Bool {
         guard let endpoint = leasedEndpoint, let sessionID else { return false }
         return await endpoint.hasArmedMonitors(session: sessionID)
     }
 
-    /// Whether this session's `nucleic_monitor` tool has a sink, wherever the tools live.
+    /// Whether this session's monitor tool (the host's) has a sink, wherever the tools live.
     private func monitorSinkWired() async -> Bool {
         guard let endpoint = leasedEndpoint, let sessionID else { return false }
         return await endpoint.hasMonitorSink(session: sessionID)
@@ -1143,7 +1143,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 args += ["--settings", settings]
             }
             var allowedTools = configuration.allowedTools
-            // Bridged servers are already approval-gated inside Nucleic, so let whole-server calls
+            // Bridged servers are already approval-gated inside the host, so let whole-server calls
             // reach that gate without a second Claude prompt. Container-local stdio servers stay on
             // Claude's normal permission path and are intentionally omitted.
             allowedTools += lease.servers
@@ -1451,7 +1451,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                         let outcome: RunFinished.Outcome =
                             (interruptRequested && finished.outcome == .errored)
                             ? .interrupted : finished.outcome
-                        // An armed `nucleic_monitor` means the turn ended to WAIT for that watch
+                        // An armed monitor watch means the turn ended to WAIT for that watch
                         // to fire, not because the agent is done or needs you. Tag it so the host
                         // marks the turn "Monitoring…" and suppresses the turn-end notification —
                         // otherwise every monitor tick's re-invoked turn would re-alert.
@@ -1779,7 +1779,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// The directory the document goes in. `extraEnv` first because it is merged last at spawn and
     /// therefore wins; then the container spec's own config home / `$HOME`, both of which
     /// `SessionController` points at a bind mount with an identical host and guest path. A
-    /// containerized run that named neither gets nil: any host path Nucleic picked would be
+    /// containerized run that named neither gets nil: any host path the host picked would be
     /// invisible to the agent, and an unopenable `--mcp-config` is worse than an inline one.
     private static func mcpConfigDirectory(for run: RunSpec) -> String? {
         let named = [

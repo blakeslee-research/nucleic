@@ -2,7 +2,7 @@ import Foundation
 import HydrangeaPluginKit
 import HydrangeaProtocol
 
-/// Grok's native tool names, mapped onto Nucleic's (Claude-flavored) tool vocabulary.
+/// Grok's native tool names, mapped onto the host's (Claude-flavored) tool vocabulary.
 ///
 /// Grok names the same operation two ways depending on where you meet it: the hook payload and
 /// the streaming-json `toolName` field carry the native snake_case name (`read_file`,
@@ -16,7 +16,7 @@ import HydrangeaProtocol
 /// stream decoder — rather than inventing a name for a tool we don't know.
 public enum GrokToolNames {
 
-    /// The Nucleic tool name for one of grok's, or nil when the name is unknown to us.
+    /// The host's tool name for one of grok's, or nil when the name is unknown to us.
     public static func canonical(_ rawName: String) -> String? {
         switch rawName {
         case "run_terminal_command", "run_terminal_cmd", "Bash": "Bash"

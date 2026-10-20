@@ -2,6 +2,7 @@ import Foundation
 import HydrangeaCore
 import Testing
 
+@testable import HydrangeaPluginClaude
 @testable import NucleicCore
 
 /// C3 A6 (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md): a credential a broker serves to one named

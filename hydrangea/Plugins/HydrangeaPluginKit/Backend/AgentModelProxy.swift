@@ -25,6 +25,14 @@ public protocol AgentModelProxy: Sendable {
     func shutdown() async
 }
 
+extension ContainerSpec {
+    /// Host path of the container's relayed model-proxy socket (the guest contract's proxy socket),
+    /// where a model proxy listens for the container's CLI; nil when the host relays none.
+    public var relayedModelProxySocketPath: String? {
+        relayedSocket(named: WorkspaceGuestContract.proxySocketName)?.hostPath
+    }
+}
+
 /// A synchronous, ordered hand-off into a backend's event stream, for events produced off the
 /// backend's actor (the host's leased tools emit from their own actor): a run's events must reach the
 /// stream in the order they were produced (a tool's start note before its result), so the hop cannot

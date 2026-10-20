@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 
+import HydrangeaPluginClaude
 @testable import NucleicCore
 
 /// Platform plan A2, slice P8 and the P9 prerequisites: the credential port is authoritative for the

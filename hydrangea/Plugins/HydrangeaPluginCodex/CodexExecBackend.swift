@@ -116,8 +116,8 @@ public actor CodexExecBackend: AgentBackend {
 
     public func respond(to approvalID: ApprovalID, _ decision: Decision, by responder: String) async throws {
         // Codex's *native* command/file approvals don't exist here (`--ask-for-approval never`), but
-        // Nucleic's own MCP platform tools (`host_exec`, `linux_container`, the VM tools) are gated
-        // through the shared ApprovalCoordinator — Nucleic is the interactive channel — so resolve
+        // the host's own MCP platform tools (`host_exec`, `linux_container`, the VM tools) are gated
+        // through the host's approval broker — the host is the interactive channel — so resolve
         // against it, exactly as the app-server backend does.
         let outcome = await approvals.resolve(approvalID, decision, by: responder)
         if outcome == .unknownID {
@@ -233,7 +233,7 @@ public actor CodexExecBackend: AgentBackend {
 
         let stderrTail = CodexExecStderrTail()
         do {
-            // A Nucleic Control container already *is* the isolation boundary, and Codex's own
+            // A host control container already *is* the isolation boundary, and Codex's own
             // OS-level sandbox (bwrap/landlock) can't nest inside the container's capability set —
             // it fails before the command runs ("bwrap: Unexpected capabilities…"). Use Codex's
             // dedicated externally-sandboxed launch mode, rather than merely selecting
@@ -245,14 +245,14 @@ public actor CodexExecBackend: AgentBackend {
                 && run.container?.relayedControlSocketPath != nil
             let isolationArgs = CodexSandbox.execIsolationArgs(
                 containerized: runsInControlContainer, requested: run.sandbox)
-            // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
+            // The host's environment guidance (build tooling, the `linux_container`/VM tool ladder,
             // nvrsion) plus the Codex-specific outer-sandbox contract rides in as a leading section
             // of the prompt: `codex exec` has no developer-instructions channel.
             let guidance = hostData.developerInstructions(run, runsInControlContainer)
             let prompt = Self.execPrompt(run.prompt.plainText ?? "", guidance: guidance)
             // Global `codex` args (before the `exec` subcommand): disable external MCP servers unless
-            // this model may use them. The per-container Nucleic MCP wiring (`mcpArgs`) is added in the
-            // container branch below so `codex exec` reaches Nucleic's platform tools.
+            // this model may use them. The per-container host MCP wiring (`mcpArgs`) is added in the
+            // container branch below so `codex exec` reaches the host's platform tools.
             let externalMCPArgs = backendHost.policy.allowsExternalMCP(run.model)
                 ? [] : ["-c", "mcp_servers={}"]
             let contextWindowArgs = hostData.contextWindowArguments(run.model)
@@ -324,7 +324,7 @@ public actor CodexExecBackend: AgentBackend {
                 }
                 // The edit gate (docs/LOCKING.md §4.6) rides in the lease's `preToolUse`. This is what
                 // gives `codex exec` an *acquire* seam at all: it runs `--ask-for-approval never`, so no
-                // approval ever reaches Nucleic, and its internal `apply_patch` used to land edits with
+                // approval ever reaches the host, and its internal `apply_patch` used to land edits with
                 // no lock held. The container's root-owned managed config points every codex in the box
                 // at this route. Registered for every leased container run (not only when a
                 // coordinator is attached): the hook fails closed on a token it can't authenticate, so
@@ -333,12 +333,12 @@ public actor CodexExecBackend: AgentBackend {
                 // The host's tools (`host_exec`, the VM tools, `linux_container`, …) are served by the
                 // same lease at full parity with the app-server backend. Nested containers are
                 // unsupported, so `linux_container` is how this run gets a *fresh* sandbox. The tools
-                // are gated by Nucleic's approval system, which resolves through `respond` even though
+                // are gated by the host's approval system, which resolves through `respond` even though
                 // codex exec has no native approval channel.
                 //
                 // Point Codex at the leased MCP server (streamable HTTP over the in-guest control
                 // bridge, bearer token via env var so it stays off disk) with the server's tools
-                // pre-approved, and strip Codex's own review layer: Nucleic owns these gates, and
+                // pre-approved, and strip Codex's own review layer: the host owns these gates, and
                 // `codex exec` has no channel that could answer Codex's — see CodexGateOwnership.
                 env[lease.tokenEnvVar] = lease.token
                 let rendered = MCPClientConfig.codexArgs(lease, hostServer: true, exec: true)
@@ -466,7 +466,7 @@ public actor CodexExecBackend: AgentBackend {
         }
     }
 
-    /// Compose the positional prompt for `codex exec`: Nucleic's environment guidance (when present)
+    /// Compose the positional prompt for `codex exec`: the host's environment guidance (when present)
     /// as a leading section, then the user's turn. Codex exec has no developer-instructions channel,
     /// so the guidance rides in the prompt. Guidance-only (empty user text) stays empty so a bare
     /// re-attach never starts a spurious turn.

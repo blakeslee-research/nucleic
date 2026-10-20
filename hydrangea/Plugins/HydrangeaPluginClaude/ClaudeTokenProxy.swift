@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginKit
+import HydrangeaRuntime
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
@@ -20,9 +22,9 @@ import FoundationNetworking
 /// listeners (`AF_UNIX` for the container relay, loopback TCP for host runs) share the bounded,
 /// event-driven ``ControlSocketServer`` transport with ``MCPApprovalServer``.
 ///
-/// Diagnostics go to an injected ``HydrangeaLogSink`` (platform plan A2): the host's own init
-/// overloads, declared host-side, pass its auth log, so this file names no host logger and can move
-/// into the Claude plugin unchanged.
+/// The Claude plugin's (A2 P8): diagnostics go to an injected ``HydrangeaLogSink`` and the upload
+/// pump's queue label is host data, so the host's own init overload, declared host-side, passes its
+/// auth log and its label, and this file names no host logger.
 public actor ClaudeTokenProxy {
     /// Supplies the current access token to inject, refreshing through the host's own OAuth when near
     /// expiry. `nil` result ⇒ no subscription login (API-key mode or signed out); the proxy then
@@ -48,6 +50,8 @@ public actor ClaudeTokenProxy {
         /// presence of `streamingBody` says nothing about whether an upload should be sent
         /// upstream; this does.
         private var hasDeclaredBody: Bool
+        /// The label of the queue confining this request's upload pump (host data; live requests).
+        private var uploadPumpQueueLabel: String
 
         public init(
             method: String, path: String, headers: [(name: String, value: String)], body: Data
@@ -58,11 +62,12 @@ public actor ClaudeTokenProxy {
             self.body = body
             self.streamingBody = nil
             self.hasDeclaredBody = !body.isEmpty
+            self.uploadPumpQueueLabel = ClaudeTokenProxy.defaultUploadPumpQueueLabel
         }
 
         fileprivate init(
             method: String, path: String, headers: [(name: String, value: String)],
-            streamingBody: StreamingRequestBody, hasDeclaredBody: Bool
+            streamingBody: StreamingRequestBody, hasDeclaredBody: Bool, uploadPumpQueueLabel: String
         ) {
             self.method = method
             self.path = path
@@ -70,6 +75,7 @@ public actor ClaudeTokenProxy {
             self.body = Data()
             self.streamingBody = streamingBody
             self.hasDeclaredBody = hasDeclaredBody
+            self.uploadPumpQueueLabel = uploadPumpQueueLabel
         }
 
         /// Internal transport seam used by tests and the URLSession upload bridge. A live request
@@ -96,9 +102,22 @@ public actor ClaudeTokenProxy {
         /// `httpBodyStream` for a bodyless request makes it submit a chunked upload on a method
         /// that has no body, which api.anthropic.com's edge answers by resetting the connection.
         fileprivate func makeUploadPump() -> BoundPairUploadPump? {
+            #if canImport(FoundationNetworking)
+            // corelibs has no pump; the live upstream collects the body (`collectedUploadBody`).
+            return nil
+            #else
             guard hasDeclaredBody, let streamingBody else { return nil }
-            return BoundPairUploadPump(
-                streamingBody, queueLabel: ClaudeTokenProxy.uploadPumpQueueLabel)
+            return BoundPairUploadPump(streamingBody, queueLabel: uploadPumpQueueLabel)
+            #endif
+        }
+
+        /// The client's declared body, collected for a URLSession that cannot stream it, or nil
+        /// when the client framed none (the same rule as ``makeUploadPump()``). The streaming
+        /// body enforces the proxy's body cap as it is read, and the transport already reserved
+        /// the declared bytes against the process budget, so collecting stays inside both.
+        fileprivate func collectedUploadBody() async throws -> Data? {
+            guard hasDeclaredBody, streamingBody != nil else { return nil }
+            return try await collectBody()
         }
 
         fileprivate func cancelStreamingBody() {
@@ -158,6 +177,10 @@ public actor ClaudeTokenProxy {
     private let limitPolicy: LimitPolicy
     /// Where the proxy's token-free diagnostics go (upstream failures, pressure rejections).
     private let log: any HydrangeaLogSink
+    /// The label of the queue confining a streamed request body's upload pump (host data).
+    private let uploadPumpQueueLabel: String
+    /// The upload pump's queue label for a host that names none of its own.
+    public static let defaultUploadPumpQueueLabel = "claude-token-proxy.upload-pump"
     private var controlTransport: ControlSocketServer?
     private static let bufferedInputBudget = ProxyBufferedInputBudget()
 
@@ -202,24 +225,28 @@ public actor ClaudeTokenProxy {
     public init(
         tokenProvider: @escaping TokenProvider,
         upstream: @escaping Upstream = ClaudeTokenProxy.liveUpstream,
-        log: any HydrangeaLogSink
+        log: any HydrangeaLogSink,
+        uploadPumpQueueLabel: String = ClaudeTokenProxy.defaultUploadPumpQueueLabel
     ) {
         self.tokenProvider = tokenProvider
         self.upstream = upstream
         self.limitPolicy = .phase1
         self.log = log
+        self.uploadPumpQueueLabel = uploadPumpQueueLabel
     }
 
     init(
         tokenProvider: @escaping TokenProvider,
         upstream: @escaping Upstream,
         limitPolicy: LimitPolicy,
-        log: any HydrangeaLogSink
+        log: any HydrangeaLogSink,
+        uploadPumpQueueLabel: String = ClaudeTokenProxy.defaultUploadPumpQueueLabel
     ) {
         self.tokenProvider = tokenProvider
         self.upstream = upstream
         self.limitPolicy = limitPolicy
         self.log = log
+        self.uploadPumpQueueLabel = uploadPumpQueueLabel
     }
 
     // MARK: - Request handling (pure; unit-tested over in-memory byte streams)
@@ -321,7 +348,8 @@ public actor ClaudeTokenProxy {
         }
         let forwarded = UpstreamRequest(
             method: incoming.method, path: incoming.path, headers: headers,
-            streamingBody: streamingBody, hasDeclaredBody: hasDeclaredBody)
+            streamingBody: streamingBody, hasDeclaredBody: hasDeclaredBody,
+            uploadPumpQueueLabel: uploadPumpQueueLabel)
 
         let response: UpstreamResponse
         defer { forwarded.cancelStreamingBody() }
@@ -614,11 +642,23 @@ public actor ClaudeTokenProxy {
             // defense; writeResponse also drops stale encoding metadata defensively.
             urlRequest.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             let bodyPump = request.makeUploadPump()
+            #if canImport(FoundationNetworking)
+            // corelibs runs every URLSession in the process on one shared work queue and reads an
+            // `httpBodyStream` synchronously from libcurl's callback on it, so a stream that waits
+            // for the client's next chunk stalls all URLSession traffic in the process (and
+            // deadlocks an in-process client). A live request's body is collected first instead.
+            if let collected = try await request.collectedUploadBody() {
+                urlRequest.httpBody = collected
+            } else if !request.body.isEmpty {
+                urlRequest.httpBody = request.body
+            }
+            #else
             if let bodyPump {
                 urlRequest.httpBodyStream = bodyPump.bodyStream
             } else if !request.body.isEmpty {
                 urlRequest.httpBody = request.body
             }
+            #endif
 
             let (http, stream, bridge) = try await StreamingUpstreamTask.start(
                 urlRequest, bodyPump: bodyPump)
@@ -806,7 +846,7 @@ fileprivate final class StreamingRequestBody: @unchecked Sendable {
     }
 }
 
-#if !os(Linux)
+#if !canImport(FoundationNetworking)
 /// Bridges the demand-driven NIO body into URLSession through a bound stream pair
 /// (`Stream.getBoundStreams`).
 ///
@@ -941,181 +981,12 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     }
 }
 #else
-/// Bridges the demand-driven NIO body into swift-corelibs-foundation's URLSession upload stream.
-/// Each synchronous read pulls at most one NIO chunk, preserving backpressure without relying on
-/// Darwin's unavailable `Stream.getBoundStreams` concrete CFStream pair.
-fileprivate final class BoundPairUploadPump: @unchecked Sendable {
-    let bodyStream: InputStream
-    private let stream: DemandDrivenUploadStream
-
-    /// `queueLabel` names the Darwin pump's queue; this leg has none.
-    init(_ source: StreamingRequestBody, queueLabel: String) {
-        let stream = DemandDrivenUploadStream(source)
-        self.stream = stream
-        self.bodyStream = stream
-    }
-
-    func start(onSourceFailure: @escaping @Sendable () -> Void) {
-        stream.start(onSourceFailure: onSourceFailure)
-    }
-
-    func cancel() {
-        stream.close()
-    }
-}
-
-/// URLSession's upload API is synchronous at the `InputStream` boundary. This adapter blocks its
-/// worker only while one async NIO body read is outstanding, then exposes just that chunk.
-fileprivate final class DemandDrivenUploadStream: InputStream {
-    private let coordinator: DemandDrivenUploadCoordinator
-
-    init(_ source: StreamingRequestBody) {
-        self.coordinator = DemandDrivenUploadCoordinator(source)
-        super.init(data: Data())
-    }
-
-    func start(onSourceFailure: @escaping @Sendable () -> Void) {
-        coordinator.start(onSourceFailure: onSourceFailure)
-    }
-
-    override func open() { coordinator.open() }
-    override func close() { coordinator.close() }
-    override var streamStatus: Stream.Status { coordinator.status }
-    override var streamError: Error? { coordinator.error }
-    override var hasBytesAvailable: Bool { coordinator.hasBytesAvailable }
-    override func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
-        coordinator.read(buffer, maxLength: len)
-    }
-}
-
-/// `InputStream` inherits an explicitly unavailable Sendable conformance, so the asynchronous fetch
-/// lives in this separately synchronized coordinator rather than capturing the stream subclass.
-private final class DemandDrivenUploadCoordinator: @unchecked Sendable {
-    private let source: StreamingRequestBody
-    private let condition = NSCondition()
-    private var statusValue: Stream.Status = .notOpen
-    private var errorValue: Error?
-    private var buffered: Data?
-    private var bufferedOffset = 0
-    private var fetchInFlight = false
-    private var onSourceFailure: (@Sendable () -> Void)?
-
-    init(_ source: StreamingRequestBody) {
-        self.source = source
-    }
-
-    func start(onSourceFailure: @escaping @Sendable () -> Void) {
-        condition.lock()
-        self.onSourceFailure = onSourceFailure
-        condition.unlock()
-    }
-
-    func open() {
-        condition.lock()
-        if statusValue == .notOpen { statusValue = .open }
-        condition.broadcast()
-        condition.unlock()
-    }
-
-    func close() {
-        condition.lock()
-        statusValue = .closed
-        buffered = nil
-        onSourceFailure = nil
-        condition.broadcast()
-        condition.unlock()
-        source.cancel()
-    }
-
-    var status: Stream.Status {
-        condition.lock()
-        defer { condition.unlock() }
-        return statusValue
-    }
-
-    var error: Error? {
-        condition.lock()
-        defer { condition.unlock() }
-        return errorValue
-    }
-
-    var hasBytesAvailable: Bool {
-        condition.lock()
-        defer { condition.unlock() }
-        return buffered != nil || statusValue == .open || statusValue == .reading
-    }
-
-    func read(_ buffer: UnsafeMutablePointer<UInt8>, maxLength len: Int) -> Int {
-        guard len > 0 else { return 0 }
-        condition.lock()
-        if statusValue == .notOpen { statusValue = .open }
-        while buffered == nil && statusValue != .atEnd && statusValue != .closed
-            && statusValue != .error
-        {
-            if !fetchInFlight {
-                fetchInFlight = true
-                statusValue = .reading
-                Task { [source] in
-                    let result: Result<Data?, Error>
-                    do { result = .success(try await source.next()) }
-                    catch { result = .failure(error) }
-                    self.accept(result)
-                }
-            }
-            condition.wait()
-        }
-        guard let data = buffered else {
-            let result = statusValue == .error ? -1 : 0
-            condition.unlock()
-            return result
-        }
-        let count = min(len, data.count - bufferedOffset)
-        data.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
-            buffer.update(
-                from: base.assumingMemoryBound(to: UInt8.self) + bufferedOffset, count: count)
-        }
-        bufferedOffset += count
-        if bufferedOffset == data.count {
-            buffered = nil
-            bufferedOffset = 0
-            statusValue = .open
-        }
-        condition.unlock()
-        return count
-    }
-
-    private func accept(_ result: Result<Data?, Error>) {
-        condition.lock()
-        fetchInFlight = false
-        guard statusValue != .closed else {
-            condition.broadcast()
-            condition.unlock()
-            return
-        }
-        let failureCallback: (@Sendable () -> Void)?
-        switch result {
-        case .success(.some(let data)) where !data.isEmpty:
-            buffered = data
-            bufferedOffset = 0
-            statusValue = .open
-            failureCallback = nil
-        case .success(.some):
-            statusValue = .open
-            failureCallback = nil
-        case .success(.none):
-            statusValue = .atEnd
-            failureCallback = nil
-        case .failure(let error):
-            errorValue = error
-            statusValue = .error
-            failureCallback = onSourceFailure
-            onSourceFailure = nil
-        }
-        condition.broadcast()
-        condition.unlock()
-        failureCallback?()
-    }
+/// corelibs gets no upload pump: its URLSession reads a body stream synchronously on the work queue
+/// every session in the process shares, so the live upstream collects the body instead (see
+/// `makeLiveUpstream`). This uninhabited stand-in keeps the bridge's pump plumbing platform-neutral.
+fileprivate enum BoundPairUploadPump: Sendable {
+    func start(onSourceFailure: @escaping @Sendable () -> Void) { switch self {} }
+    func cancel() { switch self {} }
 }
 #endif
 
@@ -1136,6 +1007,15 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
     private static let resumeLowWatermarkBytes = 1024 * 1024
     /// Overshoot allowance past the high watermark for CFNetwork's in-flight deliveries.
     private static let bufferHardLimitBytes = 64 * 1024 * 1024
+    /// Whether the bridge suspends the task at the high watermark. Not on corelibs: there
+    /// `suspend()`/`resume()` pause libcurl mid-delivery and it re-delivers bytes the delegate
+    /// already received, duplicating stream content (the Linux leg's burst test, A2 P8), so a Linux
+    /// stream buffers up to ``bufferHardLimitBytes`` and fails past it instead.
+    #if canImport(FoundationNetworking)
+    private static let suspendsAtHighWatermark = false
+    #else
+    private static let suspendsAtHighWatermark = true
+    #endif
 
     private let lock = NSLock()
     private var responseContinuation: CheckedContinuation<HTTPURLResponse, Error>?
@@ -1249,7 +1129,9 @@ private final class StreamingUpstreamTask: NSObject, URLSessionDataDelegate, @un
             dataTask.cancel()
             return
         }
-        if !bodyProductionSuspended, bufferedBytes >= Self.suspendHighWatermarkBytes {
+        if Self.suspendsAtHighWatermark, !bodyProductionSuspended,
+            bufferedBytes >= Self.suspendHighWatermarkBytes
+        {
             bodyProductionSuspended = true
             dataTask.suspend()
         }

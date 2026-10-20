@@ -3,6 +3,7 @@ import HydrangeaCore
 import HydrangeaContinuity
 import HydrangeaTransfer
 import HydrangeaProtocol
+import HydrangeaPluginClaude
 
 /// The agent half of the Hydrangea trace's ingest (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7):
 /// the step-relevant agent events every session controller records, handed to one process-wide

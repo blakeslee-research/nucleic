@@ -109,9 +109,10 @@ extension ClaudeHostData {
             prewarmEnabled: { ClaudePrewarmSettings.enabled },
             mcpConfigFilePrefix: "nucleic-mcp-",
             stepHookFilePrefix: "nucleic-step-hook-",
-            modelProxy: NucleicClaudeModelProxy(
-                oauthTokenProvider: oauthTokenProvider,
-                approvalServerRegistry: approvalServerRegistry, host: host),
+            modelProxy: ClaudeModelProxy(
+                host: .nucleic(
+                    oauthTokenProvider: oauthTokenProvider,
+                    approvalServerRegistry: approvalServerRegistry, host: host)),
             stepHooks: NucleicClaudeStepHooks(),
             initLineObserver: { run, skipped in
                 ClaudeCodeBackend.mcpInitLineObserver(run: run, skipped: skipped)
@@ -492,261 +493,57 @@ extension ClaudeCodeBackend {
     }
 }
 
-// MARK: - The token proxy (stays app-side; the plugin takes it as its model-proxy port)
+// MARK: - The token proxy (the plugin's ClaudeModelProxy over Nucleic's spellings and services)
 
-/// Nucleic's token proxy as the Claude backend's `AgentModelProxy`: one per backend, holding the
-/// session's host listeners and its container lease. The code is the backend's former proxy wiring,
-/// moved unchanged: a translated SKU reaches its translating lane (host listener per target, or the
-/// container's shared dispatching listener); a genuine Claude run is re-bearered with a broker-fresh
-/// token on every request when the proxy is enabled.
-actor NucleicClaudeModelProxy: AgentModelProxy {
-    /// Nucleic's mediated Claude subscription access token, refreshed on demand. A HOST-run turn would
-    /// otherwise let `claude` read its OWN credential store (the macOS Keychain / `~/.claude`), which
-    /// is NOT the login the user signed into through Nucleic. `nil` (tests / no broker) or a nil result
-    /// → claude keeps its own auth.
-    private let oauthTokenProvider: (@Sendable () async -> String?)?
-    /// Vends the container's shared token-proxy listener.
-    private let approvalServerRegistry: ApprovalServerRegistry?
-    /// The threaded runtime host, whose credentials the translated lanes read (nil = the app's own).
-    private let host: (any HydrangeaRuntimeHost)?
-
-    /// A host run's per-session loopback token proxy. Container runs instead lease one proxy from
-    /// ``ApprovalServerRegistry`` because every session in a shared container reaches the same
-    /// relayed Unix socket.
-    private var hostTokenProxy: ClaudeTokenProxy?
-    /// Memoized host-run base URL, so repeated turns reuse the one loopback listener.
-    private var hostTokenProxyBaseURL: String?
-    /// Translated host listeners are target-specific so genuine Claude runs retain the exact
-    /// existing OAuth proxy path while mid-session GPT/Grok model changes select the right lane.
-    private var hostTranslationTokenProxies: [TranslationTarget: ClaudeTokenProxy] = [:]
-    private var hostTranslationTokenProxyBaseURLs: [TranslationTarget: String] = [:]
-    private struct ContainerTokenProxyLease: Sendable, Equatable {
-        let containerName: String
-        let target: TranslationTarget?
-        let session: SessionID?
-    }
-    /// The container + translation lane this backend leased. The registry shares one physical
-    /// model-dispatching listener while accounting logical leases by this pair.
-    private var containerTokenProxyLease: ContainerTokenProxyLease?
-
-    init(
+extension ClaudeModelProxyHost {
+    /// Nucleic's proxy host: its mediated Claude login, its token-proxy setting, its translation
+    /// override keys and upload-pump label, its placeholder key and guest proxy port, its auth log,
+    /// the A6 broker tap and the registry's shared container listener. Translated host lanes read
+    /// the threaded runtime host's credentials (nil = the app's own stores).
+    static func nucleic(
         oauthTokenProvider: (@Sendable () async -> String?)?,
         approvalServerRegistry: ApprovalServerRegistry?, host: (any HydrangeaRuntimeHost)?
-    ) {
-        self.oauthTokenProvider = oauthTokenProvider
-        self.approvalServerRegistry = approvalServerRegistry
-        self.host = host
+    ) -> ClaudeModelProxyHost {
+        ClaudeModelProxyHost(
+            oauthTokenProvider: oauthTokenProvider,
+            tokenProxyEnabled: { ContainerServiceSettings.claudeTokenProxyEnabled },
+            resolveTarget: TranslationTarget.nucleicResolver,
+            translationCredentials: host?.credentials ?? NucleicCredentialPort.live,
+            translatedAPIKeyPlaceholder: NucleicCredentialPort.translatedAPIKeyPlaceholder,
+            containerBaseURL:
+                "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)",
+            containerLeases: approvalServerRegistry.map {
+                NucleicContainerModelProxyLeases(registry: $0, credentialPort: host?.credentials)
+            },
+            credentialServedObserver: { ClaudeCodeBackend.brokerObserver(session: $0) },
+            uploadPumpQueueLabel: ClaudeTokenProxy.uploadPumpQueueLabel,
+            log: NucleicLogSink.claudeAuth)
     }
+}
 
-    func hostSpawnEnvironment(
-        _ environment: [String: String], session: SessionID?, model: String?
-    ) async throws -> [String: String] {
-        var hostEnv = environment
-        if let target = TranslationTarget.forSKU(model) {
-            guard let base = await ensureHostTranslationProxyBaseURL(target: target) else {
-                throw BackendError.protocolViolation(
-                    "Translated Claude session could not start its host proxy")
-            }
-            Self.applyTranslationEnvironment(target: target, to: &hostEnv)
-            hostEnv["ANTHROPIC_BASE_URL"] = base
-        } else {
-            // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login,
-            // so a stale external login fails auth. This genuine-Claude branch deliberately
-            // retains the existing API-key gate and mediated OAuth path byte-for-byte.
-            let configuredAPIKey =
-                hostEnv["ANTHROPIC_API_KEY"]
-                ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]
-            let usesAPIKey = configuredAPIKey.map {
-                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            } ?? false
-            if !usesAPIKey, let oauthTokenProvider, let token = await oauthTokenProvider(),
-               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
-                // A static `CLAUDE_CODE_OAUTH_TOKEN` can't rotate for the
-                // life of the process, so a turn outliving the token 401s mid-turn. We
-                // also point `claude` at the loopback proxy, which overwrites the bearer
-                // with a broker-fresh token on every request — the static token above still
-                // lets `claude` start and is simply superseded per request.
-                if ContainerServiceSettings.claudeTokenProxyEnabled,
-                   let base = await ensureHostTokenProxyBaseURL(
-                       session: session, tokenProvider: oauthTokenProvider) {
-                    hostEnv["ANTHROPIC_BASE_URL"] = base
-                }
-            }
-        }
-        return hostEnv
-    }
+/// The registry's shared container listener as the model proxy's container leases. The container's
+/// translated lanes read provider keys through the threaded host's credentials, as the host-run
+/// translation proxy does; no host = the app's own stores. The registry listens only where
+/// `Network` exists, so elsewhere no lease is ever taken.
+struct NucleicContainerModelProxyLeases: ClaudeContainerModelProxyLeasing {
+    let registry: ApprovalServerRegistry
+    let credentialPort: (any HydrangeaCredentialPort)?
 
-    func containerSpawnEnvironment(
-        _ environment: [String: String], session: SessionID?, model: String?,
-        container name: String, spec cspec: ContainerSpec
-    ) async throws -> [String: String] {
-        var env = environment
-        if let target = TranslationTarget.forSKU(model) {
-            guard let proxySocket = cspec.proxySocketHostPath else {
-                throw BackendError.protocolViolation(
-                    "Translated Claude session has no container proxy socket")
-            }
-            let provider = oauthTokenProvider ?? { nil }
-            guard await startContainerTokenProxy(
-                containerName: name, socketPath: proxySocket, target: target, session: session,
-                tokenProvider: provider)
-            else {
-                throw BackendError.protocolViolation(
-                    "Translated Claude session could not start its container proxy")
-            }
-            Self.applyTranslationEnvironment(target: target, to: &env)
-            env["ANTHROPIC_BASE_URL"] =
-                "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
-        } else {
-            // Claude token proxy: start the host end of the relayed proxy socket and
-            // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
-            // re-bearered with a broker-fresh token — fixing mid-turn expiry while the
-            // refresh token stays broker-only. The genuine-Claude path is unchanged.
-            if ContainerServiceSettings.claudeTokenProxyEnabled,
-               let proxySocket = cspec.proxySocketHostPath,
-               let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"],
-               !stagedOAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               let oauthTokenProvider,
-               await startContainerTokenProxy(
-                   containerName: name, socketPath: proxySocket, target: nil, session: session,
-                   tokenProvider: oauthTokenProvider) {
-                env["ANTHROPIC_BASE_URL"] =
-                    "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
-            }
-        }
-        return env
-    }
-
-    func shutdown() async {
-        // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
-        // session started one.
-        #if canImport(Network) || os(Linux)
-        await hostTokenProxy?.stop()
-        hostTokenProxy = nil
-        hostTokenProxyBaseURL = nil
-        for proxy in hostTranslationTokenProxies.values { await proxy.stop() }
-        hostTranslationTokenProxies.removeAll()
-        hostTranslationTokenProxyBaseURLs.removeAll()
-        #endif
-        if let containerTokenProxyLease {
-            await approvalServerRegistry?.releaseTokenProxy(
-                for: containerTokenProxyLease.containerName,
-                target: containerTokenProxyLease.target,
-                session: containerTokenProxyLease.session)
-            self.containerTokenProxyLease = nil
-        }
-    }
-
-    /// Start (once) the session's host token proxy and return its `ANTHROPIC_BASE_URL`. Reused across
-    /// this session's turns. Returns nil if the platform has no loopback listener or the bind fails —
-    /// the caller then leaves `claude` on the static token alone (no regression, just no mid-turn
-    /// rotation).
-    private func ensureHostTokenProxyBaseURL(
-        session: SessionID?, tokenProvider: @escaping @Sendable () async -> String?
-    ) async -> String? {
-        #if canImport(Network) || os(Linux)
-        if let base = hostTokenProxyBaseURL { return base }
-        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
-        // This proxy serves only this backend's session, so its serves are that session's
-        // credential reads (C3 A6): the label and consumer reach the trace, never the token.
-        if let session {
-            await proxy.setCredentialServedObserver(ClaudeCodeBackend.brokerObserver(session: session))
-        }
-        do {
-            let port = try await proxy.start(host: "127.0.0.1")
-            let base = "http://127.0.0.1:\(port)"
-            hostTokenProxy = proxy
-            hostTokenProxyBaseURL = base
-            return base
-        } catch {
-            claudeAuthLog.error("Claude token proxy failed to start: \(String(describing: error), privacy: .public)")
-            return nil
-        }
-        #else
-        _ = session
-        return nil
-        #endif
-    }
-
-    /// Start (once per target) a host translating proxy. Keeping these separate from
-    /// ``hostTokenProxy`` guarantees a genuine Claude SKU stays on its unchanged OAuth path.
-    private func ensureHostTranslationProxyBaseURL(
-        target: TranslationTarget
-    ) async -> String? {
-        #if canImport(Network) || os(Linux)
-        if let base = hostTranslationTokenProxyBaseURLs[target] { return base }
-        let proxy = ClaudeTokenProxy(
-            tokenProvider: { nil },
-            upstream: host.map {
-                TranslatingUpstream.make(target: target, credentialPort: $0.credentials)
-            } ?? TranslatingUpstream.make(target: target))
-        do {
-            let port = try await proxy.start(host: "127.0.0.1")
-            let base = "http://127.0.0.1:\(port)"
-            hostTranslationTokenProxies[target] = proxy
-            hostTranslationTokenProxyBaseURLs[target] = base
-            return base
-        } catch {
-            claudeAuthLog.error(
-                "Claude translation proxy failed to start: \(String(describing: error), privacy: .public)")
-            return nil
-        }
-        #else
-        _ = target
-        return nil
-        #endif
-    }
-
-    private static func applyTranslationEnvironment(
-        target: TranslationTarget, to environment: inout [String: String]
-    ) {
-        environment["ANTHROPIC_API_KEY"] = NucleicCredentialPort.translatedAPIKeyPlaceholder
-        environment.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
-        environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = target.backgroundModelID
-        environment["ANTHROPIC_DEFAULT_OPUS_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_DEFAULT_SONNET_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_DEFAULT_FABLE_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_SMALL_FAST_MODEL"] = target.backgroundModelID
-        environment["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
-    }
-
-    /// Start (once) the session's token proxy on the relayed unix socket for a container run. Returns
-    /// whether it's listening — the caller sets `ANTHROPIC_BASE_URL` only then, so a bind failure
-    /// leaves `claude` on the static token rather than pointing it at a dead endpoint. The shared
-    /// listener attributes what it serves to every session leasing it (C3 A6, per lessee).
-    private func startContainerTokenProxy(
-        containerName: String,
-        socketPath: String,
-        target: TranslationTarget?,
-        session: SessionID?,
-        tokenProvider: @escaping @Sendable () async -> String?
+    func acquire(
+        container: String, socketPath: String, target: TranslationTarget?, session: SessionID?,
+        tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
-        #if canImport(Network)
-        guard let approvalServerRegistry else { return false }
-        let requestedLease = ContainerTokenProxyLease(
-            containerName: containerName, target: target, session: session)
-        if containerTokenProxyLease == requestedLease {
-            if await approvalServerRegistry.tokenProxyIsActive(
-                for: containerName, target: target) { return true }
-            containerTokenProxyLease = nil
-        }
-        if let previous = containerTokenProxyLease {
-            await approvalServerRegistry.releaseTokenProxy(
-                for: previous.containerName, target: previous.target, session: previous.session)
-            containerTokenProxyLease = nil
-        }
-        // The container's translated lanes read provider keys through the threaded host's
-        // credentials, as the host-run translation proxy does; no host = the app's own stores.
-        let acquired = await approvalServerRegistry.acquireTokenProxy(
-            for: containerName, socketPath: socketPath, target: target,
-            credentialPort: host?.credentials, session: session, tokenProvider: tokenProvider)
-        if acquired { containerTokenProxyLease = requestedLease }
-        return acquired
-        #else
-        _ = (containerName, socketPath, target, session, tokenProvider)
-        return false
-        #endif
+        await registry.acquireTokenProxy(
+            for: container, socketPath: socketPath, target: target,
+            credentialPort: credentialPort, session: session, tokenProvider: tokenProvider)
+    }
+
+    func isActive(container: String, target: TranslationTarget?) async -> Bool {
+        await registry.tokenProxyIsActive(for: container, target: target)
+    }
+
+    func release(container: String, target: TranslationTarget?, session: SessionID?) async {
+        await registry.releaseTokenProxy(for: container, target: target, session: session)
     }
 }
 

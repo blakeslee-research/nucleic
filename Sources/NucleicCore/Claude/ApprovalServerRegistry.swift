@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaToolServer
+import HydrangeaPluginClaude
 
 /// Vends one shared ``MCPApprovalServer`` per **control container**.
 ///

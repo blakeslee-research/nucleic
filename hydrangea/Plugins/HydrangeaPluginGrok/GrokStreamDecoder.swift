@@ -2,7 +2,7 @@ import Foundation
 import HydrangeaPluginACP
 import HydrangeaProtocol
 
-/// Decodes `grok -p --output-format streaming-json` NDJSON into Nucleic's provider-neutral
+/// Decodes `grok -p --output-format streaming-json` NDJSON into the host's provider-neutral
 /// event stream. Grok's headless stream is a projection of its native agent updates, but unlike
 /// ACP it also includes first-class lifecycle, session, usage, and model metadata.
 public final class GrokStreamDecoder {

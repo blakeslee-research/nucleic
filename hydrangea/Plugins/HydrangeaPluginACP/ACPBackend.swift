@@ -22,7 +22,7 @@ import HydrangeaRuntime
 /// opens a session; each follow-up `resume` spawns a fresh process and `session/load`s the same
 /// session by id (falling back to a fresh session if the agent doesn't advertise `loadSession`).
 /// `followUpWhileRunning = false`. Runs on the host by default; when a run carries a vsock control
-/// container (Nucleic Control, control plane enabled) it execs inside it — stdio over vsock, with the
+/// container (the host's control container, control plane enabled) it execs inside it — stdio over vsock, with the
 /// git/gh/command interceptor wired to the shared per-container server. (`sandboxModes = []` refers to
 /// Codex-style in-process sandbox levels, which ACP doesn't expose — distinct from the container.)
 public actor ACPBackend: AgentBackend {
@@ -306,7 +306,7 @@ public actor ACPBackend: AgentBackend {
                 // shared per-container approval server (over the relayed socket, via the in-guest
                 // bridge), which forwards them to the conflict coordinator (locks + autoship) — the
                 // same observation Claude gets. File/command approvals stay native ACP, while
-                // Nucleic-owned capability and human-decision tools use the MCP route in the lease.
+                // Host-owned capability and human-decision tools use the MCP route in the lease.
                 env.merge(lease.hookEnv) { _, new in new }
                 // Container-local servers are spawned by the ACP agent, which inherits this
                 // environment; the descriptors name the holders, never the secret values.
@@ -465,8 +465,8 @@ public actor ACPBackend: AgentBackend {
 
     /// Open the ACP session: `session/load` by id when resuming an agent that supports it, else a
     /// fresh `session/new` (a resume against an agent without `loadSession` degrades to a new
-    /// session — its new id becomes the resumable handle). `mcpServers` carries Nucleic's own MCP
-    /// server, Nucleic-proxied host servers, and harness-launched local stdio servers. Grok's
+    /// session — its new id becomes the resumable handle). `mcpServers` carries the host's own MCP
+    /// server, host-proxied servers, and harness-launched local stdio servers. Grok's
     /// file/command approvals still ride ACP's native permission request.
     private func openSession(
         rpc: JSONRPCConnection, run: RunSpec, resumeSessionID: String?, supportsLoad: Bool
@@ -769,7 +769,7 @@ public actor ACPBackend: AgentBackend {
             return
         }
 
-        // Nucleic-managed auto-approve: approve everything except destructive actions — and except
+        // Host-managed auto-approve: approve everything except destructive actions — and except
         // un-classifiable ones (`.unknown`), which surface so an unrecognized/under-specified tool
         // call is never silently auto-approved. The edit conflict pre-check above already ran.
         if AgentHostPolicy.shouldAutoApprove(

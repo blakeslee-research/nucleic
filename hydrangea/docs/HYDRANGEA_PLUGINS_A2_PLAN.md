@@ -1,6 +1,9 @@
 # Backends become plugins (platform plan A2)
 
-Status: IN PROGRESS, 2026-10-14. P0, P1, the first half of P2 (threading the host), P3 (the platform
+Status: DONE 2026-10-20, pending the Darwin CI leg ([§5.4, P12](#54-progress) lists the exact CI
+commands). *2026-10-20:* P8's remainder moves the token proxy and the translation engine into the Claude
+plugin with a Linux streaming leg, the unused `PlatformToolEventPort` is gone, and P12's doc paths are
+updated. History: 2026-10-14, P0, P1, the first half of P2 (threading the host), P3 (the platform
 tools behind `NucleicPlatformTools`), P4 (the product tools and report routes), P5 (every backend leases)
 and its follow-ups (one resolution path, backends hold only the port), P7 (the policy split) with its
 follow-ups (approval title/detail on the policy, host-filled tool risk) and the credential half of P8 are done;
@@ -10,8 +13,7 @@ four backends stay app-side. *2026-10-18:* P10 splits provider sign-in (a kit `A
 manifest; storage, browser and brokers stay app-side), and the store keeps an unknown backend id instead of
 retargeting it. P11a moves the process host and approval round-trip cores into the SDK, with a defaulted
 host-factory seam. *2026-10-19:* P11b moves the five backend implementations into their plugins; each is
-built from the kit's `AgentBackendHost` plus its plugin's host data, and the app keeps thin adapters. P12
-and the Darwin leg remain. See
+built from the kit's `AgentBackendHost` plus its plugin's host data, and the app keeps thin adapters. See
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -1157,7 +1159,8 @@ commits. P6 and P8 are M. Everything else is S.
     `RiskClassifierTests.hostFillsAdvertisedToolRisks`,
     `LeasedClaudeRunTests.leasedObsidianToolsCarryTheHostsDefaultRisk` and
     `codexReviewApprovalGoesThroughThePolicy`.
-- [~] **P8 Credentials and the token proxy: the credential half landed 2026-10-15, uncommitted.**
+- [x] **P8 Credentials and the token proxy: the credential half landed 2026-10-15; the token-proxy move
+  landed 2026-10-20 (see "P8 remainder" under P12 below).**
   - **Port.** `HydrangeaCredentialPort` gained `secret(_ kind: CredentialKind) async -> String?`, defaulted
     to nil (short-lived reads of static API keys; never a refresh token, never placed in a lease, log or
     fixture). `NucleicCredentialPort` serves `.openAIAPIKey` (`CodexControlAPIKeyStore`) and `.xaiAPIKey`
@@ -1996,18 +1999,97 @@ commits. P6 and P8 are M. Everything else is S.
     - `swift test --no-parallel -j 2 --filter 'BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary|CodexStepBoundary|StepBoundaryFlag|FakeClaudeContract|FakeGrokContract|FakeACPContract|BackendPrewarmContract|PrewarmControllerReuse|BrokerCredentialAttribution|ClaudeTokenProxy|TranslationProxyIntegration|CodexAppServerBackend|CodexRuntimeEnvironment|CodexMCPArgs|GrokMCPConfig|ACPMCPServers|RunSpecCompat|KnowledgeExposure|ObsidianMCP|HostExecCwdRecording|ContainerSpawnDeadline|WorkspaceExecAdapter|NucleicBackendHostThreading|BackendRegistry|BackendRouting|UnknownBackendPersistence|SessionController|OrchestrationMode|LinuxContainerExec|ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|TranscriptActivityLine'`
     - in `hydrangea/`, `swift test -j 2 --filter 'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry'`
     - then `make dev`, and a host and a container turn for each provider.
-- [ ] **P12 and what remains for A2 DONE.**
-  - P12 itself: mark A2 done in the platform plan, update the `docs/ADAPTERS.md` and
-    `docs/BACKEND_PROTOCOL.md` paths for the moved backends, and record the graph entities.
-  - The Darwin leg above, including the macOS-only regions that were only read on Linux.
-  - The token-proxy code (P8's remainder) still lives app-side behind `AgentModelProxy`. Moving
-    `ClaudeTokenProxy`, `Translation/` and the registry's proxy half into the Claude plugin needs the Linux
-    streaming leg noted under P10. Whether that move gates A2 DONE is an owner call, since the backend no
-    longer depends on it.
-  - D1 slice 4b: `hydrangead` builds the backends through `LinkedAgentPlugin` factories over its own
-    `BackendHostFactory`, in the shape the P11b report gives.
-  - Optional: a few comments in the moved backends still say "Nucleic". The gate skips comments, but they
-    could read "the host".
+- [x] **P12 and A2 DONE (2026-10-20, uncommitted), pending the Darwin CI leg.**
+  - **P8 remainder: the token proxy is the Claude plugin's.**
+    - Moves (`git mv`, then edited in place): `Sources/NucleicCore/Claude/ClaudeTokenProxy.swift` →
+      `hydrangea/Plugins/HydrangeaPluginClaude/ClaudeTokenProxy.swift`, and every `Claude/Translation/*`
+      file except `TranslationHostSpellings.swift` (`AnthropicWire`, `OpenAIResponsesSSEBridge`,
+      `OpenAIResponsesTranslator`, `OpenAIResponsesWire`, `TranslatingUpstream`, `TranslationCredentials`,
+      `TranslationEffort`, `TranslationErrors`, `TranslationTarget`, `TranslationTokenEstimator`,
+      `XAIMessagesShim`) → `HydrangeaPluginClaude/Translation/`. Tests: `ClaudeTokenProxyTests`,
+      `ClaudeTokenProxyTransportTests` and `TranslationEngineTests` → `hydrangea/Tests/HydrangeaPluginClaudeTests/`.
+    - The model proxy: the app's former `NucleicClaudeModelProxy` is now the plugin's `ClaudeModelProxy`
+      actor (`ClaudeModelProxy.swift`, the same code), the backend's `AgentModelProxy`. It is built from a
+      `ClaudeModelProxyHost`, which carries every host-spelled piece as data: the mediated OAuth token
+      provider, the token-proxy switch, a `TranslationTarget.Resolver` over the host's override keys, the
+      credential port the translated host lanes read, the translated placeholder key, the container's
+      in-guest base URL, the upload pump's queue label, the auth log sink, the A6 credential-served observer,
+      and the container listener as a `ClaudeContainerModelProxyLeasing` port.
+    - What stays app-side: `ApprovalServerRegistry`'s proxy half, behind that leasing port. The app's
+      `NucleicContainerModelProxyLeases` forwards to `acquireTokenProxy`/`tokenProxyIsActive`/`releaseTokenProxy`,
+      so per-lessee attribution is unchanged. `TranslationHostSpellings.swift` keeps the
+      `NUCLEIC_TRANSLATION_*` keys, `TranslationTarget.nucleicResolver`, the upload-pump label and the app's
+      overloads: `ClaudeTokenProxy(tokenProvider:upstream:)` (auth log and label), `TranslationTarget.forSKU(_:environment:)`,
+      and `TranslatingUpstream.make`/`makeDispatching` without `resolveTarget:`. App call sites compile
+      unchanged; the overloads formerly in `NucleicRuntimeAdapters.swift` moved there.
+      `ClaudeModelProxyHost.nucleic(...)` in `ClaudeCodeBackend+Nucleic.swift` builds the host.
+    - Plugin API changes: the proxy's designated init gains a defaulted `uploadPumpQueueLabel:`, and
+      `TranslatingUpstream.make(…)`/`makeDispatching(…)` gain a required `resolveTarget:`, so the engine's
+      per-request re-resolution reads the host's keys. `makeDispatching`, `ActiveTranslationTargets` and
+      `liveProviderUpstream` are public. The kit gains `ContainerSpec.relayedModelProxySocketPath`
+      (additive).
+    - **The Linux streaming leg.** `LoopbackHTTPFake` (NIO) replaces the Darwin-only BSD-socket servers.
+      The live-transport tests now run on both platforms: the 8 MiB burst into a slow consumer, a 3 MiB
+      upload pumped to the upstream byte for byte with a streamed response back, 16 concurrent 1 MiB
+      uploads, a bodyless request, and (new) a chunked upload past the body cap that must fail without
+      hanging. The test target gained `NIOCore`/`NIOPosix`.
+    - **Two Linux-only proxy defects found by the leg and fixed; Darwin is unchanged.**
+      1. corelibs' `URLSessionTask.suspend()`/`resume()` makes libcurl re-deliver bytes, duplicating SSE
+         content: the 8 MiB burst arrived as 14–93 MB in about 2 of 12 runs, and one run crashed. Under
+         `FoundationNetworking` the bridge never suspends and buffers up to its 64 MiB hard cap (30/30
+         green after the fix).
+      2. corelibs runs every `URLSession` in a process on one shared work queue and reads an `httpBodyStream`
+         synchronously from libcurl's callback on it. The Linux `InputStream` upload adapter blocked that
+         queue while it waited for the client's next chunk. That deadlocked an in-process client (the
+         concurrent-upload test hung in about half its runs) and, in production, would head-of-line-block
+         all of the process's `URLSession` traffic. On Linux the live upstream now collects a declared body,
+         inside the 32 MiB body cap and the input budget the transport already reserved, and sends it as
+         `httpBody`. The adapter is deleted; Darwin keeps the bound-stream-pair pump.
+
+      Both defects are recorded as `CorelibsURLSessionProxyGotcha` in the graph.
+    - `TranslationProxyIntegrationTests` and `CredentialPortContractTests` stay app-side (they need the
+      app's port, registry and placeholder). The registry's shared-listener test moved into the new
+      `Tests/NucleicCoreTests/ClaudeTokenProxyRegistryTests.swift`. That file also checks that the app's
+      `NUCLEIC_TRANSLATION_*` keys are honored (the plugin suite uses test keys) and keeps the
+      `ClaudeTokenProxyTests.ScriptedReader`/`CollectingWriter` doubles that `BrokerCredentialAttributionTests`
+      uses. The attribution tests' expectations are unchanged; four app test files gained an import line.
+  - **`PlatformToolEventPort` removed** from `Runtime/NucleicPlatformTools.swift`. It had zero callers across
+    `Sources/`, `Tests/`, `hydrangea/` and `ios/`; the kit's `AgentEventPort` replaced it in P11b.
+  - **Comments.** Comments in the moved backends (Claude, Codex app-server and exec, Grok's decoder, ACP's
+    backend, decoder and tool names) say "the host" or name the host's tool where they said "Nucleic". No
+    code changed. The prewarm regions were not touched.
+  - **Doc paths.** `docs/ADAPTERS.md` now gives the plugin paths for `CodexGateOwnership`, the Codex
+    backends, `ACPBackend` and `ACPAgent`. `docs/BACKEND_PROTOCOL.md` names only bare file names, so it
+    needed nothing. D1 slice 4b (the daemon runs the plugin backends) is committed (`1e31334f2`).
+  - **Goldens and gates.** `BackendLaunchGoldenTests`, `AgentEnvironmentGoldenTests` (one import line,
+    no value), `RegisteredToolListGoldenTests` and every other golden are untouched. Purity is unchanged at
+    180 hits / 8 unclassified, with zero hits under `hydrangea/Plugins` with or without `--include-tests`.
+    Convergence is 549 PASS / 0 DRIFT, and the 541 ABI fixture files are byte-identical.
+  - **Validation (Linux, `swift:6.3-noble` scratch container, a container-local copy of the whole tree
+    with every wave-22 sibling's edits, `-j 2`).**
+    - SDK: `swift build --build-tests` passed. `swift test --no-parallel --filter
+      'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry|Translation|Proxy'` passed 527 tests in
+      83 suites. `ClaudeTokenProxyTransportTests` (11 tests) then passed 20 consecutive runs, with no
+      failures or hangs; an earlier clean-copy run had passed 25.
+    - Root: `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` passed, as did `--target HydrangeaTestSupport`.
+    - App tests: `NucleicCoreTests` (264 files; `MacVMTests` and `AgentLoginCoordinatorTests` excluded as
+      before) type-checks against that build. It shows exactly P11b's Linux baseline, 73 errors in 17
+      files: `URLRequest`/`URLSession` without FoundationNetworking, Glibc socket and spawn types,
+      macOS-only engine members, `Data.split` and `withLock` inference. None names the proxy, the
+      translation engine, the model proxy or the registry, and every file this slice touched type-checks.
+  - **Darwin (CI only; no VM used).** This is what remains before A2 is closed. From the root:
+    - `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`
+    - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+    - `swift test --no-parallel -j 2 --filter 'BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary|CodexStepBoundary|StepBoundaryFlag|FakeClaudeContract|FakeGrokContract|FakeACPContract|BackendPrewarmContract|PrewarmControllerReuse|BrokerCredentialAttribution|ClaudeTokenProxyRegistry|TranslationProxyIntegration|CredentialPortContract|CodexAppServerBackend|CodexRuntimeEnvironment|CodexMCPArgs|GrokMCPConfig|ACPMCPServers|RunSpecCompat|KnowledgeExposure|ObsidianMCP|HostExecCwdRecording|ContainerSpawnDeadline|WorkspaceExecAdapter|NucleicBackendHostThreading|BackendRegistry|BackendRouting|UnknownBackendPersistence|SessionController|OrchestrationMode|LinuxContainerExec|ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|TranscriptActivityLine'`
+    - in `hydrangea/`, `swift test --no-parallel -j 2 --filter 'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry|Translation|Proxy'`.
+      On Darwin this runs the live-transport suite through CFNetwork: the bound-pair pump, the
+      watermark suspension and the `#if os(macOS)`/`canImport(Network)` regions that were only read on
+      Linux.
+    - then `make dev`, and a host and a container turn for each provider, including a translated GPT SKU
+      in a container.
+  - Open beyond A2, none of which gates it: the open `BackendID` (§4.2). The translation lane's
+    missing-credential message still points at the app's settings ("Settings ▸ Control"), which is
+    product wording in plugin data rather than a purity stem; it could move to host data.
 
 ## 6. Risks and owner decisions
 
@@ -2033,7 +2115,9 @@ commits. P6 and P8 are M. Everything else is S.
   leasing must survive its move into the plugin (P8).
 - **Linux claims.** `ClaudeTokenProxy` and `Translation/` use `URLSession` streaming, whose
   corelibs leg is unproven. P9d's Linux leg may need `#if canImport(FoundationNetworking)` gaps or
-  an `AsyncHTTPClient` transport. That is an owner call if it grows a dependency.
+  an `AsyncHTTPClient` transport. That is an owner call if it grows a dependency. *Resolved 2026-10-20
+  without a new dependency:* the Linux leg is NIO-faked, and the two corelibs defects it found are fixed
+  under `FoundationNetworking` (no watermark suspension, and a collected upload body); see P12.
 - **The `mcp__nucleic__*` spelling** is persisted in transcripts and in remembered allow rules
   (`toolNameWithPattern` scopes). It must stay byte-identical. That is why `serverName` is lease
   data and is not renamed.

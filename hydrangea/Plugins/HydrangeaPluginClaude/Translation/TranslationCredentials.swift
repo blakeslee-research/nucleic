@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaRuntime
 
 /// Resolves foreign-provider inference credentials without ever exposing ChatGPT OAuth tokens.
 public enum TranslationCredentials {
@@ -43,7 +44,7 @@ public enum TranslationCredentials {
                 environment: environment)
         }
         // The host's own sources (`Sources.live`) are declared host-side, beside its credential
-        // port, so this directory names no host type (A2 P9d moves it into the Claude plugin).
+        // port, so this directory names no host type.
     }
 
     /// Returns non-empty, de-duplicated credentials in provider precedence order.

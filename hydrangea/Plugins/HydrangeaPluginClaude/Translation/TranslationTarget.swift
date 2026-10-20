@@ -42,6 +42,21 @@ public struct TranslationTarget: Sendable, Hashable {
         }
     }
 
+    /// Resolves a SKU to its lane under one host's override keys. The translating upstream re-resolves
+    /// each request's own model through it, so the host's keys reach every lane (A2 P8).
+    public typealias Resolver = @Sendable (_ sku: String?) -> TranslationTarget?
+
+    /// A ``Resolver`` over `overrideKeys`, reading the process environment at each call unless a
+    /// reader is injected.
+    public static func resolver(
+        overrideKeys: UpstreamOverrideKeys,
+        environment: @escaping @Sendable (_ name: String) -> String? = {
+            ProcessInfo.processInfo.environment[$0]
+        }
+    ) -> Resolver {
+        { forSKU($0, overrideKeys: overrideKeys, environment: environment) }
+    }
+
     /// Resolves catalog SKUs without consulting mutable application state. The environment reader
     /// is injectable because Swift Testing executes suites concurrently in one process.
     public static func forSKU(

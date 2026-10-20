@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 
+import HydrangeaPluginClaude
 @testable import NucleicCore
 
 /// Platform plan A2, P9 prerequisite: `SessionController.preparedContainerSpec` asks the credential

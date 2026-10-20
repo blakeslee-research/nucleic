@@ -428,6 +428,9 @@ let pluginClaudeTestsTarget: Target = .testTarget(
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
+        // The token proxy's live-transport tests run against a NIO loopback upstream (A2 P8).
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "NIOPosix", package: "swift-nio"),
     ],
     path: "Tests/HydrangeaPluginClaudeTests",
     // The recorded stream-json captures and the F4 step-boundary evidence the tests replay, read

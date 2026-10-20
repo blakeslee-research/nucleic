@@ -1,16 +1,20 @@
 import Foundation
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
 
 /// Attaches the pure Anthropic/OpenAI/xAI translation engine to ClaudeTokenProxy's upstream seam.
+/// Every entry point takes the host's ``TranslationTarget/Resolver`` (its override keys are host
+/// data); the host declares its own overloads that pass it.
 public enum TranslatingUpstream {
     public typealias CredentialResolver = @Sendable (TranslationTarget.Provider) async -> [String]
     public typealias ProviderUpstream = @Sendable (
         _ baseURL: URL, _ request: ClaudeTokenProxy.UpstreamRequest
     ) async throws -> ClaudeTokenProxy.UpstreamResponse
-    typealias ActiveTranslationTargets = @Sendable () async -> Set<TranslationTarget>
+    public typealias ActiveTranslationTargets = @Sendable () async -> Set<TranslationTarget>
 
     private static let pingIntervalNanos: UInt64 = 20 * 1_000_000_000
 
@@ -18,26 +22,28 @@ public enum TranslatingUpstream {
     /// (its Grok access token and stored OpenAI/xAI keys). The host-side `make(target:)` is this over
     /// the host's own port.
     public static func make(
-        target: TranslationTarget, credentialPort: any HydrangeaCredentialPort
+        target: TranslationTarget, credentialPort: any HydrangeaCredentialPort,
+        resolveTarget: @escaping TranslationTarget.Resolver
     ) -> ClaudeTokenProxy.Upstream {
         let sources = TranslationCredentials.Sources.port(credentialPort)
         return make(
             target: target,
             credentials: { await TranslationCredentials.resolve(provider: $0, sources: sources) },
-            upstream: liveProviderUpstream)
+            upstream: liveProviderUpstream, resolveTarget: resolveTarget)
     }
 
     /// Injectable form used by integration tests and alternate credential stores.
     public static func make(
         target: TranslationTarget,
         credentials: @escaping CredentialResolver,
-        upstream: @escaping ProviderUpstream
+        upstream: @escaping ProviderUpstream,
+        resolveTarget: @escaping TranslationTarget.Resolver
     ) -> ClaudeTokenProxy.Upstream {
         { incoming in
             do {
                 let request = try await buffered(incoming)
                 let requestModel = (try? AnthropicMessagesRequest(data: request.body))?.model
-                let effectiveTarget = TranslationTarget.forSKU(requestModel).flatMap {
+                let effectiveTarget = resolveTarget(requestModel).flatMap {
                     $0.provider == target.provider ? $0 : nil
                 } ?? target
                 return try await route(
@@ -55,11 +61,12 @@ public enum TranslatingUpstream {
     /// associated with an actively leased provider and explicit `claude-*` models may proceed.
     /// Mixed containers therefore buffer Claude requests (32 MiB cap); that is the accepted cost of
     /// opting into mixed routing, while pure-Anthropic containers retain the original upload path.
-    static func makeDispatching(
+    public static func makeDispatching(
         activeTranslationTargets: @escaping ActiveTranslationTargets,
         credentials: @escaping CredentialResolver,
         upstream: @escaping ProviderUpstream = liveProviderUpstream,
-        anthropicUpstream: @escaping ClaudeTokenProxy.Upstream = ClaudeTokenProxy.liveUpstream
+        anthropicUpstream: @escaping ClaudeTokenProxy.Upstream = ClaudeTokenProxy.liveUpstream,
+        resolveTarget: @escaping TranslationTarget.Resolver
     ) -> ClaudeTokenProxy.Upstream {
         { incoming in
             let activeTargets = await activeTranslationTargets()
@@ -92,7 +99,7 @@ public enum TranslatingUpstream {
             guard let model = parsed.model, !model.isEmpty else {
                 return dispatchError(status: 400, model: "<missing>", detail: "model is required")
             }
-            let catalogTarget = TranslationTarget.forSKU(model.lowercased())
+            let catalogTarget = resolveTarget(model.lowercased())
             if let activeTarget = activeTargets.first(where: { activeTarget in
                 let leasedModelIDs = [
                     activeTarget.requestedSKU,
@@ -380,7 +387,9 @@ public enum TranslatingUpstream {
         }
     }
 
-    private static let liveProviderUpstream: ProviderUpstream = { baseURL, request in
+    /// The live provider round trip (URLSession to the target's base URL); public because the host's
+    /// overloads and the dispatcher's signature default to it.
+    public static let liveProviderUpstream: ProviderUpstream = { baseURL, request in
         var base = baseURL.absoluteString
         while base.hasSuffix("/") { base.removeLast() }
         return try await ClaudeTokenProxy.makeLiveUpstream(base: base)(request)

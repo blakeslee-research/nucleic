@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18 (committed in 92eab9d5e0); P11b built 2026-10-19, uncommitted, Linux green: the five backends moved into their plugins, each built from the kit's `AgentBackendHost` plus plugin host data, with app-side adapters only, per-lessee container token-proxy attribution, and `loadUnavailableBackendSessions` on `SessionMetadataStore`; open: P12, the Darwin leg, the token-proxy code move (owner call), D1 slice 4b) |
+| A2 Backends become plugins | XL | done 2026-10-20, uncommitted, pending the Darwin CI leg (P8's remainder: the token proxy and translation engine moved into `HydrangeaPluginClaude` as its `AgentModelProxy`, with host spellings injected and a Linux streaming leg that found and fixed two corelibs-only proxy defects; `PlatformToolEventPort` removed; P12's doc paths updated; D1 slice 4b committed in 1e31334f2). History: P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18 (committed in 92eab9d5e0); P11b built 2026-10-19, uncommitted, Linux green: the five backends moved into their plugins, each built from the kit's `AgentBackendHost` plus plugin host data, with app-side adapters only, per-lessee container token-proxy attribution, and `loadUnavailableBackendSessions` on `SessionMetadataStore`) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -441,6 +441,24 @@ tests pass (480, 33 of them new), the root `NucleicCore` builds, and the Darwin-
 against it (the remaining errors are Linux-platform ones). Darwin is deferred to CI (no VM used).
 Remaining for A2: P12, the Darwin leg, the token-proxy code move (an owner call) and D1 slice 4b
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-20 (A2 DONE, uncommitted, pending the Darwin CI leg).* The token proxy and the translation
+engine moved by `git mv` into `HydrangeaPluginClaude`. The former app actor is the plugin's
+`ClaudeModelProxy`, built from a `ClaudeModelProxyHost`. The app injects its spellings: the
+`NUCLEIC_TRANSLATION_*` keys through a target resolver, the upload pump's queue label, its auth log, its
+credential port, the A6 credential-served observer, and the registry's shared container listener behind a
+leasing port. A NIO loopback fake gives the live-transport tests a Linux leg, and that leg found two
+corelibs-only defects, both fixed under `FoundationNetworking`; Darwin is unchanged:
+- suspending a data task makes libcurl re-deliver stream bytes, so the bridge no longer suspends there;
+- a blocking upload stream stalls the work queue that every `URLSession` in the process shares, so the
+  body is collected within the existing caps instead.
+
+The unused `PlatformToolEventPort` is gone, the plugin comments say "the host", and `docs/ADAPTERS.md`
+gives the moved paths. Goldens are untouched. Purity is 180 / 8 with zero plugin hits, convergence is
+549 / 0, and the corpora are byte-identical. On Linux (whole tree), 527 SDK tests pass, `NucleicCore`
+builds, and the app tests type-check with only the known Linux-platform errors. The
+Darwin CI commands are in
+[HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress) (P12).
 
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.

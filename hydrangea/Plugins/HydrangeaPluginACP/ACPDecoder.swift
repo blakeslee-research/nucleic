@@ -14,7 +14,7 @@ import HydrangeaProtocol
 ///   - `plan` / `available_commands` / `current_mode_update` / `config_option_update` → structural
 ///
 /// ACP describes a tool by `kind` (read|edit|delete|move|search|execute|think|fetch|other) + a
-/// human `title`, **not** a raw tool name. We map `kind` onto Nucleic's tool vocabulary
+/// human `title`, **not** a raw tool name. We map `kind` onto the host's tool vocabulary
 /// (`Bash`/`Edit`/`Read`/…) so the shared `RiskClassifier`, command summaries, and approval UI
 /// work across backends — the cross-adapter symmetry the protocol is designed for (ADAPTERS §5).
 /// `fileChange`s are synthesized from the tool call's authoritative `locations` (else `rawInput`),
@@ -197,11 +197,11 @@ public final class ACPDecoder {
         return out
     }
 
-    // MARK: - shared kind → Nucleic mapping (reused by the backend's approval handler)
+    // MARK: - shared kind → host tool-name mapping (reused by the backend's approval handler)
 
-    /// Map an ACP tool `kind` onto Nucleic's tool vocabulary so the shared `RiskClassifier`,
+    /// Map an ACP tool `kind` onto the host's tool vocabulary so the shared `RiskClassifier`,
     /// command summaries, and approval UI work for Grok exactly as for Claude/Codex.
-    /// The Nucleic tool name for an announced call, preferring grok's own `toolName` over the ACP
+    /// The host's tool name for an announced call, preferring grok's own `toolName` over the ACP
     /// `kind` when we recognize it. `kind` is a category, not an identity — MCP tool *discovery*
     /// and a code search are both `search`, and only the name tells them apart, which is what
     /// decides whether the transcript labels it `Grep` or `ToolSearch`. An unrecognized name
