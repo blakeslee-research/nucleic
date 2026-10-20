@@ -26,8 +26,13 @@ public struct AgentPrewarmObservation: Sendable {
 public actor AgentPrewarmPolicy {
     public struct Configuration: Sendable {
         public var idleBudget: TimeInterval
-        public init(idleBudget: TimeInterval = 60) {
+        /// How long changed material (lane cursor, native revision, workspace generation) must
+        /// hold still before the warm process is replaced. Until then the existing process
+        /// stays, and a promotion still needs an exact identity match, so a stale one goes cold.
+        public var settleInterval: TimeInterval
+        public init(idleBudget: TimeInterval = 60, settleInterval: TimeInterval = 10) {
             self.idleBudget = idleBudget.isFinite ? max(0, idleBudget) : 60
+            self.settleInterval = settleInterval.isFinite ? max(0, settleInterval) : 10
         }
     }
     private struct Entry {
@@ -65,7 +70,19 @@ public actor AgentPrewarmPolicy {
         for (id, reservation) in pending where eligible[id] != reservation.identity {
             pending[id] = nil
         }
+        for id in Array(settling.keys) where eligible[id] == nil || eligible[id] == entries[id]?.identity {
+            settling[id] = nil
+        }
         for (id, entry) in entries where eligible[id] != entry.identity {
+            // Still the elected standby with changed material: keep the warm process until the
+            // new identity has held still for the settle interval. Each replacement restarts the
+            // window, so a process is never replaced more than once per interval.
+            if let next = eligible[id], configuration.settleInterval > 0, !entry.promoting {
+                if settling[id]?.identity != next { settling[id] = (next, now) }
+                if let since = settling[id]?.since,
+                   now.timeIntervalSince(since) < configuration.settleInterval { continue }
+            }
+            settling[id] = nil
             await discard(id)
         }
         for observation in observations where eligible[observation.identity.sessionID] != nil {
@@ -99,6 +116,7 @@ public actor AgentPrewarmPolicy {
             if pending[id]?.token == token { pending[id] = nil }
         }
     }
+    private var settling: [SessionID: (identity: AgentPrewarmIdentity, since: Date)] = [:]
     private var pending: [SessionID: (token: UUID, identity: AgentPrewarmIdentity)] = [:]
 
     /// Called only after the host's generation CAS and second-path confirmation. Refresh may

@@ -759,10 +759,15 @@ Darwin store fixtures.
 - **Real-CLI two-Mac acceptance** (§9.4 items 1–3), now runnable because production prewarm is
   live for Codex; Claude stays off until item 1 passes.
 - **Darwin CI** for slices 1 and 2.
-- **Warm-process churn.** The identity includes the lane cursor and native revision, so while the
-  owner works the warm process is replaced on every change the policy sees, within the idle
-  budget. A settle window (prewarm only after the material held still for a few seconds) would cut
-  that; it is a policy change, not done here.
+- **Warm-process churn: done.** The identity includes the lane cursor and native revision, so
+  the policy now holds the existing warm process while the material changes and replaces it only
+  after the new identity has held still for `AgentPrewarmPolicy.Configuration.settleInterval`
+  (default 10 s; `0` restores immediate replacement). Each change restarts the window and each
+  replacement does too, so a process is replaced at most once per interval. A promotion during the
+  window promotes only an exact identity match, else the cold backend runs. The window is judged on
+  the `now` each reconcile pass is given, so a replacement lands on the first pass after the
+  interval, not on a timer. The app passes no override (default applies; no settings key added,
+  since the construction site is in `AppStore.swift`).
 - **Set-down lanes across a restart.** The set-down list is in memory: after a restart a set-down
   lane resumes if this host is elected again, and is otherwise left on disk.
 - **Upgrade path.** A lane followed unstaged (the B5 fallback, or a pre-slice-2 run) is not moved

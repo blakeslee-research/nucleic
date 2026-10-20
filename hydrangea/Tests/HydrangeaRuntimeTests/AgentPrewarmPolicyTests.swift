@@ -108,7 +108,7 @@ private actor WarmFake: AgentBackendPrewarm {
     }
 
     @Test(arguments: 0..<4) func changedMaterialCannotReuse(field: Int) async {
-        let policy = AgentPrewarmPolicy()
+        let policy = AgentPrewarmPolicy(configuration: .init(settleInterval: 0))
         let fake = WarmFake()
         var o = observation()
         await reconcile(policy, fake, [o])
@@ -129,7 +129,7 @@ private actor WarmFake: AgentBackendPrewarm {
     /// is still, so one process stays warm; the lane applying more (its cursor) is new material,
     /// and the promotion after the claim hands back that very warm backend.
     @Test func stagedMaterialStaysWarmAcrossPassesUntilTheLaneMoves() async throws {
-        let policy = AgentPrewarmPolicy()
+        let policy = AgentPrewarmPolicy(configuration: .init(settleInterval: 0))
         let fake = WarmFake()
         var o = observation()
         o.identity.laneCursor = 41
@@ -146,6 +146,110 @@ private actor WarmFake: AgentBackendPrewarm {
         let reused = ObjectIdentifier(warm as AnyObject) == ObjectIdentifier(fake)
         #expect(reused)
         #expect(await fake.promotions == 1)
+    }
+
+    // MARK: Settle window (B6 §10.9), driven by the `now` each pass is given.
+
+    private func settleReconcile(_ policy: AgentPrewarmPolicy, _ fake: WarmFake,
+                                 _ o: AgentPrewarmObservation, at t: TimeInterval) async {
+        var o = o
+        o.lastActivity = now.addingTimeInterval(t)
+        await policy.reconcile([o], now: now.addingTimeInterval(t)) { identity in
+            (fake, AgentPrewarmRequest(identity: identity, run: RunSpec(
+                sessionID: identity.sessionID, worktree: identity.worktree,
+                prompt: AgentInput(parts: []), extensions: .init())))
+        }
+    }
+    private func settlePolicy() -> AgentPrewarmPolicy {
+        AgentPrewarmPolicy(configuration: .init(idleBudget: 1000, settleInterval: 10),
+                           sleep: { _ in try await Task.sleep(for: .seconds(3600)) })
+    }
+
+    @Test func rapidChangesProduceOneReplacementAfterTheWindow() async {
+        let policy = settlePolicy()
+        let fake = WarmFake()
+        var o = observation()
+        await settleReconcile(policy, fake, o, at: 0)
+        #expect(await fake.starts == 1)
+        for i in 1...10 {
+            o.identity.laneCursor = UInt64(100 + i)
+            await settleReconcile(policy, fake, o, at: Double(i))
+        }
+        #expect(await fake.starts == 1)
+        #expect(await fake.discards == 0)
+        // Held still for 10 s since the last change at t=10.
+        await settleReconcile(policy, fake, o, at: 19)
+        #expect(await fake.starts == 1)
+        await settleReconcile(policy, fake, o, at: 20)
+        #expect(await fake.starts == 2)
+        #expect(await fake.discards == 1)
+    }
+
+    @Test func windowResetsOnEveryChange() async {
+        let policy = settlePolicy()
+        let fake = WarmFake()
+        var o = observation()
+        await settleReconcile(policy, fake, o, at: 0)
+        o.identity.laneCursor = 1
+        await settleReconcile(policy, fake, o, at: 1)
+        o.identity.laneCursor = 2
+        await settleReconcile(policy, fake, o, at: 9)
+        await settleReconcile(policy, fake, o, at: 12)   // 3 s since the last change
+        #expect(await fake.starts == 1)
+        await settleReconcile(policy, fake, o, at: 19)
+        #expect(await fake.starts == 2)
+        // A replacement restarts the clock: the next change waits a full interval again.
+        o.identity.laneCursor = 3
+        await settleReconcile(policy, fake, o, at: 20)
+        await settleReconcile(policy, fake, o, at: 29)
+        #expect(await fake.starts == 2)
+        await settleReconcile(policy, fake, o, at: 30)
+        #expect(await fake.starts == 3)
+    }
+
+    @Test func promotionMidWindowWithStaleIdentityGoesCold() async {
+        let policy = settlePolicy()
+        let fake = WarmFake()
+        var o = observation()
+        await settleReconcile(policy, fake, o, at: 0)
+        o.identity.laneCursor = 7
+        await settleReconcile(policy, fake, o, at: 1)
+        let promoted = await policy.promote(o.identity, claimedGeneration: 6) { await fake.refresh() }
+        #expect(promoted == nil)
+        #expect(await fake.promotions == 0)
+        #expect(await fake.refreshed == false)
+    }
+
+    @Test func promotionMidWindowWithMatchingIdentityReusesTheProcess() async throws {
+        let policy = settlePolicy()
+        let fake = WarmFake()
+        var o = observation()
+        await settleReconcile(policy, fake, o, at: 0)
+        let warm = o.identity
+        o.identity.laneCursor = 7
+        await settleReconcile(policy, fake, o, at: 1)
+        let promoted = try #require(
+            await policy.promote(warm, claimedGeneration: 6) { await fake.refresh() })
+        let reused = ObjectIdentifier(promoted as AnyObject) == ObjectIdentifier(fake)
+        #expect(reused)
+        #expect(await fake.promotions == 1)
+        #expect(await fake.starts == 1)
+    }
+
+    @Test func demotionMidWindowTearsDown() async {
+        let policy = settlePolicy()
+        let fake = WarmFake()
+        var o = observation()
+        await settleReconcile(policy, fake, o, at: 0)
+        o.identity.laneCursor = 7
+        await settleReconcile(policy, fake, o, at: 1)
+        o.elected = false
+        await settleReconcile(policy, fake, o, at: 2)
+        #expect(await fake.discards == 1)
+        // Re-election later starts from a fresh window state, not a stale one.
+        o.elected = true
+        await settleReconcile(policy, fake, o, at: 3)
+        #expect(await fake.starts == 2)
     }
 
     @Test func credentialFailureDiscardsAndFallsBackCold() async {
