@@ -1359,8 +1359,11 @@ at the root: `swift build --target NucleicCore -j 2` and
 ### 8.16 What remains for C5 to be done
 
 - **P11 run leases** (after D1): the agent CLI in a remote workspace, the endpoint tunnel.
-- **Trace rings**: the grantor's bounded ring of undelivered trace events, their ingest into the
-  owner's trace under its fence, and their return to B7's redo on adoption.
+- ~~**Trace rings**: the grantor's bounded ring of undelivered trace events, their ingest into the
+  owner's trace under its fence, and their return to B7's redo on adoption.~~ **Closed 2026-10-20
+  (§8.18):** the ring, the ack, the fenced ingest and the adoption return are built; what feeds the
+  grantor's ring on a real host (its gate coordinator calling `HydrangeaNode.noteLeaseTrace`) is the
+  app's composition and stays on the **App** item below.
 - **Byte-stream port** (§8.8): `ProcessHandle` is line-oriented, so output and stdin are re-lined.
 - ~~**Unprotected before the owner follows the write-back lane.**~~ **Closed 2026-10-20 (§8.17):** the
   grantor keeps the guest's version in the lane's shadow until the owner's first reset is acked,

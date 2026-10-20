@@ -393,9 +393,12 @@ struct LeaseTestMesh {
     func borrower(
         over client: SyncClient, probe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
         configuration: WorkspaceLeaseConfiguration = .default,
-        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps()
+        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
+        traceIngest: @escaping HydrangeaLeaseBorrower.TraceIngest = HydrangeaLeaseBorrower.noTrace
     ) -> HydrangeaLeaseBorrower {
-        borrower(via: LeaseClientBox(client), probe: probe, configuration: configuration, stamps: stamps)
+        borrower(
+            via: LeaseClientBox(client), probe: probe, configuration: configuration, stamps: stamps,
+            traceIngest: traceIngest)
     }
 
     /// A borrower whose channel opens on whichever client `box` holds, so a test can drop the
@@ -404,13 +407,14 @@ struct LeaseTestMesh {
         via box: LeaseClientBox, probe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
         configuration: WorkspaceLeaseConfiguration = .default,
         stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
-        parkedPaths: @escaping HydrangeaLeaseBorrower.ParkedPaths = { _, _, _ in [] }
+        parkedPaths: @escaping HydrangeaLeaseBorrower.ParkedPaths = { _, _, _ in [] },
+        traceIngest: @escaping HydrangeaLeaseBorrower.TraceIngest = HydrangeaLeaseBorrower.noTrace
     ) -> HydrangeaLeaseBorrower {
         HydrangeaLeaseBorrower(
             deviceID: LeaseNodeFixtures.borrowerID,
             opener: { _, resume in try await box.open(resume: resume) },
             clock: clock.nodeClock, configuration: configuration, stamps: stamps, probe: probe,
-            parkedPaths: parkedPaths)
+            parkedPaths: parkedPaths, traceIngest: traceIngest)
     }
 
     func grantor() async throws -> HydrangeaLeaseGrantor {

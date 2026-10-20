@@ -74,9 +74,19 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     typealias ParkedPaths = @Sendable (_ leaseID: UUID, _ after: UInt64, _ through: UInt64) async
         -> [String]
 
+    /// The owner's trace ingest for a lease's ring (C5 §8.16): records `events` (the lease's, as
+    /// the grantor numbered them) in the owner's trace for `session` under the lease's owner
+    /// generation. The node's is `HydrangeaNodeTrace.ingestLeaseTrace`.
+    typealias TraceIngest = @Sendable (
+        _ session: SessionID, _ ownerGeneration: UInt64?, _ events: [HydrangeaTraceEvent]
+    ) async -> HydrangeaLeaseTraceIngest
+
     /// No probe installed: the relay cannot be asked, which is never a reason to give a lease up
     /// before the grace.
     static let noProbe: Probe = { _ in .unreachable("no relay presence probe installed") }
+
+    /// No trace installed: a lease's ring is done with as it arrives, as a disabled trace does.
+    static let noTrace: TraceIngest = { _, _, _ in .discarded }
 
     private struct ExecKey: Hashable, Sendable {
         let leaseID: UUID
@@ -99,6 +109,13 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     private let clock: HydrangeaNodeClock
     private let probe: Probe
     private let parkedPaths: ParkedPaths
+    private let traceIngest: TraceIngest
+    /// Per lease, the trace ring position this owner ingested through (C5 §8.16): a resent run is
+    /// dropped below it, and it is what the next trace ack reports.
+    private var traceIngested: [UUID: UInt64] = [:]
+    /// Per adopting lease, the ring position its grant promised the owner would have received.
+    private var traceExpected: [UUID: UInt64] = [:]
+    private var traceWaiters: [UUID: [UUID: TraceWaiter]] = [:]
     /// The write-back op each lease's parked paths were last reported through, so a command's
     /// note names what its own write-back parked.
     private var parkedReported: [UUID: UInt64] = [:]
@@ -126,12 +143,14 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         configuration: WorkspaceLeaseConfiguration = .default,
         stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
         probe: @escaping Probe = HydrangeaLeaseBorrower.noProbe,
-        parkedPaths: @escaping ParkedPaths = { _, _, _ in [] }
+        parkedPaths: @escaping ParkedPaths = { _, _, _ in [] },
+        traceIngest: @escaping TraceIngest = HydrangeaLeaseBorrower.noTrace
     ) {
         self.opener = opener
         self.clock = clock
         self.probe = probe
         self.parkedPaths = parkedPaths
+        self.traceIngest = traceIngest
         self.stamps = stamps
         self.table = WorkspaceLeaseBorrowerTable(
             borrowerDeviceID: deviceID, configuration: configuration)
@@ -181,6 +200,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         let grantor = table.held[leaseID]?.lease.grantorDeviceID
             ?? table.pending[leaseID]?.grantorDeviceID
         parkedReported[leaseID] = nil
+        forgetTrace(leaseID)
         guard let input = table.release(leaseID) else {
             restamp()
             return
@@ -258,6 +278,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         opening = [:]
         for waiter in offerWaiters.values { waiter.resume(throwing: CancellationError()) }
         offerWaiters = [:]
+        for leaseID in Array(traceWaiters.keys) { forgetTrace(leaseID) }
         for command in commands.values { command.process.fail(.leaseNotHeld) }
         commands = [:]
         hub.finish()
@@ -326,6 +347,9 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         // `inputRejected` and future shapes do not decode as an event: they still renew.
         if let event = try? WorkspaceLeaseEvent(body: frame.body) {
             effects += table.receive(event, from: grantor, now: now)
+            if case .grant(let grant) = event, let through = grant.traceThrough {
+                traceExpected[grant.leaseID] = through
+            }
             if case .output(let header) = event, effects.contains(.output(header)) {
                 accept(header, bytes: frame.blob ?? Data(), from: grantor)
             }
@@ -410,6 +434,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
             case .lost(let lease, let loss, _):
                 offerWaiters.removeValue(forKey: lease.id)?
                     .resume(throwing: HydrangeaLeaseClientError.lost(loss))
+                forgetTrace(lease.id)
                 for key in commands.keys where key.leaseID == lease.id {
                     commands.removeValue(forKey: key)?.process.fail(.lost(loss))
                 }
@@ -441,8 +466,8 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
                     acksOwed.insert(command.grantor)
                     Task { [weak self] in await self?.flushAck(command.grantor) }
                 }
-            case .trace:
-                break  // The owner's trace ingest is C5 P8.
+            case .trace(let batch):
+                await ingestTrace(batch)
             case .suspect(let grantor):
                 // Only the relay saying the grantor holds no room loses its leases early. Present
                 // (silent on this path only) or unreachable (this Mac's own outage) keep them
@@ -515,6 +540,101 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
             await flushAck(grantor, keepalive: true)
         }
         reschedule()
+    }
+
+    // MARK: - Trace (C5 §8.16)
+
+    private struct TraceWaiter {
+        let continuation: CheckedContinuation<Bool, Never>
+        let timeout: Task<Void, Never>
+    }
+
+    /// One run of a lease's trace ring from the grantor. The table already dropped a batch whose
+    /// generation is not the lease's. What is new (the ring's numbering is the dedupe, and a hole
+    /// is made an explicit loss marker) is recorded in the owner's trace under the owner's fence;
+    /// only what the trace settled is acknowledged, so the grantor keeps the rest. A run that was
+    /// all ingested before (the ack was lost) is acknowledged again.
+    private func ingestTrace(_ batch: LeaseTraceBatch) async {
+        guard let lease = table.held[batch.leaseID]?.lease else { return }
+        let grantor = lease.grantorDeviceID
+        let done = traceIngested[batch.leaseID] ?? 0
+        let fresh = LeaseTraceRing.fresh(in: batch.events, after: done)
+        guard let through = fresh.last?.seq else {
+            if done > 0 { await ackTrace(batch.leaseID, to: grantor) }
+            return
+        }
+        let result = await traceIngest(lease.local.owner, batch.ownerGeneration, fresh)
+        // The lease may have ended, or a later run been ingested, while the ingest was out.
+        guard table.held[batch.leaseID] != nil, result.isSettled,
+            through > (traceIngested[batch.leaseID] ?? 0)
+        else { return }
+        traceIngested[batch.leaseID] = through
+        settleTraceWaiters(batch.leaseID)
+        await ackTrace(batch.leaseID, to: grantor)
+    }
+
+    private func ackTrace(_ leaseID: UUID, to grantor: String) async {
+        guard let through = traceIngested[leaseID] else { return }
+        let ack = LeaseChannelAck(trace: [LeaseTracePosition(leaseID: leaseID, through: through)])
+        try? await send(.ack(ack), to: grantor)
+    }
+
+    /// The trace ring position this owner has ingested for `leaseID` (0 before any).
+    func traceIngestedThrough(_ leaseID: UUID) -> UInt64 { traceIngested[leaseID] ?? 0 }
+
+    /// Whether the undelivered trace an adopting grant promised has all been ingested (trivially
+    /// true for a grant that promised none).
+    private func traceComplete(_ leaseID: UUID) -> Bool {
+        (traceExpected[leaseID] ?? 0) <= (traceIngested[leaseID] ?? 0)
+    }
+
+    /// Waits until the trace ring the lease's (adopting) grant promised is in the owner's trace:
+    /// the point at which B7's redo decision may read the interrupted step by the grantor's
+    /// evidence. True at once for a grant that promised none. False if the lease is not held (or
+    /// ends meanwhile), or `timeout` seconds of the node clock pass first.
+    func awaitAdoptedTrace(leaseID: UUID, timeout: TimeInterval = 10) async -> Bool {
+        guard table.held[leaseID] != nil else { return false }
+        if traceComplete(leaseID) { return true }
+        let id = UUID()
+        let clock = clock
+        return await withCheckedContinuation { continuation in
+            let expiry = Task { [weak self] in
+                do { try await clock.sleep(.milliseconds(Int64((timeout * 1000).rounded(.up)))) } catch {
+                    return
+                }
+                await self?.expireTraceWaiter(leaseID, id)
+            }
+            traceWaiters[leaseID, default: [:]][id] = TraceWaiter(
+                continuation: continuation, timeout: expiry)
+        }
+    }
+
+    private func expireTraceWaiter(_ leaseID: UUID, _ id: UUID) {
+        guard let waiter = traceWaiters[leaseID]?.removeValue(forKey: id) else { return }
+        if traceWaiters[leaseID]?.isEmpty == true { traceWaiters[leaseID] = nil }
+        waiter.continuation.resume(returning: false)
+    }
+
+    private func settleTraceWaiters(_ leaseID: UUID) {
+        guard traceComplete(leaseID), let waiters = traceWaiters.removeValue(forKey: leaseID) else {
+            return
+        }
+        for waiter in waiters.values {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: true)
+        }
+    }
+
+    /// The lease ended (released, lost, or the client stopped): its trace bookkeeping goes, and
+    /// whoever waits for its adopted trace is told it will not come.
+    private func forgetTrace(_ leaseID: UUID) {
+        traceIngested[leaseID] = nil
+        traceExpected[leaseID] = nil
+        guard let waiters = traceWaiters.removeValue(forKey: leaseID) else { return }
+        for waiter in waiters.values {
+            waiter.timeout.cancel()
+            waiter.continuation.resume(returning: false)
+        }
     }
 }
 

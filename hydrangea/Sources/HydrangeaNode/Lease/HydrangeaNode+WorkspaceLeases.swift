@@ -120,10 +120,38 @@ extension HydrangeaNode {
             },
             parkedPaths: { [weak self] leaseID, after, through in
                 await self?.leaseParkedPaths(leaseID: leaseID, after: after, through: through) ?? []
+            },
+            traceIngest: { [weak self] session, generation, events in
+                // The lease's trace ring lands in this node's own trace, under its fence.
+                guard let trace = self?.trace else { return .discarded }
+                return await trace.ingestLeaseTrace(
+                    sessionID: session, ownerGeneration: generation, events: events)
             })
         installLeaseStampHandler()
         leaseBorrower = borrower
         return borrower
+    }
+
+    /// The host's trace source for a leased guest, on the grantor (C5 §8.16): gate events, exec
+    /// records and DNS answers from the guest of `leaseID`, attributed to the lease's owner (the
+    /// events carry the guest's environment and this host as the observer). They wait in the
+    /// lease's ring, go to the owner on the lease channel, and are kept until the owner
+    /// acknowledges ingesting them: after a dropped connection they are sent again, and after the
+    /// owner's death they go to the owner that adopts the guest, for B7's redo. False when this
+    /// node holds no live lease by that id.
+    @discardableResult
+    public func noteLeaseTrace(leaseID: UUID, events: [HydrangeaTraceEvent]) async -> Bool {
+        guard let grantor = leaseGrantor else { return false }
+        return await grantor.noteTrace(leaseID: leaseID, events: events)
+    }
+
+    /// Waits for the trace a fenced lease left, which the adopting lease's grant promised, to be in
+    /// this node's trace (true at once when none was promised; false if the lease is not held or
+    /// the wait passes `timeout` seconds). A new owner calls it after adopting, before B7's redo
+    /// decision reads the interrupted step.
+    public func awaitAdoptedLeaseTrace(leaseID: UUID, timeout: TimeInterval = 10) async -> Bool {
+        guard let borrower = leaseBorrower else { return false }
+        return await borrower.awaitAdoptedTrace(leaseID: leaseID, timeout: timeout)
     }
 
     /// Runtime-facing borrower port; built lazily after this node knows its device identity.
