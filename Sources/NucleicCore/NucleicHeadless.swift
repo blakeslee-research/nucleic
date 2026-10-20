@@ -144,8 +144,9 @@ public enum NucleicHeadless {
             runtimeHost: runtimeHost
         ) { session in
             // Every backend id resolves through the registry under the plugin that serves it (A2
-            // P9a–e). The backends still construct here; an id whose plugin this build does not link
-            // answers nil, and the store surfaces that session as unavailable.
+            // P9a–e). Each plugin's backend is built over these services with the host factory
+            // (`runtimeHost`, A2 P11b); an id whose plugin this build does not link answers nil, and
+            // the store surfaces that session as unavailable.
             let claude: NucleicBackendRegistry.Factory = { _ in
                 ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),
@@ -154,7 +155,7 @@ public enum NucleicHeadless {
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
                     oauthTokenProvider: claudeOAuthTokenProvider,
-                    host: runtimeHost)
+                    hostFactory: runtimeHost)
             }
             let codex: NucleicBackendRegistry.Factory = { id in
                 if id == .codexExec {
@@ -163,21 +164,21 @@ public enum NucleicHeadless {
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
                 return CodexAppServerBackend(
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+                    hostFactory: runtimeHost)
             }
             let grok: NucleicBackendRegistry.Factory = { _ in
                 GrokBuildBackend(
                     conflictCoordinator: conflictCoordinator,
                     containerManager: containerManager,
                     approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+                    hostFactory: runtimeHost)
             }
             // The ACP plugin serves all five ACP ids.
             let acp: NucleicBackendRegistry.Factory = { id in
@@ -188,7 +189,7 @@ public enum NucleicHeadless {
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     approvalServerRegistry: approvalServerRegistry,
-                    host: runtimeHost)
+                    hostFactory: runtimeHost)
             }
             return NucleicBackendRegistry.linked(
                 claude: claude, codex: codex, grok: grok, acp: acp

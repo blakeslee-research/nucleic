@@ -9,7 +9,9 @@ plugin targets hold the pure halves, P9e's SDK registry resolves every backend i
 four backends stay app-side. *2026-10-18:* P10 splits provider sign-in (a kit `AgentLoginFlow` on each
 manifest; storage, browser and brokers stay app-side), and the store keeps an unknown backend id instead of
 retargeting it. P11a moves the process host and approval round-trip cores into the SDK, with a defaulted
-host-factory seam; P11b moves the remaining backend implementations. See
+host-factory seam. *2026-10-19:* P11b moves the five backend implementations into their plugins; each is
+built from the kit's `AgentBackendHost` plus its plugin's host data, and the app keeps thin adapters. P12
+and the Darwin leg remain. See
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -1874,12 +1876,138 @@ commits. P6 and P8 are M. Everything else is S.
     `swift test --no-parallel -j 2 --filter 'ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|RegisteredToolListGolden|BackendLaunchGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary'`;
     in `hydrangea/`, `swift test -j 2 --filter 'Runtime|ToolServer|ProcessHost|Approval|PluginKit|Claude|Codex|Grok|ACP'`;
     then `make dev`.
-- [ ] **P11b and P12 remain.** Move the five backend implementations (four plugin families) using the
-  factory seam; retire app-type constructor defaults/fallbacks, the leased-server cast for Claude's
-  hook, and remaining product policy/text. The token-proxy move and its Linux streaming tests remain
-  separate work. `StepBoundarySetting` and the spawn-phase env spelling still need host data before
-  Claude's backend moves (see P10's list above). D1 already links the manifests; it still needs the
-  portable backend constructors to run them.
+- [x] **P11b built (2026-10-19, uncommitted); validation below.**
+  - **Moves** (`git mv`, then edited in place; the moved files have zero purity hits):
+    - Claude: `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` → `hydrangea/Plugins/HydrangeaPluginClaude/`.
+    - Codex: `Codex/CodexAppServerBackend.swift` and `Codex/CodexExecBackend.swift` → `HydrangeaPluginCodex/`.
+    - Grok: `Grok/GrokBuildBackend.swift` → `HydrangeaPluginGrok/`.
+    - ACP: `ACP/ACPBackend.swift` and `ACP/ACPAgent.swift` (the four built-in profiles, plus
+      `ACPAgent.custom(executable:arguments:)` for the user's agent) → `HydrangeaPluginACP/`.
+  - **What a plugin backend is built from.** Each backend has one designated initializer,
+    `init(configuration:backendHost:hostData:)`. The `backendHost:` label is required, so it never
+    collides with the app's legacy initializers. The pieces, all in the plugin kit unless noted:
+    - `AgentBackendHost` (`Backend/AgentBackendHost.swift`). It carries:
+      - the runtime host's ports when one is threaded (approval policy, credentials, workspace exec,
+        tool endpoint, edit gate);
+      - otherwise the embedder's own ports, each built at most once, on first use;
+      - the host-run launcher (`AgentHostRunLauncher`; `AgentProcessHost` and the app's `ProcessHost`
+        conform);
+      - the backend's own approval broker;
+      - A3's adoption seam (`AgentLeaseAdoption`);
+      - a log sink and the host's product policy.
+
+      `init(factory:approvals:adoption:log:policy:)` builds it from a `BackendHostFactory`, whose
+      process host launches host runs. `leaseRun(_:backend:placement:host:callbacks:)` lets the host
+      adopt, then leases with `PlatformToolGrants(run)` and the host's run scope. The file also adds
+      `ContainerSpec.relayedControlSocketPath` and `EditClearance.agentRefusal`.
+    - `AgentHostPolicy` (`Backend/AgentHostPolicy.swift`) holds the host's guards, wording and run scope
+      as data. Its defaults are a host with no product policy. It covers:
+      - the lease extensions, and the native roles to block without a lease;
+      - the project-scope guard (`AgentScopeProbe`) and the unlockable-write refusal;
+      - ask-time edit arbitration (`AgentEditArbitration`) and explicit-decision calls;
+      - external-MCP permission, the host-run environment and its cleanup, the debug-stderr key;
+      - the abnormal-exit and container-kill wording;
+      - the gated server name, the handshake client name, the instructions label and the ended-session
+        edit refusal;
+      - the step-boundary launch value.
+    - `AgentModelProxy` and `AgentEventPort` (`Backend/AgentModelProxy.swift`). The first is the token
+      proxy as a port: host and container spawn environments, and shutdown. The second is the ordered,
+      synchronous hand-off from leased tools into a run's event stream.
+    - `StepBoundarySwitch` (`Steps/StepBoundarySwitch.swift`), the tri-state developer switch. The app
+      keeps `NUCLEIC_STEP_BOUNDARIES` and `nucleic.runtime.stepBoundaries` as `StepBoundarySetting` and
+      hands its `launchValue` to each backend as `AgentHostPolicy.stepBoundaries`. A configuration's
+      `stepBoundarySetting` is `nil` until a caller sets it, and the backend resolves `nil` from its host.
+    - Per-plugin host data:
+      - `ClaudeHostData`: the resume mapping, context-window arguments, pre-allowed host tools and
+        aliases, the permission/host-exec/skippable tool names, the four refusals, the prewarm switch, the
+        two private-file prefixes, the model proxy, the step-hook route (`ClaudeStepHookHost`,
+        `ClaudeStepHookServer`) and the `system/init` line observer.
+      - `CodexHostData` and `CodexSandbox`: the resume mapping, context window, developer instructions,
+        the container `PreToolUse` gate, `max` effort, the hostless plan, lock-system membership and
+        host-run leasing. `CodexSandbox` is the in-container isolation contract, which the app's
+        `CodexRuntimeEnvironment` now forwards to.
+      - `GrokHostData`: the resume mapping, effort mapping, hook naming, MCP markers, hook route and
+        denial wording.
+      - `ACPHostData`: the resume mapping.
+  - **App side: adapters only.** `Claude/ClaudeCodeBackend+Nucleic.swift`, `Codex/CodexBackends+Nucleic.swift`,
+    `Grok/GrokBuildBackend+Nucleic.swift` and `ACP/ACPBackend+Nucleic.swift` each hold a public typealias, the
+    legacy initializers (every existing call shape still compiles), the Nucleic statics the app and its tests
+    use, and the `.nucleic` host data.
+    - `NucleicBackendServices` and `AgentHostPolicy.nucleic(conflictCoordinator:)`, in
+      `Runtime/NucleicBackendRegistry.swift`, turn the app's services into the backend host. The result is
+      what each backend used to resolve for itself:
+      - without a runtime host, a private `NucleicToolEndpoint` and `NucleicWorkspaceExec` over the
+        backend's services;
+      - the misroute guard and edit arbitration on the backend's own `ConflictCoordinator`.
+    - `NucleicToolEndpoint.Adoption` is the app's adoption seam, and `NucleicClaudeStepHooks` resolves the
+      lease's `MCPApprovalServer` for Claude's hook. No backend casts to an app type any more.
+    - The token proxy stays app-side as `NucleicClaudeModelProxy` in the Claude adapter, its code moved
+      unchanged out of the backend. `Claude/ContainerSpawnSupport.swift` keeps `ContainerTurnActivityPublisher`
+      and `ContainerSpawnPhaseHooks`, so `NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID` stays app-side; the plugin only
+      observes spawn phases through the workspace port.
+    - Both factory switches (`NucleicApp`, `NucleicHeadless`) pass `hostFactory: runtimeHost`. The factory's
+      process host has the same login-shell policy as `ProcessHost()`, so host runs launch as before.
+  - **Container token-proxy attribution, per lessee** (closes C3 A6's first-lessee limitation).
+    `ApprovalServerRegistry.acquireTokenProxy(…session:…)` keeps a counted lessee set per container
+    (`TokenProxyLessees`). The shared listener reports each serve to every current lessee, and release takes
+    the session.
+  - **Metadata store.** `SessionMetadataStore.loadUnavailableBackendSessions()` is a requirement with a
+    defaulted `[]`. `GRDBMetadataStore`'s existing method witnesses it, and `AppStore.loadSessions` drops its
+    `as? GRDBMetadataStore` cast.
+  - **Deliberate differences**, all behavior-neutral in production:
+    - Claude collects its harness environment through the kit's merge, which refuses a second claim as
+      before but no longer logs the collision under `mcp.harness`.
+    - The never-started `MCPApprovalServer.stop()` fallback at Claude shutdown is gone.
+    - A shared container's proxy serves are attributed to every current lessee, not only the first.
+    - Read directly, `Configuration().stepBoundaries` is `false` until set; backends resolve an unset value
+      from their host, which in the app is the same launch value as before.
+    - The app's `PlatformToolEventPort` is now unused; `AgentEventPort` replaced it.
+    - The `#if os(macOS)` and `#if canImport(Network)` regions cannot compile on Linux. They were reviewed
+      by eye, and a scan confirmed that every type the plugins' macOS-only regions name is defined in an
+      SDK or plugin module the plugin can see.
+  - **Tests added.**
+    - SDK: `AgentBackendHostTests` (13), `ClaudeBackendHostTests` (4), `CodexHostDataTests` (7),
+      `GrokHostDataTests` (4) and `ACPHostDataTests` (5). `ClaudeBackendHostTests` includes a backend built
+      from a `BackendHostFactory` running a real child process (a shell script replaying
+      `01-simple-turn`) through the lease, launch, model proxy and teardown. The four plugin test targets
+      gained the `HydrangeaTestSupport` dependency.
+    - App: `eachContainerLesseeIsAttributedToItsOwnSession` and (Network-only)
+      `theRegistryAttributesASecondLesseeToItsOwnSession` in `BrokerCredentialAttributionTests`.
+  - **Goldens and gates.** No golden file or expected value changed: `BackendLaunchGoldenTests`,
+    `AgentEnvironmentGoldenTests`, `RegisteredToolListGoldenTests` (104 entries, `625b4866bb83f2f9`),
+    `ClaudeMCPLaunchTests`, `LeasedClaudeRunTests`, the tool-endpoint lease golden, the step-boundary suites
+    and the fake-CLI and prewarm contract tests are untouched. Purity is unchanged at 180 hits / 8
+    unclassified, with zero hits under `hydrangea/Plugins` and in the plugin tests. Convergence is
+    549 PASS / 0 DRIFT, and the 541 ABI fixture files are byte-identical.
+  - **Validation (Linux, `swift:6.3-noble` scratch containers, container-local copies, `-j 2`).**
+    - SDK: `swift build --build-tests` passed, and `swift test --no-parallel --filter
+      'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry'` passed 480 tests in 77 suites.
+    - Root: `NUCLEIC_CHANNEL=dev swift build -j 2 --target NucleicCore` passed.
+    - App tests: `NucleicCoreTests` is Darwin-only, so its files were type-checked together with
+      `swiftc -typecheck` against that Linux build (264 of 266 files; `MacVMTests` imports CoreGraphics
+      unguarded, and `AgentLoginCoordinatorTests` fails on Linux for the reasons noted under P10). All
+      41 files that name a moved backend, its statics or the registry type-check. The 73 errors that
+      remain, in 17 files, are Linux-platform ones: `URLRequest` without FoundationNetworking, Glibc socket
+      and `posix_spawn` types, the macOS-only VM and container-engine types, and corelibs' `Data.split`
+      and `withLock` inference. None comes from P11b.
+  - **Darwin (CI only; no VM used).** From the root:
+    - `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`
+    - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+    - `swift test --no-parallel -j 2 --filter 'BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary|CodexStepBoundary|StepBoundaryFlag|FakeClaudeContract|FakeGrokContract|FakeACPContract|BackendPrewarmContract|PrewarmControllerReuse|BrokerCredentialAttribution|ClaudeTokenProxy|TranslationProxyIntegration|CodexAppServerBackend|CodexRuntimeEnvironment|CodexMCPArgs|GrokMCPConfig|ACPMCPServers|RunSpecCompat|KnowledgeExposure|ObsidianMCP|HostExecCwdRecording|ContainerSpawnDeadline|WorkspaceExecAdapter|NucleicBackendHostThreading|BackendRegistry|BackendRouting|UnknownBackendPersistence|SessionController|OrchestrationMode|LinuxContainerExec|ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|TranscriptActivityLine'`
+    - in `hydrangea/`, `swift test -j 2 --filter 'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry'`
+    - then `make dev`, and a host and a container turn for each provider.
+- [ ] **P12 and what remains for A2 DONE.**
+  - P12 itself: mark A2 done in the platform plan, update the `docs/ADAPTERS.md` and
+    `docs/BACKEND_PROTOCOL.md` paths for the moved backends, and record the graph entities.
+  - The Darwin leg above, including the macOS-only regions that were only read on Linux.
+  - The token-proxy code (P8's remainder) still lives app-side behind `AgentModelProxy`. Moving
+    `ClaudeTokenProxy`, `Translation/` and the registry's proxy half into the Claude plugin needs the Linux
+    streaming leg noted under P10. Whether that move gates A2 DONE is an owner call, since the backend no
+    longer depends on it.
+  - D1 slice 4b: `hydrangead` builds the backends through `LinkedAgentPlugin` factories over its own
+    `BackendHostFactory`, in the shape the P11b report gives.
+  - Optional: a few comments in the moved backends still say "Nucleic". The gate skips comments, but they
+    could read "the host".
 
 ## 6. Risks and owner decisions
 

@@ -1,8 +1,10 @@
 import Foundation
+import HydrangeaProtocol
 
 /// Static profile for one **ACP** (Agent Client Protocol) coding agent — the invocation, auth,
 /// and container-seeding facts that differ per agent, factored out so a single generic
-/// [`ACPBackend`](ACPBackend.swift) can drive all of them. Every ACP agent speaks standards
+/// [`ACPBackend`](ACPBackend.swift) can drive all of them (the ACP plugin's, A2 P11b; where a host
+/// reads the user's custom agent from is the host's). Every ACP agent speaks standards
 /// JSON-RPC 2.0 over stdio with native `session/request_permission` approvals, so above the
 /// process spawn they are identical (ADAPTERS §5); only these fields vary.
 ///
@@ -36,7 +38,7 @@ public struct ACPAgent: Sendable, Equatable {
     /// True when authentication is negotiated by the agent itself rather than inferred from a
     /// vendor-specific credential.
     public let authenticationIsManagedByAgent: Bool
-    /// Whether this executable is present in Nucleic's bundled Linux sandbox image.
+    /// Whether this executable is present in the host's bundled Linux sandbox image.
     public let supportsContainerizedRuns: Bool
 
     public init(
@@ -55,11 +57,6 @@ public struct ACPAgent: Sendable, Equatable {
         self.authenticationIsManagedByAgent = authenticationIsManagedByAgent
         self.supportsContainerizedRuns = supportsContainerizedRuns
     }
-
-    public static let genericExecutableDefaultsKey = "agents.acp.executable"
-    public static let genericArgumentsDefaultsKey = "agents.acp.arguments"
-    public static let genericExecutableEnvironmentKey = "NUCLEIC_ACP_EXECUTABLE"
-    public static let genericArgumentsEnvironmentKey = "NUCLEIC_ACP_ARGUMENTS"
 
     /// SST OpenCode — `opencode acp` (opencode.ai/docs/acp). Stores auth under
     /// `~/.local/share/opencode`; also honors provider keys (already forwarded).
@@ -105,38 +102,21 @@ public struct ACPAgent: Sendable, Equatable {
     /// Built-in ACP profiles, in display order.
     public static let all: [ACPAgent] = [opencode, openclaw, hermes, cursorAgent]
 
-    /// The user's catch-all ACP profile. Environment variables take precedence so the headless
-    /// runner can be configured without macOS defaults. Arguments use ordinary shell-style
-    /// whitespace, quotes, and backslash escaping, but are passed directly to the process.
-    public static func generic(
-        defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> ACPAgent {
-        let configuredExecutable = environment[genericExecutableEnvironmentKey]
-            ?? defaults.string(forKey: genericExecutableDefaultsKey)
+    /// The user's catch-all ACP profile from its configured executable and argument string (where
+    /// the host reads them from is the host's). Arguments use ordinary shell-style whitespace,
+    /// quotes, and backslash escaping, but are passed directly to the process.
+    public static func custom(executable configuredExecutable: String?, arguments: String) -> ACPAgent {
         let executable = configuredExecutable?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let configuredArguments = environment[genericArgumentsEnvironmentKey]
-            ?? defaults.string(forKey: genericArgumentsDefaultsKey)
-            ?? ""
         return ACPAgent(
             backend: .acp,
             displayName: "Custom ACP",
             executable: executable.flatMap { $0.isEmpty ? nil : $0 } ?? "acp-agent",
-            launchArgs: splitArguments(configuredArguments),
+            launchArgs: splitArguments(arguments),
             sku: "acp-agent",
             containerHomeDirs: [],
             authEnvVars: [],
             credentialFile: nil,
             authenticationIsManagedByAgent: true)
-    }
-
-    /// All currently configured profiles, including the user-defined catch-all profile.
-    public static var configured: [ACPAgent] { all + [generic()] }
-
-    /// The profile for a backend id, or nil if that backend isn't ACP-based.
-    public static func forBackend(_ backend: BackendID) -> ACPAgent? {
-        if backend == .acp { return generic() }
-        return all.first { $0.backend == backend }
     }
 
     /// Split an argument field without invoking a shell. Supports single/double quotes and

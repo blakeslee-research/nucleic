@@ -390,6 +390,7 @@ let pluginCodexTestsTarget: Target = .testTarget(
     name: "HydrangeaPluginCodexTests",
     dependencies: [
         "HydrangeaPluginCodex", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        "HydrangeaTestSupport",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
@@ -400,7 +401,10 @@ let pluginCodexTestsTarget: Target = .testTarget(
 
 let pluginACPTestsTarget: Target = .testTarget(
     name: "HydrangeaPluginACPTests",
-    dependencies: ["HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol"],
+    dependencies: [
+        "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        "HydrangeaTestSupport",
+    ],
     path: "Tests/HydrangeaPluginACPTests",
     // The captured ACP transcripts the decoder tests replay, read through #filePath.
     exclude: ["Fixtures"])
@@ -409,7 +413,7 @@ let pluginGrokTestsTarget: Target = .testTarget(
     name: "HydrangeaPluginGrokTests",
     dependencies: [
         "HydrangeaPluginGrok", "HydrangeaPluginACP", "HydrangeaPluginKit", "HydrangeaRuntime",
-        "HydrangeaProtocol",
+        "HydrangeaProtocol", "HydrangeaTestSupport",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),
@@ -420,6 +424,7 @@ let pluginClaudeTestsTarget: Target = .testTarget(
     name: "HydrangeaPluginClaudeTests",
     dependencies: [
         "HydrangeaPluginClaude", "HydrangeaPluginKit", "HydrangeaRuntime", "HydrangeaProtocol",
+        "HydrangeaTestSupport",
         .product(
             name: "Crypto", package: "swift-crypto",
             condition: .when(platforms: [.linux, .windows])),

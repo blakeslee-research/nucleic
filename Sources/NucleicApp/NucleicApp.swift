@@ -167,9 +167,10 @@ struct NucleicApp: App {
                 runtimeHost: runtimeHost
             ) { session in
                 // Every backend id resolves through the registry under the plugin that serves it
-                // (A2 P9a–e). The backends still construct here; an id whose plugin this build does
-                // not link answers nil, and the store surfaces that session as unavailable instead
-                // of building another backend.
+                // (A2 P9a–e). Each plugin's backend is built over the app's services with the app's
+                // host factory (`runtimeHost`, A2 P11b); an id whose plugin this build does not link
+                // answers nil, and the store surfaces that session as unavailable instead of
+                // building another backend.
                 let claude: NucleicBackendRegistry.Factory = { _ in
                     // Each chat turn is a single-shot run (stdin closed), with follow-ups
                     // resumed via --resume. This is the only reliable way to use the
@@ -185,7 +186,7 @@ struct NucleicApp: App {
                         // A host-run turn authenticates with the login the user signed into through
                         // Nucleic (refreshed on demand), not `claude`'s own credential store.
                         oauthTokenProvider: { await claudeCredentialBroker.freshAccessToken() },
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
                 let codex: NucleicBackendRegistry.Factory = { id in
                     if id == .codexExec {
@@ -198,7 +199,7 @@ struct NucleicApp: App {
                             macVMManager: macVMManager,
                             conflictCoordinator: conflictCoordinator,
                             approvalServerRegistry: approvalServerRegistry,
-                            host: runtimeHost)
+                            hostFactory: runtimeHost)
                     }
                     // Codex app-server backend: interactive approvals over JSON-RPC (ADAPTERS
                     // §2). Joins the lock/arbitration system via the conflict coordinator
@@ -210,7 +211,7 @@ struct NucleicApp: App {
                         macVMManager: macVMManager,
                         conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
                 // Grok is a first-class headless provider: `grok -p` with native NDJSON,
                 // native resume, and explicit `--reasoning-effort`. It receives the same
@@ -222,7 +223,7 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         macVMManager: macVMManager,
                         approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
                 // ACP agents (`opencode acp`, `openclaw acp`, `hermes acp`,
                 // `cursor-agent acp`): standards JSON-RPC over stdio with a native
@@ -240,7 +241,7 @@ struct NucleicApp: App {
                         containerManager: containerManager,
                         macVMManager: macVMManager,
                         approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
                 return NucleicBackendRegistry.linked(
                     claude: claude, codex: codex, grok: grok, acp: acp

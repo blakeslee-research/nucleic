@@ -138,6 +138,52 @@ import Testing
         #expect(heard.all.count == 1)
     }
 
+    /// A2 P11b closes A6's limitation: the container's shared listener reports what it serves to each
+    /// session leasing it, so a second lessee is attributed to its own session (not only the first),
+    /// and a session that released its lease is no longer attributed.
+    @Test func eachContainerLesseeIsAttributedToItsOwnSession() {
+        let heard = listen()
+        defer { BrokerCredentialTap.install(nil) }
+        let lessees = TokenProxyLessees()
+        lessees.add(session)
+        lessees.add(other)
+        lessees.add(nil)  // a lease with no session is never attributed
+        lessees.observer()(ClaudeTokenProxy.credentialConsumer)
+        #expect(Set(heard.all.map(\.session)) == [session, other])
+        #expect(heard.all.allSatisfy {
+            $0.label == ClaudeCodeBackend.brokerCredentialLabel
+                && $0.consumer == ClaudeTokenProxy.credentialConsumer
+        })
+        // Leases are counted: one of two releases keeps the session attributed.
+        lessees.add(other)
+        lessees.remove(other)
+        #expect(lessees.sessions == [session, other])
+        lessees.remove(other)
+        #expect(lessees.sessions == [session])
+    }
+
+    #if canImport(Network)
+    /// The registry's shared container listener keeps one lessee entry per leasing session: the
+    /// second session to lease the box's proxy is attributed to itself, and releasing its lease
+    /// removes it while the first stays.
+    @Test func theRegistryAttributesASecondLesseeToItsOwnSession() async throws {
+        let registry = ApprovalServerRegistry()
+        // Short, like the other socket tests: macOS caps a unix socket path at 104 bytes.
+        let socket = "/tmp/a2p11b-\(UUID().uuidString.prefix(8)).sock"
+        defer { try? FileManager.default.removeItem(atPath: socket) }
+        #expect(await registry.acquireTokenProxy(
+            for: "box", socketPath: socket, session: session, tokenProvider: { "tok" }))
+        #expect(await registry.acquireTokenProxy(
+            for: "box", socketPath: socket, session: other, tokenProvider: { "tok" }))
+        #expect(await registry.tokenProxyLessees(for: "box") == [session, other])
+        await registry.releaseTokenProxy(for: "box", session: other)
+        #expect(await registry.tokenProxyLessees(for: "box") == [session])
+        await registry.releaseTokenProxy(for: "box", session: session)
+        #expect(await registry.tokenProxyLessees(for: "box").isEmpty)
+        #expect(!(await registry.tokenProxyIsActive(for: "box")))
+    }
+    #endif
+
     // MARK: The GitHub credential helper
 
     @Test func aSessionScopedHostProvisionReportsTheKindOfCredentialNeverItsValue() {

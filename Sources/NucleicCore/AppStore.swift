@@ -4557,8 +4557,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             (try? await database.loadAllSessions()) ?? [])
         // A row naming a backend this build does not know is kept as stored, never retargeted
         // (A2 P10); it cannot become a sidebar row, so say which chat is unavailable and why.
-        if let unavailable = try? await (database as? GRDBMetadataStore)?
-            .loadUnavailableBackendSessions()
+        if let unavailable = try? await database.loadUnavailableBackendSessions()
             .first(where: { activeProjectIDs.contains($0.projectID) })
         {
             lastError = "\(unavailable.title): \(unavailable.backend) is not installed on this host"

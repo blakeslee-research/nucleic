@@ -1,14 +1,16 @@
 import Foundation
-import HydrangeaPluginClaude
-import HydrangeaPluginCodex
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
-/// `AgentBackend` over the Codex CLI's `app-server` (ADAPTERS §2; BACKEND_PROTOCOL §7.2).
-/// Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio (`JSONRPCConnection`, with the
-/// `"jsonrpc"` header omitted — codex's confirmed dialect),
+/// `AgentBackend` over the Codex CLI's `app-server` (ADAPTERS §2; BACKEND_PROTOCOL §7.2), as the
+/// Codex plugin's (A2 P11b). Spawns `codex app-server`, speaks JSON-RPC 2.0 over its stdio
+/// (`JSONRPCConnection`, with the `"jsonrpc"` header omitted — codex's confirmed dialect),
 /// normalizes `thread/`·`turn/`·`item/` notifications into `AgentEvent`s
 /// (`CodexAppServerDecoder`), and answers interactive approvals — which the server sends
-/// as JSON-RPC server→client requests — through the shared `ApprovalCoordinator`, exactly
-/// the seam Claude's MCP approval bridge suspends on (ADAPTERS §5).
+/// as JSON-RPC server→client requests — through the backend's approval broker, exactly
+/// the seam Claude's permission prompt suspends on (ADAPTERS §5). It reaches its host only through
+/// `AgentBackendHost` and `CodexHostData`.
 ///
 /// **Turn model (v0).** Like `ClaudeCodeBackend`, each turn is a single-shot run: `start`
 /// spawns the process and opens a thread; each follow-up `resume` spawns a fresh process
@@ -36,25 +38,35 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     public struct Configuration: Sendable {
         /// Executable name (resolved via PATH) or absolute path.
         public var executable: String
-        public var clientName: String
+        /// The client name the `initialize` handshake reports; nil until set, when the backend reports
+        /// its host's (`AgentHostPolicy.clientName`).
+        public var clientName: String?
         public var clientVersion: String
         /// Interactive approval policy passed to `thread/start`.
         public var approvalPolicy: String
         public var now: @Sendable () -> Date
         /// A4 step boundaries (`CodexStepBoundary`): emit `stepStarted`/`stepCompleted` from item
-        /// starts and the tailed rollout, and honor `pauseAtNextStep()`. Off by default until B2's
-        /// real-CLI end-to-end; it also needs the rollout to be readable from this process.
-        public var stepBoundaries: Bool
+        /// starts and the tailed rollout, and honor `pauseAtNextStep()`. `nil` until a caller sets it:
+        /// the backend then takes its host's launch value (`AgentHostPolicy.stepBoundaries`), off
+        /// unless the host turns it on. B2 turns it on after a real-CLI end-to-end; it also needs the
+        /// rollout to be readable from this process.
+        public var stepBoundarySetting: Bool?
+        /// Whether step boundaries are on: the explicit setting, else off. A backend resolves an unset
+        /// setting from its host (``CodexAppServerBackend/supportsStepBoundaries``).
+        public var stepBoundaries: Bool {
+            get { stepBoundarySetting ?? false }
+            set { stepBoundarySetting = newValue }
+        }
 
         public init(
             executable: String = "codex",
-            clientName: String = "Nucleic",
+            clientName: String? = nil,
             clientVersion: String = "0.1",
             approvalPolicy: String = "on-request",
             now: @escaping @Sendable () -> Date = { Date() },
-            stepBoundaries: Bool = ClaudeCodeBackend.Configuration.StepBoundarySetting.launchValue
+            stepBoundaries: Bool? = nil
         ) {
-            self.stepBoundaries = stepBoundaries
+            self.stepBoundarySetting = stepBoundaries
             self.executable = executable
             self.clientName = clientName
             self.clientVersion = clientVersion
@@ -64,13 +76,15 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     }
 
     private let configuration: Configuration
-    private let processHost: ProcessHost
-    public let approvals: ApprovalCoordinator
-    /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
-    /// agent execs inside it (stdio over vsock) — the per-family control container isolation. `nil` →
-    /// always host. Codex's approvals are native (JSON-RPC, no MCP), but a control container still
-    /// runs the git/gh/command interceptor, whose reports reach the shared per-container server.
-    private let containerManager: ContainerManager?
+    /// Everything this backend reaches its host through (A2 P11b).
+    private let backendHost: AgentBackendHost
+    /// The host's Codex data: resume mapping, developer instructions, the edit gate, effort support.
+    private let hostData: CodexHostData
+    /// Whether step boundaries are on: the configuration's setting, else the host's launch value.
+    private let stepBoundaries: Bool
+    /// The backend's own approval broker: `respond` resolves it, and the native approvals suspend on
+    /// it.
+    public nonisolated var approvals: any HydrangeaApprovalBroker { backendHost.approvals }
     /// Name of the container the current run execs in (for diagnostics and recovery requests).
     private var activeContainerName: String?
     /// The workspace port this run's container launched through (A2 P6) and the workspace it holds;
@@ -81,29 +95,16 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
-    private var containerTurnActivityPublisher: BackendRunActivity?
+    private var containerTurnActivityPublisher: WorkspaceRunActivity?
     #endif
-    /// Conflict coordinator (locks + autoship). Joins Codex to the lock/arbitration system: the
-    /// container's `PreToolUse` hook (``CodexToolGate``, docs/LOCKING.md §4.6) acquires locks on the
-    /// paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually fires,
-    /// since codex auto-approves patches inside its writable roots — with the file-change approval
-    /// below as a second gate for runs whose policy does ask. The interceptor reports merges/commands
-    /// for release + the activity feed. `nil` → not joined.
-    private let conflictCoordinator: ConflictCoordinator?
-    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
-    /// tests. The raw-shell lock check and the git/gh observations reach the lock system through its
-    /// edit-gate port.
-    private let host: (any HydrangeaRuntimeHost)?
-    private var editGate: (any HydrangeaEditGatePort)? {
-        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
-    }
-    /// Vends the shared, token-multiplexed MCP server for a control container to the leased endpoint.
-    /// Native command/file approvals still arrive over app-server JSON-RPC; the host's tools use MCP.
-    private let approvalServerRegistry: ApprovalServerRegistry?
-    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
-    private let macVMManager: MacVMManager?
+    /// The lock system as the SDK port. Joins Codex to the host's lock/arbitration system: the
+    /// container's `PreToolUse` hook (the host's edit gate, docs/LOCKING.md §4.6) acquires locks on
+    /// the paths each `apply_patch`/`Bash` call writes *before* it runs — the gate that actually
+    /// fires, since codex auto-approves patches inside its writable roots — with the file-change
+    /// approval below as a second gate for runs whose policy does ask. `nil` → not joined.
+    private var editGate: (any HydrangeaEditGatePort)? { backendHost.editGate }
     /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
-    /// composed host's, or a private one over the services it was built with. Resolved on first use.
+    /// composed host's, or the embedder's own. Resolved on first use.
     private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownTurn()`.
     private var activeLease: ToolEndpointLease?
@@ -146,27 +147,16 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// A5: the checkpoint a `resume(at:spec:)` run is continuing (empty-input `turn/start`).
     private var stepResume: CodexStepBoundary.ResumePlan?
 
+    /// A Codex app-server backend over `backendHost`, with the host's Codex data. An unset
+    /// ``Configuration/stepBoundarySetting`` takes the host's launch value.
     public init(
-        configuration: Configuration = Configuration(),
-        processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        containerManager: ContainerManager? = nil,
-        macVMManager: MacVMManager? = nil,
-        conflictCoordinator: ConflictCoordinator? = nil,
-        approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil,
-        hostFactory: (any BackendHostFactory)? = nil
+        configuration: Configuration, backendHost: AgentBackendHost,
+        hostData: CodexHostData = CodexHostData()
     ) {
         self.configuration = configuration
-        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
-        self.approvals = approvals
-        self.containerManager = containerManager
-        self.macVMManager = macVMManager
-        self.conflictCoordinator = conflictCoordinator
-        self.host = host ?? hostFactory
-        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
-        self.approvalServerRegistry = approvalServerRegistry
+        self.backendHost = backendHost
+        self.hostData = hostData
+        self.stepBoundaries = configuration.stepBoundarySetting ?? backendHost.policy.stepBoundaries
     }
 
     // MARK: - AgentBackend
@@ -176,75 +166,49 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        let run = Self.runSpec(resuming: resume)
+        let run = hostData.resumeRun(resume)
         return makeStream(run: run, resumeThreadID: resume.backendSessionID)
     }
 
-    /// Rebuild every per-turn capability on resume; Codex app-server is a fresh process each turn.
-    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
-        RunSpec(
-            sessionID: resume.sessionID,
-            worktree: resume.worktree,
-            prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model,
-            effort: resume.effort,
-            autoApprove: resume.autoApprove,
-            container: resume.container,
-            allowHostExec: resume.allowHostExec,
-            allowMacVMExec: resume.allowMacVMExec,
-            allowMacVMComputer: resume.allowMacVMComputer,
-            allowLinuxVMExec: resume.allowLinuxVMExec,
-            allowLinuxVMComputer: resume.allowLinuxVMComputer,
-            allowAgentContainers: resume.allowAgentContainers,
-            vmShareRoots: resume.vmShareRoots,
-            orchestraActive: resume.orchestraActive,
-            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
-            blockingWorkerSpawner: resume.blockingWorkerSpawner,
-            orchestraPlanHandler: resume.orchestraPlanHandler,
-            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
-            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
-            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
-            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
-            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
-            meshMessaging: resume.meshMessaging,
-            mcp: resume.mcp,
-            appendSystemPrompt: resume.appendSystemPrompt)
-    }
-
-    /// Always keep Codex's reviewer on the client path. Nucleic applies both interactive and
+    /// Always keep Codex's reviewer on the client path. The host applies both interactive and
     /// auto policy itself so the same UI and risk rules govern every provider.
-    nonisolated static func approvalsReviewer(autoApprove _: Bool) -> String {
+    public nonisolated static func approvalsReviewer(autoApprove _: Bool) -> String {
         "user"
     }
 
     /// Configuration that must be applied identically when a thread is first opened and whenever
     /// it is resumed in a fresh app-server process. In particular, a containerized resume must
     /// override a legacy/persisted workspace sandbox or Codex will try to start bwrap inside the
-    /// already-sandboxed Control container before a command can run.
+    /// already-sandboxed host container before a command can run.
     ///
     /// `model` belongs here rather than on `thread/start` alone: Codex persists the model in the
     /// thread's rollout, so a resume that omits it silently runs whatever the chat was *created*
-    /// with. Moving the Intelligence rail between turns writes `Session.model`, which reaches
-    /// every turn through `RunSpec.model` — reasserting it here is what makes the next turn
-    /// actually start on the newly routed model (and what makes the `sessionStarted` event report
-    /// it). `ThreadStartParams`/`ThreadResumeParams` both accept the override (codex-cli 0.146.0).
-    nonisolated static func threadRuntimeParams(
-        for run: RunSpec, isHostRun: Bool, approvalPolicy: String
+    /// with. Moving the model between turns reaches every turn through `RunSpec.model` — reasserting
+    /// it here is what makes the next turn actually start on the newly routed model (and what makes
+    /// the `sessionStarted` event report it). `ThreadStartParams`/`ThreadResumeParams` both accept the
+    /// override (codex-cli 0.146.0). `developerInstructions` are the host's, for this placement.
+    public nonisolated static func threadRuntimeParams(
+        for run: RunSpec, isHostRun: Bool, approvalPolicy: String, developerInstructions: String?
     ) -> [String: JSONValue] {
         let containerized = !isHostRun
         var params: [String: JSONValue] = [
             "approvalPolicy": .string(approvalPolicy),
             "approvalsReviewer": .string(Self.approvalsReviewer(autoApprove: run.autoApprove)),
-            "sandbox": .string(CodexRuntimeEnvironment.sandboxMode(
+            "sandbox": .string(CodexSandbox.sandboxMode(
                 containerized: containerized, requested: run.sandbox).rawValue),
         ]
         if let model = run.model { params["model"] = .string(model) }
-        if let instructions = CodexRuntimeEnvironment.developerInstructions(
-            for: run, containerized: containerized)
-        {
+        if let instructions = developerInstructions {
             params["developerInstructions"] = .string(instructions)
         }
         return params
+    }
+
+    /// The thread params for `run` with the host's developer instructions.
+    private func threadRuntimeParams(for run: RunSpec, isHostRun: Bool) -> [String: JSONValue] {
+        Self.threadRuntimeParams(
+            for: run, isHostRun: isHostRun, approvalPolicy: configuration.approvalPolicy,
+            developerInstructions: hostData.developerInstructions(run, !isHostRun))
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -287,11 +251,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
     private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
-        let endpoint = NucleicToolEndpoint.resolved(
-            host: host, processHost: processHost, containerManager: containerManager,
-            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
-            now: configuration.now)
+        let endpoint = backendHost.toolEndpoint()
         leasedEndpoint = endpoint
         return endpoint
     }
@@ -309,16 +269,16 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             },
             cancelRun: { [weak self] in await self?.cancelForBridgedTool() })
         if gatesEdits {
+            let endedDenial = backendHost.policy.endedSessionEditDenial
             callbacks.preToolUse = { [weak self] call in
                 guard let self else {
-                    return .deny(reason: "This Nucleic session has ended; stop editing.")
+                    return .deny(reason: endedDenial)
                 }
                 return await self.gatePreToolUse(call)
             }
         }
-        let lease = try await endpoint.leaseForRun(
-            run, backend: .codex, placement: placement, approvals: approvals,
-            now: configuration.now, callbacks: callbacks)
+        let lease = try await endpoint.leaseRun(
+            run, backend: .codex, placement: placement, host: backendHost, callbacks: callbacks)
         activeLease = lease
         bridgedMCPServerNames = Set(
             lease.servers.filter { if case .http = $0.transport { return true } else { return false } }
@@ -370,6 +330,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         let token = AgentPrewarmHandle(identity: request.identity)
         let gate = AgentPrewarmGate()
         warmCredentialEnvironment = nil
+        let host = backendHost.runtime
         let task = Task {
             do {
                 if let host {
@@ -407,7 +368,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         else { throw AgentPrewarmError.stale }
         guard FileManager.default.contents(atPath: token.identity.nativePath) == warm.nativeBytes
         else { throw AgentPrewarmError.stale }
-        if let host {
+        if let host = backendHost.runtime {
             let refreshed = try await host.credentials.agentEnvironment(
                 for: Self.id, placement: warm.request.run.container.map { .container($0) } ?? .host)
             // Environment credentials are immutable in the child. Rotation requires a cold
@@ -493,35 +454,34 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
-        self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
+        // Each launch path below sets the gated server names from its lease (or clears them for a
+        // host run that takes none) before any approval can arrive.
+        self.bridgedMCPServerNames = []
         // The lease says which native roles to block; a run that takes no lease still blocks them
-        // under the same fail-closed rule.
-        var nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
-            blocking: NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .codex))
-        let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
+        // under the host's same fail-closed rule.
+        var nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
+            blocking: backendHost.policy.nativeRolesWithoutLease(run, .codex))
+        let contextWindowArgs = hostData.contextWindowArguments(run.model)
 
         let stderrTail = CodexStderrTail()
         do {
             // 1. Spawn `codex app-server` — inside the shared control container (stdio over vsock)
             // when this run carries a vsock control socket, else on the host. Gated on that signal,
             // so default behavior is unchanged. (Requires `codex` + its auth in the sandbox image.)
-            // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
-            // run's lifetime (shredded when this `do` block exits — after the agent process ends). A
-            // containerized run gets the key via `provision` (cspec.env). No-op when unset.
+            // Host-run (unsandboxed) agent: the host's run environment (its managed git credentials)
+            // for the run's lifetime (shredded when this `do` block exits — after the agent process
+            // ends). A containerized run gets its credentials through the container spec.
             // The workspace port this run would launch through answers whether it can be
-            // containerized (A2 P9 prep), so the decision does not read the container manager.
-            let workspacePort = NucleicWorkspaceExec.resolved(
-                host: host, processHost: processHost, containerManager: containerManager,
-                endpoint: resolveToolEndpoint())
+            // containerized (A2 P9 prep), so the decision does not read a container manager.
+            let workspacePort = backendHost.workspaces(endpoint: resolveToolEndpoint())
             let containerized = workspacePort.servesContainers
-                && run.container?.controlSocketHostPath != nil
+                && run.container?.relayedControlSocketPath != nil
             let isHostRun = !containerized
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
-                let (e, c) = GitHubCredentialProvisioner.provisionHost()
+                let (e, c) = backendHost.policy.hostRunEnvironment()
                 hostManagedGitEnv = e
-                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
                 hostManagedGitCleanup = c
             } else {
                 hostManagedGitCleanup = {}
@@ -537,7 +497,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 let endpoint = resolveToolEndpoint()
                 let lease = try await leaseTools(
                     run, placement: .container(cspec), on: endpoint, gatesEdits: true)
-                nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
                     blocking: lease.nativeRolesToBlock)
                 // The workspace port brings the container up under a lease and binds its control
                 // socket to the leased server in the platform's order (A2 P6).
@@ -553,11 +513,11 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 }
                 runAttachment = attachment
                 containerTurnActivityPublisher = attachment.map {
-                    BackendRunActivity(workspaces: workspaces, attachment: $0)
+                    WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
-                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                let externalMCPArgs = backendHost.policy.allowsExternalMCP(run.model)
                     ? []
                     : ["-c", "mcp_servers={}"]
                 // Git/gh/command interceptor: Codex's in-container shims POST observed ops to the
@@ -595,14 +555,14 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                         cwd: cspec.workdir, env: env, stdinMode: .pipe),
                     in: workspace, as: nil)
             } else {
-                let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+                let externalMCPArgs = backendHost.policy.allowsExternalMCP(run.model)
                     ? [] : ["-c", "mcp_servers={}"]
                 var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
                 var mcpArgs: [String] = []
-                if let mcp = run.mcp, !mcp.bridged.isEmpty {
+                if hostData.hostRunLeasesTools(run) {
                     let lease = try await leaseTools(
                         run, placement: .host, on: resolveToolEndpoint(), gatesEdits: false)
-                    nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                    nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
                         blocking: lease.nativeRolesToBlock)
                     // Only the host's proxied servers: a host run reaches the host's own tools natively.
                     env[lease.tokenEnvVar] = lease.token
@@ -620,16 +580,19 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                     cwd: run.worktree,
                     env: env,
                     stdinMode: .pipe)
-                handle = try await processHost.launch(spec)
+                handle = try await backendHost.hostRuns.launch(spec)
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
 
+            let debugStderrKey = backendHost.policy.debugStderrKey
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
                     let text = String(decoding: line, as: UTF8.self)
                     stderrTail.append(text)
-                    if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
+                    if let debugStderrKey,
+                        ProcessInfo.processInfo.environment[debugStderrKey] != nil
+                    {
                         FileHandle.standardError.write(Data(("codex-stderr: " + text + "\n").utf8))
                     }
                 }
@@ -646,7 +609,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             // `capabilities` and `clientInfo.title` are required-nullable in the schema.
             _ = try await rpc.request("initialize", params: .object([
                 "clientInfo": .object([
-                    "name": .string(configuration.clientName),
+                    "name": .string(configuration.clientName ?? backendHost.policy.clientName),
                     "title": .null,
                     "version": .string(configuration.clientVersion),
                 ]),
@@ -661,16 +624,12 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 // All environment settings are overrides accepted by thread/resume. Reapply them
                 // every turn: besides honoring current settings, this repairs older threads whose
                 // persisted workspace-write policy would otherwise attempt nested bwrap here.
-                var resumeParams = Self.threadRuntimeParams(
-                    for: run, isHostRun: isHostRun,
-                    approvalPolicy: configuration.approvalPolicy)
+                var resumeParams = threadRuntimeParams(for: run, isHostRun: isHostRun)
                 resumeParams["threadId"] = .string(resumeThreadID)
                 if let cwd = stepResume?.resumeCWD { resumeParams["cwd"] = .string(cwd) }
                 threadResult = try await rpc.request("thread/resume", params: .object(resumeParams))
             } else {
-                var startParams = Self.threadRuntimeParams(
-                    for: run, isHostRun: isHostRun,
-                    approvalPolicy: configuration.approvalPolicy)
+                var startParams = threadRuntimeParams(for: run, isHostRun: isHostRun)
                 startParams["cwd"] = .string(run.worktree)
                 threadResult = try await rpc.request("thread/start", params: .object(startParams))
             }
@@ -697,7 +656,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                         toolNames: [],
                         nativeTranscriptPath: thread["path"]?.stringValue)),
                 nativeType: "thread/start")
-            if configuration.stepBoundaries {
+            if stepBoundaries {
                 startStepTracking(run: run, rolloutPath: thread["path"]?.stringValue)
             }
 
@@ -726,16 +685,17 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             ]
             // `effort` is a per-turn override; only forward a value codex accepts as a
             // `ReasoningEffort` so an unrecognized string can't fail the turn. GPT-6 accepts
-            // `max`; `ultra` is the Sol-only option Nucleic labels “Pro”. The plan is the host's
-            // credential fact (the host Codex login's plan); no host = read the login directly.
+            // `max`; `ultra` is the Sol-only option a host may label “Pro”. The plan is the host's
+            // credential fact (the host Codex login's plan); no host = the embedder's own read.
             let codexPlan: String?
-            if let host {
+            if let host = backendHost.runtime {
                 codexPlan = await host.credentials.subscriptionPlan(.codexAuth)
             } else {
-                codexPlan = CodexAuthFile.currentSubscriptionPlanType()
+                codexPlan = hostData.subscriptionPlanWithoutHost()
             }
             if let effort = Self.acceptedReasoningEffort(
-                run.effort, model: run.model, codexPro: codexPlan == "pro") {
+                run.effort, model: run.model, codexPro: codexPlan == "pro",
+                supportsMaxEffort: hostData.supportsMaxEffort) {
                 turnParams["effort"] = .string(effort)
             }
             // `model` is a per-turn override too ("this turn and subsequent turns"). The thread
@@ -866,15 +826,17 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     }
 
     /// Normalize a UI effort to a Codex-supported wire value. Kept pure for contract tests.
-    nonisolated static func acceptedReasoningEffort(
-        _ effort: String?, model: String?, codexPro: Bool
+    /// `supportsMaxEffort` is the host's rule for which models take `max`.
+    public nonisolated static func acceptedReasoningEffort(
+        _ effort: String?, model: String?, codexPro: Bool,
+        supportsMaxEffort: (String?) -> Bool
     ) -> String? {
         guard let effort = effort?.lowercased() else { return nil }
         if effort == "ultra" {
             return model == "gpt-6.1-sol" && codexPro ? effort : nil
         }
         if effort == "max" {
-            return EffortLadder.supportsMaxEffort(model) ? effort : nil
+            return supportsMaxEffort(model) ? effort : nil
         }
         guard ["minimal", "low", "medium", "high", "xhigh"].contains(effort) else { return nil }
         return effort
@@ -883,7 +845,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// True only for the resolver failures emitted by Codex's response-stream client inside the
     /// Linux sandbox. Kept pure for regression tests: an ordinary 5xx, transport disconnect, or
     /// "error sending request" must retain Codex's own retry behavior without cycling networking.
-    nonisolated static func reportsSandboxDNSFailure(method: String, params: JSONValue) -> Bool {
+    public nonisolated static func reportsSandboxDNSFailure(method: String, params: JSONValue) -> Bool {
         guard method == "error" else { return false }
         let detail = params["error"]?["additionalDetails"]?.stringValue
             ?? params["additionalDetails"]?.stringValue
@@ -947,8 +909,8 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     public nonisolated func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
         -> AsyncThrowingStream<AgentEvent, Error>
     {
-        guard configuration.stepBoundaries else {
-            return ClaudeStepBoundary.failedStream(
+        guard stepBoundaries else {
+            return Self.failedStream(
                 BackendError.unsupported("Codex step boundaries are off for this backend"))
         }
         let plan: CodexStepBoundary.ResumePlan
@@ -958,9 +920,9 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 rolloutPath: CodexStepBoundary.localRolloutPath(
                     checkpoint: checkpoint, spec: spec))
         } catch {
-            return ClaudeStepBoundary.failedStream(error)
+            return Self.failedStream(error)
         }
-        let run = Self.runSpec(resuming: spec)
+        let run = hostData.resumeRun(spec)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 await self.runStepResume(plan: plan, run: run, continuation: continuation)
@@ -980,12 +942,17 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
 
     // MARK: - A4 step boundaries (CodexStepBoundary)
 
-    public nonisolated var supportsStepBoundaries: Bool { configuration.stepBoundaries }
+    public nonisolated var supportsStepBoundaries: Bool { stepBoundaries }
+
+    /// A stream that fails with `error` and yields nothing (a refused resume).
+    private nonisolated static func failedStream(_ error: Error) -> AsyncThrowingStream<AgentEvent, Error> {
+        AsyncThrowingStream { $0.finish(throwing: error) }
+    }
 
     /// Arm a pause at the next durable `function_call_output` and wait until the app-server has
     /// been killed there. The run's stream then ends with no `runFinished`.
     public func pauseAtNextStep() async throws -> AgentStepCheckpoint {
-        guard configuration.stepBoundaries else {
+        guard stepBoundaries else {
             throw BackendError.unsupported("Codex step boundaries are off for this backend")
         }
         guard handle != nil, stepTracker != nil, stepPauseWaiter == nil else {
@@ -1090,14 +1057,11 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
 
     /// Arbitrate one codex tool call before it runs — reached from the container's `PreToolUse` hook
     /// rather than an approval request, because codex only *asks* about a patch its approval policy
-    /// doesn't already allow. The contract lives in ``CodexToolGate/arbitrate(_:sessionID:worktreeRoot:coordinator:)``,
+    /// doesn't already allow. The contract is the host's edit gate (``CodexHostData/preToolUseGate``),
     /// shared with `codex exec`.
-    func gatePreToolUse(_ call: MCPApprovalServer.PreToolUseCall) async
-        -> MCPApprovalServer.PreToolUseDecision
-    {
-        await CodexToolGate.arbitrate(
-            call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
+    func gatePreToolUse(_ call: PreToolUseCall) async -> PreToolUseDecision {
+        await hostData.preToolUseGate(
+            call, sessionID ?? SessionID(rawValue: "unknown"), agentShellWorkdir)
     }
 
     private func interruptCurrentTurn() async {
@@ -1155,33 +1119,30 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     private func handleReviewApproval(
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection, legacy: Bool
     ) async {
-        let fields = Self.reviewApprovalFields(
-            request, policy: NucleicApprovalPolicyAdapter.resolved(host))
+        let policy = backendHost.approvalPolicy
+        let fields = Self.reviewApprovalFields(request, policy: policy)
         func reply(for decision: Decision) -> JSONValue {
             legacy
                 ? CodexDecisionMapping.reviewReplyV1(for: decision)
                 : CodexDecisionMapping.reviewReply(for: decision)
         }
 
-        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
-        // a call reaching into another Nucleic project means the prompt was typed in the wrong
-        // project. The store parks the call on the card and returns a match only if the user
+        // Project-scope guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
+        // a call reaching into another of the host's projects means the prompt was typed in the
+        // wrong project. The host parks the call on its card and answers a refusal only if the user
         // chose to restart elsewhere, in which case the call is refused.
-        if let conflictCoordinator, let sessionID {
-            let match: ProjectMisrouteMatch?
+        if let scopeDenial = backendHost.policy.scopeDenial, let sessionID {
+            let denial: String?
             if fields.toolName == "Bash", let command = fields.input["command"]?.stringValue {
-                match = await conflictCoordinator.checkProjectScope(
-                    sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+                denial = await scopeDenial(sessionID, .command(command, workdir: agentShellWorkdir))
             } else {
-                match = await conflictCoordinator.checkProjectScope(
-                    sessionID: sessionID,
-                    paths: GenericRiskClassifier.referencedPaths(
-                        toolName: fields.toolName, input: fields.input))
+                denial = await scopeDenial(
+                    sessionID,
+                    .paths(GenericRiskClassifier.referencedPaths(
+                        toolName: fields.toolName, input: fields.input)))
             }
-            if let match {
-                try? await rpc.reply(
-                    to: request.id,
-                    result: reply(for: .deny(reason: ProjectMisroutePrompt.denial(match: match))))
+            if let denial {
+                try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: denial)))
                 return
             }
         }
@@ -1198,56 +1159,46 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
                 clearance = await editGate.clearShellWrites(
                     session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
                     workdir: agentShellWorkdir, toolCallID: request.params["itemId"]?.stringValue)
-            } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
+            } else if let reason = backendHost.policy.shellWriteDenialWithoutGate(command) {
                 clearance = .deny(reason: reason)
             } else {
                 clearance = .clear
             }
-            if let reason = clearance.denialReason {
+            if let reason = clearance.agentRefusal {
                 try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
                 return
             }
         }
 
-        // Auto-allow Nucleic's own MCP tools: our `nucleic` server already gates each tool through
-        // Nucleic's UI/handlers, so Codex must never double-prompt for them (Nucleic still owns the
-        // gate — no permission is bypassed). A no-op for Codex builds that don't route MCP tool
-        // approvals through this channel; belt-and-suspenders per RUNTIME §5.
-        if Self.concernsNucleicMCP(request, bridgedServerNames: bridgedMCPServerNames) {
+        // Auto-allow the host's own MCP tools: the host's server already gates each tool through its
+        // UI/handlers, so Codex must never double-prompt for them (the host still owns the gate — no
+        // permission is bypassed). A no-op for Codex builds that don't route MCP tool approvals
+        // through this channel; belt-and-suspenders per RUNTIME §5.
+        if concernsGatedServer(request) {
             try? await rpc.reply(to: request.id, result: reply(for: .allow()))
             return
         }
 
-        // Conflict pre-check (Nucleic Control): a file-change edit acquires locks on its paths before
-        // the patch applies. **Secondary gate.** Codex sends this approval only when its policy
-        // doesn't already allow the write, which under Nucleic's config (on-request + a container's
-        // danger-full-access) is never — the `PreToolUse` hook (``CodexToolGate``) is the gate that
+        // Conflict pre-check (the host's lock system): a file-change edit acquires locks on its
+        // paths before the patch applies. **Secondary gate.** Codex sends this approval only when its
+        // policy doesn't already allow the write, which under a host container's config (on-request +
+        // danger-full-access) is never — the `PreToolUse` hook (the host's edit gate) is the gate that
         // actually fires. This path still matters for a run whose policy does ask, and double
         // arbitration is free (a path this session already holds re-grants instantly). Runs ahead of
         // the always-rule cache so an "always allow" can't slip a conflicting edit past. The approval
         // carries no paths, so use the ones captured from its fileChange item. On deferred/cancelled
         // (or an update-on-grant re-ground) deny, so Codex doesn't apply; its natural retry re-grants.
-        if let conflictCoordinator,
+        if let arbitrateEdit = backendHost.policy.arbitrateEdit,
             request.method == "item/fileChange/requestApproval"
                 || request.method == "applyPatchApproval",
             let itemId = request.params["itemId"]?.stringValue,
             let paths = fileChangePathsByItem[itemId], !paths.isEmpty
         {
-            let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: paths,
-                toolUseID: itemId)
-            switch outcome.resolution {
-            case .deferred, .cancelled:
-                // A scope refusal (LOCKING §11.3) carries text the agent needs to read, so pass it
-                // as the denial reason instead of the bare deny used for ordinary contention.
-                try? await rpc.reply(
-                    to: request.id, result: reply(for: .deny(reason: outcome.denialNotice)))
+            let verdict = await arbitrateEdit(
+                sessionID ?? SessionID(rawValue: "unknown"), paths, itemId)
+            if case .deny(let reason) = verdict {
+                try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: reason)))
                 return
-            case .proceed, .noConflict:
-                if outcome.refreshNotice != nil {
-                    try? await rpc.reply(to: request.id, result: reply(for: .deny(reason: nil)))
-                    return
-                }
             }
         }
 
@@ -1258,10 +1209,10 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             return
         }
 
-        if NucleicApprovalPolicy.shouldAutoApprove(
+        if AgentHostPolicy.shouldAutoApprove(
             autoApprove: autoApprove, risk: fields.risk,
-            requiresExplicitUserDecision: NucleicApprovalPolicy.requiresExplicitUserDecision(
-                toolName: fields.toolName, input: fields.input))
+            requiresExplicitUserDecision: backendHost.policy.requiresExplicitUserDecision(
+                toolName: fields.toolName, input: fields.input, fallback: policy))
         {
             try? await rpc.reply(to: request.id, result: reply(for: .allow()))
             return
@@ -1292,9 +1243,9 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         _ request: JSONRPCConnection.InboundRequest, rpc: JSONRPCConnection
     ) async {
         let requested = request.params["permissions"] ?? .object([:])
-        // Auto-allow permission grants that concern Nucleic's own `nucleic` MCP server — Nucleic
-        // already gates those tools itself, so re-prompting here would be a redundant second gate.
-        if Self.concernsNucleicMCP(request, bridgedServerNames: bridgedMCPServerNames) {
+        // Auto-allow permission grants that concern the host's own MCP server — the host already
+        // gates those tools itself, so re-prompting here would be a redundant second gate.
+        if concernsGatedServer(request) {
             try? await rpc.reply(
                 to: request.id,
                 result: CodexDecisionMapping.permissionsReply(
@@ -1325,16 +1276,22 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         }
     }
 
-    /// Whether an inbound approval request concerns Nucleic's own MCP server or a user MCP server
-    /// bridged through Nucleic's proxy. Those tools are already gated by Nucleic's handlers/UI, so
-    /// such an approval is auto-allowed rather than double-prompted. Container-local server names
-    /// are deliberately not supplied here and retain Codex's normal approval flow.
-    static func concernsNucleicMCP(
-        _ request: JSONRPCConnection.InboundRequest,
-        bridgedServerNames: Set<String> = []
+    /// Whether `request` concerns a server the host already gates: its own (the policy's
+    /// `gatedServerName`) or one of this run's bridged servers.
+    private func concernsGatedServer(_ request: JSONRPCConnection.InboundRequest) -> Bool {
+        var serverNames = bridgedMCPServerNames
+        serverNames.insert(backendHost.policy.gatedServerName)
+        return Self.concernsGatedServer(request, serverNames: serverNames)
+    }
+
+    /// Whether an inbound approval request concerns one of `serverNames`: the host's own MCP server or
+    /// a user MCP server bridged through the host's proxy. Those tools are already gated by the
+    /// host's handlers/UI, so such an approval is auto-allowed rather than double-prompted.
+    /// Container-local server names are deliberately not supplied and retain Codex's normal approval
+    /// flow.
+    public static func concernsGatedServer(
+        _ request: JSONRPCConnection.InboundRequest, serverNames: Set<String>
     ) -> Bool {
-        var serverNames = bridgedServerNames
-        serverNames.insert("nucleic")
         let p = request.params
         for key in ["server", "serverName", "mcpServer"] {
             if let name = p[key]?.stringValue, serverNames.contains(name) { return true }
@@ -1346,36 +1303,36 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         }
         // Nested shapes: a guardian permission request identifies the call under
         // `permissions[].mcpToolCall.{toolName,connectorName}` (and snake_case in the core payloads)
-        // rather than at the top level, so the checks above missed it entirely and Nucleic's own
+        // rather than at the top level, so the checks above missed it entirely and the host's own
         // tools fell through to a generic "Grant permissions" prompt — or, with no channel able to
         // answer, to a denial. See CodexGateOwnership for the launch-side half of this.
-        return containsNucleicMCPIdentity(p, serverNames: serverNames, depth: 0)
+        return containsGatedServerIdentity(p, serverNames: serverNames, depth: 0)
     }
 
     /// Keys Codex may carry the *server*/connector identity under, across its camelCase app-server
-    /// protocol and the snake_case guardian payloads. Matched only against an exact `nucleic`.
-    private static let nucleicServerKeys: Set<String> = [
+    /// protocol and the snake_case guardian payloads. Matched only against an exact server name.
+    private static let gatedServerKeys: Set<String> = [
         "server", "serverName", "server_name", "mcpServer", "mcp_server",
         "connector", "connectorName", "connector_name", "connectorId", "connector_id",
     ]
 
     /// Keys carrying the tool's own *identity*. Matched against the qualified `mcp__<server>__`
     /// prefix and the bare `<server>__` one Codex sometimes reports — but never against a bare
-    /// server name, because keys this generic (`name`) collide with unrelated payload fields, and
-    /// this project is itself named "nucleic"; a bare match could auto-allow an unrelated command
-    /// approval.
-    private static let nucleicToolKeys: Set<String> = [
+    /// server name, because keys this generic (`name`) collide with unrelated payload fields, and a
+    /// project can be named like its host's server; a bare match could auto-allow an unrelated
+    /// command approval.
+    private static let gatedToolKeys: Set<String> = [
         "tool", "toolName", "tool_name", "name",
     ]
 
     /// Keys carrying a human-facing *title*. Free-form text the agent composes, so only the
     /// unambiguous `mcp__<server>__` prefix counts: a server named `git` must not make every
     /// `git: push` or `git.push` title skip its approval.
-    private static let nucleicToolTitleKeys: Set<String> = ["toolTitle", "tool_title"]
+    private static let gatedToolTitleKeys: Set<String> = ["toolTitle", "tool_title"]
 
-    /// Recursively look for an already Nucleic-gated MCP server identity anywhere in an approval
+    /// Recursively look for an already host-gated MCP server identity anywhere in an approval
     /// payload. Depth-bounded so a pathological payload can't spin.
-    private static func containsNucleicMCPIdentity(
+    private static func containsGatedServerIdentity(
         _ value: JSONValue, serverNames: Set<String>, depth: Int
     ) -> Bool {
         guard depth <= 6 else { return false }
@@ -1383,17 +1340,17 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         case .object(let fields):
             for (key, field) in fields {
                 if let name = field.stringValue {
-                    if nucleicServerKeys.contains(key), serverNames.contains(name) { return true }
-                    if nucleicToolKeys.contains(key), toolName(name, belongsToAny: serverNames) {
+                    if gatedServerKeys.contains(key), serverNames.contains(name) { return true }
+                    if gatedToolKeys.contains(key), toolName(name, belongsToAny: serverNames) {
                         return true
                     }
-                    if nucleicToolTitleKeys.contains(key),
+                    if gatedToolTitleKeys.contains(key),
                         serverNames.contains(where: { name.hasPrefix("mcp__\($0)__") })
                     {
                         return true
                     }
                 }
-                if containsNucleicMCPIdentity(
+                if containsGatedServerIdentity(
                     field, serverNames: serverNames, depth: depth + 1)
                 {
                     return true
@@ -1402,7 +1359,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
             return false
         case .array(let items):
             return items.contains {
-                containsNucleicMCPIdentity($0, serverNames: serverNames, depth: depth + 1)
+                containsGatedServerIdentity($0, serverNames: serverNames, depth: depth + 1)
             }
         default:
             return false
@@ -1419,7 +1376,7 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
     /// approval becomes a `Bash{command}` call (shared risk classifier + command-summary UI);
     /// a file-change approval carries no path in its params (it references the already-announced
     /// `fileChange` item by id), so it surfaces as a `.write` with an explanatory title.
-    static func reviewApprovalFields(
+    public static func reviewApprovalFields(
         _ request: JSONRPCConnection.InboundRequest, policy: any HydrangeaApprovalPolicy
     ) -> (toolName: String, input: JSONValue, title: String, risk: Risk) {
         let p = request.params

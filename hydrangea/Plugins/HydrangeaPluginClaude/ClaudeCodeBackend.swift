@@ -1,44 +1,30 @@
 import Foundation
-import HydrangeaCore
-import HydrangeaPluginClaude
-#if canImport(os)
-import os
-#endif
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
-private let containerSpawnLog = Logger(subsystem: "com.nucleic", category: "container.spawn")
+// The Claude Code backend, as the Claude plugin's (A2 P11b). It reaches its host only through
+// `AgentBackendHost` (the runtime ports, the host-run launcher, its approval broker, the adoption
+// seam, a log sink and the host's product policy) and `ClaudeHostData` (the host's tool names,
+// wording, file names, model proxy and step-hook route). The app builds both over its own services
+// (`Sources/NucleicCore/Claude/ClaudeCodeBackend+Nucleic.swift`), so the legacy initializer and the
+// app-facing statics keep their shapes there.
 
-// `MCPBridgedRegistration` (what registering a run's bridged MCP servers did) moved to
-// `Runtime/NucleicProductTools.swift` with the registration itself.
-
-extension MCPContainerServer {
-    /// The per-server harness variable prefix secrets travel under. Per-server rather than global so
-    /// two servers that both want `API_KEY` cannot collide in one harness environment; uppercased
-    /// with every non-alphanumeric folded to `_` so the name is a portable shell identifier.
-    ///
-    /// Folding alone is not enough to keep the prefixes distinct — `github-api` and `github_api`
-    /// fold to the same thing, and so do `A-B` and `A_B` — so the prefix ends in a short hash of the
-    /// *unfolded* name. Two differently-named servers therefore never share a holder variable, which
-    /// is what would otherwise let one server's secret be handed to the other's command.
-    var harnessSecretEnvPrefix: String {
-        let folded = name.uppercased().unicodeScalars.map { scalar -> Character in
-            let isAlphanumeric = (scalar.value >= 48 && scalar.value <= 57)
-                || (scalar.value >= 65 && scalar.value <= 90)
-            return isAlphanumeric ? Character(scalar) : "_"
-        }
-        return "NUCLEIC_MCP_SECRET_\(String(folded))_\(MCPContainerServer.shortHash(of: name))"
-    }
-
-    /// ``shellLaunch(secretEnvPrefix:)`` under that prefix — the one call every harness makes, so
-    /// the prefix rule lives in exactly one place.
-    func harnessLaunch() -> (command: String, args: [String], harnessEnv: [String: String]) {
-        shellLaunch(secretEnvPrefix: harnessSecretEnvPrefix)
-    }
-}
-
-enum SpawnAttemptPhase: String, Sendable, CaseIterable {
+public enum SpawnAttemptPhase: String, Sendable, CaseIterable {
     case reserving, dialing, creating, connectingStdio, starting, awaitingInit, running
 
-    var backendDeadlineNanos: UInt64? {
+    /// The spawn phase an engine's exec phase reports, one for one; `.started` has no spawn phase of
+    /// its own (the attempt advances on its own evidence from there).
+    public init?(_ phase: WorkspaceExecPhase) {
+        switch phase {
+        case .reserving: self = .reserving
+        case .dialing: self = .dialing
+        case .starting: self = .starting
+        case .started: return nil
+        }
+    }
+
+    public var backendDeadlineNanos: UInt64? {
         switch self {
         // `reserving` covers ContainerControlPlane.bringUp, including first-use artifact downloads,
         // image unpacking, rootfs cloning, VM boot, and seeding. None of those preparation steps is
@@ -57,34 +43,36 @@ enum SpawnAttemptPhase: String, Sendable, CaseIterable {
     }
 }
 
-struct SpawnAttemptTimeoutError: Error, Sendable, CustomStringConvertible {
-    let attemptID: UUID
-    let containerName: String
-    let generation: UInt64?
-    let phase: SpawnAttemptPhase
-    let elapsedNanos: UInt64
+public struct SpawnAttemptTimeoutError: Error, Sendable, CustomStringConvertible {
+    public let attemptID: UUID
+    public let containerName: String
+    public let generation: UInt64?
+    public let phase: SpawnAttemptPhase
+    public let elapsedNanos: UInt64
 
-    var description: String {
+    public var description: String {
         "Container agent spawn timed out in phase \(phase.rawValue) after "
             + String(format: "%.1f", Double(elapsedNanos) / 1_000_000_000) + "s."
     }
 }
 
 /// Phase-timeout event surface for D4's "two attempts / same generation / 30 seconds" quorum.
-struct SpawnAttemptPhaseTimeoutEvent: Sendable {
-    let attemptID: UUID
-    let containerName: String
-    let generation: UInt64?
-    let phase: SpawnAttemptPhase
-    let elapsedNanos: UInt64
-    let occurredAt: Date
+public struct SpawnAttemptPhaseTimeoutEvent: Sendable {
+    public let attemptID: UUID
+    public let containerName: String
+    public let generation: UInt64?
+    public let phase: SpawnAttemptPhase
+    public let elapsedNanos: UInt64
+    public let occurredAt: Date
 }
 
-actor SpawnAttemptPhaseTimeoutEvents {
-    static let shared = SpawnAttemptPhaseTimeoutEvents()
+/// Where the spawn watchdog publishes its phase timeouts; the host's container manager subscribes
+/// for its quorum evidence.
+public actor SpawnAttemptPhaseTimeoutEvents {
+    public static let shared = SpawnAttemptPhaseTimeoutEvents()
     private var subscribers: [UUID: AsyncStream<SpawnAttemptPhaseTimeoutEvent>.Continuation] = [:]
 
-    func stream() -> AsyncStream<SpawnAttemptPhaseTimeoutEvent> {
+    public func stream() -> AsyncStream<SpawnAttemptPhaseTimeoutEvent> {
         let id = UUID()
         let (stream, continuation) = AsyncStream<SpawnAttemptPhaseTimeoutEvent>.makeStream(
             bufferingPolicy: .bufferingNewest(64))
@@ -95,202 +83,12 @@ actor SpawnAttemptPhaseTimeoutEvents {
         return stream
     }
 
-    func publish(_ event: SpawnAttemptPhaseTimeoutEvent) {
+    public func publish(_ event: SpawnAttemptPhaseTimeoutEvent) {
         for continuation in subscribers.values { continuation.yield(event) }
     }
 
     private func removeSubscriber(_ id: UUID) {
         subscribers.removeValue(forKey: id)
-    }
-}
-
-/// Thread-safe per-turn liveness record. Raw stdio callbacks arrive outside the backend actor while
-/// decoded/control milestones arrive on it, so this publisher owns the small synchronized record
-/// and an independent monotonic lease timer. It reports only exhaustion/resumption edges to the
-/// manager; high-volume byte and decoder timestamps stay local until needed for diagnosis.
-#if os(macOS)
-final class ContainerTurnActivityPublisher: @unchecked Sendable {
-    // D2's initial expected-activity lease and inexpensive observation cadence, both tunable here.
-    static let expectedActivityIdleLeaseNanos: UInt64 = 90_000_000_000
-    static let leaseCheckIntervalNanos: UInt64 = 1_000_000_000
-
-    private struct State {
-        var rawOutputAtNanos: UInt64?
-        var decodedEventAtNanos: UInt64?
-        var pendingControlAtNanos: UInt64?
-        var modelStreamOpenAtNanos: UInt64?
-        var lastEvent: ContainerTurnActivityKind?
-        var expectedActivity: ContainerTurnActivityKind?
-        var silenceOnsetNanos: UInt64?
-        var activityEpoch: UInt64 = 0
-        var exhausted = false
-        var stopped = false
-    }
-
-    private let lock = NSLock()
-    private var state = State()
-    private var leaseTask: Task<Void, Never>?
-    private let manager: ContainerManager
-    private let registration: ContainerAttachedRunRegistration
-
-    init(manager: ContainerManager, registration: ContainerAttachedRunRegistration) {
-        self.manager = manager
-        self.registration = registration
-    }
-
-    func start() {
-        lock.lock()
-        guard leaseTask == nil, !state.stopped else { lock.unlock(); return }
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.monitorLease()
-        }
-        leaseTask = task
-        lock.unlock()
-    }
-
-    /// Publish one timestamp and optionally begin/end an expectation. Ordinary raw/decoded progress
-    /// renews an already-open lease; declaring an expectation starts its silence onset at this event.
-    func publish(
-        _ kind: ContainerTurnActivityKind,
-        at nanos: UInt64 = DispatchTime.now().uptimeNanoseconds,
-        expectsActivity: Bool? = nil
-    ) {
-        lock.lock()
-        guard !state.stopped else { lock.unlock(); return }
-        let latest = [
-            state.rawOutputAtNanos, state.decodedEventAtNanos,
-            state.pendingControlAtNanos, state.modelStreamOpenAtNanos,
-        ].compactMap { $0 }.max()
-        if let latest, nanos < latest { lock.unlock(); return }
-        state.activityEpoch &+= 1
-        let activityEpoch = state.activityEpoch
-        let wasExhausted = state.exhausted
-        switch kind {
-        case .rawOutput: state.rawOutputAtNanos = nanos
-        case .decodedEvent: state.decodedEventAtNanos = nanos
-        case .pendingControl: state.pendingControlAtNanos = nanos
-        case .modelStreamOpen: state.modelStreamOpenAtNanos = nanos
-        }
-        state.lastEvent = kind
-        if let expectsActivity {
-            state.expectedActivity = expectsActivity ? kind : nil
-            state.silenceOnsetNanos = expectsActivity ? nanos : nil
-            state.exhausted = false
-        } else if state.expectedActivity != nil {
-            state.silenceOnsetNanos = nanos
-            state.exhausted = false
-        }
-        let resumed = wasExhausted && !state.exhausted
-        lock.unlock()
-
-        if resumed {
-            Task { [manager, registration] in
-                await manager.expectedActivityLeaseResumed(
-                    registration, activityEpoch: activityEpoch)
-            }
-        }
-    }
-
-    func stop() {
-        lock.lock()
-        state.stopped = true
-        let task = leaseTask
-        leaseTask = nil
-        lock.unlock()
-        task?.cancel()
-    }
-
-    private func monitorLease() async {
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: Self.leaseCheckIntervalNanos)
-            guard !Task.isCancelled else { return }
-            let now = DispatchTime.now().uptimeNanoseconds
-            guard let record = claimExhaustion(at: now) else { continue }
-            await manager.expectedActivityLeaseExhausted(
-                registration: registration, activity: record,
-                isCurrentEpoch: { [weak self] in
-                    self?.isCurrentExhaustion(record.activityEpoch) == true
-                })
-        }
-    }
-
-    /// Keep `NSLock` use out of the async monitor body (Swift 6 forbids direct lock/unlock calls
-    /// from async contexts) while retaining a synchronous, non-suspending claim operation.
-    private func claimExhaustion(at now: UInt64) -> ContainerTurnActivityRecord? {
-        lock.lock(); defer { lock.unlock() }
-        guard !state.stopped, !state.exhausted, let expected = state.expectedActivity,
-              let onset = state.silenceOnsetNanos,
-              now >= onset, now - onset >= Self.expectedActivityIdleLeaseNanos,
-              let lastEvent = state.lastEvent
-        else { return nil }
-        state.exhausted = true
-        return ContainerTurnActivityRecord(
-            activityEpoch: state.activityEpoch,
-            rawOutputAtNanos: state.rawOutputAtNanos,
-            decodedEventAtNanos: state.decodedEventAtNanos,
-            pendingControlAtNanos: state.pendingControlAtNanos,
-            modelStreamOpenAtNanos: state.modelStreamOpenAtNanos,
-            lastEvent: lastEvent,
-            expectedActivity: expected,
-            silenceOnsetNanos: onset,
-            leaseExhaustedAtNanos: now)
-    }
-
-    func isCurrentExhaustion(_ activityEpoch: UInt64) -> Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !state.stopped && state.exhausted && state.activityEpoch == activityEpoch
-    }
-}
-#endif
-
-/// Env-carried reporting seam through the existing ContainerManager/SandboxEngine signature. The
-/// app's `SandboxEngine.exec` boundary (`NucleicExecConventions`) strips this key from the child's
-/// environment and subscribes the attempt through ``phaseObserver(attemptID:)`` to the engine's
-/// `WorkspaceExec.onPhaseReport` (C1 D1), so the engine itself never reads the key.
-///
-/// The Claude backend no longer installs here (A2 P9 prep): its spawn attempt observes the exec
-/// through the workspace port (`launch(_:in:as:observing:)` with a ``WorkspaceSpawnObservation``),
-/// so only the app's env convention and ``spawnPhase(for:)`` remain. Both are app-side and leave
-/// this file when Claude becomes a plugin (P9d).
-final class ContainerSpawnPhaseHooks: @unchecked Sendable {
-    static let shared = ContainerSpawnPhaseHooks()
-    static let environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"
-    typealias Observer = @Sendable (SpawnAttemptPhase, UInt64?) -> Void
-
-    private let lock = NSLock()
-    private var observers: [String: Observer] = [:]
-
-    func install(id: UUID, observer: @escaping Observer) {
-        lock.lock(); observers[id.uuidString] = observer; lock.unlock()
-    }
-    func remove(id: UUID) {
-        lock.lock(); observers.removeValue(forKey: id.uuidString); lock.unlock()
-    }
-    func report(id: String?, phase: SpawnAttemptPhase, generation: UInt64?) {
-        guard let id else { return }
-        lock.lock(); let observer = observers[id]; lock.unlock()
-        observer?(phase, generation)
-    }
-
-    /// The engine-side observer for one spawn attempt's exec, or `nil` when the exec carries no
-    /// attempt. Engine phases map onto the attempt's phases one for one; `.started` has no spawn
-    /// phase of its own (the attempt advances on its own evidence from there) and is dropped.
-    func phaseObserver(attemptID: String?) -> (@Sendable (WorkspaceExecPhaseReport) -> Void)? {
-        guard let attemptID else { return nil }
-        return { [self] report in
-            guard let phase = Self.spawnPhase(for: report.phase) else { return }
-            self.report(id: attemptID, phase: phase, generation: report.generation)
-        }
-    }
-
-    static func spawnPhase(for phase: WorkspaceExecPhase) -> SpawnAttemptPhase? {
-        switch phase {
-        case .reserving: return .reserving
-        case .dialing: return .dialing
-        case .starting: return .starting
-        case .started: return nil
-        }
     }
 }
 
@@ -311,6 +109,8 @@ private final class SpawnAttempt: @unchecked Sendable {
     var reservationID: String { id.uuidString }
 
     private let lock = NSLock()
+    /// Where the attempt's breadcrumbs go (the host's container-spawn log).
+    private let sink: any HydrangeaLogSink
     private var generation: UInt64?
     private var phase: SpawnAttemptPhase = .reserving
     private var phaseStartedNanos = DispatchTime.now().uptimeNanoseconds
@@ -320,9 +120,10 @@ private final class SpawnAttempt: @unchecked Sendable {
     private var boundaryPending = true
     private var released = false
 
-    init(containerName: String) {
+    init(containerName: String, log sink: any HydrangeaLogSink) {
         self.containerName = containerName
-        log(phase: .reserving, ageNanos: 0, generation: nil, pid: nil, firstOutput: false)
+        self.sink = sink
+        self.log(phase: .reserving, ageNanos: 0, generation: nil, pid: nil, firstOutput: false)
     }
 
     func transition(to next: SpawnAttemptPhase, generation: UInt64?) {
@@ -482,8 +283,8 @@ private final class SpawnAttempt: @unchecked Sendable {
     ) {
         let generationText = generation.map { String($0) } ?? "unavailable"
         let pidText = pid.map { String($0) } ?? "unavailable"
-        containerSpawnLog.info(
-            "spawn attempt=\(self.id.uuidString, privacy: .public) reservation=\(self.reservationID, privacy: .public) container=\(self.containerName, privacy: .public) generation=\(generationText, privacy: .public) phase=\(phase.rawValue, privacy: .public) age_ms=\(ageNanos / 1_000_000, privacy: .public) pid=\(pidText, privacy: .public) first_output=\(firstOutput, privacy: .public)\(suffix, privacy: .public)")
+        sink.info(
+            "spawn attempt=\(self.id.uuidString) reservation=\(self.reservationID) container=\(self.containerName) generation=\(generationText) phase=\(phase.rawValue) age_ms=\(ageNanos / 1_000_000) pid=\(pidText) first_output=\(firstOutput)\(suffix)")
     }
 }
 
@@ -584,41 +385,16 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         public var processStallConfig: ProcessStallConfig
         public var now: @Sendable () -> Date
         /// A4 step boundaries (`ClaudeStepBoundary`): install the PreToolUse http hook, emit
-        /// `stepStarted`/`stepCompleted`, and honor `pauseAtNextStep()`. Off by default: the
-        /// mechanism is CLI-version coupled and B2 turns it on after a real-CLI end-to-end.
-        public var stepBoundaries: Bool
-
-        /// Developer setting for the step-boundary flags (this one and the Codex app-server's).
-        /// Tri-state like `HydrangeaCutoverSwitch`: `NUCLEIC_STEP_BOUNDARIES` (env) wins over the
-        /// `nucleic.runtime.stepBoundaries` UserDefaults string; `on`/`1`/`true`/`yes` enable,
-        /// `off`/`0`/`false`/`no` disable (an off-word in env beats an on-word in defaults), and
-        /// anything else leaves ``compiledDefault`` (off).
-        public enum StepBoundarySetting {
-            public static let envKey = "NUCLEIC_STEP_BOUNDARIES"
-            public static let defaultsKey = "nucleic.runtime.stepBoundaries"
-            public static let compiledDefault = false
-
-            public static func explicitSetting(
-                environment: [String: String] = ProcessInfo.processInfo.environment,
-                defaults: UserDefaults = .standard
-            ) -> Bool? {
-                let raw = environment[envKey] ?? defaults.string(forKey: defaultsKey)
-                switch raw?.lowercased() {
-                case "on", "1", "true", "yes": return true
-                case "off", "0", "false", "no": return false
-                default: return nil
-                }
-            }
-
-            public static func resolve(
-                environment: [String: String] = ProcessInfo.processInfo.environment,
-                defaults: UserDefaults = .standard
-            ) -> Bool {
-                explicitSetting(environment: environment, defaults: defaults) ?? compiledDefault
-            }
-
-            /// Read once per launch: the flag must not flip under a running session.
-            public static let launchValue: Bool = resolve()
+        /// `stepStarted`/`stepCompleted`, and honor `pauseAtNextStep()`. `nil` until a caller sets it:
+        /// the backend then takes its host's launch value (`AgentHostPolicy.stepBoundaries`, the host's
+        /// developer switch), which is off unless the host turns it on. The mechanism is CLI-version
+        /// coupled and B2 turns it on after a real-CLI end-to-end.
+        public var stepBoundarySetting: Bool?
+        /// Whether step boundaries are on: the explicit setting, else off. A backend resolves an unset
+        /// setting from its host (``ClaudeCodeBackend/supportsStepBoundaries``).
+        public var stepBoundaries: Bool {
+            get { stepBoundarySetting ?? false }
+            set { stepBoundarySetting = newValue }
         }
 
         public init(
@@ -633,9 +409,9 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             containerCommandTimeoutNanos: UInt64 = 30 * 60 * 1_000_000_000,
             processStallConfig: ProcessStallConfig = .default,
             now: @escaping @Sendable () -> Date = { Date() },
-            stepBoundaries: Bool = StepBoundarySetting.launchValue
+            stepBoundaries: Bool? = nil
         ) {
-            self.stepBoundaries = stepBoundaries
+            self.stepBoundarySetting = stepBoundaries
             self.executable = executable
             self.includePartialMessages = includePartialMessages
             self.allowedTools = allowedTools
@@ -669,7 +445,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     ///   connection completes in milliseconds; 60s only ever bounds a genuine failure.
     ///
     /// An explicit `RunSpec.extraEnv` still wins.
-    static let mcpTimeoutEnv: [String: String] = [
+    public static let mcpTimeoutEnv: [String: String] = [
         "MCP_TIMEOUT": "60000",
         "MCP_TOOL_TIMEOUT": "2147483647",
     ]
@@ -688,7 +464,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// (SIGINT→SIGKILL) and the container idle timeout, mirroring how `MCP_TOOL_TIMEOUT` above is pinned
     /// to Node's max for the human-in-the-loop calls that suspend just as long. An explicit
     /// ``RunSpec/extraEnv`` still wins (merged after, at both spawn sites).
-    static let printBackgroundWaitEnv: [String: String] = [
+    public static let printBackgroundWaitEnv: [String: String] = [
         "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS": "0",
     ]
 
@@ -704,7 +480,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// wall-clock timeout high — a human-in-the-loop call legitimately suspends indefinitely, bounded
     /// instead by the user's Stop and the container idle timeout. An explicit ``RunSpec/extraEnv`` still
     /// wins (merged after, at both spawn sites).
-    static let mcpToolIdleTimeoutEnv: [String: String] = [
+    public static let mcpToolIdleTimeoutEnv: [String: String] = [
         "CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT": "0",
     ]
 
@@ -717,7 +493,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// AND cannot exceed it (a per-call `timeout` argument is clamped to the max). A command that
     /// genuinely needs longer should run through `host_exec` (bounded instead by
     /// ``Configuration/hostCommandTimeoutNanos``). An explicit ``RunSpec/extraEnv`` still wins.
-    static let bashTimeoutEnv: [String: String] = [
+    public static let bashTimeoutEnv: [String: String] = [
         "BASH_DEFAULT_TIMEOUT_MS": "270000",
         "BASH_MAX_TIMEOUT_MS": "270000",
     ]
@@ -737,7 +513,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// assignment cannot inject an instruction that the selected model refuses. This preserves the
     /// requested Fable model; it is not fallback routing. An explicit ``RunSpec/extraEnv`` still wins
     /// for diagnostics.
-    static let batchingReminderEnv: [String: String] = [
+    public static let batchingReminderEnv: [String: String] = [
         "CLAUDE_CODE_TOASTY_THIMBLE": "0",
     ]
 
@@ -746,7 +522,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// tool timeout, plus the suppression for Claude Code's conflicting post-tool batching reminder.
     /// Both spawn sites start from this and then merge ``RunSpec/extraEnv`` (and, host-side, the
     /// Managed Git env) on top, so a per-run override wins.
-    static var pinnedChildEnv: [String: String] {
+    public static var pinnedChildEnv: [String: String] {
         mcpTimeoutEnv
             .merging(printBackgroundWaitEnv) { _, new in new }
             .merging(mcpToolIdleTimeoutEnv) { _, new in new }
@@ -762,66 +538,28 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// container when the probe confirms it dead. Generous enough never to false-fire on a slow
     /// cold container start; host runs are exempt (a host pipe either works at once or the spawn
     /// throws). See ``reportStalledSpawnIfSilent(stderrTail:)``.
-    static let firstOutputTimeoutNanos: UInt64 = 60 * 1_000_000_000
+    public static let firstOutputTimeoutNanos: UInt64 = 60 * 1_000_000_000
 
     private let configuration: Configuration
-    private let processHost: ProcessHost
-    /// The approval server a nested Codex, Grok or ACP runtime registers its tools on. This backend's
-    /// own runs lease their server from the host's tool endpoint instead (``leasedEndpoint``).
-    private let approvalServer: MCPApprovalServer
-    /// Vends the shared, token-multiplexed server for a Nucleic Control container, so every session
-    /// in that shared box reaches us at the container's single relayed control socket, and the
-    /// container's token proxy. A backend without a host builds its private endpoint over it; `nil`
-    /// (tests, host-only setups) → that endpoint gets a registry of its own.
-    private let approvalServerRegistry: ApprovalServerRegistry?
-    public let approvals: ApprovalCoordinator
-    /// Optional sandbox orchestrator. `nil` → always spawn on the host (default). When a
-    /// `RunSpec.container` is present and this is set, the run executes inside the container.
-    private let containerManager: ContainerManager?
-    /// Optional macOS-VM orchestrator. When set and `RunSpec.allowMacVMExec` is on, the `mac_vm_exec`
-    /// tool is exposed so the agent runs Mac-only work in this session's own isolated macOS VM (see
-    /// docs/MACOS_VM.md). `nil` (tests / no service) → the tool is never advertised.
-    private let macVMManager: MacVMManager?
-    /// Optional conflict coordinator used by the edit gate (internal project management).
-    private let conflictCoordinator: ConflictCoordinator?
-    /// The composed runtime host this backend was constructed with (platform plan A2). `nil` in
-    /// tests and the spike. The edit gate is reached through its port when present.
-    private let host: (any HydrangeaRuntimeHost)?
-    /// The lock system as the SDK port: the host's gate when a host is threaded, else the coordinator
-    /// wired at init (which conforms to the port itself).
-    private var editGate: (any HydrangeaEditGatePort)? {
-        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
-    }
-    /// Optional provider for Nucleic's mediated Claude subscription access token, refreshed on
-    /// demand. A HOST-run turn (no container) would otherwise let `claude` read its OWN credential
-    /// store (the macOS Keychain / `~/.claude`), which is NOT the login the user signed into through
-    /// Nucleic — so it fails with "OAuth session expired and could not be refreshed" when that
-    /// external login is stale. This supplies the mediated token as `CLAUDE_CODE_OAUTH_TOKEN`. `nil`
-    /// (tests / no broker) or a nil result → claude keeps its own auth. Container runs are unaffected
-    /// (the broker seeds their token via the container spec).
-    private let oauthTokenProvider: (@Sendable () async -> String?)?
+    /// Everything this backend reaches its host through: the runtime ports (or the embedder's own),
+    /// the host-run launcher, the approval broker, the adoption seam, the spawn log and the host's
+    /// product policy.
+    private let backendHost: AgentBackendHost
+    /// The host's Claude-specific data and ports: tool names, wording, file names, the model proxy
+    /// and the step-hook route.
+    private let hostData: ClaudeHostData
+    /// Whether step boundaries are on for this backend: the configuration's setting, else the host's.
+    private let stepBoundaries: Bool
+    /// The backend's own approval broker: `respond` resolves it, and the permission prompt suspends on
+    /// it.
+    public nonisolated var approvals: any HydrangeaApprovalBroker { backendHost.approvals }
+    /// The lock system as the SDK port: the host's gate when a host is threaded, else the embedder's.
+    private var editGate: (any HydrangeaEditGatePort)? { backendHost.editGate }
 
     private var handle: (any ProcessHandle)?
-    /// A host run's per-session loopback token proxy. Container runs instead lease one proxy from
-    /// ``ApprovalServerRegistry`` because every session in a shared container reaches the same
-    /// relayed Unix socket.
-    private var hostTokenProxy: ClaudeTokenProxy?
-    /// Memoized host-run base URL, so repeated turns reuse the one loopback listener.
-    private var hostTokenProxyBaseURL: String?
-    /// Translated host listeners are target-specific so genuine Claude runs retain the exact
-    /// existing OAuth proxy path while mid-session GPT/Grok model changes select the right lane.
-    private var hostTranslationTokenProxies: [TranslationTarget: ClaudeTokenProxy] = [:]
-    private var hostTranslationTokenProxyBaseURLs: [TranslationTarget: String] = [:]
-    private struct ContainerTokenProxyLease: Sendable, Equatable {
-        let containerName: String
-        let target: TranslationTarget?
-    }
-    /// The container + translation lane this backend leased. The registry shares one physical
-    /// model-dispatching listener while accounting logical leases by this pair.
-    private var containerTokenProxyLease: ContainerTokenProxyLease?
     /// The host tool endpoint this backend's own runs lease from (platform plan A2, P5): the host's when
-    /// one was threaded in, else a private one over this backend's own services. Nil until the first
-    /// run. Every backend resolves it through ``NucleicToolEndpoint/resolved`` and holds only the port.
+    /// one was threaded in, else the embedder's own. Nil until the first run; resolved once through
+    /// ``AgentBackendHost/toolEndpoint()`` and held only as the port.
     private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownRun()`.
     private var activeLease: ToolEndpointLease?
@@ -835,7 +573,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
-    private var containerTurnActivityPublisher: BackendRunActivity?
+    private var containerTurnActivityPublisher: WorkspaceRunActivity?
     #endif
     private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation? {
         didSet { platformEventPort.setContinuation(continuation) }
@@ -877,11 +615,10 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// Whether the current run is in auto-approve mode (set per run). Edit tools are routed
     /// through us even in auto mode for a conflict pre-check; on no-conflict they auto-allow.
     private var autoApprove = false
-    /// When set, native Claude Task/Agent spawns are blocked so delegation goes through
-    /// Nucleic's managed `nucleic_worker` tool, where model selection and lifecycle are enforced and
-    /// each worker is an observed session. True for every Orchestra supervisor (even if its Nucleic
-    /// spawner is temporarily unavailable, so the mode fails closed) and for a Control-project run
-    /// with the blocking worker spawner.
+    /// When set, native Claude Task/Agent spawns are blocked so delegation goes through the host's
+    /// managed worker tool, where model selection and lifecycle are enforced and each worker is an
+    /// observed session. Set from the lease's native roles, which fail closed for a supervisor whose
+    /// spawner is temporarily unavailable.
     private var blockNativeSubagentSpawns = false
     public private(set) var backendSessionID: String?
 
@@ -889,37 +626,25 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     /// sandboxed, else the host worktree. Set at run start and used to resolve a shell command's
     /// relative write targets into lockable paths before the command runs (docs/HYDRASHELL.md §5.2).
     private var agentShellWorkdir: String?
-    /// Ordered hand-off from the platform tools into this run's event stream; see
-    /// ``PlatformToolEventPort``. `continuation` and `sessionID` below keep it current.
-    private let platformEventPort = PlatformToolEventPort(backend: .claudeCode)
+    /// Ordered hand-off from the host's leased tools into this run's event stream; see
+    /// ``AgentEventPort``. `continuation` and `sessionID` below keep it current.
+    private let platformEventPort = AgentEventPort(backend: .claudeCode)
 
+    /// A Claude backend over `backendHost`, with the host's Claude data. An unset
+    /// ``Configuration/stepBoundarySetting`` takes the host's launch value
+    /// (``AgentHostPolicy/stepBoundaries``).
     public init(
-        configuration: Configuration = Configuration(),
-        processHost: ProcessHost = ProcessHost(),
-        approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        containerManager: ContainerManager? = nil,
-        macVMManager: MacVMManager? = nil,
-        conflictCoordinator: ConflictCoordinator? = nil,
-        approvalServerRegistry: ApprovalServerRegistry? = nil,
-        oauthTokenProvider: (@Sendable () async -> String?)? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil,
-        hostFactory: (any BackendHostFactory)? = nil
+        configuration: Configuration, backendHost: AgentBackendHost,
+        hostData: ClaudeHostData = ClaudeHostData()
     ) {
         self.configuration = configuration
-        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
-        self.approvalServer = approvalServer
-        self.approvals = approvals
-        self.containerManager = containerManager
-        self.macVMManager = macVMManager
-        self.conflictCoordinator = conflictCoordinator
-        self.host = host ?? hostFactory
-        self.approvalServerRegistry = approvalServerRegistry
-        self.oauthTokenProvider = oauthTokenProvider
+        self.backendHost = backendHost
+        self.hostData = hostData
+        self.stepBoundaries = configuration.stepBoundarySetting ?? backendHost.policy.stepBoundaries
     }
 
     /// The user resolved a live stall alert from the transcript: `kill` tears down the command's whole
-    /// process tree, otherwise the alert is just dismissed. See ``NucleicPlatformTools``.
+    /// process tree, otherwise the alert is just dismissed. The commands are the host's tools'.
     public func resolveProcessStall(stallID: String, kill: Bool) async {
         guard let endpoint = leasedEndpoint, let sessionID else { return }
         await endpoint.resolveProcessStall(session: sessionID, stallID: stallID, kill: kill)
@@ -947,15 +672,11 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
     ///
-    /// A backend without a host (tests, the spike) gets an endpoint of its own over the same services
-    /// and tool limits it was built with, whose brokers hand back this backend's coordinator.
+    /// A backend without a host (tests, the spike) gets its embedder's own endpoint, over the same
+    /// services and tool limits it was built with, whose brokers hand back this backend's broker.
     private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
-        let endpoint = NucleicToolEndpoint.resolved(
-            host: host, processHost: processHost, containerManager: containerManager,
-            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
-            configuration: NucleicPlatformToolConfiguration(configuration))
+        let endpoint = backendHost.toolEndpoint()
         leasedEndpoint = endpoint
         return endpoint
     }
@@ -969,96 +690,13 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
         var args = ["--resume", resume.backendSessionID]
         if resume.fork { args.append("--fork-session") }
-        return makeStream(run: Self.runSpec(forResume: resume), resumeArgs: args)
-    }
-
-    /// The `RunSpec` a resumed turn runs as. Every capability the CLI does not persist across
-    /// `--resume` has to be re-derived from the `ResumeSpec` here, so this mapping is the resume
-    /// path's whole contract with the launch-argument assembly below; it is a separate function so
-    /// tests can assert on it without spawning a CLI.
-    static func runSpec(forResume resume: ResumeSpec) -> RunSpec {
-        RunSpec(
-            sessionID: resume.sessionID,
-            worktree: resume.worktree,
-            prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model,
-            effort: resume.effort,
-            autoApprove: resume.autoApprove,
-            container: resume.container,
-            allowHostExec: resume.allowHostExec,
-            allowMacVMExec: resume.allowMacVMExec,
-            allowMacVMComputer: resume.allowMacVMComputer,
-            allowLinuxVMExec: resume.allowLinuxVMExec,
-            allowLinuxVMComputer: resume.allowLinuxVMComputer,
-            allowAgentContainers: resume.allowAgentContainers,
-            vmShareRoots: resume.vmShareRoots,
-            orchestraActive: resume.orchestraActive,
-            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
-            blockingWorkerSpawner: resume.blockingWorkerSpawner,
-            orchestraPlanHandler: resume.orchestraPlanHandler,
-            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
-            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
-            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
-            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
-            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
-            meshMessaging: resume.meshMessaging,
-            knowledge: resume.knowledge,
-            obsidian: resume.obsidian,
-            obsidianEvents: resume.obsidianEvents,
-            pullRequestReview: resume.pullRequestReview,
-            monitorEventSink: resume.monitorEventSink,
-            mcp: resume.mcp,
-            appendSystemPrompt: resume.appendSystemPrompt)
-    }
-
-    /// The `--allowedTools` entries for the host's tools that the lease actually advertises
-    /// (`ClaudeCommandLine.leasedAllowedTools`, A2 P9d): the pre-rename worker spelling rides along
-    /// with the current one.
-    static func leasedAllowedTools(
-        _ candidates: [String], advertised: [AdvertisedTool], serverName: String
-    ) -> [String] {
-        ClaudeCommandLine.leasedAllowedTools(
-            candidates, advertised: advertised, serverName: serverName,
-            aliases: [
-                MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName:
-                    MCPApprovalServer.qualifiedOrchestraWorkerToolName
-            ])
+        return makeStream(run: hostData.resumeRun(resume), resumeArgs: args)
     }
 
     /// The launch switches that remove the native tools in `roles` from Claude's built-in set
-    /// (`ClaudeCommandLine.nativeLaunchArguments`; the spelling `NativeSubagentPolicy` keeps).
-    static func nativeLaunchArguments(blocking roles: Set<NativeToolRole>) -> [String] {
+    /// (`ClaudeCommandLine.nativeLaunchArguments`).
+    public static func nativeLaunchArguments(blocking roles: Set<NativeToolRole>) -> [String] {
         ClaudeCommandLine.nativeLaunchArguments(blocking: roles)
-    }
-
-    /// The knowledge-graph tool names a run contributes to `--allowedTools`.
-    ///
-    /// Gated on the same `run.knowledge` condition as the single `registerKnowledge` call, so the
-    /// advertised set and the allowlist can never disagree. Re-applied on every turn — including
-    /// resumed ones — because the CLI does not persist `--allowedTools` across `--resume`.
-    static func knowledgeAllowedToolNames(for run: RunSpec) -> [String] {
-        guard run.knowledge != nil else { return [] }
-        return [
-            MCPApprovalServer.qualifiedKnowledgeSearchToolName,
-            MCPApprovalServer.qualifiedKnowledgeGetToolName,
-            MCPApprovalServer.qualifiedKnowledgeAddToolName,
-            MCPApprovalServer.qualifiedKnowledgeEditToolName,
-        ]
-    }
-
-    /// The unattended Obsidian reads a run contributes to `--allowedTools`. Gated on the same
-    /// `run.obsidian` condition as registration; mutations stay off this list so Claude routes them
-    /// through Nucleic's generic approval handler on every fresh or resumed turn.
-    static func obsidianAllowedToolNames(for run: RunSpec) -> [String] {
-        guard run.obsidian != nil else { return [] }
-        return [
-            MCPApprovalServer.qualifiedObsidianStatusToolName,
-            MCPApprovalServer.qualifiedObsidianListToolName,
-            MCPApprovalServer.qualifiedObsidianReadToolName,
-            MCPApprovalServer.qualifiedObsidianSearchToolName,
-            MCPApprovalServer.qualifiedObsidianGraphToolName,
-            MCPApprovalServer.qualifiedObsidianWatchToolName,
-        ]
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -1096,7 +734,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         // and makes that handler return early with a "skipped" reply — abandoning a hung command
         // without disturbing the rest of the turn. A non-skippable call or one already finished is a
         // harmless no-op (nothing matches).
-        guard MCPApprovalServer.isSkippable(toolName: call.name),
+        guard hostData.skippableToolNames.contains(call.name),
               let command = call.input["command"]?.stringValue
         else { return }
         guard let endpoint = leasedEndpoint, let lease = activeLease else { return }
@@ -1108,35 +746,16 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         terminating = true
         await approvals.cancelOutstanding(reason: "Session terminated")
         if let endpoint = leasedEndpoint, let sessionID {
-            // The leased tools are the host's, held per session: unsubscribe their Obsidian watches,
-            // kill armed `nucleic_monitor` watches (their processes are not the CLI's, so they would
-            // outlive the session as orphans), stop the VM hydrashell-spool poller and reap in-flight
-            // host and scratch-container commands. Before the `handle` guard below, which returns
-            // early for a session with no live CLI process: none of that may outlive the session.
+            // The leased tools are the host's, held per session: unsubscribe their watches, kill armed
+            // monitor watches (their processes are not the CLI's, so they would outlive the session as
+            // orphans), stop the VM shell-spool poller and reap in-flight host and scratch-container
+            // commands. Before the `handle` guard below, which returns early for a session with no
+            // live CLI process: none of that may outlive the session.
             await endpoint.endSession(sessionID)
-        } else {
-            // Release this backend's OWN approval server — its loopback TCP listener (host runs) or
-            // its per-session control socket (per-session containers), which would otherwise linger
-            // on disk after the session ends. Never the registry's shared server: other sessions in
-            // that container are still using it.
-            await approvalServer.stop()
         }
-        // Tear down the token proxy (its loopback TCP listener, or the relayed unix socket) if this
-        // session started one.
-        #if canImport(Network) || os(Linux)
-        await hostTokenProxy?.stop()
-        hostTokenProxy = nil
-        hostTokenProxyBaseURL = nil
-        for proxy in hostTranslationTokenProxies.values { await proxy.stop() }
-        hostTranslationTokenProxies.removeAll()
-        hostTranslationTokenProxyBaseURLs.removeAll()
-        #endif
-        if let containerTokenProxyLease {
-            await approvalServerRegistry?.releaseTokenProxy(
-                for: containerTokenProxyLease.containerName,
-                target: containerTokenProxyLease.target)
-            self.containerTokenProxyLease = nil
-        }
+        // Tear down the host's model proxy (its loopback listeners, or the relayed unix socket's lease)
+        // if this session's spawns started one.
+        await hostData.modelProxy?.shutdown()
         guard let handle else { return }
         handle.closeStdin()
         await handle.terminate()
@@ -1146,145 +765,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             activeLease = nil
             serverToken = nil
         }
-    }
-
-    /// Start (once) the session's host token proxy and return its `ANTHROPIC_BASE_URL`. Reused across
-    /// this session's turns. Returns nil if the platform has no loopback listener or the bind fails —
-    /// the caller then leaves `claude` on the static token alone (no regression, just no mid-turn
-    /// rotation).
-    private func ensureHostTokenProxyBaseURL(
-        tokenProvider: @escaping @Sendable () async -> String?
-    ) async -> String? {
-        #if canImport(Network) || os(Linux)
-        if let base = hostTokenProxyBaseURL { return base }
-        let proxy = ClaudeTokenProxy(tokenProvider: tokenProvider)
-        // This proxy serves only this backend's session, so its serves are that session's
-        // credential reads (C3 A6): the label and consumer reach the trace, never the token.
-        if let session = sessionID {
-            await proxy.setCredentialServedObserver(Self.brokerObserver(session: session))
-        }
-        do {
-            let port = try await proxy.start(host: "127.0.0.1")
-            let base = "http://127.0.0.1:\(port)"
-            hostTokenProxy = proxy
-            hostTokenProxyBaseURL = base
-            return base
-        } catch {
-            claudeAuthLog.error("Claude token proxy failed to start: \(String(describing: error), privacy: .public)")
-            return nil
-        }
-        #else
-        return nil
-        #endif
-    }
-
-    /// Start (once per target) a host translating proxy. Keeping these separate from
-    /// ``hostTokenProxy`` guarantees a genuine Claude SKU stays on its unchanged OAuth path.
-    private func ensureHostTranslationProxyBaseURL(
-        target: TranslationTarget
-    ) async -> String? {
-        #if canImport(Network) || os(Linux)
-        if let base = hostTranslationTokenProxyBaseURLs[target] { return base }
-        let proxy = ClaudeTokenProxy(
-            tokenProvider: { nil },
-            upstream: host.map {
-                TranslatingUpstream.make(target: target, credentialPort: $0.credentials)
-            } ?? TranslatingUpstream.make(target: target))
-        do {
-            let port = try await proxy.start(host: "127.0.0.1")
-            let base = "http://127.0.0.1:\(port)"
-            hostTranslationTokenProxies[target] = proxy
-            hostTranslationTokenProxyBaseURLs[target] = base
-            return base
-        } catch {
-            claudeAuthLog.error(
-                "Claude translation proxy failed to start: \(String(describing: error), privacy: .public)")
-            return nil
-        }
-        #else
-        _ = target
-        return nil
-        #endif
-    }
-
-    private static func applyTranslationEnvironment(
-        target: TranslationTarget, to environment: inout [String: String]
-    ) {
-        environment["ANTHROPIC_API_KEY"] = NucleicCredentialPort.translatedAPIKeyPlaceholder
-        environment.removeValue(forKey: "CLAUDE_CODE_OAUTH_TOKEN")
-        environment["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = target.backgroundModelID
-        environment["ANTHROPIC_DEFAULT_OPUS_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_DEFAULT_SONNET_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_DEFAULT_FABLE_MODEL"] = target.upstreamModelID
-        environment["ANTHROPIC_SMALL_FAST_MODEL"] = target.backgroundModelID
-        environment["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
-    }
-
-    /// Trace label of a Claude subscription token a broker served to a session.
-    nonisolated static let brokerCredentialLabel = "claude-oauth-token"
-
-    /// The observer a session-bound proxy reports through (C3 A6).
-    nonisolated static func brokerObserver(session: SessionID)
-        -> ClaudeTokenProxy.CredentialServedObserver
-    {
-        { consumer in
-            BrokerCredentialTap.emit(session, label: brokerCredentialLabel, consumer: consumer)
-        }
-    }
-
-    /// `provider` with this session's attribution: a successful read reports the token as served to
-    /// `session`. The container path's shared listener keeps only its FIRST lessee's provider (see
-    /// `ApprovalServerRegistry.acquireTokenProxy`), so only that lessee is attributed; a later
-    /// lessee's requests are unattributed, and the first lessee's trace also records what they read.
-    nonisolated static func brokerAttributed(
-        _ provider: @escaping @Sendable () async -> String?, session: SessionID?
-    ) -> @Sendable () async -> String? {
-        guard let session else { return provider }
-        return {
-            let token = await provider()
-            if let token, !token.isEmpty {
-                BrokerCredentialTap.emit(
-                    session, label: brokerCredentialLabel,
-                    consumer: ClaudeTokenProxy.credentialConsumer)
-            }
-            return token
-        }
-    }
-
-    /// Start (once) the session's token proxy on the relayed unix socket for a container run. Returns
-    /// whether it's listening — the caller sets `ANTHROPIC_BASE_URL` only then, so a bind failure
-    /// leaves `claude` on the static token rather than pointing it at a dead endpoint.
-    private func startContainerTokenProxy(
-        containerName: String,
-        socketPath: String,
-        target: TranslationTarget?,
-        tokenProvider: @escaping @Sendable () async -> String?
-    ) async -> Bool {
-        #if canImport(Network)
-        guard let approvalServerRegistry else { return false }
-        let requestedLease = ContainerTokenProxyLease(containerName: containerName, target: target)
-        if containerTokenProxyLease == requestedLease {
-            if await approvalServerRegistry.tokenProxyIsActive(
-                for: containerName, target: target) { return true }
-            containerTokenProxyLease = nil
-        }
-        if let previous = containerTokenProxyLease {
-            await approvalServerRegistry.releaseTokenProxy(
-                for: previous.containerName, target: previous.target)
-            containerTokenProxyLease = nil
-        }
-        // The container's translated lanes read provider keys through the threaded host's
-        // credentials, as the host-run translation proxy does; no host = the app's own stores.
-        let acquired = await approvalServerRegistry.acquireTokenProxy(
-            for: containerName, socketPath: socketPath, target: target,
-            credentialPort: host?.credentials,
-            tokenProvider: Self.brokerAttributed(tokenProvider, session: sessionID))
-        if acquired { containerTokenProxyLease = requestedLease }
-        return acquired
-        #else
-        _ = (containerName, socketPath, target, tokenProvider)
-        return false
-        #endif
     }
 
     // MARK: - Run loop
@@ -1312,7 +792,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     private var warmCredentialEnvironment: [String: String]?
 
     public func prewarm(for request: AgentPrewarmRequest) async throws -> AgentPrewarmHandle {
-        guard ClaudePrewarmSettings.enabled, warmProcess == nil, handle == nil,
+        guard hostData.prewarmEnabled(), warmProcess == nil, handle == nil,
               request.run.sessionID == request.identity.sessionID,
               request.run.worktree == request.identity.worktree,
               !request.identity.backendSessionID.isEmpty,
@@ -1321,6 +801,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         let token = AgentPrewarmHandle(identity: request.identity)
         let gate = AgentPrewarmGate()
         warmCredentialEnvironment = nil
+        let host = backendHost.runtime
         let task = Task {
             do {
                 if let host {
@@ -1358,7 +839,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         else { throw AgentPrewarmError.stale }
         guard FileManager.default.contents(atPath: token.identity.nativePath) == warm.nativeBytes
         else { throw AgentPrewarmError.stale }
-        if let host {
+        if let host = backendHost.runtime {
             let refreshed = try await host.credentials.agentEnvironment(
                 for: Self.id, placement: warm.request.run.container.map { .container($0) } ?? .host)
             // Environment credentials are immutable in the child. Rotation requires a cold
@@ -1453,18 +934,15 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
         do {
             // 0. Lease this run's tool endpoint from the host (platform plan A2, P5). The lease picks
-            // the server (sessions that share a Nucleic Control container share ONE token-multiplexed
+            // the server (sessions that share a host's control container share ONE token-multiplexed
             // server, so they can share that container's single relayed control socket; a host run or
             // a per-session sandbox gets one of its own), mints the bearer token, and registers every
-            // tool and route the host serves for this run: the platform tools, the product tools, the
-            // git/gh/command/shell report routes and the publish gates. This backend contributes only
-            // its own gate (`approve`), the transcript hand-off and the run-cancel callback.
+            // tool and route the host serves for this run. This backend contributes only its own gate
+            // (`approve`), the transcript hand-off and the run-cancel callback.
             let endpoint = resolveToolEndpoint()
             // The run is containerized when it carries a container spec and the workspace port it
             // launches through serves containers (A2 P9 prep: the port answers, not the manager).
-            let workspacePort = NucleicWorkspaceExec.resolved(
-                host: host, processHost: processHost, containerManager: containerManager,
-                endpoint: endpoint)
+            let workspacePort = backendHost.workspaces(endpoint: endpoint)
             let containerized = run.container != nil && workspacePort.servesContainers
             let placement: WorkspacePlacement
             if containerized, let cspec = run.container {
@@ -1473,12 +951,11 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 placement = .host
             }
             // The cards the leased tools raise are the ones this backend's `respond` resolves
-            // (`leaseForRun` adopts this backend's coordinator and tool limits first).
+            // (`leaseRun` lets the host adopt this backend's broker and tool limits first).
             let eventPort = platformEventPort
             let now = configuration.now
-            let lease = try await endpoint.leaseForRun(
-                run, backend: .claudeCode, placement: placement, approvals: approvals,
-                configuration: NucleicPlatformToolConfiguration(configuration),
+            let lease = try await endpoint.leaseRun(
+                run, backend: .claudeCode, placement: placement, host: backendHost,
                 callbacks: ToolEndpointCallbacks(
                     permissionPrompt: { [weak self] call in
                         guard let self else { return .deny(message: "Session terminated") }
@@ -1491,9 +968,11 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             activeLease = lease
             let token = lease.token
             serverToken = token
-            // The step hook below registers on the server the lease landed on; the workspace port binds
-            // a container's control socket to that server itself.
-            guard let server = await endpoint.leasedServer(lease) as? MCPApprovalServer,
+            // The step hook below registers on the server the lease landed on (through the host's
+            // step-hook route); the workspace port binds a container's control socket to that server
+            // itself. A host that carries the route must resolve the lease's server for it.
+            let hookServer = await hostData.stepHooks?.hookServer(for: lease, on: endpoint)
+            guard hostData.stepHooks == nil || hookServer != nil,
                 let leasedPort = URL(string: lease.url)?.port.flatMap({ UInt16(exactly: $0) })
             else {
                 throw BackendError.spawnFailed("leased tool endpoint is not addressable")
@@ -1505,10 +984,10 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             self.blockNativeSubagentSpawns = lease.nativeRolesToBlock.contains(.subagentSpawn)
 
             // 0b. Sandbox: if this run is containerized, the workspace port brings the container +
-            // its control plane up under a lease, in the platform's required order
-            // (``ContainerControlPlane`` — relay-then-bind on macOS, gateway-TCP bind-then-create on
-            // Windows), and notes the relayed socket for host shells (A2 P6). The container's init
-            // also launches the in-guest control bridge the child reaches us through.
+            // its control plane up under a lease, in the platform's required order (relay-then-bind
+            // on macOS, gateway-TCP bind-then-create on Windows), and notes the relayed socket for
+            // host shells (A2 P6). The container's init also launches the in-guest control bridge
+            // the child reaches us through.
             if containerized, let cspec = run.container {
                 let workspaces = workspacePort
                 runWorkspaces = workspaces
@@ -1516,7 +995,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 // Arm before bringUp: VM reservation/create/start and control-plane binding are
                 // spawn work too, and must not be able to hang outside the phase watchdog. The
                 // attempt observes the exec's phases through the port at launch (`observing:`).
-                let attempt = SpawnAttempt(containerName: cspec.name)
+                let attempt = SpawnAttempt(containerName: cspec.name, log: backendHost.log)
                 spawnAttempt = attempt
                 let bringUpRace = SpawnBoundaryRace<PreparedWorkspace>()
                 let bringUpWork = Task {
@@ -1565,52 +1044,47 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 }
                 runAttachment = attachment
                 containerTurnActivityPublisher = attachment.map {
-                    BackendRunActivity(workspaces: workspaces, attachment: $0)
+                    WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
             }
 
-            // 1. Transport: a containerized child rides the per-platform control plane
-            // ``ContainerControlPlane`` bound above (relayed unix socket on macOS — no IP
-            // listener at all, so macOS raises no incoming-connection / local-network
-            // prompts; interface-scoped gateway TCP on Windows). The agent + interceptor
-            // shims reach us via the in-guest loopback bridge either way, so the control
-            // endpoint is `127.0.0.1:<bridge port>` inside the guest, which is the URL the lease
-            // names. A host (non-container) run keeps the loopback TCP listener the lease bound.
-            // Host spawns (host_exec) under hydrashell post shell events straight to the relayed
-            // socket from the host filesystem (HYDRASHELL.md §7.7.3; nil on Windows, §9.4): the
-            // workspace port's `prepare` noted it on the endpoint.
-            if configuration.stepBoundaries {
+            // 1. Transport: a containerized child rides the per-platform control plane bound above
+            // (relayed unix socket on macOS — no IP listener at all, so macOS raises no
+            // incoming-connection / local-network prompts; interface-scoped gateway TCP on Windows).
+            // The agent + interceptor shims reach us via the in-guest loopback bridge either way, so
+            // the control endpoint is `127.0.0.1:<bridge port>` inside the guest, which is the URL the
+            // lease names. A host (non-container) run keeps the loopback TCP listener the lease bound.
+            // Host spawns under hydrashell post shell events straight to the relayed socket from the
+            // host filesystem (HYDRASHELL.md §7.7.3; nil on Windows, §9.4): the workspace port's
+            // `prepare` noted it on the endpoint.
+            if stepBoundaries {
                 stepTracker = ClaudeStepBoundary.Tracker()
                 stepRun = run
                 stepCheckpoint = nil
-                await server.registerClaudePreToolUse(token: token) { [weak self] call in
-                    await self?.handleStepHook(call) ?? .proceed
+                if let hookServer {
+                    await hookServer.registerClaudePreToolUse(token: token) { [weak self] call in
+                        await self?.handleStepHook(call) ?? .proceed
+                    }
+                } else {
+                    // No route to post the hook to: run without step boundaries.
+                    stepTracker = nil
                 }
             }
             // A bridged server that could not be registered has no virtual path, so the lease left it
             // out of both the config document and `servers` (M5), which the pre-allow list below
             // reads; the note explaining why is already in the transcript.
             let mcpConfig = lease.mcpConfigJSON
-            // The launch spec as advertised, for the init-line server report below.
-            let skippedNames = Set(lease.skipped.map(\.name))
-            let advertisedMCP: MCPLaunchSpec? = {
-                var spec = run.mcp
-                spec?.bridged.removeAll { skippedNames.contains($0.name) }
-                return spec
-            }()
+            // The host reads its MCP server statuses off the CLI's `system/init` line, for the servers
+            // the lease advertised.
+            let initLineObserver = hostData.initLineObserver?(run, lease.skipped)
             // Container-local servers read their secrets out of the harness environment rather than
-            // out of the document — `MCPContainerServer.harnessLaunch()` is deterministic, so the
-            // wrapper the builder rendered and the variables collected here always agree on names.
-            // Collected through `MCPHarnessEnvMerge` rather than a last-write-wins `merge`: two
-            // servers whose holder names collide would otherwise mean the second one's secret being
-            // handed to the first one's command. The merge refuses the second claim and says so.
-            var mcpHarnessMerge = MCPHarnessEnvMerge()
-            for advertised in lease.servers {
-                guard case .stdio(_, _, let harnessEnv) = advertised.transport else { continue }
-                mcpHarnessMerge.add(harnessEnv, server: advertised.name)
-            }
-            let mcpHarnessEnv = mcpHarnessMerge.env
+            // out of the document — the host's launch wrapper is deterministic, so the wrapper the
+            // lease rendered and the variables collected here always agree on names. Collected through
+            // the kit's merge rather than a last-write-wins `merge`: two servers whose holder names
+            // collide would otherwise mean the second one's secret being handed to the first one's
+            // command. The merge refuses the second claim.
+            let mcpHarnessEnv = MCPClientConfig.harnessEnvironment(of: lease.servers).env
             // The document carries this run's bearer token, so it travels as a private file rather
             // than as argv (`/proc/<pid>/cmdline` is world-readable, and `ps` would print the token
             // for every local process to read). `teardownRun()` unlinks it.
@@ -1627,13 +1101,16 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             if configuration.includePartialMessages {
                 args.append("--include-partial-messages")
             }
-            args += ["--permission-prompt-tool", MCPApprovalServer.qualifiedToolName]
+            args += [
+                "--permission-prompt-tool",
+                hostData.permissionPromptTool ?? "mcp__\(lease.serverName)__approve",
+            ]
             // Pin interactive runs to Claude's client-review path. Provider-native auto mode can
-            // execute tools before Nucleic sees them, so Nucleic reproduces Auto with the shared
-            // risk policy in handleApprovalCall instead.
+            // execute tools before the host sees them, so the host's Auto is reproduced with the
+            // shared risk policy in handleApprovalCall instead.
             if case .interactive = run.approvalPolicy {
-                // Always route provider approvals through Nucleic. Auto mode is evaluated by
-                // NucleicApprovalPolicy below, never by the provider's private classifier.
+                // Always route provider approvals through the host. Auto mode is evaluated by the
+                // host's policy below, never by the provider's private classifier.
                 args += ["--permission-mode", "default"]
             }
             args += ["--mcp-config", mcpConfigArgument]
@@ -1641,11 +1118,11 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             // MCP servers/plugins (M0 finding 7).
             // Only an explicit MCP opt-in lifts that isolation. Skills and plugins are discovered
             // from the selectively copied config home and do not broaden the global MCP surface.
-            let allowsExternalMCP = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+            let allowsExternalMCP = backendHost.policy.allowsExternalMCP(run.model)
             if configuration.strictMCPConfig && !allowsExternalMCP {
                 args.append("--strict-mcp-config")
             }
-            if configuration.stepBoundaries {
+            if stepBoundaries, stepTracker != nil {
                 // A4: the configured settings with the PreToolUse http hook merged in, as a
                 // private file because the hook's header carries this run's bearer token.
                 let document = ClaudeStepBoundary.mergedSettings(
@@ -1672,129 +1149,16 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             allowedTools += lease.servers
                 .filter(\.autoApprove)
                 .map { "mcp__\($0.name)" }
-            // The handler performs its own one-off host-file approval; Claude's native gate would
-            // only double-prompt before the call reached that handler.
-            allowedTools.append(MCPApprovalServer.qualifiedCopyArtifactToolName)
-            // Pre-allow `host_exec` so the call reaches our handler directly instead of
-            // Claude's permission path — our handler is the sole gate, so `auto` mode can
-            // never auto-approve it (HOST_EXEC).
-            if run.allowHostExec {
-                allowedTools.append(MCPApprovalServer.qualifiedHostExecToolName)
-            }
-            // Pre-allow `mac_vm_exec` for the same reason (our handler is the sole gate).
-            if run.allowMacVMExec {
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMExecToolName)
-            }
-            // Pre-allow `mac_vm_computer` so computer-use actions reach our handler with no per-action
-            // prompt (the VM sandbox is the safety boundary).
-            if run.allowMacVMComputer {
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerToolName)
-                // Pre-allow the batch sibling on the same terms (VM sandbox is the boundary).
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMComputerBatchToolName)
-                // Pre-allow `mac_vm_request_operator` too (rides on computer-use); our handler gates it.
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMOperatorToolName)
-                // Pre-allow `mac_vm_clear_notifications` (rides on computer-use; not gated — it only
-                // touches the agent's own disposable VM).
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMClearNotificationsToolName)
-            }
-            // Pre-allow the Linux-VM tools for the same reason (our handler is the sole gate).
-            if run.allowLinuxVMExec {
-                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMExecToolName)
-            }
-            if run.allowLinuxVMComputer {
-                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerToolName)
-                // Pre-allow the batch sibling on the same terms (VM sandbox is the boundary).
-                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMComputerBatchToolName)
-            }
-            // Pre-allow the VM lifecycle tools so their ops reach our handler directly (no per-op
-            // prompt — they only manage the agent's own disposable VM). Exposed alongside the VM.
-            if run.allowMacVMExec || run.allowMacVMComputer {
-                allowedTools.append(MCPApprovalServer.qualifiedMacVMControlToolName)
-            }
-            if run.allowLinuxVMExec || run.allowLinuxVMComputer {
-                allowedTools.append(MCPApprovalServer.qualifiedLinuxVMControlToolName)
-            }
-            // Pre-allow `linux_container` so lifecycle ops reach our handler directly (the sole gate).
-            if run.allowAgentContainers {
-                allowedTools.append(MCPApprovalServer.qualifiedLinuxContainerToolName)
-            }
-            // Orchestra: pre-allow only Nucleic's managed worker tool. Native Task/Agent are
-            // deliberately not pre-allowed here, so worker spawning flows through Nucleic where the
-            // app can enforce the configured worker model and observe the worker lifecycle. The
-            // pre-rename name rides along so a session resumed from an older transcript — which may
-            // still call the tool by that name — reaches the same handler instead of being prompted.
-            if run.orchestraActive, run.orchestraWorkerSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
-                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
-            }
-            // Blocking managed worker (non-Orchestra Control run): pre-allow the same tool so its
-            // calls reach our handler directly, and so native Task/Agent (deliberately not pre-allowed)
-            // still routes through the permission path where we deny it toward `nucleic_worker`.
-            else if run.blockingWorkerSpawner != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraWorkerToolName)
-                allowedTools.append(MCPApprovalServer.qualifiedLegacyOrchestraWorkerToolName)
-            }
-            // Plan delegation — pre-allowed on the same terms as the spawner it dispatches through.
-            if run.orchestraActive, run.orchestraPlanHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraPlanToolName)
-            }
-            // Human-decision tools are pre-allowed so calls reach their handlers, which raise the
-            // actual question/plan card. Gating them here would put an approval prompt in front of
-            // an approval prompt. Ordinary questions remain supervisor-routed for workers; plan
-            // review is intentionally available to every agent.
-            if run.orchestraAskSupervisorHandler == nil {
-                allowedTools.append(MCPApprovalServer.qualifiedAskUserToolName)
-            }
-            allowedTools.append(MCPApprovalServer.qualifiedPlanReviewToolName)
-            // Supervisor drive/reply tools — pre-allowed so they reach our handlers directly, like the
-            // spawner (they suspend/mutate the worker channel, never the permission path).
-            if run.orchestraActive, run.orchestraSuperviseHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraSuperviseToolName)
-            }
-            if run.orchestraActive, run.orchestraReplyToWorkerHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraReplyToWorkerToolName)
-            }
-            if run.orchestraActive, run.orchestraArchiveSubsessionHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraArchiveSubsessionToolName)
-            }
-            if run.orchestraActive, run.orchestraUpdateWorkerHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraUpdateWorkerToolName)
-            }
-            // Worker-side ask tool — pre-allowed for a machine-spawned worker.
-            if run.orchestraAskSupervisorHandler != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedOrchestraAskSupervisorToolName)
-            }
-            // Mesh messaging tools — pre-allowed (sending text within the user's own mesh is
-            // benign; the Settings toggle is the gate, and the body size is capped host-side).
-            if run.meshMessaging != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedMeshSendMessageToolName)
-                allowedTools.append(MCPApprovalServer.qualifiedMeshSubscribeTopicToolName)
-                allowedTools.append(MCPApprovalServer.qualifiedMeshWaitForMessageToolName)
-            }
-            // Knowledge-graph tools — pre-allowed with no gating (they only touch the app-owned
-            // per-project store). Gated on the same `run.knowledge` condition as the single
-            // registration above, so the advertised set and the allowlist can never disagree.
-            allowedTools += Self.knowledgeAllowedToolNames(for: run)
-            // Obsidian reads and watches are unattended. Mutations are intentionally omitted so
-            // they flow through the generic approval handler (including remembered-allow policy).
-            allowedTools += Self.obsidianAllowedToolNames(for: run)
-            // Same deal for the pull-request review tool: it only writes drafts into the app's own
-            // pending-review store, and it exists at all only for a chat opened for a PR.
-            if run.pullRequestReview != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedPullRequestReviewToolName)
-            }
-            // Pre-allow `nucleic_monitor` so an arm request reaches our handler directly (it only
-            // starts a benign, agent-chosen watch; the handler is the sole gate). Re-applied each
-            // turn since the CLI doesn't persist `--allowedTools` across `--resume`.
-            if run.monitorEventSink != nil {
-                allowedTools.append(MCPApprovalServer.qualifiedMonitorToolName)
-            }
+            // The host's own tools are pre-allowed through the host's list: each reaches its handler
+            // directly, where the host gates it (a host command, a human question, a plan review).
+            allowedTools += hostData.preAllowedHostTools(run)
             // The host's tools are pre-allowed only when the lease advertises them: the host, not this
             // backend, knows which managers it holds. The caller's own `allowedTools` pass through.
             allowedTools = configuration.allowedTools
-                + Self.leasedAllowedTools(
+                + ClaudeCommandLine.leasedAllowedTools(
                     Array(allowedTools.dropFirst(configuration.allowedTools.count)),
-                    advertised: lease.tools, serverName: lease.serverName)
+                    advertised: lease.tools, serverName: lease.serverName,
+                    aliases: hostData.preAllowAliases)
             if !allowedTools.isEmpty {
                 args += ["--allowedTools", allowedTools.joined(separator: ",")]
             }
@@ -1805,26 +1169,25 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             }
             args += resumeArgs
             args += run.extraArgs
-            // GPT-6.1 Sol's translated upstream supports the million-token window, but Claude
-            // Code owns history compaction in this harness. Mirror the Settings headroom policy
+            // A translated upstream may support a larger window than Claude Code assumes, but Claude
+            // Code owns history compaction in this harness. Mirror the host's context-window policy
             // through its process-local flag so the opt-in survives first turns and resumes.
-            args += AgentContextWindowSettings.claudeLaunchArguments(for: run.model)
+            args += hostData.contextWindowArguments(run.model)
             // A permission-time denial is too late to keep a native Task/Agent lifecycle out of the
             // transcript. Remove both tool names from Claude's built-in set at launch. Append this
             // after caller-supplied args so an override cannot accidentally restore them.
             args += Self.nativeLaunchArguments(blocking: lease.nativeRolesToBlock)
 
-            // Host-run (unsandboxed) agent: pin its git (every remote) to the Managed Git key for the
-            // run's lifetime — shredded when this `do` block exits, i.e. after the decode loop below
-            // ends (the agent process exited). A containerized run gets the key via `provision`
-            // (cspec.env) instead. No-op when no Managed Git credential is configured.
+            // Host-run (unsandboxed) agent: the host's run environment (its managed git credentials)
+            // for the run's lifetime — shredded when this `do` block exits, i.e. after the decode
+            // loop below ends (the agent process exited). A containerized run gets its credentials
+            // through the container spec instead.
             let isHostRun = !(containerized && activeContainerName != nil)
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
-                let (e, c) = GitHubCredentialProvisioner.provisionHost()
+                let (e, c) = backendHost.policy.hostRunEnvironment()
                 hostManagedGitEnv = e
-                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
                 hostManagedGitCleanup = c
             } else {
                 hostManagedGitCleanup = {}
@@ -1845,50 +1208,22 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 #endif
                 var env = Self.pinnedChildEnv
                     .merging(cspec.env) { _, new in new }
-                    // Resolved MCP secrets: the only place they exist outside Nucleic's own memory.
+                    // Resolved MCP secrets: the only place they exist outside the host's own memory.
                     // Each is dereferenced by its server's `/bin/sh -c` wrapper at exec time, so no
                     // secret value reaches argv or any file.
                     .merging(mcpHarnessEnv) { _, new in new }
                     .merging(run.extraEnv) { _, new in new }
-                // Tell the in-container `git` shim where to report (the host approval server,
-                // reached over the in-guest control bridge) and under which per-session bearer
-                // token. The env is inherited by every git subprocess the agent spawns.
                 // The lease's hook env points the in-container git/gh/command interceptor at the host
                 // control endpoint (the loopback control bridge, forwarding to the relayed socket); it
-                // is empty unless the spec installs the interceptor.
+                // is empty unless the spec installs the interceptor. The env is inherited by every
+                // subprocess the agent spawns.
                 env.merge(lease.hookEnv) { _, new in new }
-                if let target = TranslationTarget.forSKU(run.model) {
-                    guard let proxySocket = cspec.proxySocketHostPath else {
-                        throw BackendError.protocolViolation(
-                            "Translated Claude session has no container proxy socket")
-                    }
-                    let provider = oauthTokenProvider ?? { nil }
-                    guard await startContainerTokenProxy(
-                        containerName: name, socketPath: proxySocket, target: target,
-                        tokenProvider: provider)
-                    else {
-                        throw BackendError.protocolViolation(
-                            "Translated Claude session could not start its container proxy")
-                    }
-                    Self.applyTranslationEnvironment(target: target, to: &env)
-                    env["ANTHROPIC_BASE_URL"] =
-                        "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
-                } else {
-                    // Claude token proxy: start the host end of the relayed proxy socket and
-                    // point the guest `claude` at it via `ANTHROPIC_BASE_URL`, so every request is
-                    // re-bearered with a broker-fresh token — fixing mid-turn expiry while the
-                    // refresh token stays broker-only. The genuine-Claude path is unchanged.
-                    if ContainerServiceSettings.claudeTokenProxyEnabled,
-                       let proxySocket = cspec.proxySocketHostPath,
-                       let stagedOAuthToken = env["CLAUDE_CODE_OAUTH_TOKEN"],
-                       !stagedOAuthToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                       let oauthTokenProvider,
-                       await startContainerTokenProxy(
-                           containerName: name, socketPath: proxySocket, target: nil,
-                           tokenProvider: oauthTokenProvider) {
-                        env["ANTHROPIC_BASE_URL"] =
-                            "http://127.0.0.1:\(WorkspaceGuestContract.nucleicProxy.bridgePort)"
-                    }
+                // The host's model proxy: a translated model must reach its translating lane, and a
+                // genuine one may be re-bearered with a broker-fresh token on every request (fixing
+                // mid-turn expiry while the refresh token stays with the host).
+                if let modelProxy = hostData.modelProxy {
+                    env = try await modelProxy.containerSpawnEnvironment(
+                        env, session: sessionID, model: run.model, container: name, spec: cspec)
                 }
                 // Exec inside the running container VM; the returned handle streams the guest
                 // process's stdio over vsock and satisfies the same `ProcessHandle` contract as a
@@ -1899,7 +1234,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 // boundary settled is dropped by the attempt itself (it no longer transitions).
                 let observation = WorkspaceSpawnObservation(attemptID: attempt.id.uuidString) {
                     [weak attempt] report in
-                    guard let phase = ContainerSpawnPhaseHooks.spawnPhase(for: report.phase) else {
+                    guard let phase = SpawnAttemptPhase(report.phase) else {
                         return
                     }
                     attempt?.transition(to: phase, generation: report.generation)
@@ -1974,37 +1309,12 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 // the env unchanged.
                 // The lease's hook env is empty on every other host.
                 hostEnv.merge(lease.hookEnv) { _, new in new }
-                if let target = TranslationTarget.forSKU(run.model) {
-                    guard let base = await ensureHostTranslationProxyBaseURL(target: target) else {
-                        throw BackendError.protocolViolation(
-                            "Translated Claude session could not start its host proxy")
-                    }
-                    Self.applyTranslationEnvironment(target: target, to: &hostEnv)
-                    hostEnv["ANTHROPIC_BASE_URL"] = base
-                } else {
-                    // Host-run `claude` reads its OWN credential store, not Nucleic's mediated login,
-                    // so a stale external login fails auth. This genuine-Claude branch deliberately
-                    // retains the existing API-key gate and mediated OAuth path byte-for-byte.
-                    let configuredAPIKey =
-                        hostEnv["ANTHROPIC_API_KEY"]
-                        ?? ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"]
-                    let usesAPIKey = configuredAPIKey.map {
-                        !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    } ?? false
-                    if !usesAPIKey, let oauthTokenProvider, let token = await oauthTokenProvider(),
-                       !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        hostEnv["CLAUDE_CODE_OAUTH_TOKEN"] = token
-                        // A static `CLAUDE_CODE_OAUTH_TOKEN` can't rotate for the
-                        // life of the process, so a turn outliving the token 401s mid-turn. We
-                        // also point `claude` at the loopback proxy, which overwrites the bearer
-                        // with a broker-fresh token on every request — the static token above still
-                        // lets `claude` start and is simply superseded per request.
-                        if ContainerServiceSettings.claudeTokenProxyEnabled,
-                           let base = await ensureHostTokenProxyBaseURL(
-                               tokenProvider: oauthTokenProvider) {
-                            hostEnv["ANTHROPIC_BASE_URL"] = base
-                        }
-                    }
+                // The host's model proxy: a translated model reaches its translating lane; a genuine
+                // one authenticates with the host's mediated login rather than the CLI's own store,
+                // re-bearered per request so a turn outliving the token does not 401 mid-turn.
+                if let modelProxy = hostData.modelProxy {
+                    hostEnv = try await modelProxy.hostSpawnEnvironment(
+                        hostEnv, session: sessionID, model: run.model)
                 }
                 let spec = ProcessSpec(
                     executable: configuration.executable,
@@ -2012,13 +1322,13 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     cwd: run.worktree,
                     env: hostEnv,
                     stdinMode: .pipe)
-                handle = try await processHost.launch(spec)
+                handle = try await backendHost.hostRuns.launch(spec)
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
 
-            // Keep stdin open and empty until claimed. Real-CLI inertness is a ship gate;
-            // ClaudePrewarmSettings therefore defaults off (F4 did not test this mode).
+            // Keep stdin open and empty until claimed. Real-CLI inertness is a ship gate; the host's
+            // prewarm switch therefore defaults off (F4 did not test this mode).
             let firstInput = if let prewarmGate {
                 try await prewarmGate.holdFirstInput()
             } else { run }
@@ -2038,6 +1348,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
             // 4. stderr tail for diagnostics.
             let stderrTail = StderrTail()
+            let debugStderrKey = backendHost.policy.debugStderrKey
             let stderrTask = Task { [weak self] in
                 for try await line in handle.stderrLines {
                     let text = String(decoding: line, as: UTF8.self)
@@ -2049,7 +1360,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     if Self.isBackgroundWaitCutoff(text) {
                         await self?.reportBackgroundWaitCutoff()
                     }
-                    if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
+                    if let debugStderrKey, ProcessInfo.processInfo.environment[debugStderrKey] != nil {
                         FileHandle.standardError.write(Data(("claude-stderr: " + text + "\n").utf8))
                     }
                 }
@@ -2079,11 +1390,12 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
             // 6. Decode loop — the single consuming task of the native stream.
             let decoder = ClaudeStreamDecoder()
-            // The exact host directory a `host_exec` command runs in for this run — the same
-            // `workdir` the host-exec handler uses. Recorded onto each host_exec tool call below so
-            // the transcript's in-chat host card resolves `$PWD` to precisely the directory the
-            // command ran in, identically to the approval card. Nil when host_exec isn't exposed.
+            // The exact host directory the host's command tool runs in for this run — the same
+            // `workdir` its handler uses. Recorded onto each of its tool calls below so the
+            // transcript's in-chat host card resolves `$PWD` to precisely the directory the command
+            // ran in, identically to the approval card. Nil when the tool isn't exposed.
             let hostExecWorkdir = run.allowHostExec ? (run.container?.workdir ?? run.worktree) : nil
+            let hostExecToolName = hostData.hostExecToolName
             for try await line in handle.stdoutLines {
                 if !sawFirstOutput {
                     sawFirstOutput = true
@@ -2091,13 +1403,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     watchdog?.cancel()  // output flows → the spawn isn't stalled
                 }
                 capture?.append(line: line)
-                if let sessionUUID = UUID(uuidString: run.sessionID.rawValue),
-                   let reports = Self.mcpServerReports(
-                        fromInitLine: line, launchSpec: advertisedMCP)
-                {
-                    await MCPContainerStatusBoard.shared.report(
-                        sessionID: sessionUUID, containerName: run.container?.name, servers: reports)
-                }
+                await initLineObserver?(line)
                 // A4: the turn's `result` makes every step durable; a `tool_deferred` one is the
                 // pause landing, which ends the stream without a turn end or `runFinished`.
                 var parkedAtStep = false
@@ -2134,7 +1440,8 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     if case .sessionStarted(let started) = decoded.kind {
                         backendSessionID = started.backendSessionID
                     }
-                    var kind = Self.recordingHostExecCwd(decoded.kind, workdir: hostExecWorkdir)
+                    var kind = Self.recordingHostExecCwd(
+                        decoded.kind, workdir: hostExecWorkdir, toolName: hostExecToolName)
                     if case .runFinished(let finished) = kind {
                         sawRunFinished = true
                         // A SIGINT (manual Stop) makes the CLI emit an `is_error`
@@ -2184,17 +1491,15 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                     // A SIGKILL inside the sandbox is ambiguous (real OOM vs. the whole container
                     // going down vs. another process) — so probe the container now and report what
                     // actually happened, rather than assuming "out of memory".
-                    if BackendDiagnostics.isSIGKILL(exitCode),
+                    if AgentHostPolicy.isSIGKILL(exitCode),
                         let workspaces = runWorkspaces, let workspace = runWorkspace,
                         let diagnosis = await workspaces.diagnoseAbnormalExit(workspace)
                     {
-                        message = BackendDiagnostics.containerKillMessage(
-                            tool: "claude", diagnosis: ContainerKillDiagnosis(diagnosis),
-                            stderrTail: stderrTail.joined())
+                        message = backendHost.policy.containerKillMessage(
+                            "claude", diagnosis, stderrTail.joined())
                     } else {
-                        message = BackendDiagnostics.abnormalExitMessage(
-                            tool: "claude", exitCode: exitCode, stderrTail: stderrTail.joined(),
-                            containerized: run.container != nil)
+                        message = backendHost.policy.abnormalExitMessage(
+                            "claude", exitCode, stderrTail.joined(), run.container != nil)
                     }
                     emit(.error(AgentError(recoverable: false, message: message)), nativeType: nil)
                 }
@@ -2278,54 +1583,6 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         }
     }
 
-    static func mcpServerReports(
-        fromInitLine line: Data,
-        launchSpec: MCPLaunchSpec?
-    ) -> [MCPContainerServerReport]? {
-        guard let launchSpec,
-              let root = try? JSONValue(parsing: line),
-              root["type"]?.stringValue == "system",
-              root["subtype"]?.stringValue == "init"
-        else { return nil }
-
-        let configuredNames = Set(
-            (launchSpec.containerLocal.map(\.name) + launchSpec.bridged.map(\.name))
-                .filter { $0 != "nucleic" })
-        return (root["mcp_servers"]?.arrayValue ?? []).compactMap { server in
-            guard let name = server["name"]?.stringValue,
-                  configuredNames.contains(name)
-            else { return nil }
-
-            let rawStatus = server["status"]?.stringValue ?? "unknown"
-            let state: MCPServerStatus.State
-            let error: String?
-            switch rawStatus {
-            case "connected":
-                state = .running
-                error = nil
-            case "failed":
-                state = .failed
-                if let value = server["error"], !value.isNull {
-                    error = value.stringValue ?? value.canonicalString()
-                } else {
-                    error = rawStatus
-                }
-            case "pending":
-                state = .starting
-                error = nil
-            default:
-                state = .failed
-                error = rawStatus
-            }
-            // Carry the registry id through, so Settings keys the row by the server's real identity
-            // instead of by the display name Claude happened to echo back.
-            let serverID = launchSpec.containerLocal.first { $0.name == name }?.id
-                ?? launchSpec.bridged.first { $0.name == name }?.id
-            return MCPContainerServerReport(
-                name: name, serverID: serverID, state: state, error: error)
-        }
-    }
-
     /// Write the `--mcp-config` document to a private file and return its path, or nil when the run
     /// has nowhere both sides of the container boundary can read (in which case the caller keeps the
     /// document inline, as it always did).
@@ -2352,7 +1609,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             .prefix(16)
             .lowercased()
         let url = URL(fileURLWithPath: directory, isDirectory: true)
-            .appendingPathComponent("nucleic-mcp-\(suffix).json")
+            .appendingPathComponent("\(hostData.mcpConfigFilePrefix)\(suffix).json")
         let fm = FileManager.default
         do {
             try fm.createDirectory(
@@ -2373,12 +1630,12 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
     // MARK: - A4 step boundaries (ClaudeStepBoundary)
 
-    public nonisolated var supportsStepBoundaries: Bool { configuration.stepBoundaries }
+    public nonisolated var supportsStepBoundaries: Bool { stepBoundaries }
 
     /// Arm a `defer` for the next tool call and wait until the CLI has parked on it and exited.
     /// The run's stream then ends with no `runFinished` (the turn is paused, not over).
     public func pauseAtNextStep() async throws -> AgentStepCheckpoint {
-        guard configuration.stepBoundaries else {
+        guard stepBoundaries else {
             throw BackendError.unsupported("Claude step boundaries are off for this backend")
         }
         guard handle != nil, stepTracker != nil, stepPauseWaiter == nil else {
@@ -2416,7 +1673,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     public nonisolated func resume(at checkpoint: AgentStepCheckpoint, spec: ResumeSpec)
         -> AsyncThrowingStream<AgentEvent, Error>
     {
-        guard configuration.stepBoundaries else {
+        guard stepBoundaries else {
             return ClaudeStepBoundary.failedStream(
                 BackendError.unsupported("Claude step boundaries are off for this backend"))
         }
@@ -2429,7 +1686,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         } catch {
             return ClaudeStepBoundary.failedStream(error)
         }
-        let run = Self.runSpec(forResume: spec)
+        let run = hostData.resumeRun(spec)
         return AsyncThrowingStream { continuation in
             let task = Task {
                 await self.runStepResume(plan: plan, run: run, continuation: continuation)
@@ -2495,7 +1752,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         let suffix = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
             .lowercased()
         let url = URL(fileURLWithPath: directory, isDirectory: true)
-            .appendingPathComponent("nucleic-step-hook-\(suffix).json")
+            .appendingPathComponent("\(hostData.stepHookFilePrefix)\(suffix).json")
         let fm = FileManager.default
         do {
             try fm.createDirectory(
@@ -2648,36 +1905,30 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         guard let name = activeContainerName, let workspaces = runWorkspaces,
             let workspace = runWorkspace
         else { return }
+        let log = backendHost.log
         Task {
             guard let postMortem = await workspaces.diagnoseAbnormalExit(workspace) else { return }
-            let diagnosis = ContainerKillDiagnosis(postMortem)
             var controlPlaneDead = false
-            if !diagnosis.containerRunning {
-                containerSpawnLog.error(
-                    "spawn diagnostic container=\(name, privacy: .public) runtime_not_tracking=true")
-            } else if diagnosis.probeUnanswered {
+            if !postMortem.running {
+                log.error("spawn diagnostic container=\(name) runtime_not_tracking=true")
+            } else if postMortem.probeUnanswered {
                 controlPlaneDead = true
-                containerSpawnLog.error(
-                    "spawn diagnostic container=\(name, privacy: .public) statistics_unanswered=true")
+                log.error("spawn diagnostic container=\(name) statistics_unanswered=true")
             } else {
                 switch await workspaces.probeControlPlane(workspace) {
                 case nil:
-                    containerSpawnLog.error(
-                        "spawn diagnostic container=\(name, privacy: .public) control=probe_failed detail=no probe")
+                    log.error("spawn diagnostic container=\(name) control=probe_failed detail=no probe")
                 case .responsive:
-                    containerSpawnLog.info(
-                        "spawn diagnostic container=\(name, privacy: .public) control=responsive")
+                    log.info("spawn diagnostic container=\(name) control=responsive")
                 case .bridgeUnreachable(let detail):
                     controlPlaneDead = true
-                    containerSpawnLog.error(
-                        "spawn diagnostic container=\(name, privacy: .public) control=bridge_unreachable detail=\(detail, privacy: .public)")
+                    log.error(
+                        "spawn diagnostic container=\(name) control=bridge_unreachable detail=\(detail)")
                 case .unresponsive:
                     controlPlaneDead = true
-                    containerSpawnLog.error(
-                        "spawn diagnostic container=\(name, privacy: .public) control=unresponsive")
+                    log.error("spawn diagnostic container=\(name) control=unresponsive")
                 case .probeFailed(let why):
-                    containerSpawnLog.error(
-                        "spawn diagnostic container=\(name, privacy: .public) control=probe_failed detail=\(why, privacy: .public)")
+                    log.error("spawn diagnostic container=\(name) control=probe_failed detail=\(why)")
                 }
             }
             if controlPlaneDead {
@@ -2688,7 +1939,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
     /// Whether a stderr line is the `claude -p` background-wait cutoff warning
     /// (`ClaudeCommandLine.isBackgroundWaitCutoff`). See ``printBackgroundWaitEnv``.
-    static func isBackgroundWaitCutoff(_ line: String) -> Bool {
+    public static func isBackgroundWaitCutoff(_ line: String) -> Bool {
         ClaudeCommandLine.isBackgroundWaitCutoff(line)
     }
 
@@ -2729,9 +1980,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
 
     // MARK: - Approval bridge
 
-    private func handleApprovalCall(_ call: MCPApprovalServer.ApprovalCall) async
-        -> MCPApprovalServer.Reply
-    {
+    private func handleApprovalCall(_ call: PermissionPromptCall) async -> PermissionPromptReply {
         #if os(macOS)
         // The control request reached the host, so transport progress occurred. Its handler may
         // legitimately wait for a human, and the approved tool may itself be quiet for a long time,
@@ -2741,58 +1990,40 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         // Provider-native asynchronous tools feed a synthetic task notification back into the
         // still-open `claude -p` process. If the model has already delivered what reads as its final
         // answer, that late notification starts another model pass and makes the session appear to
-        // restart by itself. Nucleic has an explicit, lifecycle-aware cross-turn mechanism
-        // (`nucleic_monitor`) for work that genuinely needs to wake a later turn; keep the provider's
+        // restart by itself. The host has an explicit, lifecycle-aware cross-turn mechanism (its
+        // monitor tool) for work that genuinely needs to wake a later turn; keep the provider's
         // implicit callbacks out of the single-shot turn altogether. This must run before cached
         // always-rules / Auto, so neither can re-enable the incompatible path.
-        if let denial = Self.nativeBackgroundToolDenial(
-            toolName: call.toolName, input: call.input)
-        {
-            return .deny(message: denial)
+        if ClaudeCommandLine.isNativeBackgroundCallback(toolName: call.toolName, input: call.input) {
+            return .deny(message: hostData.backgroundCallbackDenial)
         }
 
-        // Block the provider-native `Monitor` tool. It can't work under Nucleic's single-shot turn
-        // model: each turn is one foreground `claude -p` process that exits at end of turn, so there
-        // is no harness loop to re-invoke the agent when a monitor fires — and because Nucleic pins
-        // the print background-wait ceiling to "wait indefinitely", a *persistent* native monitor
-        // would hang the turn forever at wind-down. Steer to `nucleic_monitor`, whose watch the host
-        // owns across turns and delivers as fresh turns. Fall back to foreground-wait guidance if the
-        // replacement isn't wired for this session.
+        // Block the provider-native `Monitor` tool. It can't work under a single-shot turn model:
+        // each turn is one foreground `claude -p` process that exits at end of turn, so there is no
+        // harness loop to re-invoke the agent when a monitor fires — and because the print
+        // background-wait ceiling is pinned to "wait indefinitely", a *persistent* native monitor
+        // would hang the turn forever at wind-down. Steer to the host's monitor tool, whose watch
+        // the host owns across turns and delivers as fresh turns. Fall back to foreground-wait
+        // guidance if the replacement isn't wired for this session.
         if call.toolName == "Monitor" {
             if await monitorSinkWired() {
-                return .deny(message:
-                    "The native Monitor tool doesn't work here: this environment runs each turn as a "
-                        + "single foreground process, so nothing re-invokes you when a monitor fires "
-                        + "(and a persistent one would hang the turn). Use Nucleic's `nucleic_monitor` "
-                        + "tool instead — pass the same `command` plus a short `description`; it runs "
-                        + "the watch outside your turn and delivers each batch of output to you as a "
-                        + "new turn in this chat, waking you exactly as you expect. Arm it and end "
-                        + "your turn; you don't need to wait.")
+                return .deny(message: hostData.monitorDenial)
             }
-            return .deny(message:
-                "The native Monitor tool doesn't work here: this environment runs each turn as a "
-                    + "single foreground process, so nothing re-invokes you when a monitor fires. If "
-                    + "you need to wait for an external event, wait for it *within this turn* — e.g. a "
-                    + "foreground shell loop that sleeps and re-checks. Don't use background Bash "
-                    + "or end your turn expecting to be resumed automatically.")
+            return .deny(message: hostData.monitorDenialWithoutSink)
         }
 
         if blockNativeSubagentSpawns, call.toolName == "Task" || call.toolName == "Agent" {
-            return .deny(message:
-                "Delegation must go through Nucleic's `nucleic_worker` tool so Nucleic can "
-                    + "run the worker as an observed session (shown in the Subagents panel) and enforce "
-                    + "the configured worker model. Call `nucleic_worker` with a short task label and "
-                    + "a complete, self-contained worker prompt — it works just like the Task tool.")
+            return .deny(message: hostData.subagentSpawnDenial)
         }
 
-        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md): the first touch of a file belonging to
-        // a *different* Nucleic project means the prompt was almost certainly typed in the wrong
-        // project. The store raises the in-composer card and holds this call until the user
-        // answers — ahead of the locks, the always-rule cache and auto-approve, so nothing can wave
-        // it through. A match back means "restart elsewhere": refuse the call. It fires on reads
-        // too, which is what makes the pause land before any edit.
-        if let match = await projectMisrouteMatch(call) {
-            return .deny(message: ProjectMisroutePrompt.denial(match: match))
+        // Project-scope guard (docs/PROJECT_MISROUTE.md): the first touch of a file belonging to a
+        // *different* project of the host means the prompt was almost certainly typed in the wrong
+        // project. The host raises its card and holds this call until the user answers — ahead of
+        // the locks, the always-rule cache and auto-approve, so nothing can wave it through. A
+        // refusal back means "restart elsewhere": refuse the call. It fires on reads too, which is
+        // what makes the pause land before any edit.
+        if let denial = await scopeDenial(call) {
+            return .deny(message: denial)
         }
 
         // Raw-shell writes take real locks instead of being refused (docs/HYDRASHELL.md §5.2). A shell
@@ -2805,7 +2036,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         // Runs ahead of the always-rule cache and the auto-approve blanket so neither an "allow
         // always" rule nor auto mode can slip an *unlocked* mutation through.
         if call.toolName == "Bash", let command = call.input["command"]?.stringValue {
-            // Without a coordinator (tests / early startup) there is no lock to take, so the
+            // Without a gate (tests / early startup) there is no lock to take, so the host's
             // unlockable-target refusal is all that's left — it is a rule about the command, not
             // about contention, and must not fail open with the arbitration.
             let clearance: EditClearance
@@ -2813,16 +2044,16 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
                 clearance = await editGate.clearShellWrites(
                     session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
                     workdir: agentShellWorkdir, toolCallID: call.toolUseID)
-            } else if let reason = WorktreeMutationGuard.denialReason(command: command) {
+            } else if let reason = backendHost.policy.shellWriteDenialWithoutGate(command) {
                 clearance = .deny(reason: reason)
             } else {
                 clearance = .clear
             }
-            if let reason = clearance.denialReason { return .deny(message: reason) }
+            if let reason = clearance.agentRefusal { return .deny(message: reason) }
         }
 
         // Conflict pre-check (internal project management): edit-class tools are routed here
-        // even in auto mode. Before the edit lands, ask Nucleic whether the target file
+        // even in auto mode. Before the edit lands, ask the host whether the target file
         // overlaps another active agent's work. Runs ahead of the always-rule cache so an
         // "always allow" rule can't slip a conflicting edit past.
         let editPaths = GenericRiskClassifier.editedPaths(toolName: call.toolName, input: call.input)
@@ -2830,13 +2061,13 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             // Arbitrate EVERY edit-class call so each touched file acquires its own lock — not
             // just the first edit of the turn. (A prior per-turn `conflictOverridden` latch
             // suppressed arbitration after the first grant, leaving every later file unlocked
-            // and free for a parallel session to edit, which surfaced as autoship merge
-            // conflicts.) Re-arbitrating is cheap: a file this session already holds re-grants
-            // instantly via the LockManager fast-path, and a contended file correctly blocks.
+            // and free for a parallel session to edit, which surfaced as merge conflicts.)
+            // Re-arbitrating is cheap: a file this session already holds re-grants instantly via
+            // the lock manager's fast path, and a contended file correctly blocks.
             //
             // The port maps the arbitration outcome to the agent-facing refusal. A refusal that
-            // carries its own notice states a specific reason (an Orchestra worker reaching outside
-            // its assigned file scope, LOCKING §11.3; an update-on-grant merge conflict, §4.5) and
+            // carries its own notice states a specific reason (a worker reaching outside its
+            // assigned file scope, LOCKING §11.3; an update-on-grant merge conflict, §4.5) and
             // beats the generic contention text. Neither generic refusal tells the agent to *stop*:
             // real contention never reaches here (`acquire` parks the call until the holder's work
             // lands), so they fire only on a user's own decision, and a "stop now" is a directive the
@@ -2846,7 +2077,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             let clearance = await editGate.clearEdit(
                 session: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
                 toolCallID: call.toolUseID)
-            if let reason = clearance.denialReason { return .deny(message: reason) }
+            if let reason = clearance.agentRefusal { return .deny(message: reason) }
         }
 
         // `AskUserQuestion` and `ExitPlanMode` collect deliberate user decisions rather than
@@ -2855,8 +2086,9 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         // commits, pushes, or posts to GitHub joins them: it signs the user's name to something
         // others read. None of the three may be answered by an old "allow always" rule or by Auto
         // mode.
-        let requiresExplicitUserDecision = NucleicApprovalPolicy.requiresExplicitUserDecision(
-            toolName: call.toolName, input: call.input)
+        let policy = backendHost.approvalPolicy
+        let requiresExplicitUserDecision = backendHost.policy.requiresExplicitUserDecision(
+            toolName: call.toolName, input: call.input, fallback: policy)
 
         // Always-rule short-circuit: auto-answer without surfacing (RUNTIME §5).
         if !requiresExplicitUserDecision,
@@ -2865,12 +2097,11 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             return ClaudeDecisionMapping.reply(for: cached.decision, originalInput: call.input)
         }
 
-        // Nucleic-managed Auto uses the same risk policy as Codex and ACP. Destructive,
-        // unknown, and user-input-collection calls still surface explicitly.
-        if NucleicApprovalPolicy.shouldAutoApprove(
+        // The host-managed Auto uses the same risk policy as Codex and ACP. Destructive, unknown,
+        // and user-input-collection calls still surface explicitly.
+        if AgentHostPolicy.shouldAutoApprove(
             autoApprove: autoApprove,
-            risk: NucleicApprovalPolicyAdapter.resolved(host).risk(
-                toolName: call.toolName, input: call.input),
+            risk: policy.risk(toolName: call.toolName, input: call.input),
             requiresExplicitUserDecision: requiresExplicitUserDecision)
         {
             return ClaudeDecisionMapping.reply(for: .allow(), originalInput: call.input)
@@ -2882,10 +2113,8 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
             toolCallID: call.toolUseID,
             toolName: call.toolName,
             input: call.input,
-            title: NucleicApprovalPolicyAdapter.resolved(host).title(
-                toolName: call.toolName, input: call.input),
-            risk: NucleicApprovalPolicyAdapter.resolved(host).risk(
-                toolName: call.toolName, input: call.input),
+            title: policy.title(toolName: call.toolName, input: call.input),
+            risk: policy.risk(toolName: call.toolName, input: call.input),
             createdAt: configuration.now())
 
         emit(.approvalRequested(request), nativeType: "mcp/tools/call")
@@ -2899,48 +2128,17 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         return ClaudeDecisionMapping.reply(for: resolved.decision, originalInput: call.input)
     }
 
-    /// Ask the store whether this call reaches into another Nucleic project — the misrouted-prompt
+    /// Ask the host whether this call reaches outside the session's project — the project-scope
     /// guard (docs/PROJECT_MISROUTE.md). Named tools hand over their path arguments directly; Bash
-    /// goes through `WorktreeMutationGuard`'s parse, which reads the pipeline rather than guessing
-    /// at an argument name. Fail-open: no coordinator, no session, or nothing named → `nil`.
-    private func projectMisrouteMatch(
-        _ call: MCPApprovalServer.ApprovalCall
-    ) async -> ProjectMisrouteMatch? {
-        guard let conflictCoordinator, let sessionID else { return nil }
+    /// hands over the command, whose pipeline the host reads rather than guessing at an argument
+    /// name. Fail-open: no guard, no session, or nothing named → `nil`.
+    private func scopeDenial(_ call: PermissionPromptCall) async -> String? {
+        guard let scopeDenial = backendHost.policy.scopeDenial, let sessionID else { return nil }
         if call.toolName == "Bash", let command = call.input["command"]?.stringValue {
-            return await conflictCoordinator.checkProjectScope(
-                sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+            return await scopeDenial(sessionID, .command(command, workdir: agentShellWorkdir))
         }
         let paths = GenericRiskClassifier.referencedPaths(toolName: call.toolName, input: call.input)
-        return await conflictCoordinator.checkProjectScope(sessionID: sessionID, paths: paths)
-    }
-
-    /// Reject provider-native tools whose completion is delivered as an unsolicited message to the
-    /// model. Claude keeps `-p` alive for those tasks after an apparent final answer; a late callback
-    /// then triggers another inference pass, which users experience as a session spontaneously
-    /// restarting. Foreground Bash remains available, as does Nucleic's explicit `nucleic_monitor`
-    /// bridge for a deliberate cross-turn wake.
-    static func nativeBackgroundToolDenial(toolName: String, input: JSONValue) -> String? {
-        let isBackgroundBash =
-            toolName == "Bash" && input["run_in_background"]?.boolValue == true
-        let isScheduledCallback = toolName == "ScheduleWakeup" || toolName == "CronCreate"
-        guard isBackgroundBash || isScheduledCallback else { return nil }
-
-        return "This provider-native background callback is disabled in Nucleic because its late "
-            + "completion message can re-invoke the model after it has already answered, making the "
-            + "session appear to restart itself. Keep the work in the foreground if this turn must "
-            + "wait for it. If the work should outlive this turn, use `nucleic_monitor`; it is "
-            + "Nucleic's lifecycle-aware cross-turn wake mechanism."
-    }
-
-    // MARK: - Human-decision bridges
-
-    /// Read the user's picks out of an answered `AskUserQuestion` payload; see
-    /// ``NucleicProductTools/askUserAnswers(from:questions:)``.
-    static func askUserAnswers(
-        from updatedInput: JSONValue, questions: [AskUserQuestion.Question]
-    ) -> [(question: String, labels: [String])] {
-        NucleicProductTools.askUserAnswers(from: updatedInput, questions: questions)
+        return await scopeDenial(sessionID, .paths(paths))
     }
 
     // MARK: - Host exec bridge (HOST_EXEC)
@@ -2951,15 +2149,18 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
         handle?.sendSignal(SIGINT)
     }
 
-    /// Records the run's host `cwd` onto a `host_exec` tool call event, so the transcript's in-chat
-    /// host card resolves `$PWD`-style substitutions to the exact directory the command ran in — the
-    /// same value the approval card uses (the agent's raw tool call carries only `command`/`reason`).
-    /// A no-op for every other event/tool, when host_exec isn't exposed (`workdir == nil`), or when a
-    /// `cwd` is already present — so it's idempotent across the started/completed pair for one call.
-    static func recordingHostExecCwd(_ kind: AgentEvent.Kind, workdir: String?) -> AgentEvent.Kind {
-        guard let workdir else { return kind }
+    /// Records the run's host `cwd` onto a call of the host's command tool (`toolName`), so the
+    /// transcript's in-chat host card resolves `$PWD`-style substitutions to the exact directory the
+    /// command ran in — the same value the approval card uses (the agent's raw tool call carries only
+    /// `command`/`reason`). A no-op for every other event/tool, when the tool isn't exposed
+    /// (`workdir == nil`) or named, or when a `cwd` is already present — so it's idempotent across the
+    /// started/completed pair for one call.
+    public static func recordingHostExecCwd(
+        _ kind: AgentEvent.Kind, workdir: String?, toolName: String?
+    ) -> AgentEvent.Kind {
+        guard let workdir, let toolName else { return kind }
         func enrich(_ call: ToolCall) -> ToolCall {
-            guard call.name == MCPApprovalServer.qualifiedHostExecToolName,
+            guard call.name == toolName,
                   var fields = call.input.objectValue, fields["cwd"] == nil
             else { return call }
             fields["cwd"] = .string(workdir)
@@ -2981,7 +2182,7 @@ public actor ClaudeCodeBackend: AgentBackendPrewarm {
     }
     /// NDJSON user-message envelope (`ClaudeCommandLine.userMessageLine`). Attachments normally
     /// arrive already materialized by `AppStore.materializeRemoteAttachments`.
-    static func userMessageLine(for input: AgentInput) -> Data {
+    public static func userMessageLine(for input: AgentInput) -> Data {
         ClaudeCommandLine.userMessageLine(for: input)
     }
 

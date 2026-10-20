@@ -66,4 +66,15 @@ public enum ClaudeCommandLine {
     public static func isBackgroundWaitCutoff(_ line: String) -> Bool {
         line.contains("Background tasks still running") && line.contains("terminating")
     }
+
+    /// Whether a call is one of Claude's provider-native background callbacks: background `Bash`, or
+    /// a scheduled wake-up (`ScheduleWakeup`, `CronCreate`). Their completion arrives as an unsolicited
+    /// message to the model, which keeps `-p` alive after an apparent final answer and then triggers
+    /// another inference pass — a session that seems to restart itself.
+    public static func isNativeBackgroundCallback(toolName: String, input: JSONValue) -> Bool {
+        let isBackgroundBash =
+            toolName == "Bash" && input["run_in_background"]?.boolValue == true
+        let isScheduledCallback = toolName == "ScheduleWakeup" || toolName == "CronCreate"
+        return isBackgroundBash || isScheduledCallback
+    }
 }

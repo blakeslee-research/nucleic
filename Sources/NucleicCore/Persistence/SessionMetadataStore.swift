@@ -504,6 +504,10 @@ public protocol SessionMetadataStore:
     /// Every session across all projects in one query — the launch/dashboard fast path,
     /// so the sidebar and dashboard load without a per-project round-trip.
     func loadAllSessions() async throws -> [Session]
+    /// Every stored session whose backend id this build does not know, newest first: the rows the
+    /// loaders skip and keep as stored (A2 P10), which the store surfaces as not installed.
+    /// Defaulted to none, for a store that never keeps such a row.
+    func loadUnavailableBackendSessions() async throws -> [GRDBMetadataStore.UnavailableBackendSession]
     func deleteSession(id: SessionID) async throws
     /// Delete a session row and, in the same transaction, record that its Hydrangea streams are
     /// still to be retired — so a crash, quit or skipped retire between the two can't leave the
@@ -692,4 +696,13 @@ public protocol SessionMetadataStore:
         localProjectID: ProjectID, sourceProjectUUID: UUID, sourceDeviceID: String,
         historyManifestID: String, rootCheckoutManifestID: String
     ) async throws
+}
+
+extension SessionMetadataStore {
+    /// A store that never keeps a row naming an unknown backend id has none to report.
+    public func loadUnavailableBackendSessions() async throws
+        -> [GRDBMetadataStore.UnavailableBackendSession]
+    {
+        []
+    }
 }

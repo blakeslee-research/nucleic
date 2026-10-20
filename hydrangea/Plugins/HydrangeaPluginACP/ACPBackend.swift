@@ -1,5 +1,7 @@
 import Foundation
-import HydrangeaPluginACP
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 /// Generic `AgentBackend` for ACP wrapper agents.
 /// ACP (the Agent Client Protocol) is standards JSON-RPC 2.0 over the process's stdio, so this
@@ -9,7 +11,9 @@ import HydrangeaPluginACP
 /// ACP requires), normalizes `session/update` notifications into `AgentEvent`s
 /// (`ACPDecoder`, in the ACP plugin), and answers interactive approvals — which the agent
 /// sends as `session/request_permission` server→client *requests* — through the shared
-/// `ApprovalCoordinator`, the same suspension seam Claude's MCP bridge and Codex's JSON-RPC use.
+/// approval broker, the same suspension seam Claude's permission prompt and Codex's JSON-RPC use.
+/// The ACP plugin's (A2 P11b): it reaches its host only through `AgentBackendHost` and
+/// `ACPHostData`.
 ///
 /// Grok itself does not use this generic path; `GrokBuildBackend` owns its `grok -p` invocation,
 /// streaming JSON decoding, reasoning flag, resume arguments, and PreToolUse bridge.
@@ -28,7 +32,7 @@ public actor ACPBackend: AgentBackend {
 
     public nonisolated let capabilities = BackendCapabilities(
         interactiveApprovals: true,                       // session/request_permission bridge
-        allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],  // via our ApprovalCoordinator cache
+        allowAlwaysScopes: [.session, .toolName, .toolNameWithPattern],  // via the broker's cache
         canModifyToolInput: false,                        // ACP permission can't rewrite tool input
         partialMessageStreaming: true,                    // agent_message_chunk / agent_thought_chunk
         emitsThinking: true,                              // agent_thought_chunk
@@ -43,14 +47,16 @@ public actor ACPBackend: AgentBackend {
         /// Executable name (resolved via PATH) or absolute path. Defaults to `agent.executable`;
         /// tests override it to point at a fake stub (OBSERVABILITY B.4).
         public var executable: String
-        public var clientName: String
+        /// The client name the `initialize` handshake reports; nil until set, when the backend reports
+        /// its host's (`AgentHostPolicy.clientName`).
+        public var clientName: String?
         public var clientVersion: String
         public var now: @Sendable () -> Date
 
         public init(
             agent: ACPAgent = .opencode,
             executable: String? = nil,
-            clientName: String = "Nucleic",
+            clientName: String? = nil,
             clientVersion: String = "0.1",
             now: @escaping @Sendable () -> Date = { Date() }
         ) {
@@ -66,26 +72,19 @@ public actor ACPBackend: AgentBackend {
     static let protocolVersion = ACPProtocol.protocolVersion
 
     private let configuration: Configuration
-    private let processHost: ProcessHost
-    public let approvals: ApprovalCoordinator
-    /// Optional conflict coordinator. When set, edit-class permission requests are arbitrated so
-    /// ACP sessions join the lock system + Nucleic Control autoship, exactly like Claude.
-    private let conflictCoordinator: ConflictCoordinator?
-    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
-    /// tests. The raw-shell lock check and the git/gh observations reach the lock system through its
-    /// edit-gate port.
-    private let host: (any HydrangeaRuntimeHost)?
-    private var editGate: (any HydrangeaEditGatePort)? {
-        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
-    }
-    /// Optional sandbox orchestrator. When set and a run carries a vsock control container, the
-    /// agent execs inside it (stdio over vsock) instead of on the host — the same per-family control
-    /// container isolation Claude gets. `nil` → always host.
-    private let containerManager: ContainerManager?
-    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
-    private let macVMManager: MacVMManager?
+    /// Everything this backend reaches its host through (A2 P11b).
+    private let backendHost: AgentBackendHost
+    /// The host's ACP data (the resume mapping).
+    private let hostData: ACPHostData
+    /// The backend's own approval broker: `respond` resolves it, and the permission requests
+    /// suspend on it.
+    public nonisolated var approvals: any HydrangeaApprovalBroker { backendHost.approvals }
+    /// The lock system as the SDK port: the raw-shell lock check and the git/gh observations reach
+    /// it. Edit-class permission requests arbitrate on the host's lock system
+    /// (`AgentHostPolicy.arbitrateEdit`), so ACP sessions join it exactly like Claude.
+    private var editGate: (any HydrangeaEditGatePort)? { backendHost.editGate }
     /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
-    /// composed host's, or a private one over the services it was built with. Resolved on first use.
+    /// composed host's, or the embedder's own. Resolved on first use.
     private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownTurn()`.
     private var activeLease: ToolEndpointLease?
@@ -99,11 +98,8 @@ public actor ACPBackend: AgentBackend {
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
-    private var containerTurnActivityPublisher: BackendRunActivity?
+    private var containerTurnActivityPublisher: WorkspaceRunActivity?
     #endif
-    /// Vends the shared, token-multiplexed MCP server for a control container to the leased endpoint.
-    /// Native ACP approvals still use session/request_permission; the host's tools use the MCP server.
-    private let approvalServerRegistry: ApprovalServerRegistry?
 
     private var handle: (any ProcessHandle)?
     private var rpc: JSONRPCConnection?
@@ -136,27 +132,14 @@ public actor ACPBackend: AgentBackend {
     private var approvalsDrained: CheckedContinuation<Void, Never>?
     public private(set) var backendSessionID: String?
 
+    /// An ACP backend over `backendHost`, with the host's ACP data.
     public init(
-        configuration: Configuration = Configuration(),
-        processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        conflictCoordinator: ConflictCoordinator? = nil,
-        containerManager: ContainerManager? = nil,
-        macVMManager: MacVMManager? = nil,
-        approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil,
-        hostFactory: (any BackendHostFactory)? = nil
+        configuration: Configuration, backendHost: AgentBackendHost,
+        hostData: ACPHostData = ACPHostData()
     ) {
         self.configuration = configuration
-        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
-        self.approvals = approvals
-        self.conflictCoordinator = conflictCoordinator
-        self.host = host ?? hostFactory
-        self.approvalServerRegistry = approvalServerRegistry
-        self.containerManager = containerManager
-        self.macVMManager = macVMManager
-        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
+        self.backendHost = backendHost
+        self.hostData = hostData
     }
 
     // MARK: - AgentBackend
@@ -166,39 +149,10 @@ public actor ACPBackend: AgentBackend {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        let run = Self.runSpec(resuming: resume)
+        // Each ACP turn starts a fresh provider process, so every capability is rebuilt (the host's
+        // resume mapping).
+        let run = hostData.resumeRun(resume)
         return makeStream(run: run, resumeSessionID: resume.backendSessionID)
-    }
-
-    /// Rebuild every Nucleic capability because each ACP turn starts a fresh provider process.
-    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
-        RunSpec(
-            sessionID: resume.sessionID,
-            worktree: resume.worktree,
-            prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model,
-            effort: resume.effort,
-            autoApprove: resume.autoApprove,
-            container: resume.container,
-            allowHostExec: resume.allowHostExec,
-            allowMacVMExec: resume.allowMacVMExec,
-            allowMacVMComputer: resume.allowMacVMComputer,
-            allowLinuxVMExec: resume.allowLinuxVMExec,
-            allowLinuxVMComputer: resume.allowLinuxVMComputer,
-            allowAgentContainers: resume.allowAgentContainers,
-            vmShareRoots: resume.vmShareRoots,
-            orchestraActive: resume.orchestraActive,
-            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
-            blockingWorkerSpawner: resume.blockingWorkerSpawner,
-            orchestraPlanHandler: resume.orchestraPlanHandler,
-            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
-            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
-            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
-            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
-            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
-            meshMessaging: resume.meshMessaging,
-            mcp: resume.mcp,
-            appendSystemPrompt: resume.appendSystemPrompt)
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -241,11 +195,7 @@ public actor ACPBackend: AgentBackend {
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
     private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
-        let endpoint = NucleicToolEndpoint.resolved(
-            host: host, processHost: processHost, containerManager: containerManager,
-            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
-            now: configuration.now)
+        let endpoint = backendHost.toolEndpoint()
         leasedEndpoint = endpoint
         return endpoint
     }
@@ -283,7 +233,9 @@ public actor ACPBackend: AgentBackend {
         self.sawRunFinished = false
         self.interruptRequested = false
         self.autoApprove = run.autoApprove
-        self.bridgedMCPServerNames = Set(run.mcp?.bridged.map(\.name) ?? [])
+        // Both launch paths below lease, which sets the gated server names before any permission
+        // request can arrive.
+        self.bridgedMCPServerNames = []
         self.leasedServers = []
         self.leasedMCPEndpoint = nil
         self.decoder = ACPDecoder()
@@ -309,18 +261,15 @@ public actor ACPBackend: AgentBackend {
             // containerized run gets the key via `provision` (cspec.env). No-op when unset.
             // The workspace port this run would launch through answers whether it can be
             // containerized (A2 P9 prep), so the decision does not read the container manager.
-            let workspacePort = NucleicWorkspaceExec.resolved(
-                host: host, processHost: processHost, containerManager: containerManager,
-                endpoint: resolveToolEndpoint())
+            let workspacePort = backendHost.workspaces(endpoint: resolveToolEndpoint())
             let containerized = configuration.agent.supportsContainerizedRuns
-                && workspacePort.servesContainers && run.container?.controlSocketHostPath != nil
+                && workspacePort.servesContainers && run.container?.relayedControlSocketPath != nil
             let isHostRun = !containerized
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
-                let (e, c) = GitHubCredentialProvisioner.provisionHost()
+                let (e, c) = backendHost.policy.hostRunEnvironment()
                 hostManagedGitEnv = e
-                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
                 hostManagedGitCleanup = c
             } else {
                 hostManagedGitCleanup = {}
@@ -349,7 +298,7 @@ public actor ACPBackend: AgentBackend {
                 }
                 runAttachment = attachment
                 containerTurnActivityPublisher = attachment.map {
-                    BackendRunActivity(workspaces: workspaces, attachment: $0)
+                    WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
@@ -377,16 +326,19 @@ public actor ACPBackend: AgentBackend {
                     cwd: run.worktree,
                     env: hostEnv,
                     stdinMode: .pipe)
-                handle = try await processHost.launch(spec)
+                handle = try await backendHost.hostRuns.launch(spec)
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
 
+            let debugStderrKey = backendHost.policy.debugStderrKey
             let stderrTask = Task {
                 for try await line in handle.stderrLines {
                     let text = String(decoding: line, as: UTF8.self)
                     stderrTail.append(text)
-                    if ProcessInfo.processInfo.environment["NUCLEIC_DEBUG_STDERR"] != nil {
+                    if let debugStderrKey,
+                        ProcessInfo.processInfo.environment[debugStderrKey] != nil
+                    {
                         let tag = self.configuration.agent.executable
                         FileHandle.standardError.write(Data(("\(tag)-stderr: " + text + "\n").utf8))
                     }
@@ -404,7 +356,8 @@ public actor ACPBackend: AgentBackend {
             let initResult = try await rpc.request(
                 "initialize",
                 params: ACPProtocol.initializeParams(
-                    clientName: configuration.clientName, clientVersion: configuration.clientVersion))
+                    clientName: configuration.clientName ?? backendHost.policy.clientName,
+                    clientVersion: configuration.clientVersion))
             let agentCaps = initResult["agentCapabilities"] ?? .object([:])
             let supportsLoad = agentCaps["loadSession"]?.boolValue ?? false
             // If the agent advertises auth methods, it isn't authenticated yet — pick the first
@@ -445,8 +398,9 @@ public actor ACPBackend: AgentBackend {
                 "session/prompt",
                 params: .object([
                     "sessionId": .string(sessionID),
-                    "prompt": Self.promptContent(
-                        for: run.prompt, systemPrompt: run.appendSystemPrompt),
+                    "prompt": ACPProtocol.promptContent(
+                        for: run.prompt, systemPrompt: run.appendSystemPrompt,
+                        instructionsLabel: backendHost.policy.instructionsLabel),
                 ]))
             await rpc.endNotifications()
             await drainTask.value
@@ -477,9 +431,9 @@ public actor ACPBackend: AgentBackend {
                     .error(
                         AgentError(
                             recoverable: false,
-                            message: BackendDiagnostics.abnormalExitMessage(
-                                tool: configuration.agent.executable, exitCode: exitCode,
-                                stderrTail: stderrTail.joined(), containerized: false))),
+                            message: backendHost.policy.abnormalExitMessage(
+                                configuration.agent.executable, exitCode, stderrTail.joined(),
+                                false))),
                     nativeType: nil)
                 finishRun(outcome: .errored)
             }
@@ -538,9 +492,8 @@ public actor ACPBackend: AgentBackend {
     private func leaseTools(
         _ run: RunSpec, placement: WorkspacePlacement, on endpoint: any HydrangeaToolEndpointPort
     ) async throws -> ToolEndpointLease {
-        let lease = try await endpoint.leaseForRun(
-            run, backend: configuration.agent.backend, placement: placement, approvals: approvals,
-            now: configuration.now,
+        let lease = try await endpoint.leaseRun(
+            run, backend: configuration.agent.backend, placement: placement, host: backendHost,
             callbacks: ToolEndpointCallbacks(
                 emit: { [weak self] kind, nativeType in
                     Task { await self?.emit(kind, nativeType: nativeType) }
@@ -553,33 +506,6 @@ public actor ACPBackend: AgentBackend {
             lease.servers.filter { if case .http = $0.transport { return true } else { return false } }
                 .map(\.name))
         return lease
-    }
-
-    /// The harness variables the descriptors from ``mcpServers(serverURL:token:launchSpec:)`` depend
-    /// on, for a launch spec as the app's tests state it. The run itself renders the leased servers
-    /// with `MCPClientConfig`, which owns the rules (a holder two servers claim keeps the first
-    /// claimant's value).
-    static func mcpHarnessEnvironment(for launchSpec: MCPLaunchSpec?) -> [String: String] {
-        MCPClientConfig.harnessEnvironment(
-            of: NucleicToolEndpoint.servers(for: launchSpec, port: 0)).env
-    }
-
-    /// ACP's session-scoped MCP descriptors for a launch spec as the app's tests state it: the same
-    /// `MCPClientConfig.acpServers` rendering the run uses, over the servers the host would advertise
-    /// for `launchSpec` at `serverURL`'s port.
-    static func mcpServers(
-        serverURL: String?, token: String?, launchSpec: MCPLaunchSpec?
-    ) -> JSONValue {
-        let port = serverURL.flatMap { URL(string: $0)?.port }.flatMap { UInt16(exactly: $0) } ?? 0
-        let endpoint: MCPClientConfig.Endpoint?
-        if let serverURL, let token {
-            endpoint = MCPClientConfig.Endpoint(
-                name: NucleicToolEndpoint.serverName, url: serverURL, token: token)
-        } else {
-            endpoint = nil
-        }
-        return MCPClientConfig.acpServers(
-            endpoint: endpoint, servers: NucleicToolEndpoint.servers(for: launchSpec, port: port))
     }
 
     /// Decode + emit one drained notification (actor-isolated so the decoder never crosses an
@@ -756,22 +682,21 @@ public actor ACPBackend: AgentBackend {
             try? await rpc.reply(to: request.id, result: .object(["outcome": outcome]))
         }
 
-        // Misrouted-prompt guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
-        // a call reaching into another Nucleic project means the prompt was typed in the wrong
-        // project. The store parks the call on the card and returns a match only if the user
+        // Project-scope guard (docs/PROJECT_MISROUTE.md), ahead of the locks and the auto-allows:
+        // a call reaching into another of the host's projects means the prompt was typed in the
+        // wrong project. The host parks the call on its card and answers a refusal only if the user
         // chose to restart elsewhere, in which case the call is refused.
-        if let conflictCoordinator, let sessionID {
-            let match: ProjectMisrouteMatch?
+        if let scopeDenial = backendHost.policy.scopeDenial, let sessionID {
+            let denial: String?
             if toolName == "Bash", let command = input["command"]?.stringValue {
-                match = await conflictCoordinator.checkProjectScope(
-                    sessionID: sessionID, command: command, workdir: agentShellWorkdir)
+                denial = await scopeDenial(sessionID, .command(command, workdir: agentShellWorkdir))
             } else {
-                match = await conflictCoordinator.checkProjectScope(
-                    sessionID: sessionID,
-                    paths: GenericRiskClassifier.referencedPaths(toolName: toolName, input: input))
+                denial = await scopeDenial(
+                    sessionID,
+                    .paths(GenericRiskClassifier.referencedPaths(toolName: toolName, input: input)))
             }
-            if let match {
-                await reply(.deny(reason: ProjectMisroutePrompt.denial(match: match)))
+            if let denial {
+                await reply(.deny(reason: denial))
                 return
             }
         }
@@ -787,24 +712,24 @@ public actor ACPBackend: AgentBackend {
                 clearance = await editGate.clearShellWrites(
                     session: sessionID ?? SessionID(rawValue: "unknown"), command: command,
                     workdir: agentShellWorkdir, toolCallID: toolCallID)
-            } else if let denial = WorktreeMutationGuard.denialReason(command: command) {
+            } else if let denial = backendHost.policy.shellWriteDenialWithoutGate(command) {
                 clearance = .deny(reason: denial)
             } else {
                 clearance = .clear
             }
-            if let reason = clearance.denialReason {
+            if let reason = clearance.agentRefusal {
                 await reply(.deny(reason: reason))
                 return
             }
         }
 
-        // Auto-allow Nucleic's own MCP tools (the `nucleic` server): they're already gated by
-        // Nucleic's own handlers/UI, so grok must not additionally prompt for them. No-op if grok
-        // doesn't surface a permission request for configured MCP-server tools (best-effort match on
-        // the tool identity; refine once validated against a live grok session).
-        if Self.concernsNucleicMCP(
-            toolCall, bridgedServerNames: bridgedMCPServerNames)
-        {
+        // Auto-allow the host's own MCP tools (its server, `AgentHostPolicy.gatedServerName`):
+        // they're already gated by the host's own handlers/UI, so the agent must not additionally
+        // prompt for them. No-op if the agent doesn't surface a permission request for configured
+        // MCP-server tools (best-effort match on the tool identity).
+        var gatedServerNames = bridgedMCPServerNames
+        gatedServerNames.insert(backendHost.policy.gatedServerName)
+        if ACPProtocol.concernsGatedServer(toolCall, serverNames: gatedServerNames) {
             await reply(.allow())
             return
         }
@@ -812,27 +737,16 @@ public actor ACPBackend: AgentBackend {
         // Conflict pre-check (internal project management): arbitrate every edit-class call so each
         // touched file acquires its own lock before the edit lands (LOCKING §4.5).
         let editPaths = ACPDecoder.editPaths(forKind: kindStr, rawInput: rawInput, locations: locations)
-        if let conflictCoordinator, !editPaths.isEmpty {
-            let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "", files: editPaths,
-                toolUseID: toolCallID)
-            switch outcome.resolution {
-            case .deferred, .cancelled:
-                // Blocked: another active Nucleic agent owns these files — or, when the outcome
-                // carries a notice, this Orchestra worker was told not to touch them at all
-                // (LOCKING §11.3), which is worth spelling out rather than denying bare.
-                await reply(.deny(reason: outcome.denialNotice))
+        if let arbitrateEdit = backendHost.policy.arbitrateEdit, !editPaths.isEmpty {
+            // Blocked (another active agent owns these files, or a notice says this worker may not
+            // touch them, LOCKING §11.3), or granted with an update-on-grant re-ground: ACP can't
+            // carry the re-ground notice to the model, but the lock is held, so the agent's natural
+            // retry (re-reading the file) re-grants instantly against fresh content (LOCKING §4.5).
+            let verdict = await arbitrateEdit(
+                sessionID ?? SessionID(rawValue: "unknown"), editPaths, toolCallID)
+            if case .deny(let reason) = verdict {
+                await reply(.deny(reason: reason))
                 return
-            case .proceed, .noConflict:
-                // Lock granted (or nothing to lock). If update-on-grant pulled a parent change into a
-                // file this edit targets, deny once to re-ground: ACP can't carry the notice text to
-                // the model, but the lock is held, so grok's natural retry (re-reading the file)
-                // re-grants instantly against fresh content — matching Claude's re-ground behavior
-                // instead of letting a stale-context write through (LOCKING §4.5).
-                if outcome.refreshNotice != nil {
-                    await reply(.deny(reason: nil))
-                    return
-                }
             }
         }
 
@@ -842,8 +756,8 @@ public actor ACPBackend: AgentBackend {
             return
         }
 
-        var risk = NucleicApprovalPolicyAdapter.resolved(host).risk(
-            toolName: toolName, input: input)
+        let policy = backendHost.approvalPolicy
+        var risk = policy.risk(toolName: toolName, input: input)
         // A native `delete` kind maps to the `Edit` tool name (a write) for the UI, but deleting a
         // file is destructive — force the destructive gate so it always surfaces and is never
         // swept up by the auto-approve blanket below.
@@ -858,10 +772,10 @@ public actor ACPBackend: AgentBackend {
         // Nucleic-managed auto-approve: approve everything except destructive actions — and except
         // un-classifiable ones (`.unknown`), which surface so an unrecognized/under-specified tool
         // call is never silently auto-approved. The edit conflict pre-check above already ran.
-        if NucleicApprovalPolicy.shouldAutoApprove(
+        if AgentHostPolicy.shouldAutoApprove(
             autoApprove: autoApprove, risk: risk,
-            requiresExplicitUserDecision: NucleicApprovalPolicy.requiresExplicitUserDecision(
-                toolName: toolName, input: input))
+            requiresExplicitUserDecision: backendHost.policy.requiresExplicitUserDecision(
+                toolName: toolName, input: input, fallback: policy))
         {
             await reply(.allow())
             return
@@ -873,8 +787,7 @@ public actor ACPBackend: AgentBackend {
             toolCallID: toolCallID,
             toolName: toolName,
             input: input,
-            title: NucleicApprovalPolicyAdapter.resolved(host).title(
-                toolName: toolName, input: input),
+            title: policy.title(toolName: toolName, input: input),
             risk: risk,
             createdAt: configuration.now())
 
@@ -890,27 +803,6 @@ public actor ACPBackend: AgentBackend {
     }
 
     // MARK: - Helpers
-
-    /// Whether an ACP permission request concerns a server whose calls Nucleic already gates:
-    /// Nucleic's own server or one of `bridgedServerNames`. Container-local names are deliberately
-    /// not supplied and retain ACP's normal permission UI. The deliberately narrow matching rules
-    /// live in the ACP plugin (``ACPProtocol/concernsGatedServer(_:serverNames:)``).
-    static func concernsNucleicMCP(
-        _ toolCall: JSONValue, bridgedServerNames: Set<String> = []
-    ) -> Bool {
-        var serverNames = bridgedServerNames
-        serverNames.insert("nucleic")
-        return ACPProtocol.concernsGatedServer(toolCall, serverNames: serverNames)
-    }
-
-    /// ACP `ContentBlock[]` for a turn: the ACP plugin's rendering under Nucleic's instructions
-    /// label. Attachments are materialized and folded into text before reaching a backend
-    /// (`AppStore.materializeRemoteAttachments`).
-    static func promptContent(for input: AgentInput, systemPrompt: String? = nil) -> JSONValue {
-        ACPProtocol.promptContent(
-            for: input, systemPrompt: systemPrompt,
-            instructionsLabel: "Nucleic environment instructions")
-    }
 
     /// Map an ACP `stopReason` onto a run outcome (``ACPProtocol/outcome(forStopReason:interrupted:)``).
     static func outcome(forStopReason stopReason: String?, interrupted: Bool) -> RunFinished.Outcome {

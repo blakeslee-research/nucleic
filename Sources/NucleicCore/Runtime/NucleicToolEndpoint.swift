@@ -494,6 +494,22 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
 /// A lease's server travels through the port as an opaque handle (``HydrangeaToolEndpointPort/leasedServer(_:)``).
 extension MCPApprovalServer: ToolEndpointServerHandle {}
 
+extension NucleicToolEndpoint {
+    /// The plugin kit's adoption seam (A2 P11b, A3's broker ownership) for a backend that owns its
+    /// approval coordinator and tool limits: before the session's lease, the endpoint adopts them
+    /// (``adopt(approvals:configuration:for:)``), so the leased tools raise their cards on the
+    /// coordinator the backend's `respond` resolves. A foreign host's endpoint is left alone.
+    struct Adoption: AgentLeaseAdoption {
+        let approvals: ApprovalCoordinator
+        let configuration: NucleicPlatformToolConfiguration
+
+        func adopt(session: SessionID, on endpoint: any HydrangeaToolEndpointPort) async {
+            guard let endpoint = endpoint as? NucleicToolEndpoint else { return }
+            await endpoint.adopt(approvals: approvals, configuration: configuration, for: session)
+        }
+    }
+}
+
 private extension ToolEndpointRequest {
     /// The container the run executes in, or nil for a host run.
     var containerSpec: ContainerSpec? {

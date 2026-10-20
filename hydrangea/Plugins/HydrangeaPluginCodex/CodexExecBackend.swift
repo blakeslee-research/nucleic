@@ -1,18 +1,20 @@
 import Foundation
-import HydrangeaPluginCodex
+import HydrangeaPluginKit
+import HydrangeaProtocol
+import HydrangeaRuntime
 
 /// `AgentBackend` over `codex exec --json` — the **unattended** Codex path (ADAPTERS §3), for
-/// `ApprovalPolicy.fixed` runs. `codex` has no *native* approval channel here, so its own
-/// command/file execution is fail-closed: `interactiveApprovals = false`. Host runs use
-/// `--ask-for-approval never` inside the requested sandbox; Control-container runs use Codex's
-/// explicit externally-sandboxed mode because Nucleic's container is already the isolation boundary.
-/// Its JSONL surface is a distinct snake_case schema decoded by `CodexExecDecoder`.
+/// `ApprovalPolicy.fixed` runs, as the Codex plugin's (A2 P11b). `codex` has no *native* approval
+/// channel here, so its own command/file execution is fail-closed: `interactiveApprovals = false`.
+/// Host runs use `--ask-for-approval never` inside the requested sandbox; runs in the host's
+/// container use Codex's explicit externally-sandboxed mode because the container is already the
+/// isolation boundary. Its JSONL surface is a distinct snake_case schema decoded by
+/// `CodexExecDecoder`. It reaches its host only through `AgentBackendHost` and `CodexHostData`.
 ///
-/// A containerized run still exposes Nucleic's own MCP platform tools (`host_exec`, the VM tools,
-/// `linux_container`, …) at parity with the app-server backend — those are gated
-/// through Nucleic's `ApprovalCoordinator` (Nucleic is the interactive channel) and resolved via
-/// `respond`, independent of Codex's absent native seam. Nested containers are unsupported, so
-/// `linux_container` is how a run gets a fresh sandbox.
+/// A containerized run still exposes the host's own MCP platform tools at parity with the app-server
+/// backend — those are gated through the backend's approval broker (the host is the interactive
+/// channel) and resolved via `respond`, independent of Codex's absent native seam. Nested containers
+/// are unsupported, so the host's container tool is how a run gets a fresh sandbox.
 ///
 /// Like the other backends each turn is a single-shot process: `start` runs `codex exec`;
 /// `resume` runs `codex exec resume <sessionId>`. Validated against codex-cli 0.141.0.
@@ -43,21 +45,17 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     private let configuration: Configuration
-    private let processHost: ProcessHost
+    /// Everything this backend reaches its host through (A2 P11b).
+    private let backendHost: AgentBackendHost
+    /// The host's Codex data: resume mapping, developer instructions, the edit gate.
+    private let hostData: CodexHostData
     /// Codex's *native* command/file approvals don't exist here (`--ask-for-approval never`), but the
-    /// Nucleic MCP platform tools below (`host_exec`, `linux_container`, the VM tools) are gated
-    /// through this coordinator — Nucleic is the interactive channel — and resolved via `respond`.
-    public let approvals: ApprovalCoordinator
-    /// Optional sandbox orchestrator: execs `codex exec` inside a vsock control container when a run
-    /// carries one (isolation for unattended/autoship runs). `nil` → always host.
-    private let containerManager: ContainerManager?
-    /// Kept for the private tool endpoint a backend with no composed host builds (tests).
-    private let macVMManager: MacVMManager?
+    /// host's MCP platform tools are gated through this broker — the host is the interactive channel —
+    /// and resolved via `respond`.
+    public nonisolated var approvals: any HydrangeaApprovalBroker { backendHost.approvals }
     /// The host tool endpoint this backend leases its runs' tools from (platform plan A2, P6): the
-    /// composed host's, or a private one over the services it was built with. It serves the MCP
-    /// platform tools (`host_exec`, the VM tools, `linux_container`) plus the product tools for a
-    /// containerized run, at parity with the app-server backend. Nested containers aren't supported,
-    /// so `linux_container` is how a run gets a *fresh* sandbox. Resolved on first use.
+    /// composed host's, or the embedder's own. It serves the host's platform tools plus the product
+    /// tools for a containerized run, at parity with the app-server backend. Resolved on first use.
     private var leasedEndpoint: (any HydrangeaToolEndpointPort)?
     /// The lease the live run holds; released by `teardownRunState()`.
     private var activeLease: ToolEndpointLease?
@@ -70,21 +68,13 @@ public actor CodexExecBackend: AgentBackend {
     /// The run's generation-scoped attachment; the host settles an emergency stop through it.
     private var runAttachment: WorkspaceRunAttachment?
     /// The attachment's turn-activity feed (D2's 90-second expected-activity lease, host-owned).
-    private var containerTurnActivityPublisher: BackendRunActivity?
+    private var containerTurnActivityPublisher: WorkspaceRunActivity?
     #endif
-    /// Conflict coordinator + approval-server registry. `codex exec` runs
-    /// `--ask-for-approval never`, so no approval ever reaches Nucleic — its **acquire** seam is the
-    /// container's `PreToolUse` hook instead (``CodexToolGate``, docs/LOCKING.md §4.6), which gates
-    /// every `apply_patch`/`Bash` call before it runs. The interceptor shims cover the
-    /// **observe/release** side (merges → release + autoship + the activity feed).
-    private let conflictCoordinator: ConflictCoordinator?
-    /// The composed runtime host this backend was constructed with (platform plan A2); `nil` in
-    /// tests. The git/gh observations reach the lock system through its edit-gate port.
-    private let host: (any HydrangeaRuntimeHost)?
-    private var editGate: (any HydrangeaEditGatePort)? {
-        resolveBackendEditGate(host: host, coordinator: conflictCoordinator)
-    }
-    private let approvalServerRegistry: ApprovalServerRegistry?
+    // `codex exec` runs `--ask-for-approval never`, so no approval ever reaches the host — its
+    // **acquire** seam is the container's `PreToolUse` hook instead (the host's edit gate,
+    // docs/LOCKING.md §4.6), which gates every `apply_patch`/`Bash` call before it runs. The
+    // interceptor shims cover the **observe/release** side when the host runs a lock system
+    // (`CodexHostData.joinsLockSystem`).
     /// The directory the agent's shell + patches run in (the container workdir when sandboxed, else
     /// the host worktree) — the root the edit gate resolves a patch's relative paths against.
     private var agentShellWorkdir: String?
@@ -98,27 +88,14 @@ public actor CodexExecBackend: AgentBackend {
     private var sawRunFinished = false
     public private(set) var backendSessionID: String?
 
+    /// A `codex exec` backend over `backendHost`, with the host's Codex data.
     public init(
-        configuration: Configuration = Configuration(),
-        processHost: ProcessHost = ProcessHost(),
-        approvals: ApprovalCoordinator = ApprovalCoordinator(),
-        containerManager: ContainerManager? = nil,
-        macVMManager: MacVMManager? = nil,
-        conflictCoordinator: ConflictCoordinator? = nil,
-        approvalServer: MCPApprovalServer = MCPApprovalServer(),
-        approvalServerRegistry: ApprovalServerRegistry? = nil,
-        host: (any HydrangeaRuntimeHost)? = nil,
-        hostFactory: (any BackendHostFactory)? = nil
+        configuration: Configuration, backendHost: AgentBackendHost,
+        hostData: CodexHostData = CodexHostData()
     ) {
         self.configuration = configuration
-        self.processHost = hostFactory.map { ProcessHost(core: $0.makeProcessHost()) } ?? processHost
-        self.approvals = approvals
-        self.containerManager = containerManager
-        self.macVMManager = macVMManager
-        self.conflictCoordinator = conflictCoordinator
-        self.host = host ?? hostFactory
-        _ = approvalServer  // the lease brings its own server; the parameter keeps callers compiling
-        self.approvalServerRegistry = approvalServerRegistry
+        self.backendHost = backendHost
+        self.hostData = hostData
     }
 
     // MARK: - AgentBackend
@@ -128,42 +105,9 @@ public actor CodexExecBackend: AgentBackend {
     }
 
     public nonisolated func resume(_ resume: ResumeSpec) -> AsyncThrowingStream<AgentEvent, Error> {
-        return makeStream(run: Self.runSpec(resuming: resume), resumeSessionID: resume.backendSessionID)
-    }
-
-    /// Rebuild every per-turn capability on resume. `codex exec` is single-shot, so every
-    /// conversational follow-up arrives here as a fresh run — this must carry the SAME platform-tool
-    /// opt-ins, orchestra/mesh handlers, auto-approve, and appended guidance as the initial `start`,
-    /// or a resumed turn would silently lose `host_exec`/VM/`linux_container`/subagent/mesh tools (and
-    /// the system-prompt guidance announcing them). Mirrors `CodexAppServerBackend.runSpec(resuming:)`.
-    nonisolated static func runSpec(resuming resume: ResumeSpec) -> RunSpec {
-        RunSpec(
-            sessionID: resume.sessionID,
-            worktree: resume.worktree,
-            prompt: resume.prompt ?? AgentInput(parts: []),
-            model: resume.model,
-            effort: resume.effort,
-            autoApprove: resume.autoApprove,
-            container: resume.container,
-            allowHostExec: resume.allowHostExec,
-            allowMacVMExec: resume.allowMacVMExec,
-            allowMacVMComputer: resume.allowMacVMComputer,
-            allowLinuxVMExec: resume.allowLinuxVMExec,
-            allowLinuxVMComputer: resume.allowLinuxVMComputer,
-            allowAgentContainers: resume.allowAgentContainers,
-            vmShareRoots: resume.vmShareRoots,
-            orchestraActive: resume.orchestraActive,
-            orchestraWorkerSpawner: resume.orchestraWorkerSpawner,
-            blockingWorkerSpawner: resume.blockingWorkerSpawner,
-            orchestraPlanHandler: resume.orchestraPlanHandler,
-            orchestraSuperviseHandler: resume.orchestraSuperviseHandler,
-            orchestraReplyToWorkerHandler: resume.orchestraReplyToWorkerHandler,
-            orchestraArchiveSubsessionHandler: resume.orchestraArchiveSubsessionHandler,
-            orchestraUpdateWorkerHandler: resume.orchestraUpdateWorkerHandler,
-            orchestraAskSupervisorHandler: resume.orchestraAskSupervisorHandler,
-            meshMessaging: resume.meshMessaging,
-            mcp: resume.mcp,
-            appendSystemPrompt: resume.appendSystemPrompt)
+        // `codex exec` is single-shot, so every conversational follow-up arrives here as a fresh run,
+        // which must carry the same capabilities as the initial `start` (the host's resume mapping).
+        return makeStream(run: hostData.resumeRun(resume), resumeSessionID: resume.backendSessionID)
     }
 
     public func send(_ input: AgentInput) async throws {
@@ -218,11 +162,7 @@ public actor CodexExecBackend: AgentBackend {
     /// The endpoint this backend leases its runs' tools from. See ``leasedEndpoint``.
     private func resolveToolEndpoint() -> any HydrangeaToolEndpointPort {
         if let leasedEndpoint { return leasedEndpoint }
-        let endpoint = NucleicToolEndpoint.resolved(
-            host: host, processHost: processHost, containerManager: containerManager,
-            macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
-            approvalServerRegistry: approvalServerRegistry, approvals: approvals,
-            now: configuration.now)
+        let endpoint = backendHost.toolEndpoint()
         leasedEndpoint = endpoint
         return endpoint
     }
@@ -240,16 +180,16 @@ public actor CodexExecBackend: AgentBackend {
             },
             cancelRun: { [weak self] in await self?.cancelForBridgedTool() })
         if gatesEdits {
+            let endedDenial = backendHost.policy.endedSessionEditDenial
             callbacks.preToolUse = { [weak self] call in
                 guard let self else {
-                    return .deny(reason: "This Nucleic session has ended; stop editing.")
+                    return .deny(reason: endedDenial)
                 }
                 return await self.gatePreToolUse(call)
             }
         }
-        let lease = try await endpoint.leaseForRun(
-            run, backend: .codexExec, placement: placement, approvals: approvals,
-            now: configuration.now, callbacks: callbacks)
+        let lease = try await endpoint.leaseRun(
+            run, backend: .codexExec, placement: placement, host: backendHost, callbacks: callbacks)
         activeLease = lease
         return lease
     }
@@ -300,29 +240,26 @@ public actor CodexExecBackend: AgentBackend {
             // danger-full-access, so a resume cannot resurrect an inner sandbox from saved state.
             // The workspace port this run would launch through answers whether it can be
             // containerized (A2 P9 prep), so the decision does not read the container manager.
-            let workspacePort = NucleicWorkspaceExec.resolved(
-                host: host, processHost: processHost, containerManager: containerManager,
-                endpoint: resolveToolEndpoint())
+            let workspacePort = backendHost.workspaces(endpoint: resolveToolEndpoint())
             let runsInControlContainer = workspacePort.servesContainers
-                && run.container?.controlSocketHostPath != nil
-            let isolationArgs = CodexRuntimeEnvironment.execIsolationArgs(
+                && run.container?.relayedControlSocketPath != nil
+            let isolationArgs = CodexSandbox.execIsolationArgs(
                 containerized: runsInControlContainer, requested: run.sandbox)
             // Nucleic's environment guidance (build tooling, the `linux_container`/VM tool ladder,
             // nvrsion) plus the Codex-specific outer-sandbox contract rides in as a leading section
             // of the prompt: `codex exec` has no developer-instructions channel.
-            let guidance = CodexRuntimeEnvironment.developerInstructions(
-                for: run, containerized: runsInControlContainer)
+            let guidance = hostData.developerInstructions(run, runsInControlContainer)
             let prompt = Self.execPrompt(run.prompt.plainText ?? "", guidance: guidance)
             // Global `codex` args (before the `exec` subcommand): disable external MCP servers unless
             // this model may use them. The per-container Nucleic MCP wiring (`mcpArgs`) is added in the
             // container branch below so `codex exec` reaches Nucleic's platform tools.
-            let externalMCPArgs = ExternalAgentIntegrationSettings.allows(.mcp, model: run.model)
+            let externalMCPArgs = backendHost.policy.allowsExternalMCP(run.model)
                 ? [] : ["-c", "mcp_servers={}"]
-            let contextWindowArgs = AgentContextWindowSettings.codexLaunchArguments(for: run.model)
+            let contextWindowArgs = hostData.contextWindowArguments(run.model)
             // The lease says which native roles to block; a run that takes no lease still blocks them
             // under the same fail-closed rule.
-            var nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
-                blocking: NucleicToolEndpoint.nativeRolesToBlock(for: run, backend: .codexExec))
+            var nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
+                blocking: backendHost.policy.nativeRolesWithoutLease(run, .codexExec))
             // The `exec` subcommand and its flags (everything after any global `-c` overrides).
             var execArgs: [String] = ["exec"]
             if let resumeSessionID { execArgs += ["resume", resumeSessionID] }
@@ -342,9 +279,8 @@ public actor CodexExecBackend: AgentBackend {
             var hostManagedGitEnv: [String: String] = [:]
             let hostManagedGitCleanup: @Sendable () -> Void
             if isHostRun {
-                let (e, c) = GitHubCredentialProvisioner.provisionHost()
+                let (e, c) = backendHost.policy.hostRunEnvironment()
                 hostManagedGitEnv = e
-                hostManagedGitEnv.removeValue(forKey: "GH_CONFIG_DIR")
                 hostManagedGitCleanup = c
             } else {
                 hostManagedGitCleanup = {}
@@ -360,7 +296,7 @@ public actor CodexExecBackend: AgentBackend {
                 let endpoint = resolveToolEndpoint()
                 let lease = try await leaseTools(
                     run, placement: .container(cspec), on: endpoint, gatesEdits: true)
-                nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
                     blocking: lease.nativeRolesToBlock)
                 // The workspace port brings the container up under a lease and binds its control
                 // socket to the leased server in the platform's order (A2 P6).
@@ -376,14 +312,14 @@ public actor CodexExecBackend: AgentBackend {
                 }
                 runAttachment = attachment
                 containerTurnActivityPublisher = attachment.map {
-                    BackendRunActivity(workspaces: workspaces, attachment: $0)
+                    WorkspaceRunActivity(workspaces: workspaces, attachment: $0)
                 }
                 #endif
                 var env = cspec.env.merging(run.extraEnv) { _, new in new }
                 // Git/gh/command interceptor (observe/release only — no acquire seam): the
                 // in-container shims POST observed ops to the shared per-container server →
                 // conflict coordinator. Gated as before on the interceptor + coordinator.
-                if conflictCoordinator != nil {
+                if hostData.joinsLockSystem {
                     env.merge(lease.hookEnv) { _, new in new }
                 }
                 // The edit gate (docs/LOCKING.md §4.6) rides in the lease's `preToolUse`. This is what
@@ -410,7 +346,7 @@ public actor CodexExecBackend: AgentBackend {
                 env.merge(rendered.harnessEnv) { _, new in new }
                 // The interceptor env reaches `codex exec` only with a coordinator (above), so without
                 // one the workspace's instrumentation env does not ride under the launch either.
-                let launchWorkspace = conflictCoordinator != nil
+                let launchWorkspace = hostData.joinsLockSystem
                     ? workspace
                     : PreparedWorkspace(
                         placement: workspace.placement, workdir: workspace.workdir,
@@ -432,10 +368,10 @@ public actor CodexExecBackend: AgentBackend {
             } else {
                 var env = run.extraEnv.merging(hostManagedGitEnv) { _, new in new }
                 var mcpArgs: [String] = []
-                if let mcp = run.mcp, !mcp.bridged.isEmpty {
+                if hostData.hostRunLeasesTools(run) {
                     let lease = try await leaseTools(
                         run, placement: .host, on: resolveToolEndpoint(), gatesEdits: false)
-                    nativeSubagentArgs = NativeSubagentPolicy.codexLaunchArguments(
+                    nativeSubagentArgs = CodexSandbox.nativeLaunchArguments(
                         blocking: lease.nativeRolesToBlock)
                     // Only the host's proxied servers: a host run reaches the host's own tools natively.
                     env[lease.tokenEnvVar] = lease.token
@@ -450,7 +386,7 @@ public actor CodexExecBackend: AgentBackend {
                         + nativeSubagentArgs + ["-C", run.worktree] + execArgs,
                     cwd: run.worktree,
                     env: env, stdinMode: .closed)
-                handle = try await processHost.launch(spec)
+                handle = try await backendHost.hostRuns.launch(spec)
             }
             // The attachment feeds the handle's raw output to its activity publisher itself.
             self.handle = handle
@@ -499,10 +435,8 @@ public actor CodexExecBackend: AgentBackend {
                         .error(
                             AgentError(
                                 recoverable: false,
-                                message: BackendDiagnostics.abnormalExitMessage(
-                                    tool: "codex exec", exitCode: exitCode,
-                                    stderrTail: stderrTail.joined(),
-                                    containerized: false))),
+                                message: backendHost.policy.abnormalExitMessage(
+                                    "codex exec", exitCode, stderrTail.joined(), false))),
                         nativeType: nil)
                 }
                 let outcome: RunFinished.Outcome =
@@ -612,12 +546,9 @@ public actor CodexExecBackend: AgentBackend {
 
     /// Arbitrate one codex tool call before it runs — the same contract the app-server backend
     /// enforces, so an autoship `codex exec` turn takes the same file locks an interactive one does.
-    func gatePreToolUse(_ call: MCPApprovalServer.PreToolUseCall) async
-        -> MCPApprovalServer.PreToolUseDecision
-    {
-        await CodexToolGate.arbitrate(
-            call, sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-            worktreeRoot: agentShellWorkdir, coordinator: conflictCoordinator)
+    func gatePreToolUse(_ call: PreToolUseCall) async -> PreToolUseDecision {
+        await hostData.preToolUseGate(
+            call, sessionID ?? SessionID(rawValue: "unknown"), agentShellWorkdir)
     }
 }
 
