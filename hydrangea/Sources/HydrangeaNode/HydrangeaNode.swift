@@ -298,7 +298,7 @@ public actor HydrangeaNode {
                 HydrangeaDrillTransferPersistence(
                     wrapping: dependencies.transferPersistence, drills: controller)
             } ?? dependencies.transferPersistence,
-            repository: dependencies.transferRepository,
+            repository: HydrangeaStagedLaneYieldingRepository(wrapping: dependencies.transferRepository, yield: standbyAssignments.stagedLaneYield),
             transport: dependencies.transferTransport,
             mirrorSource: dependencies.transferMirrorSource,
             claimAuthority: transferClaimAuthority,

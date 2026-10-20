@@ -115,6 +115,10 @@ public struct HydrangeaLanePromotion: Sendable {
 /// here (`LaneWorktree`), with an undo journal; the transcript goes into the mirror, which the
 /// 90 s coordinator then skips. Three missed keepalives (15 s) re-attach from the cursor; an
 /// unassigned session, or one whose owner or generation moved, loses its lane.
+/// An elected standby's lane is staged at the session's final path instead (B6 slice 2, the
+/// host's `standbyStaging`): it adopts into what is there, parking a local version against what it
+/// last applied, keeps the native file where the backend resumes it, and is set down, not removed,
+/// when this host stops standing by.
 ///
 /// **Following roots** (when the host opts in, `followsRootLanes`). A materialized checkout follows
 /// the root lane of the writer its root comes from (phase 1's `rootSource`), over a direct path:
@@ -155,6 +159,12 @@ actor HydrangeaNodeLanes {
         var traceTailFrames = 0
         /// Guest writes a write-back lane parked instead of applying (C5 P8).
         var leaseParked = 0
+        /// Local versions a standby lane staged at the final path kept, parking the lane's (B6).
+        var standbyParked = 0
+        /// Times a staged lane's native file was written where the backend resumes it (B6).
+        var stagedNativeWrites = 0
+        /// Staged lanes that made way for an arriving transfer of their session (B6).
+        var stagedLanesYielded = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -255,6 +265,27 @@ actor HydrangeaNodeLanes {
         var published: [String: LaneEntry]?
         var publishedEpoch: UInt64?
         var pendingBaseline: [String: PendingBaseline] = [:]
+        /// B6 slice 2: an elected standby's lane, staged at the session's final path and adopting
+        /// into it (`parkRoot`), with its native file kept where the backend resumes it. Nil:
+        /// unstaged (the lane lives at `laneCheckoutPath` and promotion moves it).
+        var staging: HydrangeaStandbyStaging?
+        var stagedNative: StagedNative?
+        /// The staged workspace's generation: moves when the tree is placed afresh or a reset
+        /// rewrites it, so a warm backend attached to an older instance is not reused.
+        var workspaceGeneration: UInt64 = 0
+        /// Something was parked since the last accepted checkpoint. The undo journal does not see
+        /// a parked path, so a promotion keeps the tip rather than roll back across it.
+        var parkedSinceCheckpoint = false
+    }
+
+    /// A staged lane's native resume file at its placement (B6 slice 2): which lane copy, where,
+    /// and the exact bytes written there (size, source mtime, SHA-256).
+    struct StagedNative: Sendable, Equatable {
+        var relativePath: String
+        var placement: HydrangeaStagedNativePlacement
+        var size: UInt64
+        var sourceModified: Date?
+        var revision: String
     }
 
     struct PendingBaseline: Sendable, Equatable {
@@ -264,6 +295,25 @@ actor HydrangeaNodeLanes {
     }
 
     private var followed: [LaneSubject: Followed] = [:]
+    /// B6 slice 2: staged lanes this host stopped following (demoted, or the owner moved on),
+    /// whose tree and state stay at the final path, so nothing local is lost and a re-election
+    /// resumes them by cursor. Gone once the session leaves the ledger or a transfer needs the path.
+    private var setDownStaged: [SessionID: SetDownLane] = [:]
+    /// Sessions whose staged lane made way for an arriving transfer, at the owner generation then:
+    /// not staged again at that generation (the arrival's worktree has the path).
+    private var stagingYielded: [SessionID: UInt64?] = [:]
+    /// What staged lanes parked, newest last (B6 slice 2). Read by tests.
+    private(set) var stagedParked: [SessionID: [LaneParked]] = [:]
+    /// Every session the ledger offered on the last pass, designating this host or not; nil
+    /// until a pass read the ledger.
+    private var standbyCandidateSessions: Set<SessionID>?
+
+    struct SetDownLane: Sendable {
+        var tree: URL
+        var stateRoot: URL
+        var repo: String?
+    }
+
     /// Write-back conflicts parked for the leases this owner held (C5 P8).
     private var leaseParked: HydrangeaLeaseParkedEdits
     /// Grantor (C5 P8): the owner's last ack of each write-back lane served here, and since when a
@@ -670,6 +720,12 @@ actor HydrangeaNodeLanes {
         var ownerDeviceID: String
         var ownerGeneration: UInt64?
         var role: LaneFollowRole
+        /// B6 slice 2: the staged workspace's generation; nil for a lane not staged at the final
+        /// path (a lease checkout, or a standby lane promotion would move).
+        var workspaceGeneration: UInt64? = nil
+        /// The native file staged where the backend resumes it, when it is there whole: with it,
+        /// the checkout is material a warm backend can attach to.
+        var native: StagedNative? = nil
     }
 
     func preparedCheckout(_ session: SessionID) -> PreparedCheckout? {
@@ -678,7 +734,9 @@ actor HydrangeaNodeLanes {
         else { return nil }
         return PreparedCheckout(
             tree: tree, cursor: cursor, ownerDeviceID: follow.owner,
-            ownerGeneration: follow.ownerGeneration, role: follow.role)
+            ownerGeneration: follow.ownerGeneration, role: follow.role,
+            workspaceGeneration: follow.staging == nil ? nil : follow.workspaceGeneration,
+            native: stagedNativeIfWhole(follow))
     }
 
     // MARK: - Write-back adoption and parking (C5 P8)
@@ -1517,6 +1575,9 @@ actor HydrangeaNodeLanes {
         var tree: URL?
         var role: LaneFollowRole = .follower
         var writeBackSession: SessionID?
+        /// The owner's summary names this host its standby (B6's election), rather than naming
+        /// nobody while this host's "Standby Mac" is itself: only then is the lane staged.
+        var elected = false
     }
 
     private func desiredFollows() async -> [LaneSubject: Desired] {
@@ -1527,14 +1588,16 @@ actor HydrangeaNodeLanes {
         if local != nil {
             // B6: the owner's summary names the session's elected standby; a summary naming none
             // falls back to this host's "Standby Mac" (B5).
-            for candidate in await environment.delegate.standbyCandidates()
-            where candidate.designates(local, pin: pin) {
+            let candidates = await environment.delegate.standbyCandidates()
+            standbyCandidateSessions = Set(candidates.map(\.sessionID))
+            for candidate in candidates where candidate.designates(local, pin: pin) {
                 guard let projectUUID = candidate.projectUUID else { continue }
                 let repo = projects.first { $0.namespaces.contains(projectUUID) }?.rootPath
                 desired[.session(sessionID: candidate.sessionID)] = Desired(
                     owner: candidate.ownerDeviceID, projectUUID: projectUUID,
                     ownerGeneration: candidate.ownerGeneration, repo: repo,
-                    branch: candidate.branch, role: .standby)
+                    branch: candidate.branch, role: .standby,
+                    elected: candidate.standbyDeviceID != nil && candidate.standbyDeviceID == local)
             }
         }
         await addLeaseFollows(to: &desired, projects: projects)
@@ -1569,8 +1632,10 @@ actor HydrangeaNodeLanes {
             }
             if follow.frozen && !follow.promoted { continue }
             let wanted = desired[subject]
+            // A staged lane whose owner no longer names this host is set down (B6 slice 2).
+            let demoted = follow.staging != nil && wanted?.elected != true
             guard wanted?.owner != follow.owner
-                || wanted?.ownerGeneration != follow.ownerGeneration
+                || wanted?.ownerGeneration != follow.ownerGeneration || demoted
             else { continue }
             if follow.promoted {
                 // Adopted and activated here: the lane is the session's worktree now.
@@ -1580,9 +1645,17 @@ actor HydrangeaNodeLanes {
             }
             _ = await environment.sendFollow(
                 LaneFollowRequest(subject: subject, role: follow.role, stop: true), follow.owner)
+            if follow.staging != nil {
+                setDown(subject)
+                await environment.log(
+                    "lanes: stopped following \(Self.describe(subject)); its staged tree stays at "
+                        + follow.replica.treeRoot.path)
+                continue
+            }
             await discard(subject)
             await environment.log("lanes: stopped following \(Self.describe(subject))")
         }
+        await collectSetDownStaged()
         let connected = desired.isEmpty ? [] : await environment.connectedPeerIDs()
         for subject in desired.keys.sorted(by: { Self.describe($0) < Self.describe($1) }) {
             let wanted = desired[subject]!
@@ -1623,6 +1696,7 @@ actor HydrangeaNodeLanes {
                 await attach(subject)
             }
             await attachWorktreeIfDue(subject)
+            stageNative(subject)
         }
     }
 
@@ -1631,8 +1705,15 @@ actor HydrangeaNodeLanes {
             followed[subject] == nil
         else { return false }
         let replica: LaneReplica
+        var staged: (staging: HydrangeaStandbyStaging, generation: UInt64)?
         switch subject {
         case .session(let sessionID):
+            if let placed = await stagedReplica(sessionID, wanted) {
+                // B6 slice 2: at the session's final path, adopting into what is there.
+                replica = placed.replica
+                staged = (placed.staging, placed.generation)
+                break
+            }
             let (treeRoot, stateRoot) = await laneDirectories(
                 project: wanted.projectUUID, session: sessionID, repo: wanted.repo)
             replica = LaneReplica(
@@ -1673,6 +1754,10 @@ actor HydrangeaNodeLanes {
             projectUUID: wanted.projectUUID, ownerGeneration: wanted.ownerGeneration,
             repo: wanted.repo, branch: wanted.branch, role: wanted.role,
             writeBackSession: wanted.writeBackSession)
+        if let staged {
+            followed[subject]?.staging = staged.staging
+            followed[subject]?.workspaceGeneration = staged.generation
+        }
         if case .lease = subject, replica.cursor != nil {
             // Resumed from an earlier run: the owner's whole published state joins the baseline
             // as the grantor acks it.
@@ -1796,6 +1881,7 @@ actor HydrangeaNodeLanes {
         if !receipt.touched.isEmpty { noteEchoes(follow.replica.treeRoot, receipt.touched) }
         await noteRootApplied(frame.subject, follow: follow, receipt: receipt)
         await recordLeaseParked(frame.subject, receipt.parked)
+        await noteStagedReceipt(frame.subject, receipt)
         if let ack = receipt.ack { _ = await environment.sendAck(ack, peer) }
         if receipt.reattach {
             if frame.sealedOps != nil, !sealer.holds(generation: frame.keyGeneration ?? 1) {
@@ -2048,6 +2134,313 @@ actor HydrangeaNodeLanes {
         try? FileManager.default.removeItem(at: follow.replica.stateRoot)
     }
 
+    // MARK: - Staging at the final path (B6 slice 2)
+
+    /// What a staged lane's state directory records beside `lane.json`: the tree it is the state
+    /// of, and that tree's workspace generation.
+    private struct StagingRecord: Codable, Equatable {
+        var treePath: String
+        var workspaceGeneration: UInt64
+
+        static func read(_ stateRoot: URL) -> StagingRecord? {
+            guard let data = try? Data(contentsOf: stateRoot.appendingPathComponent("staging.json"))
+            else { return nil }
+            return try? JSONDecoder().decode(StagingRecord.self, from: data)
+        }
+
+        func write(_ stateRoot: URL) {
+            try? FileManager.default.createDirectory(at: stateRoot, withIntermediateDirectories: true)
+            guard let data = try? JSONEncoder().encode(self) else { return }
+            try? data.write(to: stateRoot.appendingPathComponent("staging.json"), options: .atomic)
+        }
+    }
+
+    /// A staged lane's state: apart from unstaged lanes' (`lanes/`), so the two never read each
+    /// other's cursor against the wrong tree.
+    private func stagedStateRoot(_ session: SessionID) -> URL {
+        environment.root.appendingPathComponent("staged", isDirectory: true)
+            .appendingPathComponent(Self.directoryName(session.rawValue), isDirectory: true)
+    }
+
+    /// Where a staged lane sets the lane's version of a path aside when it keeps the local one.
+    /// Outside the lane's state: a set-aside copy outlives the lane.
+    private func stagedParkRoot(_ session: SessionID) -> URL {
+        environment.root.appendingPathComponent("standby-parked", isDirectory: true)
+            .appendingPathComponent(Self.directoryName(session.rawValue), isDirectory: true)
+    }
+
+    /// An elected standby's lane at the session's final path (the host's `standbyStaging`), so a
+    /// warm backend can attach before promotion and promotion moves nothing. The replica adopts
+    /// (`parkRoot`) against its common-ancestor baseline: what it last applied there, never a
+    /// reading of the tree. A local version that is neither is kept and the lane's set aside.
+    /// Nil, and the lane follows unstaged, when this host was not elected (the "Standby Mac"
+    /// fallback never stages), the host stages nothing, the session's staged lane made way for a
+    /// transfer at this generation, or something that is not this lane holds the path.
+    private func stagedReplica(
+        _ session: SessionID, _ wanted: Desired
+    ) async -> (replica: LaneReplica, staging: HydrangeaStandbyStaging, generation: UInt64)? {
+        guard wanted.role == .standby, wanted.elected else { return nil }
+        if let yielded = stagingYielded[session] {
+            guard yielded != wanted.ownerGeneration else { return nil }
+            stagingYielded[session] = nil
+        }
+        guard let staging = await environment.delegate.standbyStaging(
+            project: wanted.projectUUID, session: session, branch: wanted.branch)
+        else { return nil }
+        let fm = FileManager.default
+        let tree = URL(fileURLWithPath: staging.worktreePath).standardizedFileURL
+        let stateRoot = stagedStateRoot(session)
+        var record = StagingRecord.read(stateRoot)
+        var generation = record?.workspaceGeneration ?? 0
+        if let held = record, held.treePath != tree.path {
+            // Staged elsewhere before (the host moved its worktrees): that lane goes, set aside
+            // if it kept a local version, and this one starts over.
+            await removeStagedTree(session, SetDownLane(
+                tree: URL(fileURLWithPath: held.treePath), stateRoot: stateRoot, repo: wanted.repo))
+            record = nil
+        }
+        let treeThere = fm.fileExists(atPath: tree.path)
+        if treeThere, record == nil {
+            // Not this lane's: a chat of this host's, an arrival, a leftover. Never adopted into.
+            await environment.log(
+                "lanes: session \(session.rawValue)'s final path \(tree.path) is taken; "
+                    + "following it unstaged")
+            return nil
+        }
+        if !treeThere, record != nil {
+            // The staged tree is gone (removed by hand, or by a failed activation's cleanup): its
+            // state describes nothing now, and a baseline without its tree would park every path.
+            try? fm.removeItem(at: stateRoot)
+            record = nil
+        }
+        if record == nil { generation += 1 }
+        let next = StagingRecord(treePath: tree.path, workspaceGeneration: generation)
+        // Written before the tree exists, so a tree at the path with no record is never this lane's.
+        if next != record { next.write(stateRoot) }
+        setDownStaged[session] = nil
+        let replica = LaneReplica(
+            subject: .session(sessionID: session), treeRoot: tree, stateRoot: stateRoot,
+            cache: chunkCache(),
+            options: LaneReplicaOptions(journal: true, parkRoot: stagedParkRoot(session)))
+        await environment.log(
+            "lanes: session \(session.rawValue)'s lane is staged at its final path \(tree.path)")
+        return (replica, staging, generation)
+    }
+
+    /// A staged lane's frame went through: what it parked, a reset that rewrote the tree (a new
+    /// workspace generation), and its native file's new bytes at their placement.
+    private func noteStagedReceipt(_ subject: LaneSubject, _ receipt: LaneReceipt) async {
+        guard case .session(let session) = subject, let follow = followed[subject],
+            follow.staging != nil
+        else { return }
+        if !receipt.parked.isEmpty {
+            stagedParked[session, default: []] += receipt.parked
+            followed[subject]?.parkedSinceCheckpoint = true
+            stats.standbyParked += receipt.parked.count
+            await environment.log(
+                "lanes: \(Self.describe(subject)) kept the local version of "
+                    + receipt.parked.map(\.path).joined(separator: ", ")
+                    + " at its final path; the lane's is set aside")
+        } else if receipt.accepted != nil {
+            followed[subject]?.parkedSinceCheckpoint = false
+        }
+        if receipt.completedReset { bumpWorkspaceGeneration(subject) }
+        stageNative(subject)
+    }
+
+    private func bumpWorkspaceGeneration(_ subject: LaneSubject) {
+        guard case .session(let session) = subject, let follow = followed[subject],
+            follow.staging != nil
+        else { return }
+        let next = follow.workspaceGeneration + 1
+        followed[subject]?.workspaceGeneration = next
+        StagingRecord(
+            treePath: follow.replica.treeRoot.standardizedFileURL.path, workspaceGeneration: next
+        ).write(stagedStateRoot(session))
+    }
+
+    /// Keeps a staged lane's native resume file (the Claude JSONL, the Codex rollout) where the
+    /// backend resumes it from the final path, as the host's `nativePlacement` names it: the
+    /// lane's whole copy, appended to when it only grew so a process holding it keeps the same
+    /// file, else replaced whole. Cheap when nothing changed (size and modification time).
+    private func stageNative(_ subject: LaneSubject) {
+        guard case .session = subject, let follow = followed[subject], let staging = follow.staging,
+            !follow.frozen, !follow.promoted
+        else { return }
+        let replica = follow.replica
+        guard let relative = Self.stagedNativePath(replica),
+            let source = replica.nativeFile(relative),
+            let placement = staging.nativePlacement(relative)
+        else {
+            followed[subject]?.stagedNative = nil
+            return
+        }
+        let fm = FileManager.default
+        let modified = (try? fm.attributesOfItem(atPath: source.path))?[.modificationDate] as? Date
+        if let current = follow.stagedNative, current.relativePath == relative,
+            current.placement == placement, current.sourceModified == modified,
+            Self.fileSize(source) == current.size, Self.fileSize(placement.url) == current.size
+        {
+            return
+        }
+        guard let bytes = fm.contents(atPath: source.path) else { return }
+        let existing = fm.contents(atPath: placement.url.path)
+        if existing != bytes {
+            try? fm.createDirectory(
+                at: placement.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let existing, !existing.isEmpty, existing.count < bytes.count,
+                bytes.starts(with: existing),
+                let handle = try? FileHandle(forWritingTo: placement.url)
+            {
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: bytes.subdata(in: existing.count..<bytes.count))
+                try? handle.close()
+            } else {
+                guard (try? bytes.write(to: placement.url, options: .atomic)) != nil else { return }
+            }
+            guard Self.fileSize(placement.url) == UInt64(bytes.count) else { return }
+            stats.stagedNativeWrites += 1
+        }
+        followed[subject]?.stagedNative = StagedNative(
+            relativePath: relative, placement: placement, size: UInt64(bytes.count),
+            sourceModified: modified, revision: HydrangeaLaneKey.digest(bytes))
+    }
+
+    /// The staged native file, when the lane is settled (not mid reset, no partial path) and the
+    /// copy at its placement is the lane's whole copy.
+    private func stagedNativeIfWhole(_ follow: Followed) -> StagedNative? {
+        guard follow.staging != nil, let native = follow.stagedNative,
+            !follow.replica.isResetting, follow.replica.state.partialPaths.isEmpty,
+            let source = follow.replica.nativeFile(native.relativePath),
+            Self.fileSize(source) == native.size, Self.fileSize(native.placement.url) == native.size
+        else { return nil }
+        return native
+    }
+
+    /// The lane copy a staged lane keeps at its placement: the one its accepted checkpoint names,
+    /// else the only one, else the one written last (the backend session changed).
+    static func stagedNativePath(_ replica: LaneReplica) -> String? {
+        let held = replica.nativeRelativePaths
+        if let named = replica.state.checkpoint?.nativeBoundary?.relativePath, held.contains(named) {
+            return named
+        }
+        guard held.count > 1 else { return held.first }
+        func modified(_ path: String) -> Date {
+            guard let url = replica.nativeFile(path) else { return .distantPast }
+            return ((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate]
+                as? Date) ?? .distantPast
+        }
+        return held.max { (modified($0), $0) < (modified($1), $1) }
+    }
+
+    static func fileSize(_ url: URL) -> UInt64? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        else { return nil }
+        if let number = attributes[.size] as? NSNumber { return number.uint64Value }
+        return attributes[.size] as? UInt64
+    }
+
+    /// Stops following a staged lane and leaves its tree and state where they are.
+    private func setDown(_ subject: LaneSubject) {
+        guard case .session(let session) = subject,
+            let follow = followed.removeValue(forKey: subject)
+        else { return }
+        setDownStaged[session] = SetDownLane(
+            tree: follow.replica.treeRoot, stateRoot: follow.replica.stateRoot, repo: follow.repo)
+    }
+
+    /// Set-down staged lanes of sessions the ledger no longer offers at all go.
+    private func collectSetDownStaged() async {
+        guard let offered = standbyCandidateSessions else { return }
+        for (session, lane) in setDownStaged
+        where !offered.contains(session) && followed[.session(sessionID: session)] == nil {
+            setDownStaged[session] = nil
+            await removeStagedTree(session, lane)
+        }
+    }
+
+    /// Removes a staged lane no longer wanted, state and tree. A tree in which the lane kept a
+    /// local version is moved aside whole under `<convergence>/standby-set-aside/` instead, and
+    /// unlinked from git, so nothing local is lost.
+    private func removeStagedTree(_ session: SessionID, _ lane: SetDownLane) async {
+        let fm = FileManager.default
+        if stagedParked[session]?.isEmpty == false, fm.fileExists(atPath: lane.tree.path) {
+            let aside = environment.root.appendingPathComponent("standby-set-aside", isDirectory: true)
+                .appendingPathComponent(
+                    "\(Self.directoryName(session.rawValue))-"
+                        + "\(Int(environment.clock.now().timeIntervalSince1970 * 1000))")
+            if (try? worktrees.move(lane.tree, to: aside)) != nil {
+                // A plain directory now: its `gitdir:` administrative entry goes with the link.
+                let link = aside.appendingPathComponent(".git")
+                if let text = try? String(contentsOf: link, encoding: .utf8),
+                    let line = text.split(separator: "\n").first, line.hasPrefix("gitdir:")
+                {
+                    let admin = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespaces)
+                    if !admin.isEmpty { try? fm.removeItem(atPath: admin) }
+                }
+                try? fm.removeItem(at: link)
+                if let repo = lane.repo {
+                    _ = try? await GitRunner().run(["worktree", "prune"], in: repo, timeout: 60)
+                }
+                await environment.log(
+                    "lanes: session \(session.rawValue)'s staged tree kept a local version; "
+                        + "moved aside to \(aside.path)")
+            } else {
+                await worktrees.remove(lane.tree, repo: lane.repo)
+            }
+        } else {
+            await worktrees.remove(lane.tree, repo: lane.repo)
+        }
+        try? fm.removeItem(at: lane.stateRoot)
+    }
+
+    /// An arriving transfer of a session needs its final path (B6 slice 2, through
+    /// `HydrangeaStagedLaneYieldingRepository`): a staged lane there stops following and makes
+    /// way, removed or (holding a local version it parked) moved aside, and the session is not
+    /// staged again at this owner generation. False when no staged lane holds `url`.
+    func yieldStagedLane(at url: URL) async -> Bool {
+        let path = url.standardizedFileURL.path
+        for (subject, follow) in followed
+        where follow.staging != nil && follow.replica.treeRoot.standardizedFileURL.path == path {
+            guard case .session(let session) = subject, !follow.frozen, !follow.promoted else {
+                return false
+            }
+            _ = await environment.sendFollow(
+                LaneFollowRequest(subject: subject, role: follow.role, stop: true), follow.owner)
+            stagingYielded[session] = follow.ownerGeneration
+            setDown(subject)
+            if let lane = setDownStaged.removeValue(forKey: session) {
+                await removeStagedTree(session, lane)
+            }
+            stats.stagedLanesYielded += 1
+            await environment.log("lanes: \(Self.describe(subject)) made way for an arriving transfer")
+            return true
+        }
+        for (session, lane) in setDownStaged where lane.tree.standardizedFileURL.path == path {
+            setDownStaged[session] = nil
+            await removeStagedTree(session, lane)
+            stats.stagedLanesYielded += 1
+            return true
+        }
+        return false
+    }
+
+    /// Where `session`'s lane is staged at its final path, while it is followed staged.
+    func stagedTree(_ session: SessionID) -> URL? {
+        guard let follow = followed[.session(sessionID: session)], follow.staging != nil else {
+            return nil
+        }
+        return follow.replica.treeRoot
+    }
+
+    /// The staged lane's native file as last written to its placement. Read by tests.
+    func stagedNativeFile(_ session: SessionID) -> StagedNative? {
+        followed[.session(sessionID: session)]?.stagedNative
+    }
+
+    /// Whether `session` has a set-down staged lane. Read by tests.
+    func isSetDown(_ session: SessionID) -> Bool { setDownStaged[session] != nil }
+
     // MARK: - Promotion (B5 §3.6)
 
     enum PromotionRefusal: Error, Sendable, Equatable, CustomStringConvertible {
@@ -2080,6 +2473,14 @@ actor HydrangeaNodeLanes {
             return .failure(.wrongGeneration(follow.ownerGeneration))
         }
         guard let repo = repoPath ?? follow.repo else { return .failure(.noCheckout) }
+        var rollBackToCheckpoint = rollBackToCheckpoint
+        if rollBackToCheckpoint, follow.parkedSinceCheckpoint {
+            // The undo journal never saw a parked path: a rollback across it is not exact.
+            rollBackToCheckpoint = false
+            await environment.log(
+                "lanes: \(Self.describe(subject)) parked a local version since its checkpoint; "
+                    + "promoting at its tip")
+        }
         // Freeze: no frame applies and nothing re-attaches from here on.
         followed[subject]?.frozen = true
         followed[subject]?.attached = false
@@ -2104,7 +2505,8 @@ actor HydrangeaNodeLanes {
             stats.promotions += 1
             await environment.log(
                 "lanes: promoted \(Self.describe(subject)) to \(destination.path)"
-                    + (adopted.rolledBack ? " at step \(adopted.cut?.stepIndex.map(String.init) ?? "?")" : " at its tip"))
+                    + (adopted.rolledBack ? " at step \(adopted.cut?.stepIndex.map(String.init) ?? "?")" : " at its tip")
+                    + (adopted.inPlace ? ", in place" : ""))
             return .success(promotion)
         } catch let failure as HydrangeaLaneAdoption.Failure {
             followed[subject]?.frozen = false
@@ -2132,6 +2534,10 @@ actor HydrangeaNodeLanes {
                 repoPath: follow.repo ?? promotion.adopted.worktree.path)
             followed[subject]?.promoted = false
             followed[subject]?.frozen = false
+            if follow.staging != nil {
+                // Back at the final path, its HEAD and branch put back: a new staged instance.
+                bumpWorkspaceGeneration(subject)
+            }
         }
     }
 

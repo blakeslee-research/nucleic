@@ -309,6 +309,34 @@ public actor CodexAppServerBackend: AgentBackendPrewarm {
         }
     }
 
+    // MARK: - B6 rollout staging hook
+
+    /// A live rollout as a standby lane names it (B6 slice 2): the part of `thread.path` (the
+    /// path `sessionStarted` reports) under `CODEX_HOME`, `sessions/YYYY/MM/DD/rollout-….jsonl`.
+    /// The owner streams the rollout under that name; nil for a path outside a sessions tree.
+    public nonisolated static func laneRolloutRelativePath(_ absolute: String?) -> String? {
+        CodexStepBoundary.relativeRolloutPath(absolute)
+    }
+
+    /// Where a standby stages a lane's rollout so `thread/resume` on it finds the thread:
+    /// `<codexHome>/<relativePath>`, the same layout as on the owner, and the thread it resumes
+    /// (the UUID that ends the rollout's file name). Nil for anything that is not a plain
+    /// `sessions/…/rollout-…-<thread>.jsonl` path.
+    public nonisolated static func stagedRolloutPlacement(
+        relativePath: String, codexHome: String
+    ) -> (url: URL, threadID: String)? {
+        let parts = relativePath.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count >= 2, parts.first == "sessions", relativePath.hasSuffix(".jsonl"),
+            parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { return nil }
+        let name = String(parts.last!.dropLast(".jsonl".count))
+        guard name.hasPrefix("rollout-"), name.count > 36 + "rollout-".count else { return nil }
+        let threadID = String(name.suffix(36))
+        guard UUID(uuidString: threadID) != nil else { return nil }
+        return (URL(fileURLWithPath: codexHome, isDirectory: true)
+            .appendingPathComponent(relativePath), threadID)
+    }
+
     // B6: a suspended attach shares the ordinary resume loop and its teardown.
     private struct WarmProcess {
         let handle: AgentPrewarmHandle

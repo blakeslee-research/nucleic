@@ -15,15 +15,20 @@ public struct HydrangeaLaneRestore: Sendable {
     /// The backend checkpoint the lane was rolled back to (B7): what a re-run of the interrupted
     /// step resumes from. Nil when the lane kept its tip or its cut carried no checkpoint.
     public var checkpoint: AgentStepCheckpoint?
+    /// The lane was staged at the worktree path already (B6 slice 2): nothing was moved, and a
+    /// failed activation must not remove the worktree, which is the lane again once put back.
+    public var inPlace: Bool
 
     public init(
         restored: HydrangeaRestore.RestoredSession, nativeTranscript: URL? = nil,
-        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil
+        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil,
+        inPlace: Bool = false
     ) {
         self.restored = restored
         self.nativeTranscript = nativeTranscript
         self.rolledBackToStep = rolledBackToStep
         self.checkpoint = checkpoint
+        self.inPlace = inPlace
     }
 
     init(_ adopted: HydrangeaLaneAdoption.Adopted) {
@@ -35,7 +40,8 @@ public struct HydrangeaLaneRestore: Sendable {
                 indexUnavailable: true),
             nativeTranscript: adopted.nativeTranscript,
             rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil,
-            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil)
+            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil,
+            inPlace: adopted.inPlace)
     }
 }
 
@@ -43,19 +49,39 @@ public struct HydrangeaLaneRestore: Sendable {
 /// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
 /// mirror store and configuration.
 public extension HydrangeaNode {
-    /// Read-only B6 staging prerequisite. Today's lane is renamed and its native file placed
-    /// during takeover, so it is never safe to attach a provider at the final path yet.
-    /// Slice 2 will report a staged identity under the standby lease, on C5 P8's adopt-as-baseline
-    /// replica option (`LaneReplicaOptions.parkRoot`). It is also C5 P8's prepared-checkout seam:
-    /// the checkout a lease's guest mounts, read in one step (path, lane epoch and cursor, owner and
-    /// generation), so a caller can revalidate exactly what it staged against.
+    /// What a warm backend may attach to (B6), read in one step. An elected standby's lane staged
+    /// at the session's final path (slice 2, the host's `standbyStaging`) reports
+    /// `nativeFilesStaged` once its native file is whole where the backend resumes it, with that
+    /// file's path, revision (SHA-256 of its bytes) and backend session, and the staged
+    /// workspace's generation. Any other lane (unstaged, mid reset, a lease checkout) reports
+    /// `nativeFilesStaged: false`: promotion would move or rewrite it. It is also C5 P8's
+    /// prepared-checkout seam: the checkout a lease's guest mounts (path, lane epoch and cursor,
+    /// owner and generation), so a caller can revalidate exactly what it staged against.
     func preparedLaneMaterial(for session: SessionID) async -> HydrangeaPreparedLaneMaterial? {
         guard let service = laneService,
               let prepared = await service.preparedCheckout(session) else { return nil }
+        let native = prepared.native
         return HydrangeaPreparedLaneMaterial(
             checkoutPath: prepared.tree.path, laneOpSeq: prepared.cursor.opSeq,
-            nativeFilesStaged: false, laneEpoch: prepared.cursor.epoch,
+            nativeFilesStaged: native != nil && prepared.workspaceGeneration != nil,
+            nativePath: native?.placement.url.path, nativeRevision: native?.revision,
+            backendSessionID: native?.placement.backendSessionID,
+            workspaceGeneration: prepared.workspaceGeneration,
+            laneEpoch: prepared.cursor.epoch,
             ownerDeviceID: prepared.ownerDeviceID, ownerGeneration: prepared.ownerGeneration)
+    }
+
+    /// Where `session`'s standby lane is staged at its final path (B6 slice 2); nil when it is not.
+    /// A resuscitation adopting it there moves nothing (`HydrangeaLaneAdoption.Adopted.inPlace`).
+    func stagedStandbyLane(for session: SessionID) async -> URL? {
+        await laneService?.stagedTree(session)
+    }
+
+    /// Makes a standby lane staged at `worktree` give the path up (removed, or moved aside when it
+    /// kept a local version): a restore that is not the lane's needs it. False when none is there.
+    @discardableResult
+    func yieldStagedStandbyLane(at worktree: URL) async -> Bool {
+        await laneService?.yieldStagedLane(at: worktree) ?? false
     }
 
     /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
@@ -222,10 +248,15 @@ public extension HydrangeaNode {
 public struct HydrangeaPreparedLaneMaterial: Sendable, Equatable {
     public let checkoutPath: String
     public let laneOpSeq: UInt64
+    /// The lane is staged at the session's final path and its native file is whole where the
+    /// backend resumes it (B6 slice 2): a warm backend attached here survives promotion.
     public let nativeFilesStaged: Bool
     public let nativePath: String?
+    /// The staged native file's SHA-256 (hex): a byte change is a different revision.
     public let nativeRevision: String?
     public let backendSessionID: String?
+    /// The staged workspace's generation: moves when the tree is placed afresh, reset, or put back
+    /// after an aborted promotion. Nil for a lane not staged at the final path.
     public let workspaceGeneration: UInt64?
     /// The lane epoch `laneOpSeq` belongs to (C5 P8): a reset or an owner restart moves it, so
     /// (epoch, opSeq) names the checkout's content exactly. Read together with the rest.
@@ -310,6 +341,10 @@ extension HydrangeaNode {
         guard let delegate = delegates.convergence else { return nil }
         let service = HydrangeaNodeLanes(environment: makeLanesEnvironment(delegate))
         laneService = service
+        // An arriving transfer's worktree path may hold a staged standby lane (B6 slice 2).
+        standbyAssignments.stagedLaneYield.bind { [weak service] url in
+            await service?.yieldStagedLane(at: url) ?? false
+        }
         return service
     }
 

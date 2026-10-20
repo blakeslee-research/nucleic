@@ -125,6 +125,29 @@ private actor WarmFake: AgentBackendPrewarm {
         #expect(stale == nil)
     }
 
+    /// B6 slice 2: material staged at the final path reads the same on every pass while the lane
+    /// is still, so one process stays warm; the lane applying more (its cursor) is new material,
+    /// and the promotion after the claim hands back that very warm backend.
+    @Test func stagedMaterialStaysWarmAcrossPassesUntilTheLaneMoves() async throws {
+        let policy = AgentPrewarmPolicy()
+        let fake = WarmFake()
+        var o = observation()
+        o.identity.laneCursor = 41
+        for _ in 0..<3 { await reconcile(policy, fake, [o]) }
+        #expect(await fake.starts == 1)
+        #expect(await fake.discards == 0)
+        o.identity.laneCursor = 42
+        await reconcile(policy, fake, [o])
+        #expect(await fake.discards == 1)
+        #expect(await fake.starts == 2)
+        let warm = try #require(
+            await policy.promote(o.identity, claimedGeneration: 6) { await fake.refresh() })
+        // Compared outside the macro: Swift 6.3 crashes lowering `===` on an actor inside it.
+        let reused = ObjectIdentifier(warm as AnyObject) == ObjectIdentifier(fake)
+        #expect(reused)
+        #expect(await fake.promotions == 1)
+    }
+
     @Test func credentialFailureDiscardsAndFallsBackCold() async {
         let policy = AgentPrewarmPolicy()
         let fake = WarmFake()

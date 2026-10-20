@@ -491,7 +491,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
 | B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; picker, iOS, doc todo |
-| B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built, prerequisite-gated on final-path native staging; Claude off pending real-CLI inertness; failover opt-in; open: staging/Codex continuous rollout, workspace image, real hardware; Darwin deferred) |
+| B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; open: real-CLI two-Mac acceptance, warm-process churn, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
@@ -831,6 +831,18 @@ controls input. Production spawning is prerequisite-gated: the prepared-lane que
 unstaged native material. Slice 2 stages at the final path under the standby lease, depending on
 C5 P8 baseline adoption and continuous Codex rollout delivery. Cold goldens and drill/ABI/trace
 corpora are untouched. Linux validation is in §9.5; Darwin and real two-Mac acceptance are open.
+
+*2026-10-20 (slice 2 built, uncommitted; [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §10](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+An elected standby stages the lane at the session's final path (`<worktree base>/<slug>`, the
+host's new `standbyStaging`), adopting against the lane's last applied state so a differing local
+file is parked, and stages the native file where the backend resumes it. The owner's lane now
+streams host-run Codex rollouts continuously, and step fences wait for their bytes.
+`preparedLaneMaterial` reports staged material with revision and workspace generation, so the
+slice-1 policy prewarms for real (Codex by default; Claude behind its setting). Promotion adopts in
+place with no rename; demotion sets the lane down; an arriving transfer makes it yield. On by
+default (owner decision 2026-10-20, kill switch `nucleic.resuscitation.stageAtFinalPath`);
+failover stays opt-in. No wire change; convergence 549/0, purity 180/8. Darwin and real two-Mac
+acceptance are open.
 
 **B7 Redo policy.** Classify the interrupted step from its trace slice (C3): network access or
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool

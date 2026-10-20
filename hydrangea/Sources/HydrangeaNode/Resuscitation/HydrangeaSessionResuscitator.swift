@@ -72,6 +72,13 @@ public struct HydrangeaResuscitationEnvironment: Sendable {
     public var restoreFromLane: (@Sendable (HydrangeaLaneRestoreRequest) async -> HydrangeaLaneRestore?)?
     /// Ends a lane adoption: committed once the session activated here, else put back.
     public var finishLanePromotion: @Sendable (SessionID, _ committed: Bool) async -> Void = { _, _ in }
+    /// B6 slice 2: where this host's standby lane of the session is staged at its final path
+    /// (`HydrangeaNode.stagedStandbyLane`). A staged lane at the worktree path is not a crashed
+    /// attempt's leftover: it is never cleared before the lane is tried. Nil: nothing is staged.
+    public var stagedLane: (@Sendable (SessionID) async -> URL?)?
+    /// Makes a lane staged at the worktree path give it up, when the lane is not used and the
+    /// shards or the branch are restored there instead (`HydrangeaNode.yieldStagedStandbyLane`).
+    public var yieldStagedLane: @Sendable (URL) async -> Void = { _ in }
     /// `AppStore.confirmOwnerGone`: only `.hostAbsent` lets a resuscitation proceed.
     public var confirmOwnerGone: @Sendable (String) async -> HydrangeaRelayPresenceProbeResult
     /// The local transcript mirror for a session, with its contiguous held prefix.
@@ -293,9 +300,16 @@ public actor HydrangeaSessionResuscitator {
         }
 
         // A crashed earlier attempt left files and no row; clear them the way a transfer does.
+        // B6 slice 2: a standby lane staged at the worktree path is not such a leftover.
         let provisional = TransferStagedWorktree(
             path: worktreeURL, branch: summary.branch, baseSHA: "")
-        if FileManager.default.fileExists(atPath: worktreeURL.path)
+        let stagedHere = await environment.stagedLane?(id).map {
+            $0.standardizedFileURL.resolvingSymlinksInPath().path
+                == worktreeURL.standardizedFileURL.resolvingSymlinksInPath().path
+        } ?? false
+        if stagedHere {
+            try? FileManager.default.removeItem(at: transcriptDir)
+        } else if FileManager.default.fileExists(atPath: worktreeURL.path)
             || FileManager.default.fileExists(atPath: transcriptDir.path)
         {
             try await discard(staged(provisional))
@@ -322,6 +336,23 @@ public actor HydrangeaSessionResuscitator {
             lanePending = false
             await environment.finishLanePromotion(id, committed)
         }
+        /// A cleanup that leaves an in-place lane alone (B6 slice 2): once put back, the worktree
+        /// is the staged lane again, so only the transcript this attempt placed beside it goes
+        /// (the native file went back with the lane). Fail-closed on ownership like the rest.
+        func discardAttempt(_ manifest: TransferStagedSessionManifest, leaseHeld: Bool = false) async {
+            guard lane?.inPlace == true else {
+                await discardUncommitted(manifest, leaseHeld: leaseHeld)
+                return
+            }
+            if automaticActivation != nil {
+                do {
+                    if try await ownership.sessionOwnership(id: id)?.ownerDeviceID == localDeviceID {
+                        return
+                    }
+                } catch { return }
+            }
+            try? FileManager.default.removeItem(at: transcriptDir)
+        }
         let worktree: TransferStagedWorktree
         if let lane {
             codeSources[id] = .lane
@@ -330,6 +361,7 @@ public actor HydrangeaSessionResuscitator {
                 branch: lane.restored.branch,
                 baseSHA: lane.restored.baseSHA ?? lane.restored.branchTipSHA)
         } else {
+            if stagedHere { await environment.yieldStagedLane(worktreeURL) }
             worktree = try await restoreWorktree(
                 project: project, projectUUID: projectUUID, sessionID: id,
                 branch: summary.branch, at: worktreeURL)
@@ -372,7 +404,7 @@ public actor HydrangeaSessionResuscitator {
             // Nothing is committed yet: leave no half-built session behind. An adopted lane goes
             // back to being a lane first, so the discard finds nothing of it.
             await settleLane(committed: false)
-            await discardUncommitted(staged(worktree, native))
+            await discardAttempt(staged(worktree, native))
             throw error
         }
 
@@ -402,7 +434,7 @@ public actor HydrangeaSessionResuscitator {
                     let current = try await ownership.sessionOwnership(id: id)
                     await settleLane(committed: current?.ownerDeviceID == localDeviceID)
                 } catch {}
-                await discardUncommitted(staged(worktree, native), leaseHeld: lease != nil)
+                await discardAttempt(staged(worktree, native), leaseHeld: lease != nil)
                 if let lease { await claimAuthority?.releaseExclusiveSessionLease(lease) }
                 throw error
             }

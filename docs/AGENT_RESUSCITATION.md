@@ -72,6 +72,20 @@
 > second-path confirmation are unchanged. See [B6 §9](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md#9-pre-spawn-contract-slice-2026-10-18-uncommitted)
 > for fake evidence, the explicit real-CLI acceptance gate and Linux/Darwin validation.
 
+> **B6 slice-2 note (2026-10-20, uncommitted): staging at the final path.** An elected standby
+> (the owner's summary names it; the "Standby Mac" fallback never stages) keeps the session's lane
+> at the session's final worktree path, `<worktree base>/<slug>`, adopting into it against the
+> lane's own last applied state: a differing local version is parked, never overwritten. The
+> native file is staged where the backend resumes it (Claude's JSONL; a host-run Codex rollout,
+> which the owner's lane now streams continuously and every step fence waits for), so
+> `preparedLaneMaterial` reports it staged with a revision and workspace generation, and the
+> slice-1 policy prewarms for real. Promotion adopts the lane in place: no rename, and a
+> byte-identical native file left alone. Demotion sets the lane down without removing it; an
+> arriving transfer of the session makes it yield first. On by default (owner decision
+> 2026-10-20; `nucleic.resuscitation.stageAtFinalPath` = false turns it off). Claude prewarm and
+> automatic failover stay opt-in; no wire change. Darwin and the real-CLI two-Mac acceptance are
+> open. See [B6 §10](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md#10-slice-2-staging-at-the-final-path-2026-10-20-uncommitted).
+
 > **B7 note (2026-10-16, uncommitted): re-run or ask after a takeover.** Record:
 > [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §7](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md).
 > - **Decision** (`HydrangeaRedoPolicy`, pure, in the node): once a takeover is active, a lane

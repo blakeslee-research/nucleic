@@ -24600,8 +24600,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     func hydrangeaLaneNativeTranscript(
         _ id: SessionID
     ) async -> (url: URL, backendSessionID: String)? {
-        guard let controller = controllers[id], !sessionIsTransferClaimed(id),
-            let url = await controller.nativeTranscriptURL(),
+        guard let controller = controllers[id], !sessionIsTransferClaimed(id) else { return nil }
+        let session = await controller.session
+        if session.backend == .codex, let thread = session.backendSessionID, !thread.isEmpty {
+            // B6 slice 2: a Codex chat's rollout, as the backend reported it for its thread
+            // (`sessionStarted`), else found under this Mac's CODEX_HOME by thread.
+            let live = session.nativeTranscriptPath.flatMap {
+                FileManager.default.fileExists(atPath: $0) ? $0 : nil
+            }
+            guard let path = live ?? Self.locateCodexRollout(thread: thread),
+                controllers[id] === controller
+            else { return nil }
+            return (URL(fileURLWithPath: path), thread)
+        }
+        guard let url = await controller.nativeTranscriptURL(),
             let backendSessionID = await controller.session.backendSessionID,
             !backendSessionID.isEmpty, controllers[id] === controller
         else { return nil }
@@ -27031,6 +27043,10 @@ extension AppStore: SyncHostBridge {
         environment.restoreFromLane = { [weak self] request in
             await self?.restoreResuscitatedLane(node: node, request: request)
         }
+        // B6 slice 2: a lane staged at the chat's final path is adopted there, moving nothing;
+        // it is not cleared as a leftover, and gives the path up only to a shard or branch restore.
+        environment.stagedLane = { sessionID in await node.stagedStandbyLane(for: sessionID) }
+        environment.yieldStagedLane = { worktree in await node.yieldStagedStandbyLane(at: worktree) }
         environment.finishLanePromotion = { [weak self] sessionID, committed in
             await node.finishSessionLanePromotion(sessionID, committed: committed)
             if !committed { await self?.hydrangeaPrewarmPolicy.discard(sessionID) }

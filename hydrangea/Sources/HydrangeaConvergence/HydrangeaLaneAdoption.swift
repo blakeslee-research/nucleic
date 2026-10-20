@@ -12,7 +12,8 @@ import HydrangeaProtocol
 /// 2. **Refuse** a lane with partial paths in the cut, no base, or a base whose commit is not in
 ///    the repository: the caller falls back to shards for the whole session.
 /// 3. **Move** the lane to the destination path (a rename on one filesystem), attaching it as a
-///    worktree first if it is still a plain directory.
+///    worktree first if it is still a plain directory. A lane staged at the destination already
+///    (B6 slice 2) is adopted in place: nothing moves, there or back on abort.
 /// 4. **Branch.** A branch that is missing or already at the base is simply attached. One whose
 ///    tip differs is moved to the base, its old tip parked under
 ///    `refs/nucleic/convergence/incoming/<owner>/<branch>`, as phase 1 parks a divergence. A
@@ -68,6 +69,9 @@ public struct HydrangeaLaneAdoption: Sendable {
         /// The placed native file, verified; nil when the caller must restore it from shards.
         public let nativeTranscript: URL?
         public let parkedRef: String?
+        /// The lane already was the destination (B6 slice 2: an elected standby stages it at the
+        /// session's final path), so nothing was moved and nothing is moved back on abort.
+        public let inPlace: Bool
         fileprivate let lanePath: URL
         fileprivate let rollback: LaneRollback?
         fileprivate let previousBranchTip: String?
@@ -142,12 +146,15 @@ public struct HydrangeaLaneAdoption: Sendable {
             }
         }
 
-        do {
-            try worktree.move(lane, to: request.destination)
-        } catch {
-            if attachedHere { await detach(lane, repo: request.repoPath) }
-            undoCut()
-            throw Failure.git("move: \(error)")
+        let inPlace = Self.samePath(lane, request.destination)
+        if !inPlace {
+            do {
+                try worktree.move(lane, to: request.destination)
+            } catch {
+                if attachedHere { await detach(lane, repo: request.repoPath) }
+                undoCut()
+                throw Failure.git("move: \(error)")
+            }
         }
 
         let destination = request.destination
@@ -170,7 +177,7 @@ public struct HydrangeaLaneAdoption: Sendable {
             _ = try? await git.run(["reset", "-q", "--mixed"], in: destination.path, timeout: 120)
         } catch {
             await restoreBranch(ref, previousTip: previousTip, parked: parkedRef, repo: request.repoPath)
-            try? worktree.move(destination, to: lane)
+            if !inPlace { try? worktree.move(destination, to: lane) }
             _ = await worktree.moveHead(lane, to: base)
             if attachedHere { await detach(lane, repo: request.repoPath) }
             undoCut()
@@ -187,7 +194,7 @@ public struct HydrangeaLaneAdoption: Sendable {
         return Adopted(
             worktree: destination, branch: request.branch, base: base, cut: cut,
             rolledBack: rollback != nil, nativeTranscript: native, parkedRef: parkedRef,
-            lanePath: lane, rollback: rollback, previousBranchTip: previousTip,
+            inPlace: inPlace, lanePath: lane, rollback: rollback, previousBranchTip: previousTip,
             attachedHere: attachedHere)
     }
 
@@ -208,12 +215,18 @@ public struct HydrangeaLaneAdoption: Sendable {
         await restoreBranch(
             ref, previousTip: adopted.previousBranchTip, parked: adopted.parkedRef, repo: repoPath)
         let worktree = LaneWorktree(git: git)
-        try? worktree.move(adopted.worktree, to: adopted.lanePath)
+        if !adopted.inPlace { try? worktree.move(adopted.worktree, to: adopted.lanePath) }
         if adopted.attachedHere { await detach(adopted.lanePath, repo: repoPath) }
         if let rollback = adopted.rollback { replica.undo(rollback) }
     }
 
     // MARK: - Pieces
+
+    /// Whether two URLs name the same directory (symlinks resolved).
+    static func samePath(_ a: URL, _ b: URL) -> Bool {
+        a.standardizedFileURL.resolvingSymlinksInPath().path
+            == b.standardizedFileURL.resolvingSymlinksInPath().path
+    }
 
     private func restoreBranch(
         _ ref: String, previousTip: String?, parked: String?, repo: String
@@ -286,6 +299,9 @@ public struct HydrangeaLaneAdoption: Sendable {
             }
         }
         let fm = FileManager.default
+        // Already there byte for byte (a standby staged it): left alone, so a process that has it
+        // open keeps the same file.
+        if fm.contents(atPath: placement.path) == bytes { return placement }
         try? fm.createDirectory(
             at: placement.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard (try? bytes.write(to: placement, options: .atomic)) != nil else { return nil }

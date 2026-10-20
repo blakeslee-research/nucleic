@@ -9,6 +9,9 @@ public final class HydrangeaStandbyAssignments: @unchecked Sendable {
     private var assignments: [SessionID: String] = [:]
     private var elected: Set<SessionID> = []
     private var pin: String?
+    /// B6 slice 2: how an arriving transfer reaches a standby lane staged at its destination;
+    /// kept here, beside the other standby state the node holds from its initializer on.
+    let stagedLaneYield = HydrangeaStagedLaneYield()
 
     public init(pin: String? = nil) { self.pin = pin }
 

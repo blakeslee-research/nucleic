@@ -89,7 +89,9 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
         onRestore: @escaping @Sendable () async -> Void = {},
         promoteLane: (@Sendable (URL, SessionID, URL) async -> HydrangeaRestoreOutcome?)? = nil,
         restoreFromLane: (@Sendable (HydrangeaLaneRestoreRequest) async -> HydrangeaLaneRestore?)? = nil,
-        finishLanePromotion: @escaping @Sendable (SessionID, Bool) async -> Void = { _, _ in }
+        finishLanePromotion: @escaping @Sendable (SessionID, Bool) async -> Void = { _, _ in },
+        stagedLane: (@Sendable (SessionID) async -> URL?)? = nil,
+        yieldStagedLane: @escaping @Sendable (URL) async -> Void = { _ in }
     ) -> HydrangeaSessionResuscitator {
         var environment = HydrangeaResuscitationEnvironment(
                 confirmOwnerGone: { await self.probe($0) },
@@ -112,6 +114,8 @@ actor DrillResuscitationPorts: HydrangeaTransferPersistence, HydrangeaTransferPa
                 restoreNativeTranscript: { _, _, _ in nil }, now: clock.now)
         environment.restoreFromLane = restoreFromLane
         environment.finishLanePromotion = finishLanePromotion
+        environment.stagedLane = stagedLane
+        environment.yieldStagedLane = yieldStagedLane
         return HydrangeaSessionResuscitator(
             localDeviceID: deviceID, persistence: self, ownership: ownership, delegate: self,
             environment: environment)
