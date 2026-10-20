@@ -1364,7 +1364,9 @@ at the root: `swift build --target NucleicCore -j 2` and
   (§8.18):** the ring, the ack, the fenced ingest and the adoption return are built; what feeds the
   grantor's ring on a real host (its gate coordinator calling `HydrangeaNode.noteLeaseTrace`) is the
   app's composition and stays on the **App** item below.
-- **Byte-stream port** (§8.8): `ProcessHandle` is line-oriented, so output and stdin are re-lined.
+- ~~**Byte-stream port** (§8.8): `ProcessHandle` is line-oriented, so output and stdin are re-lined.~~
+  **Closed 2026-10-20 (§8.19):** `ProcessHandle` has a byte-stream port, the grantor's pump and
+  stdin delivery and the borrower's reassembly use it, and the line API is an adapter over it.
 - ~~**Unprotected before the owner follows the write-back lane.**~~ **Closed 2026-10-20 (§8.17):** the
   grantor keeps the guest's version in the lane's shadow until the owner's first reset is acked,
   and the owner parks it. The forward hold still costs up to one pass (1 s) after a fresh guest
@@ -1572,3 +1574,117 @@ suites pass.
 
 Darwin, from `hydrangea/`: `swift build -j 2` and `swift test -j 2 --no-parallel --filter
 'Lease|Trace|Redo|WorkspaceLeaseMessages'`.
+
+### 8.19 As built: the byte-stream port (2026-10-20, uncommitted)
+
+Closes §8.16's byte-stream item (§8.8 is the requirement). Linux only, in a scratch container. **The
+framing needed no change**: the lease channel already carried output as `(stream, byte offset,
+blob)` and stdin as `(byte offset, eof, blob)`, and the ring, the assembler and the pump already
+counted bytes, so the only line-oriented layer was `ProcessHandle` and the two pumps over it. The
+one wire addition is for stdin recovery after a dropped connection (below): an additive optional
+`LeaseHeartbeat.stdin`, absent unless a command is running, so `workspace-lease/v1` and
+`protocol-abi` (541/541) are byte-identical and no vector was regenerated (the key is pinned by
+`LeaseStdinPositionWireTests`; say if you want a corpus vector, which lives in
+`HydrangeaProtocolTests`).
+
+**The port** (`HydrangeaWorkspaces/Process/ProcessHandle.swift`). Four additive requirements, each
+with a default, so every existing conformer (the app's `MacVMExecChannel`, the Windows
+`WslcProcessHandle`, the host child process and every test fake) compiles and behaves as before:
+- `hasByteStreams` (default false): the byte port is native.
+- `stdoutBytes` / `stderrBytes`: the process's output exactly as written, in whatever chunks the pipe
+  delivered, never an empty chunk.
+- `writeBytes(_:)`: stdin exactly as given, no framing.
+
+**The line API is an adapter**, in both directions.
+- *Bytes to lines* for a byte-native handle: `ProcessLineAdapter` (made once, so every read of
+  `stdoutLines` is the same stream) over `ProcessLineFramer`, the host child's framing (split at LF,
+  the unterminated tail delivered at the end), with an option to trim a CR before the LF. The Darwin
+  handle keeps the trim it always had; the borrower's and the Linux handles do not trim.
+- *Lines to bytes* for a line-only handle: the default `stdoutBytes` puts a newline after every line
+  (lossy only in that an unterminated last line gains one), and the default `writeBytes` writes
+  complete lines and an unterminated tail as a line of its own. `ProcessLineStdin` is the stateful
+  version that holds a fragment until its newline or EOF, which the grantor uses for a line-only
+  command so a stdin written in pieces still reaches it as the lines it makes.
+
+**Native handles.** `MicroVMProcessHandle` (the writer is now `MicroVMOutputWriter`: raw chunks,
+no splitting; `MicroVMStdin.write` is raw, `send` still adds its newline), `HostKernelExecProcess`
+(its pump yields each `read`'s bytes; `writeBytes` writes them to the pipe) and
+`ContainerizedProcessHandle` (`StreamWriter(_, framing: .bytes)`; `StreamWriter(continuation)` and
+`StreamReader.send` stay line-framed by default, which `ContainerSandboxTests` pins). The two engines'
+`exec()` pass `stdoutBytes:`/`stderrBytes:` and the byte writers; their E1 observation hooks are
+untouched. A Darwin host notice (`appendNotice`) ends the guest's unterminated tail with a newline and
+is a line of its own, as it was in line framing.
+
+**The pumps.**
+- *Grantor output* (`pumpOutput`): reads `stdoutBytes`/`stderrBytes` and appends each chunk to the
+  ring, whole: a chunk larger than the ring's room is fed in as acknowledgements free space (a slice,
+  not a copy), nothing is added or joined at a newline. A line-only command gets its newline from the
+  default byte view, so the existing tests are unchanged.
+- *Grantor stdin* (`deliverToProcess`): dedupes by offset as before, then `writeBytes(fresh)` for a
+  byte-native command, or `ProcessLineStdin` for a line-only one. EOF flushes a held fragment (line
+  only) and closes.
+- *Borrower* (`HydrangeaLeaseRemoteProcess`): byte-native. `deliver` yields the assembler's new bytes
+  untouched (no line buffer, no tail at completion); `writeLine` is `writeBytes(line + LF)`;
+  `writeBytes` takes the next offsets and queues the inputs together, **in chunks of at most 256 KiB**
+  (an input blob over `LiveViewLimits.maxInputBlobBytes`, 1 MiB, closes the view, which a multi-
+  megabyte stdin write would have hit).
+- *Stdin recovery.* The borrower's stdin inputs carry offsets, but an input sent as a view dies went
+  nowhere, and the grantor refuses a gap, so everything after it was dropped for the rest of the
+  command (shown first in a scratch test: `in-1` arrived, `in-2` and `in-3` never did). The
+  grantor's heartbeat now carries `stdin: [LeaseStdinPosition]` (lease, exec, bytes applied in order,
+  whether it closed stdin) for each of the borrower's started, running commands; a command held at
+  its lane barrier says nothing, since its input waits on the grantor. The borrower keeps the stdin
+  it sent (at most 16 MiB per command) until a position covers it; a short position makes it send the
+  rest again from the exact byte, and the end of stdin if that is missing. A heartbeat leads every
+  re-opened view, so recovery is immediate on a reconnect, and the periodic one repairs the rest.
+  `closeStdin` no longer ends the borrower's input queue (that is what stopped a resend and, as a
+  side effect, dropped any signal sent after it); completion and failure do.
+- *The ring* needed no logic change: offsets were bytes. Its header says so, and tests pin it.
+- *Resync and reconnect* resume at the exact acknowledged byte offset (the pump rewinds each ring to the
+  borrower's acknowledgement and leads with a `replace`; the assembler drops the overlap).
+
+**Tests (Linux, 40 new).**
+- `ProcessByteStreamTests` (HydrangeaWorkspacesTests, 11): the line-only default both ways, a
+  fragment held for its newline, no newline / NUL / CRLF exact, the CR trim option, the line view
+  memoized, the tail flushed at close, a failure propagated, 3 MiB random chunks (the bytes rejoin
+  from the lines), the framer across chunk boundaries.
+- `LeaseExecRingByteTests` (5): chunks cut at any byte reassemble exactly, an overlapping resend,
+  resync resuming at the acknowledged byte mid-line, 3 MiB across a 512 KiB ring with a lost frame
+  every 20th and resyncs, independent stream offsets.
+- `HydrangeaLeaseByteStreamTests` (HydrangeaNodeTests, on the lease fake mesh, 12): byte-exact stdout
+  and stderr (NUL, CRLF, no final newline), the line adapter at the borrower, a resync between two
+  halves of a line, 3 MiB through repeated resyncs, a single 9 MiB chunk through the 8 MiB ring, the
+  tail at stream close, byte-exact stdin in pieces, 2 MiB of stdin in input-sized chunks, a line-only
+  command still getting whole lines and held fragments and a newline per output line, stdin written
+  as the connection drops (and what follows it not refused as a gap), and a dropped connection with
+  output and stdin resuming at the exact byte offsets. `FakeLeaseProcess` gained an opt-in
+  byte-native mode (`FakeLeaseServing(byteStreams: true)`); the default is the old line fake.
+- `HydrangeaLeaseStdinResendTests` (3): a short position sends the rest again from the exact byte
+  (mid-chunk) and the end of stdin; a complete position sends nothing, or only the missing end; a held
+  position frees what it covers. `LeaseStdinPositionWireTests` (2): the heartbeat key is additive.
+- `ProcessByteStreamLinuxTests` (HydrangeaWorkspacesLinuxTests, 6): the host-kernel exec over real
+  pipes (output with NUL/CRLF/no final newline, the line adapter, stdin pieces, 3 MiB round trip
+  through `cat`, a closed stdin refusing bytes) and the micro-VM writer and stdin.
+- `WorkspaceByteStreamRuntimeTests` (HydrangeaWorkspaceRuntimeTests, 1): the mesh provider hands the
+  borrower's byte-native handle back unchanged and `WorkspaceCommandCompletion` still reads its note.
+  `WorkspaceExecAdapterTests` is unchanged and passes.
+- Mutation check (scratch copy only): adding a newline in the output pump and forcing the line path
+  on stdin fails nine of the eleven mesh tests (the other two are the line adapter and the line-only
+  stdin, which the mutation leaves true).
+- `Lease|Process|WorkspaceExec|WorkspaceRecovery|WorkspaceRunSupervision|HostKernel|MicroVM|Drill|Redo|
+  WorkspaceLeaseMessages|WorkspaceVM|WorkspaceEngine|ContainerWorkspaceManager|WorkspaceHost|
+  WorkspaceTrace|Hydrangead|JSONRPC|AgentProcessHost|ProtocolABI|Fixture`: 653 tests in 132 suites
+  pass. Convergence 549 PASS / 0 DRIFT, purity 180 hits / 8 unclassified, protocol-abi 541/541.
+
+**Residuals.** (1) The Windows `WslcProcessHandle` and the app's `MacVMExecChannel` stay line-only
+(defaults), so a lease served from them is line-exact, not byte-exact, until each is ported.
+(2) Signals share the borrower's input queue with stdin and are not sent again: a signal sent as a
+view dies can be lost (the heartbeat repairs stdin, not signals). (3) A resend can duplicate input
+still in flight when a heartbeat is built; the grantor deduplicates by offset, so only traffic is
+spent. (4) Darwin is not run: `ContainerizedProcessHandle`, `StreamWriter` and the engine call sites
+type-check by inspection only, and the root `NucleicCore` type-check is deferred to the integrated
+verifier.
+
+Darwin, from `hydrangea/`: `swift build -j 2` and `swift test -j 2 --no-parallel --filter
+'Lease|Process|WorkspaceExec'`; at the root: `swift build --target NucleicCore -j 2` and `swift test
+--filter ContainerSandboxTests` (the line-framing pins).

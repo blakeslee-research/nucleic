@@ -941,8 +941,8 @@ public actor ContainerizationWorkspaceEngine {
         let (outStream, outCont) = AsyncThrowingStream<Data, Error>.makeStream()
         let (errStream, errCont) = AsyncThrowingStream<Data, Error>.makeStream()
         let stdin = StreamReader()
-        let outWriter = StreamWriter(outCont)
-        let errWriter = StreamWriter(errCont)
+        let outWriter = StreamWriter(outCont, framing: .bytes)
+        let errWriter = StreamWriter(errCont, framing: .bytes)
         let execID = "exec-\(UUID().uuidString.prefix(8))"
         let cancellation = ContainerExecCancellation()
 
@@ -996,7 +996,7 @@ public actor ContainerizationWorkspaceEngine {
                 pid: Int32(process.pid), kernelReports: configuration.gate != nil)
             return ContainerizedProcessHandle(
                 process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
-                stdoutLines: outStream, stderrLines: errStream, stopWatch: live.stopWatch,
+                stdoutBytes: outStream, stderrBytes: errStream, stopWatch: live.stopWatch,
                 settleTimeout: Self.unexpectedStopSettleTimeout)
         } onCancel: {
             stdin.finish()

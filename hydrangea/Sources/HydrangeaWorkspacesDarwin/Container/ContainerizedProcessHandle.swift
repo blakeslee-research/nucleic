@@ -15,11 +15,18 @@ import class HydrangeaRuntime.LineSplitter
 /// The framework's stdio model is: you attach a ``Writer`` for stdout/stderr and a ``ReaderStream``
 /// for stdin on the `LinuxProcessConfiguration` *before* the process starts (there is no
 /// re-attaching afterward). ``StreamWriter``/``StreamReader`` below are those attachments; this
-/// handle wires them to async line streams and a stdin pump that frame bytes identically to the
-/// host path (one newline-delimited line at a time, via the shared ``LineSplitter``).
+/// handle is byte-native (C5 §8.19): the guest's chunks and the bytes written to its stdin pass
+/// through unchanged, and the line port is an adapter over them that frames lines identically to
+/// the host path (newline-delimited, a CR before the newline trimmed).
 public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendable {
-    public let stdoutLines: AsyncThrowingStream<Data, Error>
-    public let stderrLines: AsyncThrowingStream<Data, Error>
+    public let stdoutBytes: AsyncThrowingStream<Data, Error>
+    public let stderrBytes: AsyncThrowingStream<Data, Error>
+    private let stdoutView: ProcessLineAdapter
+    private let stderrView: ProcessLineAdapter
+
+    public var stdoutLines: AsyncThrowingStream<Data, Error> { stdoutView.lines }
+    public var stderrLines: AsyncThrowingStream<Data, Error> { stderrView.lines }
+    public var hasByteStreams: Bool { true }
 
     private let process: LinuxProcess
     private let stdin: StreamReader
@@ -47,9 +54,9 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     }
 
     /// Built by ``ContainerizationWorkspaceEngine/exec(name:workdir:env:argv:uid:gid:)`` *after* `process.start()`,
-    /// handing in the same stdin reader, stdout/stderr line streams, and the ``StreamWriter``s that
-    /// were attached to the process configuration. Spins up the exit waiter immediately so `wait()`
-    /// is cheap to await repeatedly.
+    /// handing in the same stdin reader, stdout/stderr byte streams (the ``StreamWriter``s'
+    /// `.bytes` framing), and the writers that were attached to the process configuration. Spins up
+    /// the exit waiter immediately so `wait()` is cheap to await repeatedly.
     ///
     /// `stopWatch` is the VM generation's (``ContainerVMStopWatch``). When the wait fails because
     /// that VM stopped on its own, the handle writes one stderr line saying so (a tool that drains
@@ -61,8 +68,8 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
         stdin: StreamReader,
         stdoutWriter: StreamWriter,
         stderrWriter: StreamWriter,
-        stdoutLines: AsyncThrowingStream<Data, Error>,
-        stderrLines: AsyncThrowingStream<Data, Error>,
+        stdoutBytes: AsyncThrowingStream<Data, Error>,
+        stderrBytes: AsyncThrowingStream<Data, Error>,
         stopWatch: ContainerVMStopWatch? = nil,
         settleTimeout: Duration = .seconds(5)
     ) {
@@ -70,8 +77,10 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
         self.stdin = stdin
         self.stdoutWriter = stdoutWriter
         self.stderrWriter = stderrWriter
-        self.stdoutLines = stdoutLines
-        self.stderrLines = stderrLines
+        self.stdoutBytes = stdoutBytes
+        self.stderrBytes = stderrBytes
+        stdoutView = ProcessLineAdapter(stdoutBytes, trimsCarriageReturn: true)
+        stderrView = ProcessLineAdapter(stderrBytes, trimsCarriageReturn: true)
         // `LinuxProcess.wait()` resolves once the guest process exits; cache the code so the backend
         // can await it repeatedly (decode loop, then shutdown). Crucially, the framework does NOT
         // call `Writer.close()` at guest-stdout EOF — but `wait()` returns only AFTER stdio fully
@@ -115,6 +124,11 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
     /// ``ChildProcess/writeLine(_:)``). The agent reads `--input-format stream-json` off stdin.
     public func writeLine(_ data: Data) throws {
         stdin.send(data)
+    }
+
+    /// Forward raw bytes to the guest's stdin exactly as given (no newline added).
+    public func writeBytes(_ data: Data) throws {
+        stdin.write(data)
     }
 
     /// Signal guest-stdin EOF — the agent's single-shot run ends its input phase. Mirrors closing
@@ -166,12 +180,19 @@ public final class ContainerizedProcessHandle: ProcessHandle, @unchecked Sendabl
 }
 
 /// stdout/stderr sink handed to a `LinuxProcessConfiguration`. The framework calls `write(_:)` with
-/// each raw byte chunk the guest process emits; we run it through the shared ``LineSplitter`` so the
-/// backend receives one newline-stripped line per stream element — byte-for-byte the same framing as
-/// the host ``ChildProcess`` line stream. `close()` (guest stream EOF) drains the trailing partial
-/// line and finishes the async stream.
+/// each raw byte chunk the guest process emits. In `.lines` framing (the default) we run it through
+/// the shared ``LineSplitter`` so the stream carries one newline-stripped line per element —
+/// byte-for-byte the same framing as the host ``ChildProcess`` line stream. In `.bytes` framing
+/// (the engine's, for ``ContainerizedProcessHandle``'s byte port) the chunks pass through
+/// unchanged. `close()` (guest stream EOF) drains a trailing partial line (`.lines`) and finishes
+/// the async stream.
 final class StreamWriter: Containerization.Writer, @unchecked Sendable {
+    enum Framing: Sendable { case lines, bytes }
+
+    private let framing: Framing
     private let splitter = LineSplitter()
+    /// `.bytes` only: whether the last byte written was a newline, so a host notice starts a line.
+    private var atLineStart = true
     private let continuation: AsyncThrowingStream<Data, Error>.Continuation
     private let activity = ActivityClock()
     private let observerLock = NSLock()
@@ -181,8 +202,9 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
     /// stall detection.
     var activityNanos: UInt64 { activity.lastNanos }
 
-    init(_ continuation: AsyncThrowingStream<Data, Error>.Continuation) {
+    init(_ continuation: AsyncThrowingStream<Data, Error>.Continuation, framing: Framing = .lines) {
         self.continuation = continuation
+        self.framing = framing
     }
 
     func write(_ data: Data) throws {
@@ -191,9 +213,13 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
         observerLock.lock()
         lastPublishedActivityNanos = now
         let observer = activityObserver
+        if framing == .bytes, let last = data.last { atLineStart = last == 0x0A }
         observerLock.unlock()
         observer?(now)
-        for line in splitter.push(data) { continuation.yield(line) }
+        switch framing {
+        case .lines: for line in splitter.push(data) { continuation.yield(line) }
+        case .bytes: if !data.isEmpty { continuation.yield(data) }
+        }
     }
 
     func setActivityObserver(_ observer: (@Sendable (UInt64) -> Void)?) {
@@ -205,15 +231,25 @@ final class StreamWriter: Containerization.Writer, @unchecked Sendable {
     }
 
     func close() throws {
-        if let rest = splitter.drain() { continuation.yield(rest) }
+        if framing == .lines, let rest = splitter.drain() { continuation.yield(rest) }
         continuation.finish()
     }
 
     /// Emit one host-authored line after whatever the guest wrote (its partial last line first, so
     /// the two never merge). For notices about the process's fate that only the host knows.
     func appendNotice(_ text: String) {
-        if let rest = splitter.drain() { continuation.yield(rest) }
-        continuation.yield(Data(text.utf8))
+        switch framing {
+        case .lines:
+            if let rest = splitter.drain() { continuation.yield(rest) }
+            continuation.yield(Data(text.utf8))
+        case .bytes:
+            // A newline ends the guest's unterminated tail first, then the notice is a line of its own.
+            let midLine = observerLock.withLock { () -> Bool in
+                defer { atLineStart = true }
+                return !atLineStart
+            }
+            continuation.yield(Data(((midLine ? "\n" : "") + text + "\n").utf8))
+        }
     }
 }
 
@@ -235,6 +271,11 @@ final class StreamReader: Containerization.ReaderStream, @unchecked Sendable {
         var framed = data
         framed.append(0x0A)
         continuation.yield(framed)
+    }
+
+    /// Raw bytes, as given (the byte port's stdin).
+    func write(_ data: Data) {
+        if !data.isEmpty { continuation.yield(data) }
     }
 
     func finish() {

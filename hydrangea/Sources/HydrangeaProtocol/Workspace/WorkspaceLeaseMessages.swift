@@ -693,22 +693,30 @@ public struct LeaseHeartbeat: Sendable, Codable, Hashable {
     /// own edits only once the stamp covering that edit says the guest's earlier writes are in.
     /// Nil (the key absent) from a grantor that does not, and the owner keeps the older rule.
     public let writeBackCausal: [LeaseWriteBackCausal]?
+    /// How much stdin the grantor holds of each running command (C5 §8.19): the borrower frees what
+    /// it kept up to there and sends the rest again, which is how stdin lost with a dropped
+    /// connection arrives. Nil (the key absent) when no command is running or from a grantor that
+    /// does not report it; additive.
+    public let stdin: [LeaseStdinPosition]?
 
     public init(
-        grantorEpoch: String, leaseIDs: [UUID], writeBackCausal: [LeaseWriteBackCausal]? = nil
+        grantorEpoch: String, leaseIDs: [UUID], writeBackCausal: [LeaseWriteBackCausal]? = nil,
+        stdin: [LeaseStdinPosition]? = nil
     ) {
         self.grantorEpoch = grantorEpoch
         self.leaseIDs = leaseIDs
         self.writeBackCausal = writeBackCausal
+        self.stdin = stdin
     }
 
-    private enum CodingKeys: String, CodingKey { case grantorEpoch, leaseIDs, writeBackCausal }
+    private enum CodingKeys: String, CodingKey { case grantorEpoch, leaseIDs, writeBackCausal, stdin }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         grantorEpoch = try c.decode(String.self, forKey: .grantorEpoch)
         leaseIDs = try c.decode([UUID].self, forKey: .leaseIDs)
         writeBackCausal = try c.decodeIfPresent([LeaseWriteBackCausal].self, forKey: .writeBackCausal)
+        stdin = try c.decodeIfPresent([LeaseStdinPosition].self, forKey: .stdin)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -716,6 +724,41 @@ public struct LeaseHeartbeat: Sendable, Codable, Hashable {
         try c.encode(grantorEpoch, forKey: .grantorEpoch)
         try c.encode(leaseIDs, forKey: .leaseIDs)
         try c.encodeIfPresent(writeBackCausal, forKey: .writeBackCausal)
+        if let stdin, !stdin.isEmpty { try c.encode(stdin, forKey: .stdin) }
+    }
+}
+
+/// How much of a running command's stdin the grantor has applied (C5 §8.19): `offset` bytes, in
+/// order from the first, and whether it has closed the command's stdin.
+public struct LeaseStdinPosition: Sendable, Codable, Hashable {
+    public let leaseID: UUID
+    public let execID: UUID
+    public let offset: UInt64
+    public let closed: Bool
+
+    public init(leaseID: UUID, execID: UUID, offset: UInt64, closed: Bool = false) {
+        self.leaseID = leaseID
+        self.execID = execID
+        self.offset = offset
+        self.closed = closed
+    }
+
+    private enum CodingKeys: String, CodingKey { case leaseID, execID, offset, closed }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        leaseID = try c.decode(UUID.self, forKey: .leaseID)
+        execID = try c.decode(UUID.self, forKey: .execID)
+        offset = try c.decode(UInt64.self, forKey: .offset)
+        closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(leaseID, forKey: .leaseID)
+        try c.encode(execID, forKey: .execID)
+        try c.encode(offset, forKey: .offset)
+        if closed { try c.encode(true, forKey: .closed) }
     }
 }
 

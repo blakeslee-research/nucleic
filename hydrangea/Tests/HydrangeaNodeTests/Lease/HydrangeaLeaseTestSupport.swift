@@ -37,32 +37,64 @@ enum LeaseNodeFixtures {
 final class FakeLeaseProcess: ProcessHandle, @unchecked Sendable {
     let exec: WorkspaceExec
     let hold: WorkspaceLease
-    let stdoutLines: AsyncThrowingStream<Data, Error>
-    let stderrLines: AsyncThrowingStream<Data, Error>
+    /// Byte-native (C5 §8.19): the process writes raw bytes (`writeRaw`) and takes raw stdin
+    /// (`receivedBytes`); the line port is the adapter. Off: lines only, as before the port.
+    let byteStreams: Bool
+    private let lineOut: AsyncThrowingStream<Data, Error>
+    private let lineErr: AsyncThrowingStream<Data, Error>
+    private let rawOut: AsyncThrowingStream<Data, Error>
+    private let rawErr: AsyncThrowingStream<Data, Error>
+    private let outView: ProcessLineAdapter
+    private let errView: ProcessLineAdapter
     private let stdout: AsyncThrowingStream<Data, Error>.Continuation
     private let stderr: AsyncThrowingStream<Data, Error>.Continuation
+    private let rawStdout: AsyncThrowingStream<Data, Error>.Continuation
+    private let rawStderr: AsyncThrowingStream<Data, Error>.Continuation
     private let lock = NSLock()
     private var code: Int32?
     private var waiters: [CheckedContinuation<Int32, Never>] = []
     private var stdinLines: [Data] = []
+    private var stdinRaw = Data()
     private var stdinClosed = false
     private var signals: [Int32] = []
 
-    init(exec: WorkspaceExec, hold: WorkspaceLease) {
+    init(exec: WorkspaceExec, hold: WorkspaceLease, byteStreams: Bool = false) {
         self.exec = exec
         self.hold = hold
-        (stdoutLines, stdout) = AsyncThrowingStream<Data, Error>.makeStream()
-        (stderrLines, stderr) = AsyncThrowingStream<Data, Error>.makeStream()
+        self.byteStreams = byteStreams
+        (lineOut, stdout) = AsyncThrowingStream<Data, Error>.makeStream()
+        (lineErr, stderr) = AsyncThrowingStream<Data, Error>.makeStream()
+        (rawOut, rawStdout) = AsyncThrowingStream<Data, Error>.makeStream()
+        (rawErr, rawStderr) = AsyncThrowingStream<Data, Error>.makeStream()
+        outView = ProcessLineAdapter(rawOut)
+        errView = ProcessLineAdapter(rawErr)
+    }
+
+    var stdoutLines: AsyncThrowingStream<Data, Error> { byteStreams ? outView.lines : lineOut }
+    var stderrLines: AsyncThrowingStream<Data, Error> { byteStreams ? errView.lines : lineErr }
+    var hasByteStreams: Bool { byteStreams }
+    var stdoutBytes: AsyncThrowingStream<Data, Error> {
+        byteStreams ? rawOut : lineOut.terminatingEachLine()
+    }
+    var stderrBytes: AsyncThrowingStream<Data, Error> {
+        byteStreams ? rawErr : lineErr.terminatingEachLine()
     }
 
     var processID: Int32 { 4242 }
     var received: [Data] { lock.withLock { stdinLines } }
+    /// Every byte written to stdin through the byte port, in order (byte-native only).
+    var receivedBytes: Data { lock.withLock { stdinRaw } }
     var receivedEOF: Bool { lock.withLock { stdinClosed } }
     var receivedSignals: [Int32] { lock.withLock { signals } }
     var exitCode: Int32? { lock.withLock { code } }
 
     func write(_ line: String, stream: LeaseExecStream = .stdout) {
         (stream == .stderr ? stderr : stdout).yield(Data(line.utf8))
+    }
+
+    /// Raw output bytes (byte-native only).
+    func writeRaw(_ data: Data, stream: LeaseExecStream = .stdout) {
+        (stream == .stderr ? rawStderr : rawStdout).yield(data)
     }
 
     func finish(_ exitCode: Int32) {
@@ -75,10 +107,27 @@ final class FakeLeaseProcess: ProcessHandle, @unchecked Sendable {
         guard let waiting else { return }
         stdout.finish()
         stderr.finish()
+        rawStdout.finish()
+        rawStderr.finish()
         for waiter in waiting { waiter.resume(returning: exitCode) }
     }
 
-    func writeLine(_ data: Data) throws { lock.withLock { stdinLines.append(data) } }
+    func writeLine(_ data: Data) throws {
+        lock.withLock {
+            stdinLines.append(data)
+            stdinRaw.append(data)
+            stdinRaw.append(0x0A)
+        }
+    }
+    func writeBytes(_ data: Data) throws {
+        guard byteStreams else { return try writeBytesAsLines(data) }
+        lock.withLock { stdinRaw.append(data) }
+    }
+    private func writeBytesAsLines(_ data: Data) throws {
+        var lines = ProcessLineStdin()
+        try lines.write(data, to: self)
+        try lines.finish(to: self)
+    }
     func closeStdin() { lock.withLock { stdinClosed = true } }
     func sendSignal(_ sig: Int32) {
         lock.withLock { signals.append(sig) }
@@ -107,7 +156,13 @@ final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
     private var started: [FakeLeaseProcess] = []
     private var adoptedHolds: [WorkspaceLease] = []
 
-    init(classes: Set<WorkspaceClass> = [.linuxVM, .sessionContainer]) { self.classes = classes }
+    /// Whether the commands it starts are byte-native (C5 §8.19); lines only otherwise.
+    let byteStreams: Bool
+
+    init(classes: Set<WorkspaceClass> = [.linuxVM, .sessionContainer], byteStreams: Bool = false) {
+        self.classes = classes
+        self.byteStreams = byteStreams
+    }
 
     /// The prior holds the grantor asked this port to adopt (C5 P9), in order.
     var adopted: [WorkspaceLease] { lock.withLock { adoptedHolds } }
@@ -139,7 +194,7 @@ final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
     }
 
     func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
-        let process = FakeLeaseProcess(exec: exec, hold: lease)
+        let process = FakeLeaseProcess(exec: exec, hold: lease, byteStreams: byteStreams)
         lock.withLock { started.append(process) }
         return process
     }

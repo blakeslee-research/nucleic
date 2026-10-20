@@ -365,8 +365,8 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
         let (outStream, outContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         let (errStream, errContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         let stdin = MicroVMStdin()
-        let outWriter = MicroVMLineWriter(outContinuation)
-        let errWriter = MicroVMLineWriter(errContinuation)
+        let outWriter = MicroVMOutputWriter(outContinuation)
+        let errWriter = MicroVMOutputWriter(errContinuation)
         let execID = "exec-\(UUID().uuidString.prefix(8))"
         let uid = exec.user?.uid ?? 0
         let gid = exec.user?.gid ?? 0
@@ -408,7 +408,7 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
             pid: Int32(process.pid), kernelReports: configuration.execGate != nil)
         return MicroVMProcessHandle(
             process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
-            stdoutLines: outStream, stderrLines: errStream)
+            stdoutBytes: outStream, stderrBytes: errStream)
     }
 
     public func runCapturing(

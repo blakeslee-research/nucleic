@@ -47,9 +47,10 @@ actor HydrangeaLeaseGrantor {
         let borrower: String
         var handle: (any ProcessHandle)?
         var task: Task<Void, Never>?
-        /// Stdin bytes received in order, and the unterminated tail (the port writes whole lines).
+        /// Stdin bytes received in order. A byte-native handle is written them as they come; a
+        /// line-only one gets whole lines, the unterminated tail held in `stdinLines` (§8.19).
         var stdinReceived: UInt64 = 0
-        var stdinPartial = Data()
+        var stdinLines = ProcessLineStdin()
         var stdinClosed = false
         var ended = false
         var exitSent = false
@@ -238,7 +239,22 @@ actor HydrangeaLeaseGrantor {
         let causal = stamps.filter { live.contains($0.key) }
             .sorted { $0.key.uuidString < $1.key.uuidString }.flatMap(\.value)
         return LeaseHeartbeat(
-            grantorEpoch: base.grantorEpoch, leaseIDs: base.leaseIDs, writeBackCausal: causal)
+            grantorEpoch: base.grantorEpoch, leaseIDs: base.leaseIDs, writeBackCausal: causal,
+            stdin: stdinPositions(for: borrower))
+    }
+
+    /// How much stdin this grantor has applied to each of the borrower's running commands (§8.19):
+    /// the borrower sends again what a dropped connection lost. A command not yet started holds its
+    /// input aside and says nothing, so the borrower does not send it twice.
+    private func stdinPositions(for borrower: String) -> [LeaseStdinPosition]? {
+        let positions = running.compactMap { key, process -> LeaseStdinPosition? in
+            guard process.borrower == borrower, process.handle != nil, !process.ended else { return nil }
+            return LeaseStdinPosition(
+                leaseID: key.leaseID, execID: key.execID, offset: process.stdinReceived,
+                closed: process.stdinClosed)
+        }
+        .sorted { ($0.leaseID.uuidString, $0.execID.uuidString) < ($1.leaseID.uuidString, $1.execID.uuidString) }
+        return positions.isEmpty ? nil : positions
     }
 
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
@@ -498,8 +514,8 @@ actor HydrangeaLeaseGrantor {
                 return
             }
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await self?.pumpOutput(handle.stdoutLines, .stdout, key) }
-                group.addTask { await self?.pumpOutput(handle.stderrLines, .stderr, key) }
+                group.addTask { await self?.pumpOutput(handle.stdoutBytes, .stdout, key) }
+                group.addTask { await self?.pumpOutput(handle.stderrBytes, .stderr, key) }
             }
             let code = await handle.wait()
             await self?.ended(key, exitCode: code, failure: nil)
@@ -519,21 +535,22 @@ actor HydrangeaLeaseGrantor {
         return true
     }
 
-    /// Read one of the command's line streams into its ring, only while the ring has room.
+    /// Read one of the command's byte streams into its ring, only while the ring has room. The
+    /// bytes are the command's own, chunk for chunk (§8.19): a chunk bigger than the ring's room is
+    /// fed in as room appears, and nothing is split, added or joined at a newline. (A handle with
+    /// only lines gets its newline back from `ProcessHandle`'s default byte view.)
     private nonisolated func pumpOutput(
-        _ lines: AsyncThrowingStream<Data, Error>, _ stream: LeaseExecStream, _ key: ExecKey
+        _ bytes: AsyncThrowingStream<Data, Error>, _ stream: LeaseExecStream, _ key: ExecKey
     ) async {
-        var iterator = lines.makeAsyncIterator()
+        var iterator = bytes.makeAsyncIterator()
         while true {
             guard await waitForRoom(key) else { return }
-            // `ProcessHandle` is line-oriented: each element is one line, newline stripped.
-            guard let line = try? await iterator.next() else { return }
-            var pending = line
-            pending.append(0x0A)
+            guard var pending = try? await iterator.next() else { return }
             while !pending.isEmpty {
                 let taken = await append(pending, stream, key)
                 guard taken >= 0 else { return }
-                pending.removeFirst(taken)
+                // A slice, not a copy: a multi-megabyte chunk is fed in over many wake-ups.
+                pending = pending.dropFirst(taken)
                 if !pending.isEmpty, !(await waitForRoom(key)) { return }
             }
         }
@@ -624,18 +641,19 @@ actor HydrangeaLeaseGrantor {
             let end = stdin.offset + UInt64(bytes.count)
             // Dedupe a re-sent range; a gap is dropped (the borrower re-sends from its position).
             if stdin.offset <= process.stdinReceived, end > process.stdinReceived {
-                process.stdinPartial.append(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
+                let fresh = Data(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
                 process.stdinReceived = end
-            }
-            // The port writes whole lines; an unterminated tail waits for its newline or EOF.
-            while let newline = process.stdinPartial.firstIndex(of: 0x0A) {
-                let line = process.stdinPartial[process.stdinPartial.startIndex..<newline]
-                try? handle.writeLine(Data(line))
-                process.stdinPartial.removeSubrange(process.stdinPartial.startIndex...newline)
+                if handle.hasByteStreams {
+                    // The command's stdin gets exactly the bytes the borrower wrote (§8.19).
+                    try? handle.writeBytes(fresh)
+                } else {
+                    // A line-only handle gets whole lines; an unterminated tail waits for its
+                    // newline or EOF.
+                    try? process.stdinLines.write(fresh, to: handle)
+                }
             }
             if stdin.eof, stdin.offset + UInt64(bytes.count) >= process.stdinReceived {
-                if !process.stdinPartial.isEmpty { try? handle.writeLine(process.stdinPartial) }
-                process.stdinPartial = Data()
+                if !handle.hasByteStreams { try? process.stdinLines.finish(to: handle) }
                 process.stdinClosed = true
                 handle.closeStdin()
             }

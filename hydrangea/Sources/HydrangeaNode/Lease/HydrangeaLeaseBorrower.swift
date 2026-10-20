@@ -359,6 +359,11 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
                 for leaseID in table.unheld(heartbeat.leaseIDs) {
                     try? await send(.release(WorkspaceLeaseRelease(leaseID: leaseID)), to: grantor)
                 }
+                // Stdin the grantor does not hold is sent again (a dropped connection loses it).
+                for position in heartbeat.stdin ?? [] {
+                    commands[ExecKey(leaseID: position.leaseID, execID: position.execID)]?.process
+                        .grantorHoldsStdin(through: position.offset, closed: position.closed)
+                }
             }
         }
         await perform(effects)
@@ -678,37 +683,51 @@ final class HydrangeaLeaseEventHub: @unchecked Sendable {
     }
 }
 
-/// A command running on the grantor, as the borrower's tool sees it. `ProcessHandle` is
-/// line-oriented, so the reassembled bytes are split into lines here (an unterminated tail is
-/// delivered at the end), and stdin is sent in order with byte offsets the grantor deduplicates.
+/// A command running on the grantor, as the borrower's tool sees it. Byte-native (§8.19): the
+/// reassembled output is delivered as the bytes the command wrote, and stdin is sent as the bytes
+/// the tool wrote, in order, with byte offsets the grantor deduplicates, in chunks under the live
+/// view's input limit. The line port is an adapter over the byte port (`ProcessLineAdapter`, an
+/// unterminated tail delivered at the end).
 final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @unchecked Sendable {
     typealias Send = @Sendable (WorkspaceLeaseInput, Data?) async throws -> Void
+
+    /// The most stdin bytes in one input: well under `LiveViewLimits.maxInputBlobBytes`.
+    static let maxStdinChunkBytes = 256 * 1024
+    /// The most unacknowledged stdin kept per command to send again.
+    static let maxRetainedStdinBytes = 16 * 1024 * 1024
 
     let leaseID: UUID
     let execID: UUID
     let grantorDeviceID: String
-    let stdoutLines: AsyncThrowingStream<Data, Error>
-    let stderrLines: AsyncThrowingStream<Data, Error>
+    let stdoutBytes: AsyncThrowingStream<Data, Error>
+    let stderrBytes: AsyncThrowingStream<Data, Error>
+    private let stdoutView: ProcessLineAdapter
+    private let stderrView: ProcessLineAdapter
     private let stdoutContinuation: AsyncThrowingStream<Data, Error>.Continuation
     private let stderrContinuation: AsyncThrowingStream<Data, Error>.Continuation
     private let stdinOps: AsyncStream<(WorkspaceLeaseInput, Data?)>.Continuation
     private let stdinTask: Task<Void, Never>
 
     private let lock = NSLock()
-    private var partial: [LeaseExecStream: Data] = [:]
     private var receivedBytes: [LeaseExecStream: UInt64] = [:]
     private var exit: LeaseExecExit?
     private var failure: HydrangeaLeaseClientError?
     private var completed = false
     private var stdinOffset: UInt64 = 0
+    /// Stdin sent and not yet reported held by the grantor, oldest first, and where stdin was closed.
+    private var sentStdin: [(offset: UInt64, data: Data)] = []
+    private var sentStdinBytes = 0
+    private var stdinEOFAt: UInt64?
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
     init(leaseID: UUID, execID: UUID, grantorDeviceID: String = "grantor", send: @escaping Send) {
         self.leaseID = leaseID
         self.execID = execID
         self.grantorDeviceID = grantorDeviceID
-        (stdoutLines, stdoutContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
-        (stderrLines, stderrContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        (stdoutBytes, stdoutContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        (stderrBytes, stderrContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        stdoutView = ProcessLineAdapter(stdoutBytes)
+        stderrView = ProcessLineAdapter(stderrBytes)
         let (ops, opsContinuation) = AsyncStream<(WorkspaceLeaseInput, Data?)>.makeStream()
         stdinOps = opsContinuation
         stdinTask = Task {
@@ -719,6 +738,10 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     deinit { stdinTask.cancel() }
 
     var processID: Int32 { -1 }
+
+    var stdoutLines: AsyncThrowingStream<Data, Error> { stdoutView.lines }
+    var stderrLines: AsyncThrowingStream<Data, Error> { stderrView.lines }
+    var hasByteStreams: Bool { true }
 
     var completionNote: WorkspaceExecCompletionNote? {
         lock.withLock {
@@ -737,19 +760,76 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
     func writeLine(_ data: Data) throws {
         var line = data
         line.append(0x0A)
-        let offset = lock.withLock { () -> UInt64 in
-            defer { stdinOffset += UInt64(line.count) }
-            return stdinOffset
+        try writeBytes(line)
+    }
+
+    /// The bytes as given, at the next stdin offsets, in inputs of at most `maxStdinChunkBytes`.
+    /// The offsets are taken and the inputs queued together, so concurrent writers cannot
+    /// interleave inside one write or queue out of offset order.
+    func writeBytes(_ data: Data) throws {
+        guard !data.isEmpty else { return }
+        lock.withLock {
+            var start = data.startIndex
+            while start < data.endIndex {
+                let end = data.index(start, offsetBy: Self.maxStdinChunkBytes, limitedBy: data.endIndex)
+                    ?? data.endIndex
+                let chunk = Data(data[start..<end])
+                stdinOps.yield((.stdin(LeaseExecStdin(
+                    leaseID: leaseID, execID: execID, offset: stdinOffset)), chunk))
+                keepForResend(chunk, at: stdinOffset)
+                stdinOffset += UInt64(chunk.count)
+                start = end
+            }
         }
-        stdinOps.yield((.stdin(LeaseExecStdin(
-            leaseID: leaseID, execID: execID, offset: offset)), line))
+    }
+
+    /// Stdin is kept until the grantor reports holding it (the heartbeat's `stdin`), so what a
+    /// dropped connection lost can be sent again; bounded for a grantor that never reports.
+    /// Called with the lock held.
+    private func keepForResend(_ chunk: Data, at offset: UInt64) {
+        sentStdin.append((offset, chunk))
+        sentStdinBytes += chunk.count
+        while sentStdinBytes > Self.maxRetainedStdinBytes, sentStdin.count > 1 {
+            sentStdinBytes -= sentStdin.removeFirst().data.count
+        }
     }
 
     func closeStdin() {
-        let offset = lock.withLock { stdinOffset }
-        stdinOps.yield((.stdin(LeaseExecStdin(
-            leaseID: leaseID, execID: execID, offset: offset, eof: true)), Data()))
-        stdinOps.finish()
+        lock.withLock {
+            guard stdinEOFAt == nil else { return }
+            stdinEOFAt = stdinOffset
+            stdinOps.yield((.stdin(LeaseExecStdin(
+                leaseID: leaseID, execID: execID, offset: stdinOffset, eof: true)), Data()))
+        }
+    }
+
+    /// The grantor holds `offset` bytes of this command's stdin (and has closed it, or not): free
+    /// what it holds and send the rest, and the end of stdin, again (it deduplicates by offset). A
+    /// heartbeat that finds nothing missing sends nothing.
+    func grantorHoldsStdin(through offset: UInt64, closed: Bool) {
+        lock.withLock {
+            guard !completed else { return }
+            while let first = sentStdin.first, first.offset + UInt64(first.data.count) <= offset {
+                sentStdinBytes -= first.data.count
+                sentStdin.removeFirst()
+            }
+            guard !closed else {
+                sentStdin = []
+                sentStdinBytes = 0
+                return
+            }
+            // (A start the retention bound already dropped cannot be sent again.)
+            for (chunkOffset, chunk) in sentStdin {
+                let skip = chunkOffset < offset ? Int(offset - chunkOffset) : 0
+                stdinOps.yield((.stdin(LeaseExecStdin(
+                    leaseID: leaseID, execID: execID, offset: chunkOffset + UInt64(skip))),
+                    Data(chunk.dropFirst(skip))))
+            }
+            if let eof = stdinEOFAt, offset <= eof {
+                stdinOps.yield((.stdin(LeaseExecStdin(
+                    leaseID: leaseID, execID: execID, offset: eof, eof: true)), Data()))
+            }
+        }
     }
 
     func sendSignal(_ sig: Int32) {
@@ -771,19 +851,10 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
 
     // MARK: - Fed by the borrower
 
+    /// New bytes, in order, exactly as the command wrote them.
     func deliver(_ bytes: Data, on stream: LeaseExecStream) {
-        let lines = lock.withLock { () -> [Data] in
-            var buffer = (partial[stream] ?? Data()) + bytes
-            var lines: [Data] = []
-            while let newline = buffer.firstIndex(of: 0x0A) {
-                lines.append(Data(buffer[buffer.startIndex..<newline]))
-                buffer.removeSubrange(buffer.startIndex...newline)
-            }
-            partial[stream] = buffer
-            return lines
-        }
-        let continuation = stream == .stderr ? stderrContinuation : stdoutContinuation
-        for line in lines { continuation.yield(line) }
+        guard !bytes.isEmpty else { return }
+        (stream == .stderr ? stderrContinuation : stdoutContinuation).yield(bytes)
     }
 
     func received(stdout: UInt64, stderr: UInt64) {
@@ -823,21 +894,16 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
 
     /// Complete once the exit is known and both streams reached its lengths.
     private func completeIfReady() {
-        let ready = lock.withLock { () -> (tails: [LeaseExecStream: Data], code: Int32, waiters: [CheckedContinuation<Int32, Never>])? in
+        let ready = lock.withLock { () -> (code: Int32, waiters: [CheckedContinuation<Int32, Never>])? in
             guard !completed, let exit,
                 (receivedBytes[.stdout] ?? 0) >= exit.stdoutLength,
                 (receivedBytes[.stderr] ?? 0) >= exit.stderrLength
             else { return nil }
             completed = true
-            defer {
-                waiters = []
-                partial = [:]
-            }
-            return (partial, exitCode, waiters)
+            defer { waiters = [] }
+            return (exitCode, waiters)
         }
         guard let ready else { return }
-        if let tail = ready.tails[.stdout], !tail.isEmpty { stdoutContinuation.yield(tail) }
-        if let tail = ready.tails[.stderr], !tail.isEmpty { stderrContinuation.yield(tail) }
         stdoutContinuation.finish()
         stderrContinuation.finish()
         stdinOps.finish()

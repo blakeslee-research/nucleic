@@ -204,10 +204,17 @@ enum HostKernelCommand {
 /// One `crun exec`: a host child whose stdio is the container process's stdio. Signals go to the
 /// container process itself (its host pid, from the runtime's pid file) once it is known: on rung 2
 /// a container process is an ordinary host process in its own namespaces, so its pid is a real
-/// host pid and its CPU time can be sampled.
+/// host pid and its CPU time can be sampled. Byte-native (C5 §8.19): the pipes' chunks and the
+/// bytes written to stdin pass through unchanged; the line port is an adapter over them.
 final class HostKernelExecProcess: ProcessHandle, @unchecked Sendable {
-    let stdoutLines: AsyncThrowingStream<Data, Error>
-    let stderrLines: AsyncThrowingStream<Data, Error>
+    let stdoutBytes: AsyncThrowingStream<Data, Error>
+    let stderrBytes: AsyncThrowingStream<Data, Error>
+    private let stdoutView: ProcessLineAdapter
+    private let stderrView: ProcessLineAdapter
+
+    var stdoutLines: AsyncThrowingStream<Data, Error> { stdoutView.lines }
+    var stderrLines: AsyncThrowingStream<Data, Error> { stderrView.lines }
+    var hasByteStreams: Bool { true }
 
     private let runtimePID: pid_t
     private let stdin: FileHandle?
@@ -258,8 +265,10 @@ final class HostKernelExecProcess: ProcessHandle, @unchecked Sendable {
         runtimePID = pid
         stdin = input[1] >= 0 ? FileHandle(fileDescriptor: input[1], closeOnDealloc: true) : nil
         self.pidFile = pidFile
-        (stdoutLines, outContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
-        (stderrLines, errContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        (stdoutBytes, outContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        (stderrBytes, errContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
+        stdoutView = ProcessLineAdapter(stdoutBytes)
+        stderrView = ProcessLineAdapter(stderrBytes)
         let outCont = outContinuation
         let errCont = errContinuation
         Self.pump(out[0], into: outCont) { [weak self] in self?.touch() }
@@ -290,6 +299,12 @@ final class HostKernelExecProcess: ProcessHandle, @unchecked Sendable {
         var line = data
         line.append(0x0A)
         try stdin.write(contentsOf: line)
+    }
+
+    func writeBytes(_ data: Data) throws {
+        guard let stdin else { throw HostKernelError.notRunning("stdin is closed") }
+        guard !data.isEmpty else { return }
+        try stdin.write(contentsOf: data)
     }
 
     func closeStdin() {
@@ -330,28 +345,21 @@ final class HostKernelExecProcess: ProcessHandle, @unchecked Sendable {
         for waiter in pending { waiter.resume(returning: status) }
     }
 
-    /// Read `fd` to EOF, one element per newline-terminated line (newline stripped) plus a final
-    /// unterminated tail, then close it.
+    /// Read `fd` to EOF, one element per read (the bytes as the pipe delivered them), then close it.
     private static func pump(
         _ fd: Int32, into continuation: AsyncThrowingStream<Data, Error>.Continuation,
         onChunk: @escaping @Sendable () -> Void
     ) {
         Thread.detachNewThread {
             defer { close(fd) }
-            var buffer = Data()
             var chunk = [UInt8](repeating: 0, count: 64 * 1024)
             while true {
                 let count = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
                 if count < 0, errno == EINTR { continue }
                 if count <= 0 { break }
                 onChunk()
-                buffer.append(contentsOf: chunk[0..<count])
-                while let newline = buffer.firstIndex(of: 0x0A) {
-                    continuation.yield(Data(buffer[buffer.startIndex..<newline]))
-                    buffer.removeSubrange(buffer.startIndex...newline)
-                }
+                continuation.yield(Data(chunk[0..<count]))
             }
-            if !buffer.isEmpty { continuation.yield(buffer) }
             continuation.finish()
         }
     }

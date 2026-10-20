@@ -7,6 +7,11 @@ import HydrangeaProtocol
 // only while the view has credit, and after a resync re-sends from what the borrower last
 // acknowledged. When the ring is full it stops reading the command's pipes, which back-pressures
 // the command itself. The borrower deduplicates by offset.
+//
+// Every offset here is a byte offset into the stream exactly as the command wrote it (C5 §8.19):
+// the ring knows nothing of lines. Chunks are cut at any byte, so a chunk may end mid-line or
+// mid-codepoint, and a CR, a NUL or a missing final newline travels as it is; the borrower's
+// assembler joins them back byte for byte.
 
 /// One command's unacknowledged output, both streams, under one byte budget.
 public struct LeaseExecRing: Sendable, Equatable {
