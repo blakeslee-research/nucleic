@@ -1472,6 +1472,29 @@ observable at any moment.
     own connects carrying `agentRuntime`, are unchecked.
   - **Tests.** Projection (`HydrangeaGateEvidenceProjectionTests`, 7), environment feed
     (`TraceIngestEnvironmentTests`, 2), summarizer (1), node (2).
+  - **Close-out, 2026-10-20 (uncommitted).** No source change: the as-built above already covers the
+    roots (worktree, git dir, scratch mounts, and the agent home, which is a writable mount of the
+    session container at its host path), the report-only rules, and `agentPid` marking. Added tests,
+    run on Linux (`HydrangeaWorkspacesTests` Gate|Projection, `HydrangeaNodeTests` Trace: 120 tests,
+    20 suites, passing): `HydrangeaGateProjectionA3Tests` (normalization, dedup, relative paths
+    dropped, scratch boxes ignore shared roots, locks never truncate credential rules, `off` carries
+    neither), `HydrangeaNodeTraceAgentAttributionTests` (the agent pid's first exec, writes and
+    reads are `agentRuntime`; a child pid and a missing agent pid are not; a canary written to a
+    credential file appears in no encoded event, since a kernel record carries a path only), and an
+    app test that the credential paths are normalized, unique and become report-only rules.
+    GateGoldenTests and the trace fixtures are unchanged (the plan gained no field).
+  - **Still open.** The engine's session exec must call `feedHydrangeaTrace(agentExec:container:pid:)`
+    with `LinuxProcess.pid` (E1 owns the hook); until then the CLI's own events carry `unknown`.
+  - **Owner acceptance (macOS VM, `-nucleic6` pinned locally, trace on via
+    `defaults write <bundle-id> hydrangeaTraceEnabled -bool YES`).**
+    1. Start a containerized Claude session and let it run one turn.
+    2. In the session's shell run `echo x > ~/probe` (the agent home); the trace shows a `fileWrite`
+       with scope `sharedMount`, verdict observed, in observe mode.
+    3. Run `cat ~/.netrc` (create it first); the trace shows a `credentialRead` with `via: kernel`,
+       the path, no contents, and the command still succeeds in `enforce` mode too.
+    4. Check that the CLI's own connects and transcript writes carry `process.role = agentRuntime`
+       (needs the E1 exec call), while the `cat` is `unknown`.
+    5. Read the stored events (`trace` query) and confirm no token text appears.
 
 **A4. The trace timeline viewer.**
 - Depends on N5 and A1.
