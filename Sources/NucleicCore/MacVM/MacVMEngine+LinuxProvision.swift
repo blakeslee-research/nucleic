@@ -75,7 +75,7 @@ extension MacVMEngine {
     func runLinuxProvisionBoot(bundle: MacVMBundle) async throws {
         let config = try makeLinuxPhaseConfig(
             kernel: bundle.kernelURL, initrd: bundle.initrdURL,
-            cmdline: Self.linuxProvisionCommandLine(debug: MacVMSettings.linuxBaseBuildDebug),
+            cmdline: Self.linuxProvisionCommandLine(debug: configuration.settings.linuxBaseBuildDebug),
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("provision.log"),
             withNetwork: true, withVsock: true, payloadDisk: nil)
 
@@ -97,13 +97,14 @@ extension MacVMEngine {
 
         // Poll the readiness flag the provisioner writes when the desktop + toolchain are in.
         let deadline = Date().addingTimeInterval(3600)  // apt of a desktop can take a while
+        let stateDir = configuration.guestBranding.guestPaths.linuxStateDirectory
         while Date() < deadline {
-            let flag = await runOnInstance(instance, "test -f /var/lib/nucleic/provisioned && echo READY")
+            let flag = await runOnInstance(instance, "test -f \(stateDir)/provisioned && echo READY")
             if flag.stdout.contains("READY") {
                 await instance.stop()
                 return
             }
-            let step = await runOnInstance(instance, "cat /var/lib/nucleic/progress 2>/dev/null | tr -d '\\n'")
+            let step = await runOnInstance(instance, "cat \(stateDir)/progress 2>/dev/null | tr -d '\\n'")
             let detail = step.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
             baseProgress = MacVMBaseProgress(
                 phase: .provisioning, fraction: nil,
@@ -113,7 +114,7 @@ extension MacVMEngine {
         throw linuxProvisionFailure(
             bundle: bundle, phase: "first-boot provisioning",
             underlying: MacVMError.provisionFailed(
-                "the guest never wrote /var/lib/nucleic/provisioned within the deadline"))
+                "the guest never wrote \(stateDir)/provisioned within the deadline"))
     }
 
     // MARK: - Provision-failure debug reporting
@@ -127,8 +128,8 @@ extension MacVMEngine {
         var message = "Linux base provisioning failed during \(phase): \(String(describing: underlying))"
         if !tail.isEmpty { message += "\nGuest console (last lines):\n\(tail)" }
         message += "\nDebug report: \((report ?? bundle.root.appendingPathComponent("provision.log")).path)"
-        if !MacVMSettings.linuxBaseBuildDebug {
-            message += "\nFor a verbose guest console, enable \(MacVMSettings.linuxBaseBuildDebugKey) "
+        if !configuration.settings.linuxBaseBuildDebug {
+            message += "\nFor a verbose guest console, enable \(configuration.settings.keys.linuxBaseBuildDebug) "
                 + "and rebuild (docs/LINUX_VM.md §Debugging a failed base build)."
         }
         return .provisionFailed(message)
@@ -139,18 +140,18 @@ extension MacVMEngine {
     /// Written on **every** provision failure, debug switch or not — it is the difference between
     /// "rebuild and hope" and a diagnosable bug report. Best-effort: `nil` when it can't write.
     func writeLinuxDebugReport(bundle: MacVMBundle, phase: String, underlying: Error) -> URL? {
-        var r = "Nucleic Linux base build — debug report\n"
+        var r = "\(configuration.guestBranding.productName) Linux base build — debug report\n"
         r += "generated: \(ISO8601DateFormatter().string(from: Date()))\n"
         r += "failed phase: \(phase)\n"
         r += "error: \(String(describing: underlying))\n\n"
         r += "[recipe]\n"
-        r += "kernel: \(MacVMSettings.linuxKernelURL)\n"
-        r += "initrd: \(MacVMSettings.linuxInitrdURL)\n"
-        let rootfs = MacVMSettings.linuxRootfsURL
-        r += "rootfs: \(rootfs.isEmpty ? MacVMSettings.linuxRootfsImage : rootfs)\n"
-        r += "modules manifest: \(MacVMSettings.linuxModulesManifestURL)\n"
+        r += "kernel: \(configuration.settings.linuxArtifacts.kernelURL)\n"
+        r += "initrd: \(configuration.settings.linuxArtifacts.initrdURL)\n"
+        let rootfs = configuration.settings.linuxArtifacts.rootfsURL
+        r += "rootfs: \(rootfs.isEmpty ? configuration.settings.linuxArtifacts.rootfsImage : rootfs)\n"
+        r += "modules manifest: \(configuration.settings.linuxArtifacts.modulesManifestURL)\n"
         r += "kernel release booted: \(Self.kernelRelease(of: bundle.kernelURL) ?? "unknown")\n"
-        r += "debug switch (\(MacVMSettings.linuxBaseBuildDebugKey)): \(MacVMSettings.linuxBaseBuildDebug)\n\n"
+        r += "debug switch (\(configuration.settings.keys.linuxBaseBuildDebug)): \(configuration.settings.linuxBaseBuildDebug)\n\n"
         for log in ["bootstrap.log", "provision.log"] {
             let tail = Self.consoleTail(of: bundle.root.appendingPathComponent(log), lines: 80)
             r += "[\(log) tail]\n" + (tail.isEmpty ? "(missing or empty)" : tail) + "\n\n"
@@ -320,7 +321,7 @@ extension MacVMEngine {
             at: linuxAsset("guest/linux-base/provision/nucleic-bootdebug.sh"),
             to: dir.appendingPathComponent("nucleic-bootdebug.sh"))
         // The debug switch rides in as a marker file the bootstrap bakes to /etc/nucleic-debug.
-        if MacVMSettings.linuxBaseBuildDebug {
+        if configuration.settings.linuxBaseBuildDebug {
             fm.createFile(atPath: dir.appendingPathComponent("nucleic-debug").path, contents: Data())
         }
         // NOTE: no guest-agent binaries ride in this payload. The vsock control agent, the AT-SPI
@@ -340,7 +341,7 @@ extension MacVMEngine {
         // The modules must match the EXTERNAL kernel (Ubuntu), NOT the hydrangeaOS rootfs userland — so the
         // manifest is its own pinned URL (HYDRANGEAOS.md §7.4), decoupled from the rootfs source (which is now
         // a hydrangeaOS OCI artifact, not the Ubuntu cloud tarball this used to derive the manifest from).
-        let manifest = MacVMSettings.linuxModulesManifestURL
+        let manifest = configuration.settings.linuxArtifacts.modulesManifestURL
         let script = linuxAsset("scripts/fetch-kernel-modules.sh")
         guard FileManager.default.fileExists(atPath: script.path) else {
             throw MacVMError.provisionFailed(
@@ -480,8 +481,8 @@ extension MacVMEngine {
         bootLoader.commandLine = cmdline
         config.bootLoader = bootLoader
 
-        config.cpuCount = Self.clampCPU(MacVMSettings.defaultVMCPUs)
-        config.memorySize = Self.clampMemory(UInt64(MacVMSettings.defaultVMMemoryGiB) * 1024 * 1024 * 1024)
+        config.cpuCount = Self.clampCPU(configuration.settings.hardware.defaultCPUs)
+        config.memorySize = Self.clampMemory(UInt64(configuration.settings.hardware.defaultMemoryGiB) * 1024 * 1024 * 1024)
 
         // Root disk first (→ /dev/vda), then the read-only payload tar (→ /dev/vdb) when provided. The
         // bootstrap `/init` doesn't rely on that ordering — it detects each by content — but keeping root

@@ -174,7 +174,7 @@ extension MacVMEngine {
         // A user-supplied prebuilt base isn't ours to reprovision (we didn't build it, and its path may
         // be read-only). The engine only manages its own `builtBaseDir` / `builtLinuxBaseDir`.
         let prebuilt = os == .linux
-            ? MacVMSettings.linuxBasePrebuiltPath : MacVMSettings.basePrebuiltPath
+            ? configuration.settings.prebuiltBasePath(for: .linux) : configuration.settings.prebuiltBasePath(for: .macOS)
         if prebuilt != nil { return .prebuilt }
 
         let dir = os == .linux ? builtLinuxBaseDir : builtBaseDir

@@ -353,13 +353,21 @@ public actor MacVMEngine {
         /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
         /// read because it holds the engine; `nil` keeps the engine's own base resolution.
         public var baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)?
+        /// The host's live VM settings (C1 D4 groundwork): hardware, prebuilt bases, restore images,
+        /// the Linux artifact sources and the base-build switches, read at each decision.
+        public var settings: any VMEngineSettings
+        /// The product strings written into guests, share tags, markers and temp names (C1 D4
+        /// groundwork). Only part of the engine reads it yet; the rest move to it with the files.
+        public var guestBranding: VMGuestBranding
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
             guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
             activityReason: String,
             queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
-            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
+            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil,
+            settings: any VMEngineSettings = Configuration.productSettings,
+            guestBranding: VMGuestBranding = Configuration.productGuestBranding
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
@@ -367,6 +375,8 @@ public actor MacVMEngine {
             self.activityReason = activityReason
             self.queueLabelPrefix = queueLabelPrefix
             self.baseImageProvisioner = baseImageProvisioner
+            self.settings = settings
+            self.guestBranding = guestBranding
         }
 
         /// Clones, bases and caches under ``storageRoot`` (C1 D4).

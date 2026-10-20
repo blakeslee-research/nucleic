@@ -25,6 +25,13 @@ extension MacVMEngine.Configuration {
     /// crash report still names the queue the same way. The configuration's default.
     public static let productQueueLabelPrefix = "xyz.blakeslee.nucleic.macvm."
 
+    /// The app's live VM settings (C1 D4 groundwork), the configuration's default: every read is the
+    /// `MacVMSettings` read the engine made directly before.
+    public static var productSettings: any VMEngineSettings { NucleicVMEngineSettings() }
+
+    /// The app's guest strings (C1 D4 groundwork), the configuration's default.
+    public static let productGuestBranding = VMGuestBranding.nucleic
+
     /// The app's engine configuration: clones under `storageRoot`, the host's settings-backed policy
     /// (C1 D5; the same ``MacVMSettings/workspacePolicy()`` as before) and the guest account (both
     /// read live), the App Nap reason the app has always used, and (D6) the app's queue-label prefix
@@ -37,7 +44,8 @@ extension MacVMEngine.Configuration {
             guestCredentials: { MacVMSettings.guestCredentials() },
             activityReason: "Nucleic macOS VM running",
             queueLabelPrefix: productQueueLabelPrefix,
-            baseImageProvisioner: { NucleicVMBaseImageProvisioner(engine: $0) })
+            baseImageProvisioner: { NucleicVMBaseImageProvisioner(engine: $0) },
+            settings: productSettings, guestBranding: productGuestBranding)
     }
 
     /// The app's engine configuration over a host's artifacts (C1 D4): the VM store is

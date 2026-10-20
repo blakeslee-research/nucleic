@@ -12,7 +12,7 @@ extension MacVMEngine {
     /// the multi-GB kernel/rootfs download + desktop provisioning is a deliberate one-time action, never
     /// a surprise on an agent's first turn (mirrors ``ensureBaseBundle`` for macOS).
     func ensureLinuxBaseBundle() throws -> MacVMBundle {
-        if let prebuilt = MacVMSettings.linuxBasePrebuiltPath {
+        if let prebuilt = configuration.settings.prebuiltBasePath(for: .linux) {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
             if bundle.isComplete(for: .linux) { return bundle }
             throw MacVMError.baseImageMissing(
@@ -29,7 +29,7 @@ extension MacVMEngine {
     /// panel. Prefers a configured prebuilt bundle, else the engine-built one; all-false when neither
     /// is complete. `os` is forced to `.linux` so the panel renders the Linux summary.
     public func currentLinuxBaseStatus() -> MacVMBaseStatus {
-        let bundle = MacVMSettings.linuxBasePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+        let bundle = configuration.settings.prebuiltBasePath(for: .linux).map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
             ?? MacVMBundle(root: builtLinuxBaseDir)
         guard bundle.isComplete(for: .linux) else {
             return MacVMBaseStatus(os: .linux)
@@ -42,7 +42,7 @@ extension MacVMEngine {
 
     /// Filesystem path of the current (complete) Linux base bundle, or `nil` when none exists.
     public func linuxBaseBundleRootPath() -> String? {
-        let bundle = MacVMSettings.linuxBasePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+        let bundle = configuration.settings.prebuiltBasePath(for: .linux).map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
             ?? MacVMBundle(root: builtLinuxBaseDir)
         return bundle.isComplete(for: .linux) ? bundle.root.path : nil
     }
@@ -95,7 +95,7 @@ extension MacVMEngine {
         // A complete, provisioned base is a no-op (rebuild after an explicit delete).
         let existing = MacVMBundle(root: builtLinuxBaseDir)
         if existing.isComplete(for: .linux), readBaseStatus(existing).provisioned,
-            MacVMSettings.linuxBasePrebuiltPath == nil
+            configuration.settings.prebuiltBasePath(for: .linux) == nil
         {
             // No build runs, so publish no progress: a lingering `.ready` reads as "a build is in
             // flight" to the settings panel and hides the settled row's rebuild/delete menu.
@@ -136,7 +136,7 @@ extension MacVMEngine {
             try Self.defaultLinuxCommandLine.write(to: tmp.cmdlineURL, atomically: true, encoding: .utf8)
             try Self.createDiskImage(
                 at: tmp.diskImageURL,
-                sizeBytes: UInt64(MacVMSettings.baseDiskGiB) * 1024 * 1024 * 1024)
+                sizeBytes: UInt64(configuration.settings.hardware.baseDiskGiB) * 1024 * 1024 * 1024)
 
             // 2. Bootstrap boot — assemble the rootfs in-guest.
             baseProgress = MacVMBaseProgress(
@@ -146,7 +146,7 @@ extension MacVMEngine {
             // Publish the installed-but-unprovisioned base first (so a provisioning failure doesn't
             // discard the multi-GB rootfs), then provision in place.
             var status = MacVMBaseStatus(
-                installed: true, provisioned: false, osVersion: MacVMSettings.defaultLinuxOSVersion, os: .linux)
+                installed: true, provisioned: false, osVersion: configuration.settings.linuxArtifacts.osVersion, os: .linux)
             writeBaseStatus(tmp, status)
             try? fm.removeItem(at: builtLinuxBaseDir)
             try fm.moveItem(at: tmp.root, to: builtLinuxBaseDir)
@@ -183,8 +183,8 @@ extension MacVMEngine {
     /// kernel is gunzipped/zboot-unwrapped if needed (VZLinuxBootLoader needs an uncompressed `Image`);
     /// the rootfs comes from the hydrangeaOS OCI artifact (``resolveLinuxRootfs``).
     func resolveLinuxArtifacts() async throws -> LinuxArtifacts {
-        guard let kernelSrc = URL(string: MacVMSettings.linuxKernelURL),
-            let initrdSrc = URL(string: MacVMSettings.linuxInitrdURL)
+        guard let kernelSrc = URL(string: configuration.settings.linuxArtifacts.kernelURL),
+            let initrdSrc = URL(string: configuration.settings.linuxArtifacts.initrdURL)
         else { throw MacVMError.kernelMissing("the configured Linux kernel/initrd URLs are invalid") }
 
         // The unwrapped `vmlinux` is *derived* from the downloaded vmlinuz, so it is declared as such:
@@ -204,11 +204,11 @@ extension MacVMEngine {
     /// (``MacVMSettings/linuxRootfsImage``), cached like the other artifacts. Escape hatch: a non-empty
     /// plain ``MacVMSettings/linuxRootfsURL`` override (e.g. a `file://` local tarball) takes precedence.
     func resolveLinuxRootfs() async throws -> URL {
-        let override = MacVMSettings.linuxRootfsURL
+        let override = configuration.settings.linuxArtifacts.rootfsURL
         if !override.isEmpty, let url = URL(string: override) {
             return try await downloadLinuxArtifact(from: url, label: "the hydrangeaOS VM rootfs")
         }
-        let ref = MacVMSettings.linuxRootfsImage
+        let ref = configuration.settings.linuxArtifacts.rootfsImage
         // The OCI blob is a gzip tar; name the cache `.tar.gz` so the payload stager + bootstrap `/init`
         // take the gunzip path (stageProvisioningPayload keys on the file extension). The tag stays in
         // the name so a *tag* bump is visible on disk, but freshness is decided by the layer digest —
@@ -219,7 +219,7 @@ extension MacVMEngine {
         } catch {
             throw MacVMError.installFailed(
                 "couldn't download the hydrangeaOS VM rootfs from \(ref): \(error). Check your network "
-                    + "connection, or set \(MacVMSettings.linuxRootfsURLKey) to a local rootfs tarball.")
+                    + "connection, or set \(configuration.settings.keys.linuxRootfsURL) to a local rootfs tarball.")
         }
     }
 
