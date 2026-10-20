@@ -10,6 +10,9 @@ import HydrangeaProtocol
 struct HydrangeadNodeObservation: HydrangeaHostObservationDelegate {
     let hostInfo: HostInfo
     let kind: PeerKind
+    /// The sessions the daemon runs, which a peer's session list shows (D1 slice 5). Nil describes
+    /// a host with none.
+    var controller: HydrangeadSessionController?
 
     func hostSnapshot() async -> HydrangeaHostSnapshot {
         HydrangeaHostSnapshot(
@@ -18,13 +21,22 @@ struct HydrangeadNodeObservation: HydrangeaHostObservationDelegate {
             modelCatalog: .empty, intelligenceCatalog: .empty)
     }
 
-    // No agent sessions run until the plugin targets land, so there is nothing to describe yet.
-    func sessionSummaries() async -> [WireSessionSummary] { [] }
-    func sessionSnapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
+    func sessionSummaries() async -> [WireSessionSummary] {
+        await controller?.summaries() ?? []
+    }
+
+    func sessionSnapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? {
+        await controller?.snapshot(id)
+    }
+
     func dashboardSnapshot() async -> DashboardSnapshot { .empty }
     func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
+
+    /// What the log still holds of the session. The log is bounded by `sessions.eventBacklog`, so a
+    /// peer that asks from sequence 0 gets the latest events, not the whole transcript.
     func transcriptBatch(_ id: SessionID, afterSeq: UInt64) async -> HydrangeaTranscriptBatch? {
-        nil
+        guard let events = await controller?.transcript(id, afterSeq: afterSeq) else { return nil }
+        return HydrangeaTranscriptBatch(header: nil, revertEpoch: nil, events: events)
     }
 
     func hostEvents() async -> AsyncStream<HydrangeaHostEvent> {
@@ -77,11 +89,12 @@ enum HydrangeadNodeFactory {
 
     static func make(
         _ configuration: HydrangeadConfiguration, hostID: String,
-        control: (any HydrangeaHostControlDelegate)?
+        control: (any HydrangeaHostControlDelegate)?,
+        sessions: HydrangeadSessionController? = nil
     ) throws -> HydrangeaNode {
         let observation = HydrangeadNodeObservation(
             hostInfo: HostInfo(hostID: hostID, hostName: configuration.hostName),
-            kind: PeerKind(rawValue: configuration.node.kind))
+            kind: PeerKind(rawValue: configuration.node.kind), controller: sessions)
         let delegates = HydrangeaNode.Delegates(
             hostObservation: observation, hostControl: control,
             durability: HydrangeadDurabilitySource(), dispatch: nil)

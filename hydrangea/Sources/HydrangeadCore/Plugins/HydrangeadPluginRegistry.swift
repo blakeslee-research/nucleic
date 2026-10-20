@@ -164,7 +164,8 @@ public struct HydrangeadPluginRegistry: AgentPluginRegistry {
                 var configuration = ClaudeCodeBackend.Configuration()
                 configuration.executable = executable(id, default: configuration.executable)
                 return ClaudeCodeBackend(
-                    configuration: configuration, backendHost: host.agentHost(for: session),
+                    configuration: configuration,
+                    backendHost: host.agentHost(for: session, backend: id),
                     hostData: ClaudeHostData())
             },
             LinkedAgentPlugin(CodexPlugin.manifest) { id in
@@ -172,20 +173,23 @@ public struct HydrangeadPluginRegistry: AgentPluginRegistry {
                     var configuration = CodexExecBackend.Configuration()
                     configuration.executable = executable(id, default: configuration.executable)
                     return CodexExecBackend(
-                        configuration: configuration, backendHost: host.agentHost(for: session),
+                        configuration: configuration,
+                        backendHost: host.agentHost(for: session, backend: id),
                         hostData: CodexHostData())
                 }
                 var configuration = CodexAppServerBackend.Configuration()
                 configuration.executable = executable(id, default: configuration.executable)
                 return CodexAppServerBackend(
-                    configuration: configuration, backendHost: host.agentHost(for: session),
+                    configuration: configuration,
+                    backendHost: host.agentHost(for: session, backend: id),
                     hostData: CodexHostData())
             },
             LinkedAgentPlugin(GrokPlugin.manifest) { id in
                 var configuration = GrokBuildBackend.Configuration()
                 configuration.executable = executable(id, default: configuration.executable)
                 return GrokBuildBackend(
-                    configuration: configuration, backendHost: host.agentHost(for: session),
+                    configuration: configuration,
+                    backendHost: host.agentHost(for: session, backend: id),
                     hostData: GrokHostData())
             },
             LinkedAgentPlugin(ACPPlugin.manifest) { id in
@@ -196,7 +200,8 @@ public struct HydrangeadPluginRegistry: AgentPluginRegistry {
                 return ACPBackend(
                     configuration: ACPBackend.Configuration(
                         agent: agent, executable: settings.executables[id.rawValue]),
-                    backendHost: host.agentHost(for: session), hostData: ACPHostData())
+                    backendHost: host.agentHost(for: session, backend: id),
+                    hostData: ACPHostData())
             },
         ]
     }

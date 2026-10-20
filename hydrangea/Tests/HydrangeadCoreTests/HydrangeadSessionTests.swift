@@ -524,7 +524,7 @@ extension HydrangeadSessionController {
         #expect(await daemon.toolServer.activeLeaseCount == 0)
     }
 
-    @Test("a stopped daemon ends the sessions it runs")
+    @Test("a stopped daemon ends the agents it runs and leaves the sessions resumable, not finished")
     func daemonStopEndsSessions() async throws {
         let agents = try FakeAgents.Directory()
         let codex = try agents.install("codex", script: FakeAgents.codexExec)
@@ -535,6 +535,16 @@ extension HydrangeadSessionController {
         _ = try await daemon.sessionController.start(
             ControlSessionStart(sessionID: id, backend: .codexExec, workdir: agents.url.path))
         await daemon.stop()
+        #expect(await daemon.sessionController.list().map(\.state) == [.resumable])
+        #expect(await daemon.toolServer.activeLeaseCount == 0)
+        // Input to a daemon that is down is refused plainly; stopping the session finishes it.
+        do {
+            try await daemon.sessionController.send(id, AgentInput(text: "late"))
+            Issue.record("input to a stopped daemon succeeded")
+        } catch let error as ControlError {
+            #expect(error.code == .failed && error.message.contains("resumable"))
+        }
+        #expect(await daemon.sessionController.stop(id))
         #expect(await daemon.sessionController.list().map(\.state) == [.finished])
     }
 

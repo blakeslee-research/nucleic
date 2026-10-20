@@ -24,6 +24,22 @@ hydrangead pair --code <code>         # on the other host: join the first host's
 
 Add an operator to the control group with `usermod -aG hydrangead <user>`.
 
+## Provider keys and sessions
+
+The service account has no home, so an agent CLI's own login does not exist for it. Give a provider
+key to the daemon instead: a file `credential.<kind>` (one line, the key) in
+`/var/lib/hydrangead/node/hydrangea/secrets/` (a 0700 directory, files 0600, owned by `hydrangead`).
+The kinds are `anthropic-api-key`, `openai-api-key` and `xai-api-key`; the daemon puts the key in
+the provider's own variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`) for every agent
+process it starts, whether on the host or in a session container, on a first turn or a resumed one.
+
+Sessions survive a restart (`systemctl restart hydrangead`, a crash, a reboot). Their table and the
+latest `sessions.eventBacklog` events of each live in `/var/lib/hydrangead/node/hydrangea/sessions/`;
+after the restart `hydrangead control sessions` lists them `resumable`, their events read from the
+same cursors, and the next `hydrangead control input <session> <text>` resumes the provider's
+session. A turn that was running when the daemon stopped, and inputs queued behind it, are not
+carried over. `hydrangead control stop <session>` ends a session for good.
+
 ## Rung 2
 
 Rung 2 (the hydrangeaOS host-kernel gate, containers under `crun`) is a different identity: uid 0
@@ -31,7 +47,10 @@ with `CAP_MAC_ADMIN`, in the service cgroup that the kernel's `hydrangeaos_gate.
 parameter names (`/system.slice/hydrangead.service`). Install
 `examples/rung2.conf` as `/etc/systemd/system/hydrangead.service.d/rung2.conf`, set
 `workspaces.writerCgroup` as in `examples/config.rung2.json`, and restart. `hydrangead --check` as
-root names each missing piece. `Recommends` carries the run-time tools: `crun` (rung 2),
+root names each missing piece. On rung 2 each session's agent runs in the session's own container
+(image `workspaces.image`, the session's working directory mounted at its own path, the tool
+endpoint's socket relayed in from `/run/hydrangead/ws/`), so the agent CLI must be in that image;
+stopping the session removes the container. `Recommends` carries the run-time tools: `crun` (rung 2),
 `cloud-hypervisor`, `virtiofsd` and `util-linux` (the L2 microVM rung).
 
 ## Removing

@@ -4,7 +4,9 @@ Status: IN PROGRESS, 2026-10-20. The plan was PROPOSED and slice 1 built on 2026
 in fb553c68a). Slices 2 and 3 were built the same day, uncommitted, Linux only (3 is the
 host-kernel rung; the old "plugins run" slice is now 4). Slice 7 (packaging) was built on
 2026-10-17, committed in d1095f98f, Linux only. Slice 4a (plugins linked) was built on 2026-10-18
-(fdb386d96) and slice 4b (plugins run) on 2026-10-20, uncommitted, Linux only. Item D1 of
+(fdb386d96) and slice 4b (plugins run) on 2026-10-20 (committed in 1e31334f2), Linux only. Slice 5
+(a stored key into every run, durable sessions, session observation, rung-2 placement; §3.14) was built
+the same day, uncommitted, Linux only; provider login and OAuth refresh (A2 P10) remain. Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -51,8 +53,8 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | **2** | Control endpoint v1: the SDK surface over the CBOR envelope, its own version and corpus, `SO_PEERCRED`/`LOCAL_PEERCRED` auth; node control scope (pairing approvals, input, starts) | built 2026-10-16, uncommitted, Linux green (§3.5) |
 | **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
 | **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, committed in fdb386d96, Linux green; Darwin not run (§3.11) |
-| **4b** | Plugins run (host side): the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm (start, queued follow-ups by resume, interrupt, stop) streaming `AgentEvent`s over control v1 (one additive verb, `sessionEvents`), approvals on the existing verbs | built 2026-10-20, uncommitted, Linux green; Darwin not run (§3.12, §3.13). Left from the original 4b: the container placement on rung 2 and sessions on the node's observation surface (§5) |
-| 5 | Credentials: A2 P10 provider login and OAuth refresh in the SDK, a daemon credential store, the node's credential delegate on it | todo |
+| **4b** | Plugins run (host side): the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm (start, queued follow-ups by resume, interrupt, stop) streaming `AgentEvent`s over control v1 (one additive verb, `sessionEvents`), approvals on the existing verbs | built 2026-10-20, committed in 1e31334f2, Linux green; Darwin not run (§3.12, §3.13). The container placement on rung 2 and sessions on the node's observation surface, left from the original 4b, are in slice 5 |
+| **5** | Credentials and what 4b left: a stored provider key into every run (host or container, first turn or resumed) through the kit's credential port; sessions persisted under the node's rooted persistence and resumable after a restart; the node's session summaries, snapshot and transcript; rung-2 container placement for sessions. **Not yet:** A2 P10 provider login and OAuth refresh, the node's credential delegate on a daemon store | built 2026-10-20 (the stored-key half), uncommitted, Linux green incl. a real-crun session exec; Darwin not run (§3.14, §3.15); login and refresh todo |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
 | **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, committed in d1095f98f, Linux green; Darwin and a running systemd not run (§3.9) |
 
@@ -914,6 +916,130 @@ container-local package declaring the Hydrangead, ToolServer and Convergence tes
 - Purity 180 / 8 (unchanged), convergence 549 PASS / 0 DRIFT with `protocol-abi` 541/541 byte-identical.
   Darwin not run.
 
+### 3.14 Slice 5 as built (2026-10-20): credentials into every run, durable sessions, observation, rung-2 placement
+
+The first half of the original credential slice (a stored provider key reaches a run) plus the three
+items slice 4b left: sessions across a restart, sessions on the node's observation surface, and the
+container placement on rung 2. Provider login and OAuth refresh (A2 P10) are not part of it (§5). No
+plugin changed, and no body of the control protocol gained a field.
+
+**1. A stored key reaches every run** (finding 28). `HydrangeadBackendHostFactory.agentHost(for:
+backend:)` builds each backend's `AgentBackendHost` with two wrappers over the daemon's ports:
+`HydrangeadCredentialHostRuns` around the host launcher, and a `HydrangeadScopedRuntimeHost` whose
+`workspaces` is a `HydrangeadCredentialWorkspaces` around the workspace adapter. Both call the kit's
+existing `HydrangeaCredentialPort.agentEnvironment(for:placement:)` for the backend and merge the
+result underneath the spec's own `env` (`HydrangeadCredentialEnvironment.merged`). The registry's
+constructors pass the backend id, so a first turn, a resumed one, a host run and a container exec all
+carry the key; with no stored key nothing changes. The daemon holds no provider vocabulary beyond the
+credential port's existing variable names.
+
+**2. Sessions survive a restart** (findings 26, 29, 31, 32). `HydrangeadSessionStore` keeps, under
+`<stateDirectory>/node/hydrangea/sessions/` (0700; `HydrangeadConfiguration.sessionsDirectory`, beside
+the secrets directory, no change to `HydrangeaNode/Persistence`):
+
+| File | Holds | Written |
+|---|---|---|
+| `<id>.session.json` | `HydrangeadStoredSession`: id, backend, working directory, model, effort, title, the provider's session id, start and finish times | at start, when the provider's session id arrives, at stop (atomic replace) |
+| `<id>.events.jsonl` | the session's `ControlSessionEvent`s under their daemon cursors | one appended line per event; trimmed to `sessions.eventBacklog` at twice that and on every read |
+
+(Files 0600; an id is percent-encoded into the name, so it can never name a path.) The cursor to
+continue from is the last stored event's plus one, so cursors stay monotonic across a restart.
+
+- `HydrangeadSessionController.stopAll()` (the daemon's `stop()`) ends the agents but does not finish
+  the sessions; they are `resumable`. A crash needs no code: the records are already on disk.
+- `HydrangeadDaemon.start()` calls `sessionController.rehydrate()` before the sockets open. A stopped
+  session returns finished with its log readable; any other returns with a backend built for it, no
+  process, and the new state `ControlSessionState.resumable` (additive open string). Its first input
+  is a `resume(ResumeSpec)` on the stored provider session id (a `start` if the session died before
+  it had one), with the stored model and effort. A record whose backend this build no longer links
+  returns `unavailable`.
+- A turn that was running at shutdown and the inputs queued behind it are not carried over; events
+  before the restart are those the backlog kept. At most 64 finished sessions are kept (the existing
+  cap), the oldest dropped from the store too.
+
+**3. The node lists the daemon's sessions** (`HydrangeadNodeObservation`). It now holds the session
+controller. `sessionSummaries()` maps each session to the existing `SessionSummary` (no new field; the
+pin is untouched): project id the working directory and project name its last component, the title
+the opening input's first line, status `running` mid-turn, `awaitingApproval` with an open card
+(`pendingApprovalCount`, `firstApprovalID`, `firstApprovalIsHighRisk`), `awaitingInput` between turns
+or while resumable, `idle` before any turn, `finished`; `lastSeq`, `model`, `effort`,
+`worktreePath`, `createdAt` and `updatedAt` from the log. Sessions whose backend is not installed are
+not listed. `sessionSnapshot` carries the summary, the last 200 events and the open approvals;
+`transcriptBatch` answers `afterSeq` from the same ring.
+
+**4. Rung-2 placement.** When the ladder took rung 2 the daemon gives its controller a
+`HydrangeadSessionPlacement`; a session's `RunSpec` and `ResumeSpec` then carry a `ContainerSpec`:
+the container named by `naming.sessionContainer(for:)`, image `workspaces.image`, the working
+directory mounted at its own path and as the working directory, role `.sessionContainer`, the idle
+timer from the policy, and one relayed `control` socket at `<runtimeDirectory>/ws/<container>.sock`
+(0700 directory, short enough for `sun_path`). The plugins containerize a run exactly when the
+workspace port serves containers and the spec carries a relayed control socket, so each calls
+`prepare(.container(spec), session:, endpoint:)` with the session as owner; the adapter attributes
+every exec to that session's lease, which is what binds the exec to the session's subject in the
+kernel gate, and the provider binds the control socket before the container starts. The container's
+name is recorded on the session table (the gate delegate, `reclaim` and `teardown` read it). `stop`
+tears the session's containers down through the workspace host (waiting up to the drain timeout for
+holds); a daemon stop does not, so a resumed session reuses its container. On the shell-only rung there
+is no placement and the agent runs on the host, as before.
+
+### 3.15 Validation (slice 5)
+
+Linux, a scratch container (aarch64, Swift 6.3.3, root, `crun` 1.21, `busybox-static`, cgroup2), a
+container-local copy of `hydrangea/` built from `HEAD` plus this slice's own directories (a sibling's
+in-progress move of the Claude translation files was in the shared worktree and broke the Claude
+plugin's build, so the tree was not built as found), `-j 2`, `--no-parallel`, the OAuth tests and the
+unrelated test targets dropped as in §3.13.
+
+- `swift build --product hydrangead` and `--build-tests` build clean.
+- **Tests:** 116 tests in 25 suites over `Hydrangead|HydrangeaToolServer|ControlFixture|
+  ControlEnvelope`, three clean runs (14 new in `HydrangeadDurableSessionTests`; one existing test
+  changed: a daemon stop now leaves `[.resumable]`):
+  - a `credential.openai-api-key` file under the rooted secrets lands in the fake `codex exec`'s
+    environment on the first turn and on the resumed one; with no file the variable is unset; the
+    merge keeps a value the spec sets; a container launch carries the key and the wrapper answers
+    `servesContainers` as the wrapped port does;
+  - the store: round trip, trimming to the backlog (in the file as well), a torn last line skipped,
+    modes 0600/0700, ids that cannot name a path, the files below `node/hydrangea/sessions`;
+  - restart in process: start, one turn, `daemon.stop()` (the list is `[.resumable]`), a new
+    daemon over the same state directory: `[.resumable]` with the original start time, the events
+    equal to those before (same cursors), the next input runs `exec resume thread-fake-1 … -m
+    gpt-fake`, the cursors continue 6…, `stop`, another restart: `[.finished]`, events readable and
+    finished, input refused with `unknownSession`;
+  - the same over the real control socket from a `HydrangeadControlClient` (`sessions`
+    `resumable`, the old cursor reads nothing new and nothing missed, `sendInput` resumes, `stopSession`);
+  - a crash leftover (a record and events written by a store with no shutdown, plus a record for a
+    backend the build does not link and a corrupt file): resumable, the cursors continue from the
+    stored ones, the input resumes `native-from-before`;
+  - the node: summaries before and after a restart, a snapshot, `transcriptBatch` from a sequence;
+  - placement: the spec's name, mount, working directory, role, idle timeout and socket path
+    (< 104 bytes); a fake-host-root daemon on rung 2 places the session in a container (the agent
+    never ran on the host; the container is in the session table); a shell-only daemon does not.
+- **Real crun** (`sessionExecInItsContainer`, enabled as root with `crun`, busybox and a writable
+  cgroup2; it ran, 4.3 s): a rung-2 daemon over a busybox rootfs whose `/usr/local/bin/codex` is a
+  shell fake; a stored key; one session turn execs in the session's container (`id -u` 0, the exec
+  cgroup `0::/exec-…`, the control socket present at its guest path, `OPENAI_API_KEY` set to the stored
+  key); the engine lists exactly that container and the gate holds it; the second turn resumes
+  `thread-box-1`; `stop` removes the container; the daemon stops clean.
+- **Real binary, restart transcript** (debug `hydrangead`, fake `codex` first in `plugins.executables`,
+  a key file under the secrets directory):
+  ```
+  run 1: control start codexExec "say pong"  -> sessionStarted 6A5D…   (state running)
+         control events <id>                 -> cursors 1-5 (sessionStarted, assistantText, usage, turnCompleted, runFinished), next 5
+         SIGTERM                             -> sessions/<id>.session.json {"nativeSessionID":"thread-e2e-1","title":"say pong",…}, <id>.events.jsonl
+  run 2: control sessions                    -> state resumable, same startedAt
+         control events <id>                 -> cursors 1-5, next 5, finished false, missed absent
+         control input <id> again            -> state running; events 6-10
+         fake codex argv                     -> "… exec resume thread-e2e-1 --json … again"; key=sk-e2e-key on both runs
+         control stop <id>; SIGTERM
+  run 3: control sessions                    -> state finished; events 6-10 readable, finished true
+  ```
+- Purity 180 / 8 (`HydrangeadPurityTests` green, no brand stems in `HydrangeadCore`), convergence
+  549 PASS / 0 DRIFT, `protocol-abi` 541/541 and `hydrangead-control/v1` byte-identical (no body gained
+  a field, so no vector was regenerated). Darwin not run.
+- Darwin, in `hydrangea/`: `swift build --product hydrangead -j 2`; `swift test --no-parallel -j 2
+  --filter 'Hydrangead|HydrangeaToolServer|ControlFixture|ControlEnvelope'`. The rung-2 tests are
+  Linux-only (`#if os(Linux)`); the rest run as they are.
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -1101,44 +1227,82 @@ container-local package declaring the Hydrangead, ToolServer and Convergence tes
     exit watch open (the corelibs `Process` socket gotcha, §3.2). `makeProcessHost()` is kept for
     the factory shape. If P11 later gives the SDK one process host with that property, the daemon
     can drop its launcher.
-25. **A stored provider key does not reach a cold host run (slice 4b).** The credential port is
-    wired and reads `credential.<kind>` from the rooted secrets directory, but the backends consult
-    `credentials.agentEnvironment` only on their prewarm paths (Claude, Codex app-server); a cold
-    host run starts the CLI with the daemon's own environment, so it uses the CLI's login or a key
-    in the service's environment. How a stored key (or an OAuth login) reaches a run is slice 5's
-    (A2 P10). The packaged service account has no home, so a CLI login there needs
-    `CLAUDE_CONFIG_DIR`/`CODEX_HOME`-style variables in the unit until then.
-26. **Sessions do not survive a daemon restart (slice 4b).** The running sessions, their queues and
-    their event logs are in memory; a restart ends the agents (the daemon stops them) and forgets
-    the sessions, though a client holding the provider's session id could `resume` it. A durable
-    session store is D2's migration work.
+25. **A stored provider key did not reach a cold host run (slice 4b).** *Resolved in slice 5
+    (§3.14).* The credential port was wired and read `credential.<kind>` from the rooted secrets
+    directory, but the backends consult `credentials.agentEnvironment` only on their prewarm paths
+    (Claude, Codex app-server); a cold host run started the CLI with the daemon's own environment.
+    The daemon now merges the port's environment into every process spec its backends launch (host
+    run or container exec). What remains of this finding is provider *login* and OAuth refresh
+    (A2 P10): OAuth kinds still answer nil, and the packaged service account has no home, so a CLI
+    login there still needs `CLAUDE_CONFIG_DIR`/`CODEX_HOME`-style variables in the unit.
+26. **Sessions did not survive a daemon restart (slice 4b).** *Resolved in slice 5 (§3.14).* The
+    sessions, their queues and their event logs were in memory; a restart ended the agents and
+    forgot the sessions. The session table and the latest `sessions.eventBacklog` events of each
+    are now on disk under the node's rooted persistence, and a restart brings them back
+    `resumable`. What is still lost is a turn that was running and the inputs queued behind it,
+    and events past the backlog (a durable transcript is still D2's store work).
 27. **One process per turn means `AgentBackend.send` is unused.** None of the five backends takes a
     follow-up mid-turn (`followUpWhileRunning` is false for all), so the controller queues and
     resumes. If a backend gains mid-turn input, the controller's queue is where it would be used.
+28. **Credentials ride on the ports, not in the plugins (slice 5).** The brief was a host-neutral
+    way for every run to see a stored key. The backends already take their credential port from
+    their `AgentBackendHost`, so the daemon wraps the two ports a launch passes through:
+    `hostRuns` (`HydrangeadCredentialHostRuns`) and the runtime host's workspace port
+    (`HydrangeadScopedRuntimeHost`, whose `workspaces` is a `HydrangeadCredentialWorkspaces`). Each
+    merges `credentials.agentEnvironment(for: backend, placement:)` into the `ProcessSpec`
+    underneath its own `env`, so a value a backend sets deliberately wins. A wrapper over a port with
+    defaulted requirements must forward every requirement, defaults included (`servesContainers`,
+    `launch(observing:)`, `probeControlPlane`, `requestRecovery`, `noteRunActivity`, `detachRun`,
+    `attachRun(onLoss:)`), or the wrapped port silently answers the protocol's default instead of
+    its own; a test pins `servesContainers`. The Claude and Codex app-server prewarm paths still
+    ask the port themselves and get the same value, so the merge is idempotent. No plugin changed.
+29. **A daemon that stops no longer finishes its sessions (slice 5).** `HydrangeadSessionController.
+    stopAll()` used to run the same path as `stop`: finish the session, close its log. With a
+    store that would erase the sessions the store exists to keep, so `stopAll()` now ends only the
+    agents (interrupt, shut down, end the tool-server leases, deny the waiting approvals), leaves the
+    records unfinished and the session `resumable`, and wakes parked readers with nothing new. A
+    crash takes the same road with no code at all: the records written at start and at the
+    provider's session id are on disk, and unfinished means resumable. `stop` (the verb) is the only
+    thing that finishes a session. The slice-4b test that expected `[.finished]` after a daemon stop
+    now expects `[.resumable]`.
+30. **`ControlSessionState.resumable` is an additive open-string value (slice 5).** A client that
+    predates it reads an unknown state, as the open-string rule says. No body gained a field, so
+    the corpus (`hydrangead-control/v1`) is byte-identical and `welcome.verbs` is unchanged.
+31. **The event ring is written through, one append per event (slice 5).** The store appends each
+    event as a JSON line and trims the file to the backlog when it passes twice that, so a long
+    session costs one small write per event and a rewrite every `eventBacklog` events. A torn last
+    line (a crash mid-write) is skipped on read; an unreadable record is skipped and named on
+    standard error rather than keeping the others from coming back. A disk that cannot be written
+    reports once per failing call and the session runs on from memory: a full disk must not stop an
+    agent.
+32. **A rehydrated session has a backend but no process.** The controller builds the backend through
+    the registry (bound to the session, so the session's broker and credential scope are right) and
+    holds it idle; the next input is a `resume(ResumeSpec)` on the stored provider session id, or a
+    `start` when the session died before it reported one. A record whose backend this build no longer
+    links comes back `unavailable`, like a start for an absent backend, and `stop` forgets it and its
+    files.
 
-## 5. What remains after slice 4b
+## 5. What remains after slice 5
 
-Slice 4b built the host side of "plugins run" (§3.12). Left from the original slice-4 list:
+Slice 4b built the host side of "plugins run" (§3.12); slice 5 built the rest of the original
+slice-4 list (the container placement, session observation) and the first half of the credential
+slice (§3.14). What is left:
 
-- **A container placement on rung 2.** Sessions run on the host (`.host`). The controller should
-  build a `ContainerSpec` for each session when the ladder chose rung 2:
-  - its name from `host.naming.sessionContainer(for:)`, the image from `workspaces.image`, the
-    worktree mounted at its identical path, `role: .sessionContainer`;
-  - `relayedSockets: [.init(name: "control", hostPath: <short path>)]`, with the path short enough
-    for `sun_path` (under `runtimeDirectory`, not under the worktree);
-  - the session's worktree recorded with `HydrangeadSessionTable.begin(_:backend:worktree:)`, which
-    the gate delegate already reads;
-  - the lease made with `placement: .container(spec)`, then `workspaces.prepare` and `launch`.
-
-  The provider, the gate attachment, the bind-before-start order and the stale-mount handling are
-  in place (finding 12). On the shell-only rung the same code runs with `.host`.
-- **Session observation.** `HydrangeadNodeObservation` still returns no sessions, so a paired peer
-  can start, feed, interrupt and stop a session (the node's control scope reaches the controller)
-  but not see it. `sessionSummaries`, `sessionSnapshot` and `transcriptBatch` should be filled from
-  the controller's per-session log, which already holds the `AgentEvent`s in order. The log keeps
-  only the latest `sessions.eventBacklog` events, so a transcript batch from `afterSeq: 0` needs a
-  durable transcript (D2's store work), not this ring.
-- **Credentials into a cold run** (finding 25) and **provider login**: slice 5.
+- **Provider login and OAuth refresh** (A2 P10). A stored static key reaches every run (finding 25),
+  but the OAuth kinds still answer nil from the credential port, and a headless host has no browser
+  to log in with. Until the SDK's login and refresh land, a subscription login on the service
+  account needs the provider's `*_HOME`-style variables in the unit.
+- **A durable transcript.** The store keeps the latest `sessions.eventBacklog` events per session
+  (§3.14), so a late reader that asks from `afterSeq: 0` gets the ring, not the whole transcript. The
+  node's `transcriptBatch` answers from the same ring. The full transcript is D2's store work.
+- **Other plugins' container branches.** Only `codexExec` was run in a session container under real
+  crun (§3.15). The Claude, Codex app-server, Grok and ACP container branches read a spec the daemon
+  now hands them (the same `ContainerSpec`), but each expects its CLI in the image and was not
+  exercised under crun. The agent runs as the image's default user (the daemon sets no
+  `runAsUID`).
+- **A running turn across a restart.** A turn that was in flight when the daemon stopped, and the
+  inputs queued behind it, are dropped; the session is resumable on its next input. Re-running the
+  interrupted turn would need the backend's partial-turn state, which none of the five exposes.
 - **Host tools** (`host_exec`, monitors, scratch containers) as SDK host tools: slice 6. The plugins'
   leases advertise only `approve` until then.
 - **Gate events to the trace.** The daemon drains the coordinator's event stream and counts it
@@ -1154,20 +1318,26 @@ Slice 4b built the host side of "plugins run" (§3.12). Left from the original s
 
 ## 6. What D2 and D3 need from D1
 
-- **D2 (retire the old daemon):** D2 needs:
+- **D2 (retire the old daemon):** the software half is built as of slice 5 (control v1, the rung-2
+  runner with sessions in their own gated containers, plugin backends, a stored key into every run,
+  sessions across a restart, sessions on the node's surface, the package). What is left to run D2 is
+  not code in this daemon: publish the `.deb` to the apt repository and build `amd64`, run the unit
+  under a real systemd and the launchd plist on a Mac, move the runner control plane's client to the
+  v1 verbs, the store migration, and A2 P10's login and refresh. D2 needs:
   - slice 2's control v1, now built: the runner control plane's client links `HydrangeadControl`;
   - slice 3 (built): the runner's containers run on rung 2 under crun, gated by the host kernel;
-  - slice 4 (host side built in 4b): a dispatched chat runs on a plugin backend and a control client
-    follows it with `sessionEvents`. What D2 still needs from it:
-    - the rung-2 container placement (§5), so runner chats execute inside the gated container
-      rather than on the host;
-    - sessions on the node's observation surface, so a paired app sees what a runner runs (§5);
-    - a durable session and transcript store beside the node's store, so a restart does not forget
-      sessions (finding 26) and a late reader is not limited to the event ring;
+  - slice 4 (built in 4b and slice 5): a dispatched chat runs on a plugin backend, in the session's
+    own gated container on rung 2 (§3.14), and a control client follows it with `sessionEvents`;
+    a paired app sees it through the node's session summaries; a restart keeps it. This is the
+    software half of D2's runner switch, now built. What D2 still needs from it:
+    - a durable transcript beside the node's store, so a late reader is not limited to the event
+      ring (§5);
     - the old runner control plane's client moved from v0 to the v1 `sessionStart`, `sessionInput`,
-      `sessionEvents`, `approvals`, `approvalResolve` and `sessionStop` verbs;
-  - slice 5, which puts the runner credential vault on the SDK credential port and gets a stored
-    key or login into a cold run (finding 25);
+      `sessionEvents`, `approvals`, `approvalResolve` and `sessionStop` verbs (`sessions` now also
+      reports `resumable`);
+  - slice 5, whose first half (a stored key into every run, finding 25) is built; the runner
+    credential vault on the SDK credential port, provider login and OAuth refresh (A2 P10) are the
+    second half;
   - slice 7 (built): the image switches to the `.deb`. What remains for D2 on the package side:
     - publish it to the hydrangeaOS apt repository (signing and the repository layout are not part
       of the build script) and build `amd64` as well as the `arm64` that was built;

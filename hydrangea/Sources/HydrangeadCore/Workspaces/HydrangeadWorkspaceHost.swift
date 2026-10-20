@@ -37,6 +37,17 @@ public actor HydrangeadSessionTable {
             worktree: worktree)
     }
 
+    /// Put back a session an earlier run of the daemon recorded, with its original start (and
+    /// finish). It holds no workspaces yet: a container comes back when its next turn leases it.
+    public func restore(
+        _ session: SessionID, backend: BackendID, startedAt: Date, finishedAt: Date?,
+        worktree: String?
+    ) {
+        records[session] = Record(
+            sessionID: session, backend: backend, startedAt: startedAt, finishedAt: finishedAt,
+            workspaces: [], worktree: worktree)
+    }
+
     public func finish(_ session: SessionID) {
         records[session]?.finishedAt = now()
     }

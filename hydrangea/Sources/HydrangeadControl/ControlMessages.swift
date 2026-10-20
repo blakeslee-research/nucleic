@@ -415,6 +415,10 @@ public struct ControlSessionState: ControlOpenString {
     /// Its backend is not installed on this host; input and starts answer `notInstalled`.
     public static let unavailable: ControlSessionState = "unavailable"
     public static let finished: ControlSessionState = "finished"
+    /// A plugin backend session restored after a daemon restart (or kept by a daemon that went
+    /// down): no agent process runs, and the next input resumes the provider's session. Open
+    /// string, so a client that predates it reads an unknown state.
+    public static let resumable: ControlSessionState = "resumable"
 }
 
 public struct ControlSession: Codable, Sendable, Equatable {

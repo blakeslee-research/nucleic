@@ -26,6 +26,16 @@ import HydrangeadControl
 ///   socket's `approvals` and `approvalResolve` verbs (and the node's) list and resolve.
 /// - `stop` interrupts and shuts the backend down, denies the session's waiting approvals, ends its
 ///   tool-server leases and finishes the log, so a reader parked on it returns `finished`.
+/// - **Restarts.** With a ``HydrangeadSessionStore`` the session table (id, backend, working
+///   directory, model, the provider's session id) and the latest `eventBacklog` events of each
+///   session are on disk. A daemon that goes down (``stopAll()``, or a crash) leaves its sessions
+///   resumable rather than finished; ``rehydrate()`` puts them back on the next start with no agent
+///   process, under the `resumable` state, and the next input resumes the provider's session with a
+///   `ResumeSpec`. Events from before the restart are those the backlog kept; a turn that was
+///   running, and the inputs queued behind it, are not carried over.
+/// - **Placement.** With a ``HydrangeadSessionPlacement`` (the daemon is on the host-kernel rung) a
+///   session's agent runs in the session's container, leased and exec'd through the container
+///   provider with the session as owner; without one it runs on the host.
 ///
 /// **A backend the registry does not serve** keeps slice 2's behavior (owner decision 2026-10-16):
 ///
@@ -54,24 +64,29 @@ public actor HydrangeadSessionController {
         let worktree: WorktreePath
         let model: String?
         let effort: String?
+        /// The session's container when the daemon places sessions in containers; nil runs on the host.
+        let container: ContainerSpec?
         /// The provider's own session id, from the first `sessionStarted`; later turns resume it.
         var nativeSessionID: String?
         var turn: Task<Void, Never>?
         var queue: [AgentInput] = []
         var stopping = false
+        /// Restored from disk and not yet fed: no agent process has run in this daemon run.
+        var restored = false
         /// Tool calls that have started and not completed, by id, for `skipToolCall`.
         var openToolCalls: [String: ToolCall] = [:]
         var lastSeq: UInt64 = 0
 
         init(
             backend: any AgentBackend, backendID: BackendID, worktree: WorktreePath, model: String?,
-            effort: String?
+            effort: String?, container: ContainerSpec?
         ) {
             self.backend = backend
             self.backendID = backendID
             self.worktree = worktree
             self.model = model
             self.effort = effort
+            self.container = container
         }
     }
 
@@ -94,9 +109,16 @@ public actor HydrangeadSessionController {
     private let toolServer: ToolEndpointServer
     private let workdir: String
     private let eventBacklog: Int
+    private let store: HydrangeadSessionStore?
+    private let placement: HydrangeadSessionPlacement?
+    private let teardown: (@Sendable (SessionID) async -> Void)?
     /// Sessions a start requested (as opposed to a lease), with the backend they asked for.
     private var started: [SessionID: BackendID] = [:]
     private var live: [SessionID: Live] = [:]
+    /// What the store keeps of each session a plugin backend runs (or ran), current with the table.
+    private var stored: [SessionID: HydrangeadStoredSession] = [:]
+    /// Sessions this daemon run shut down without finishing: resumable, with no backend.
+    private var suspended: Set<SessionID> = []
     private var logs: [SessionID: EventLog] = [:]
     private var finishedLogs: [SessionID] = []
     private var waiters: [SessionID: [UUID: Waiter]] = [:]
@@ -104,12 +126,20 @@ public actor HydrangeadSessionController {
     /// How many unavailable records the cap has reaped since the daemon started.
     public private(set) var reapedUnavailable = 0
 
+    /// - Parameters:
+    ///   - store: where sessions and their latest events are kept across a restart; nil keeps them
+    ///     in memory only.
+    ///   - placement: the session container's shape when the daemon is on the host-kernel rung; nil
+    ///     runs agents on the host.
+    ///   - teardown: removes a stopped session's containers (the daemon's workspace host).
     public init(
         sessions: HydrangeadSessionTable, plugins: HydrangeadPluginRegistry,
         brokers: HydrangeadApprovalBrokers, toolServer: ToolEndpointServer,
         maxUnavailable: Int = HydrangeadConfiguration.Sessions.defaultMaxUnavailable,
         workdir: String = FileManager.default.currentDirectoryPath,
-        eventBacklog: Int = HydrangeadConfiguration.Sessions.defaultEventBacklog
+        eventBacklog: Int = HydrangeadConfiguration.Sessions.defaultEventBacklog,
+        store: HydrangeadSessionStore? = nil, placement: HydrangeadSessionPlacement? = nil,
+        teardown: (@Sendable (SessionID) async -> Void)? = nil
     ) {
         self.sessions = sessions
         self.plugins = plugins
@@ -118,6 +148,66 @@ public actor HydrangeadSessionController {
         self.maxUnavailable = max(0, maxUnavailable)
         self.workdir = workdir
         self.eventBacklog = max(1, eventBacklog)
+        self.store = store
+        self.placement = placement
+        self.teardown = teardown
+    }
+
+    /// Whether sessions run in containers (the daemon is on the host-kernel rung) rather than on
+    /// the host.
+    public nonisolated var placesInContainers: Bool { placement != nil }
+
+    // MARK: Restart
+
+    /// Put back the sessions an earlier run of the daemon stored. A stopped session returns as a
+    /// finished one whose events stay readable; any other returns resumable, with a backend built
+    /// for it and no process (the next input resumes the provider's session), or, when this build no
+    /// longer serves its backend, unavailable. Call once, before the control socket opens.
+    public func rehydrate() async {
+        guard let store else { return }
+        for loaded in store.load() {
+            let saved = loaded.session
+            let id = saved.sessionID
+            guard stored[id] == nil, live[id] == nil else { continue }
+            await sessions.restore(
+                id, backend: saved.backend, startedAt: saved.startedAt,
+                finishedAt: saved.finishedAt, worktree: saved.worktree)
+            stored[id] = saved
+            logs[id] = EventLog(
+                events: loaded.events, nextCursor: (loaded.events.last?.cursor ?? 0) + 1,
+                finished: saved.finishedAt != nil)
+            if saved.finishedAt != nil {
+                finishedLogs.append(id)
+                continue
+            }
+            let container = placement?.containerSpec(for: id, worktree: saved.worktree)
+            if let container { await sessions.attach(workspace: container.name, to: id) }
+            started[id] = saved.backend
+            guard let backend = try? plugins.bound(to: id).makeBackend(saved.backend) else {
+                continue  // listed as unavailable until the plugin is back
+            }
+            let session = Live(
+                backend: backend, backendID: saved.backend, worktree: saved.worktree,
+                model: saved.model, effort: saved.effort, container: container)
+            session.nativeSessionID = saved.nativeSessionID
+            session.lastSeq = loaded.events.map(\.event.seq).max() ?? 0
+            session.restored = true
+            live[id] = session
+        }
+        await dropOldestFinishedLogs()
+    }
+
+    private func persist(_ id: SessionID) {
+        if let record = stored[id] { store?.save(record) }
+    }
+
+    private func dropOldestFinishedLogs() async {
+        while finishedLogs.count > Self.maxFinishedLogs {
+            let id = finishedLogs.removeFirst()
+            logs.removeValue(forKey: id)
+            stored.removeValue(forKey: id)
+            store?.remove(id)
+        }
     }
 
     // MARK: Start
@@ -164,16 +254,46 @@ public actor HydrangeadSessionController {
         } catch {
             throw HydrangeadPluginRegistry.notInstalledError(request.backend, session: id)
         }
+        var container: ContainerSpec?
+        if let placement {
+            do {
+                try placement.prepareSocketDirectory()
+            } catch {
+                throw ControlError(
+                    code: .failed,
+                    message: "cannot prepare the session container's socket directory: \(error)",
+                    backend: request.backend, sessionID: id)
+            }
+            container = placement.containerSpec(for: id, worktree: worktree)
+        }
         let session = Live(
             backend: backend, backendID: request.backend, worktree: worktree, model: request.model,
-            effort: request.effort)
+            effort: request.effort, container: container)
         await sessions.begin(id, backend: request.backend, worktree: worktree)
+        if let container { await sessions.attach(workspace: container.name, to: id) }
         started[id] = request.backend
+        suspended.remove(id)
         live[id] = session
         logs[id] = EventLog()
         finishedLogs.removeAll { $0 == id }
+        // A start under a finished id replaces what the store kept of the old session.
+        store?.remove(id)
+        stored[id] = HydrangeadStoredSession(
+            sessionID: id, backend: request.backend, worktree: worktree, model: request.model,
+            effort: request.effort, title: request.input.flatMap(Self.title(of:)),
+            startedAt: await sessions.record(id)?.startedAt ?? Date())
+        persist(id)
         if let input = request.input { beginTurn(id, session, input) }
         return id
+    }
+
+    /// The first line of an opening turn, as a session's title.
+    private static func title(of input: AgentInput) -> String? {
+        guard let text = input.plainText else { return nil }
+        let line =
+            text.split(whereSeparator: \.isNewline).first.map(String.init)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+        return line.isEmpty ? nil : String(line.prefix(80))
     }
 
     // MARK: Input
@@ -185,6 +305,12 @@ public actor HydrangeadSessionController {
     public func send(_ id: SessionID, _ input: AgentInput) async throws {
         try await requireDeliverable(id)
         guard let session = live[id] else {
+            if suspended.contains(id) {
+                throw ControlError(
+                    code: .failed,
+                    message: "session \(id.rawValue) is resumable after the daemon stopped; start the daemon again to feed it",
+                    backend: await sessions.record(id)?.backend, sessionID: id)
+            }
             // A leased session has no backend in the daemon to deliver to.
             throw ControlError(
                 code: .failed,
@@ -252,6 +378,11 @@ public actor HydrangeadSessionController {
     // MARK: Turns
 
     private func beginTurn(_ id: SessionID, _ session: Live, _ input: AgentInput) {
+        session.restored = false
+        if stored[id]?.title == nil, let title = Self.title(of: input) {
+            stored[id]?.title = title
+            persist(id)
+        }
         session.turn = Task { await self.runTurn(id, session, input) }
     }
 
@@ -264,12 +395,13 @@ public actor HydrangeadSessionController {
                 ResumeSpec(
                     sessionID: id, backendSessionID: native, worktree: session.worktree,
                     prompt: input, model: session.model, effort: session.effort,
-                    extensions: RunExtensions()))
+                    container: session.container, extensions: RunExtensions()))
         } else {
             stream = session.backend.start(
                 RunSpec(
                     sessionID: id, worktree: session.worktree, prompt: input, model: session.model,
-                    effort: session.effort, extensions: RunExtensions()))
+                    effort: session.effort, container: session.container,
+                    extensions: RunExtensions()))
         }
         do {
             for try await event in stream { record(event, for: id, session) }
@@ -294,14 +426,21 @@ public actor HydrangeadSessionController {
         guard var log = logs[id], !log.finished else { return }
         session.lastSeq = max(session.lastSeq, event.seq)
         switch event.kind {
-        case .sessionStarted(let started): session.nativeSessionID = started.backendSessionID
+        case .sessionStarted(let started):
+            session.nativeSessionID = started.backendSessionID
+            if stored[id]?.nativeSessionID != started.backendSessionID {
+                stored[id]?.nativeSessionID = started.backendSessionID
+                persist(id)
+            }
         case .toolCallStarted(let call): session.openToolCalls[call.toolCallID] = call
         case .toolCallCompleted(let call): session.openToolCalls.removeValue(forKey: call.toolCallID)
         case .toolResult(let result): session.openToolCalls.removeValue(forKey: result.toolCallID)
         case .runFinished: session.openToolCalls.removeAll()
         default: break
         }
-        log.events.append(ControlSessionEvent(cursor: log.nextCursor, event: event))
+        let entry = ControlSessionEvent(cursor: log.nextCursor, event: event)
+        log.events.append(entry)
+        store?.append(entry, for: id)
         log.nextCursor += 1
         if log.events.count > eventBacklog { log.events.removeFirst(log.events.count - eventBacklog) }
         logs[id] = log
@@ -382,6 +521,18 @@ public actor HydrangeadSessionController {
         }
         if started.removeValue(forKey: id) != nil {
             await sessions.forget(id)
+            // A session restored for a backend this build no longer serves leaves the store too.
+            if stored.removeValue(forKey: id) != nil {
+                logs.removeValue(forKey: id)
+                store?.remove(id)
+            }
+            return true
+        }
+        if stored[id] != nil {
+            // A resumable session no agent holds (the daemon stopped under it): stopping it ends it.
+            await toolServer.endSession(id)
+            await brokers.end(id, reason: "The session was stopped.")
+            await finishSession(id)
             return true
         }
         await toolServer.endSession(id)
@@ -390,7 +541,9 @@ public actor HydrangeadSessionController {
         return true
     }
 
-    private func stopRunning(_ id: SessionID, _ session: Live) async {
+    /// End the session's agent: the turn in flight is interrupted, the backend shut down, the
+    /// queue dropped, the leases ended and the waiting approvals denied.
+    private func endAgent(_ id: SessionID, _ session: Live, reason: String) async {
         session.stopping = true
         session.queue.removeAll()
         if session.turn != nil { await session.backend.interrupt() }
@@ -402,22 +555,46 @@ public actor HydrangeadSessionController {
         live.removeValue(forKey: id)
         started.removeValue(forKey: id)
         await toolServer.endSession(id)
-        await brokers.end(id, reason: "The session was stopped.")
+        await brokers.end(id, reason: reason)
+    }
+
+    private func stopRunning(_ id: SessionID, _ session: Live) async {
+        await endAgent(id, session, reason: "The session was stopped.")
+        await finishSession(id)
+    }
+
+    /// Mark a session finished: the table, the store and the log. Its containers are removed.
+    private func finishSession(_ id: SessionID) async {
         await sessions.finish(id)
+        stored[id]?.finishedAt = await sessions.record(id)?.finishedAt ?? Date()
+        persist(id)
+        suspended.remove(id)
         if var log = logs[id] {
             log.finished = true
             logs[id] = log
             wakeReaders(of: id)
             finishedLogs.append(id)
-            while finishedLogs.count > Self.maxFinishedLogs {
-                logs.removeValue(forKey: finishedLogs.removeFirst())
-            }
+            await dropOldestFinishedLogs()
+        }
+        // The session's containers go with it; they were kept while it could still be resumed.
+        await teardown?(id)
+    }
+
+    /// The daemon is going down. Every running session's agent is ended, but the sessions are not
+    /// finished: they stay in the store, resumable, and a parked reader is released with nothing
+    /// more to read (the control socket is closing under it anyway). Their containers are left
+    /// for the next run to reuse.
+    public func stopAll() async {
+        for (id, session) in live {
+            await endAgent(id, session, reason: "The daemon stopped.")
+            suspended.insert(id)
+            releaseReaders(of: id)
         }
     }
 
-    /// Stop every running session: the daemon is going down.
-    public func stopAll() async {
-        for (id, session) in live { await stopRunning(id, session) }
+    /// Resume every reader parked on `id`, whatever it waits for.
+    private func releaseReaders(of id: SessionID) {
+        for waiter in waiters[id]?.keys.map({ $0 }) ?? [] { release(waiter, of: id) }
     }
 
     /// Forget the oldest unavailable records until at most `maxUnavailable` remain.
@@ -449,8 +626,10 @@ public actor HydrangeadSessionController {
             let state: ControlSessionState
             if record.isFinished {
                 state = .finished
-            } else if live[record.sessionID] != nil {
-                state = .running
+            } else if let session = live[record.sessionID] {
+                state = session.restored ? .resumable : .running
+            } else if suspended.contains(record.sessionID) {
+                state = .resumable
             } else if started[record.sessionID] != nil,
                 case .notInstalled = plugins.availability(record.backend)
             {
@@ -464,5 +643,91 @@ public actor HydrangeadSessionController {
                 sessionID: record.sessionID, backend: record.backend, state: state,
                 startedAt: record.startedAt, finishedAt: record.finishedAt)
         }
+    }
+
+    // MARK: Observation (what the node tells a paired peer)
+
+    /// Events a ``snapshot(_:)`` carries as its tail window.
+    public static let snapshotEventCount = 200
+
+    /// The sessions a plugin backend runs (or ran), as the node's session summaries: oldest start
+    /// first. Unavailable sessions (a start for a backend this host lacks) are not sessions a peer
+    /// can use and are left out; a session an out-of-process client leases is listed as running.
+    public func summaries() async -> [SessionSummary] {
+        let pending = await brokers.outstanding()
+        var summaries: [SessionSummary] = []
+        for record in await sessions.all() {
+            if let summary = summary(of: record, pending: pending) { summaries.append(summary) }
+        }
+        return summaries
+    }
+
+    /// One session's summary with its tail of events and open approvals; nil for an unknown or
+    /// unavailable session.
+    public func snapshot(_ id: SessionID) async -> SessionSnapshot? {
+        guard let record = await sessions.record(id) else { return nil }
+        let pending = await brokers.outstanding()
+        guard let summary = summary(of: record, pending: pending) else { return nil }
+        let events = (logs[id]?.events ?? []).suffix(Self.snapshotEventCount).map(\.event)
+        return SessionSnapshot(
+            summary: summary, recentEvents: Array(events),
+            pendingApprovals: pending.filter { $0.sessionID == id }, cursor: summary.lastSeq)
+    }
+
+    /// The events of `id` the log still holds with a provider sequence past `afterSeq`; nil for a
+    /// session with no log. A log is bounded by `sessions.eventBacklog`, so a reader that asks from
+    /// 0 gets only what is held.
+    public func transcript(_ id: SessionID, afterSeq: UInt64) -> [AgentEvent]? {
+        guard let log = logs[id] else { return nil }
+        return log.events.map(\.event).filter { $0.seq > afterSeq }
+    }
+
+    private func summary(of record: HydrangeadSessionTable.Record, pending: [ApprovalRequest])
+        -> SessionSummary?
+    {
+        let id = record.sessionID
+        // A start for a backend this host lacks is bookkeeping, not a session.
+        if live[id] == nil, started[id] != nil,
+            case .notInstalled = plugins.availability(record.backend)
+        {
+            return nil
+        }
+        let held = pending.filter { $0.sessionID == id }
+        let events = logs[id]?.events ?? []
+        let lastSeq = events.map(\.event.seq).max() ?? live[id]?.lastSeq ?? 0
+        let status: SessionStatus
+        var disposition: TurnDisposition?
+        if record.isFinished {
+            status = .finished
+        } else if !held.isEmpty {
+            status = .awaitingApproval
+        } else if let session = live[id] {
+            if session.turn != nil {
+                status = .running
+            } else if events.isEmpty && session.nativeSessionID == nil {
+                status = .idle
+            } else {
+                status = .awaitingInput
+                disposition = .completed
+            }
+        } else if suspended.contains(id) {
+            status = .awaitingInput
+            disposition = .completed
+        } else {
+            status = .running  // leased to an out-of-process client
+        }
+        let saved = stored[id]
+        let worktree = saved?.worktree ?? record.worktree
+        let name = worktree.map { ($0 as NSString).lastPathComponent } ?? ""
+        let updated = events.last?.event.at ?? record.finishedAt ?? record.startedAt
+        return SessionSummary(
+            sessionID: id, projectID: worktree ?? "", projectName: name, backend: record.backend,
+            status: status, disposition: disposition,
+            title: saved?.title ?? "\(record.backend.rawValue) \(id.short)", branch: "",
+            lastSeq: lastSeq, diffStat: nil, pendingApprovalCount: held.count,
+            firstApprovalID: held.first?.id,
+            firstApprovalIsHighRisk: held.first.map { $0.risk.isHigh }, model: saved?.model,
+            effort: saved?.effort, updatedAt: updated, worktreePath: worktree,
+            createdAt: record.startedAt)
     }
 }

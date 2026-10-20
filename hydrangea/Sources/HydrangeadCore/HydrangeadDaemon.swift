@@ -146,10 +146,24 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             ?? HydrangeadPluginRegistry(
                 host: hostFactory, settings: configuration.plugins, log: HydrangeadLogSink())
         self.plugins = plugins
+        // On rung 2 a session's agent runs in the session's container; its removal at stop goes
+        // through the workspace host, which drives the engine the provider serves.
+        var placement: HydrangeadSessionPlacement?
+        var teardown: (@Sendable (SessionID) async -> Void)?
+        if containerProvider != nil {
+            placement = HydrangeadSessionPlacement(configuration: configuration)
+            teardown = { [host] id in
+                _ = await host.teardown(owner: id, in: .containers, waitForActive: true)
+            }
+        }
         self.sessionController = HydrangeadSessionController(
             sessions: sessions, plugins: plugins, brokers: brokers, toolServer: server,
             maxUnavailable: configuration.sessions.maxUnavailable, workdir: workdir,
-            eventBacklog: configuration.sessions.eventBacklog)
+            eventBacklog: configuration.sessions.eventBacklog,
+            store: HydrangeadSessionStore(
+                directory: configuration.sessionsDirectory,
+                backlog: configuration.sessions.eventBacklog),
+            placement: placement, teardown: teardown)
         self.pairing = HydrangeadPairingRequests()
         self.nodeControl = HydrangeadNodeControl(
             pairing: pairing, brokers: brokers, controller: sessionController,
@@ -202,8 +216,12 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         if let controlGroup { runtimeAttributes[.groupOwnerAccountID] = NSNumber(value: controlGroup) }
         try fm.setAttributes(runtimeAttributes, ofItemAtPath: configuration.runtimeDirectory)
 
+        // Sessions an earlier run stored come back before anything can ask about them.
+        await sessionController.rehydrate()
+
         let hostID = try resolveHostID()
-        let node = try HydrangeadNodeFactory.make(configuration, hostID: hostID, control: nodeControl)
+        let node = try HydrangeadNodeFactory.make(
+            configuration, hostID: hostID, control: nodeControl, sessions: sessionController)
         lock.withLock {
             self.hostID = hostID
             self.node = node

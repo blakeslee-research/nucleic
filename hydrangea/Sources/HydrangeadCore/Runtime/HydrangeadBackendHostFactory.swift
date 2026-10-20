@@ -73,12 +73,27 @@ public struct HydrangeadBackendHostFactory: BackendHostFactory {
 
     /// The host a backend built for `session` reaches everything through. Its approval broker is the
     /// session's, shared with the control socket.
-    public func agentHost(for session: SessionID) -> AgentBackendHost {
+    ///
+    /// With a `backend`, every process the backend launches carries that backend's credential
+    /// environment (D1 slice 5): host runs through ``HydrangeadCredentialHostRuns`` and workspace
+    /// launches (a container run) through ``HydrangeadScopedRuntimeHost``'s wrapped port. Without
+    /// one, a launch carries only what the backend itself sets.
+    public func agentHost(for session: SessionID, backend: BackendID? = nil) -> AgentBackendHost {
         let runtime = self.runtime
+        let scoped: any HydrangeaRuntimeHost
+        let launcher: any AgentHostRunLauncher
+        if let backend {
+            scoped = HydrangeadScopedRuntimeHost(base: self, backend: backend)
+            launcher = HydrangeadCredentialHostRuns(
+                inner: hostRuns, credentials: runtime.credentials, backend: backend)
+        } else {
+            scoped = self
+            launcher = hostRuns
+        }
         return AgentBackendHost(
-            runtime: self, hostRuns: hostRuns, approvals: approvals(for: session), adoption: nil,
+            runtime: scoped, hostRuns: launcher, approvals: approvals(for: session), adoption: nil,
             log: log, policy: policy, toolEndpoint: { runtime.toolEndpoint },
-            workspaces: { _ in runtime.workspaces }, editGate: nil,
+            workspaces: { _ in scoped.workspaces }, editGate: nil,
             approvalPolicy: runtime.approvalPolicy)
     }
 }
