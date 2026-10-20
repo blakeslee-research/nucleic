@@ -49,8 +49,18 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
             guard worktree.sessionID == offer.sessionID, worktree.guestPath.hasPrefix("/"),
                 worktree.guestPath != "/" else { throw WorkspaceLeaseRuntimeError.invalidWorktree }
         }
-        // P8 owns adoption and must validate/reset the warm checkout before reusing a guest.
-        guard adopting == nil else { throw WorkspaceLeaseRefusalError(.workspaceFailed) }
+        if let prior = adopting {
+            // Adoption (C5 P9): the fenced lease's guest is still warm here. The new owner's
+            // lease takes the same workspace (same class and logical name, so the provider hands
+            // back the guest it already runs) with the checkout mounted at the same path; the lane
+            // service resets that checkout, in place, to the new owner's lane. The prior hold is
+            // retired by the grantor once this returns. A prior this server does not hold, or a
+            // different workspace, is an adoption that has expired.
+            guard let old = entries[prior.id], old.offer.sessionID == offer.sessionID,
+                old.offer.spec.logicalName == offer.spec.logicalName,
+                old.resolution.spec.workspaceClass == kind
+            else { throw WorkspaceLeaseRefusalError(.adoptionExpired) }
+        }
         let resolution = try await resolver.resolve(offer.spec, for: offer)
         guard resolution.spec.workspaceClass == kind else {
             throw WorkspaceLeaseRefusalError(.unsupportedClass)

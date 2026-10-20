@@ -1,0 +1,82 @@
+{
+  "durationSeconds" : 200,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The grantor goes silent at 20 s: the owner suspects it at about 35 s and asks the relay every 15 s; the relay keeps a crashed host's room for 30 s, so the probe at about 65 s is the first to find it empty.",
+        "outcome" : "lost",
+        "reason" : "grantorUnreachable",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 75
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "At most the in-flight command fails; the session itself is unaffected.",
+        "outcome" : "execFailed",
+        "reason" : "leaseLost",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 75
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "No exit is made up for a command that died with its grantor.",
+        "outcome" : "no:exitDelivered",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A lease never moves ownership."
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "Nothing the guest wrote half-lands in the owner's worktree.",
+        "role" : "owner"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "lease-grantor-power-loss",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "owner"
+    ],
+    "subject" : "grantor"
+  },
+  "summary" : "C5 lease drill. The grantor's host loses power mid-command, with no goodbye. The owner (listed as the refuge: the lease's other party) finds the lease lost, fails the in-flight command, and nothing half-lands in its worktree. Played by the lease runner: see HydrangeaLeaseDrillRunner for the role, workload and outcome vocabulary.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 20,
+      "fault" : {
+        "kind" : "crash",
+        "role" : "grantor"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "midTurn",
+      "name" : "build"
+    }
+  ]
+}

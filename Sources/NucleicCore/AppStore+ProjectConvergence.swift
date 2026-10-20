@@ -65,7 +65,12 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 await node.parkedEdits().map {
                     ParkedEdit(
                         projectUUID: $0.namespace, path: $0.path, since: $0.since,
-                        copies: max(1, $0.copies), holder: $0.holder, lastAsked: $0.lastAsked)
+                        copies: max(1, $0.copies), holder: $0.holder, lastAsked: $0.lastAsked,
+                        lease: $0.lease.map {
+                            ParkedEditLease(
+                                leaseID: $0.leaseID, grantorDeviceID: $0.grantorDeviceID,
+                                opSeq: $0.opSeq)
+                        })
                 }
             },
             retryProject: { namespace in await node.retryParkedEdits(namespace: namespace) },

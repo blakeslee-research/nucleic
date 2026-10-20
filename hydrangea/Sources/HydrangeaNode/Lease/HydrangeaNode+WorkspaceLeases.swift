@@ -41,6 +41,10 @@ extension HydrangeaNode {
             },
             writeBackCursor: { [weak self] _, leaseID in
                 await self?.laneService?.leaseWriteBackFence(leaseID)
+            },
+            adopted: { [weak self] session, owner, generation in
+                await self?.laneService?.retargetLeaseFollow(
+                    session: session, owner: owner, generation: generation)
             })
         leaseGrantor = grantor
         return grantor
@@ -52,13 +56,37 @@ extension HydrangeaNode {
     func leaseLanePort() -> HydrangeaLeaseLanePort {
         HydrangeaLeaseLanePort(
             grants: { [weak self] in await self?.workspaceLeaseGrantor()?.laneGrants() ?? [] },
+            warm: { [weak self] in await self?.leaseGrantor?.warmLaneGrants() ?? [] },
+            adopted: { [weak self] session, owner, generation in
+                await self?.laneService?.retargetLeaseFollow(
+                    session: session, owner: owner, generation: generation)
+            },
             laneApplied: { [weak self] session, opSeq in
                 await self?.leaseGrantor?.laneApplied(through: opSeq, session: session)
+            },
+            forwardApplied: { [weak self] session, forward, writeBack in
+                await self?.leaseGrantor?.noteForwardApplied(
+                    session: session, forward: forward, writeBack: writeBack)
             },
             borrowed: { [weak self] in await self?.leaseBorrower?.laneBorrows() ?? [] },
             writeBackApplied: { [weak self] leaseID, opSeq in
                 await self?.leaseBorrower?.writeBackApplied(leaseID: leaseID, through: opSeq)
+            },
+            writeBackCover: { [weak self] leaseID, forward in
+                await self?.leaseBorrower?.writeBackCover(leaseID: leaseID, forward: forward)
+                    ?? .unstamped
             })
+    }
+
+    /// The paths a lease's write-back parked in `(after, through]` (the write-back lane's op
+    /// numbers): what a command's completion note says its write-back parked.
+    func leaseParkedPaths(leaseID: UUID, after: UInt64, through: UInt64) async -> [String] {
+        guard let service = laneService else { return [] }
+        let paths = await service.leaseParkedEdits().filter {
+            $0.provenance.leaseID == leaseID && $0.provenance.opSeq > after
+                && $0.provenance.opSeq <= through
+        }.map(\.path)
+        return Array(Set(paths)).sorted()
     }
 
     /// The checkout the grantor's lane follower keeps of `session` (the workspace a lease's guest
@@ -89,6 +117,9 @@ extension HydrangeaNode {
             clock: serverDependencies.clock, stamps: leaseGrantorStamps,
             probe: { [weak self] grantor in
                 await self?.leaseGrantorPresence(grantor) ?? .unreachable("node unavailable")
+            },
+            parkedPaths: { [weak self] leaseID, after, through in
+                await self?.leaseParkedPaths(leaseID: leaseID, after: after, through: through) ?? []
             })
         installLeaseStampHandler()
         leaseBorrower = borrower

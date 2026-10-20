@@ -75,6 +75,32 @@ struct ParkedEditsModelTests {
         #expect(rows[1].copiesText == "3 copies kept")
     }
 
+    @Test("a write-back conflict shows its lease, grantor and op, and is not a lock wait")
+    func leaseProvenance() {
+        let lease = ParkedEditLease(
+            leaseID: UUID(uuidString: "1EA5E000-0000-4000-8000-0000000000C4")!,
+            grantorDeviceID: "studio-id", opSeq: 57)
+        var parked = edit("Sources/App/main.swift", in: projectA, ago: 10, holder: "studio-id")
+        parked.lease = lease
+        let model = ParkedEditsModel.make(
+            edits: [parked, edit("other.txt", in: projectA, ago: 20, holder: "studio-id")],
+            projectNames: [projectA: "Alpha"],
+            capabilities: ParkedEditsCapabilities(canRetry: true, canDiscard: true, knowsLockState: true),
+            holderName: { $0 == "studio-id" ? "Studio" : $0 }, now: now)
+        let rows = model.groups[0].rows
+        // The leased conflict: the owner's version stays; the guest's came from the grantor's lease.
+        #expect(rows[0].lockText == "your version is in the worktree")
+        #expect(rows[0].leaseText == "guest version from Studio's workspace (lease 1EA5E000, op 57)")
+        // A lock park is as before, with no lease line.
+        #expect(rows[1].lockText == "held by Studio")
+        #expect(rows[1].leaseText == nil)
+        #expect(model.footnote.contains("guest version from another Mac's workspace"))
+        let plain = ParkedEditsModel.make(
+            edits: [edit("other.txt", in: projectA, ago: 20)], projectNames: [:],
+            capabilities: .none, now: now)
+        #expect(!plain.footnote.contains("guest version"))
+    }
+
     @Test("an unnamed project reads as unknown, and an empty list is empty")
     func unknownProjectAndEmpty() {
         let model = ParkedEditsModel.make(

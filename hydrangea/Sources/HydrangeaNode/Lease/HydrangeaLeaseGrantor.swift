@@ -85,13 +85,23 @@ actor HydrangeaLeaseGrantor {
     private var laneInfo: [UUID: HydrangeaLeaseLaneGrant] = [:]
     /// Worktree leases whose workspace the host was asked to prepare (`prepareCheckouts`).
     private var prepared: Set<UUID> = []
+    /// The causal stamps of each lease's write-back lane, newest last (C5 P9): what the lane
+    /// service reported as the checkout applied the owner's lane (`noteForwardApplied`). The
+    /// borrower reads them off the lease channel's heartbeats; every heartbeat carries them all, so
+    /// a lost one is repaired by the next.
+    private var stamps: [UUID: [LeaseWriteBackCausal]] = [:]
+    private static let stampLimit = 16
+    /// Told when a lease adopted a fenced one: the lane service re-points the session's checkout
+    /// at the new owner in place (the warm guest's mount stays valid).
+    private let adoptedLease: @Sendable (SessionID, String, UInt64?) async -> Void
 
     init(
         deviceID: String, epoch: String = UUID().uuidString.lowercased(),
         serving: any WorkspaceLeaseServing, servedClasses: Set<WorkspaceClass>,
         clock: HydrangeaNodeClock, configuration: WorkspaceLeaseConfiguration = .default,
         laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil },
-        writeBackCursor: @escaping @Sendable (SessionID, UUID) async -> UInt64? = { _, _ in nil }
+        writeBackCursor: @escaping @Sendable (SessionID, UUID) async -> UInt64? = { _, _ in nil },
+        adopted: @escaping @Sendable (SessionID, String, UInt64?) async -> Void = { _, _, _ in }
     ) {
         self.deviceID = deviceID
         self.epoch = epoch
@@ -100,6 +110,7 @@ actor HydrangeaLeaseGrantor {
         self.clock = clock
         self.laneApplied = laneApplied
         self.writeBackCursor = writeBackCursor
+        self.adoptedLease = adopted
         self.table = WorkspaceLeaseGrantorTable(
             grantorDeviceID: deviceID, grantorEpoch: epoch, configuration: configuration)
     }
@@ -135,7 +146,7 @@ actor HydrangeaLeaseGrantor {
         // Everything in flight on the old view is gone: rewind, and lead with a `replace`.
         state.pump.resync()
         state.outbox.insert(
-            Outgoing(event: .heartbeat(table.heartbeat(for: borrower)), after: nil), at: 0)
+            Outgoing(event: .heartbeat(heartbeat(for: borrower)), after: nil), at: 0)
         borrowers[borrower] = state
         kick.yield()
         reschedule()
@@ -164,11 +175,68 @@ actor HydrangeaLeaseGrantor {
     /// The live leases whose workspace is a lane checkout of the owner's session: what the lane
     /// service follows and serves for.
     func laneGrants() -> [HydrangeaLeaseLaneGrant] {
-        for leaseID in laneInfo.keys where table.entry(leaseID)?.isLive != true {
+        pruneLaneInfo()
+        return laneInfo.values.filter { table.entry($0.leaseID)?.isLive == true }
+            .sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
+    }
+
+    /// The fenced leases whose guest is still warm for adoption (C5 P9): their checkout and its
+    /// forward follow stay until the adopting lease re-points them or the adoption grace runs out.
+    func warmLaneGrants() -> [HydrangeaLeaseLaneGrant] {
+        pruneLaneInfo()
+        return laneInfo.values.filter { table.entry($0.leaseID).map { !$0.isLive } ?? false }
+            .sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
+    }
+
+    /// An ended lease (not merely fenced) keeps no lane bookkeeping.
+    private func pruneLaneInfo() {
+        for leaseID in laneInfo.keys where table.entry(leaseID) == nil {
             laneInfo[leaseID] = nil
             prepared.remove(leaseID)
+            stamps[leaseID] = nil
         }
-        return laneInfo.values.sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
+    }
+
+    /// The checkout of `session` applied the owner's lane through `forward`, and each of its
+    /// write-back lanes stood at the given cursor before it did (C5 P9): the stamp that tells the
+    /// owner which of its own edits the guest has seen, whichever connection the grantor's frames
+    /// and acks take. Sent to each affected borrower at once, and repeated by every heartbeat.
+    func noteForwardApplied(
+        session: SessionID, forward: LaneCursor, writeBack: [UUID: LaneCursor]
+    ) {
+        var touched: Set<String> = []
+        for (leaseID, cursor) in writeBack {
+            guard let entry = table.entry(leaseID), entry.isLive, entry.sessionID == session else {
+                continue
+            }
+            var ring = stamps[leaseID] ?? []
+            let stamp = LeaseWriteBackCausal(leaseID: leaseID, forward: forward, writeBack: cursor)
+            if ring.last == stamp { continue }
+            ring.removeAll { $0.forward == forward }
+            ring.append(stamp)
+            if ring.count > Self.stampLimit { ring.removeFirst(ring.count - Self.stampLimit) }
+            stamps[leaseID] = ring
+            touched.insert(entry.borrowerDeviceID)
+        }
+        for borrower in touched.sorted() {
+            // A stamp event supersedes the one still queued: every heartbeat carries them all.
+            borrowers[borrower]?.outbox.removeAll {
+                if case .heartbeat(let heartbeat) = $0.event { return heartbeat.writeBackCausal != nil }
+                return false
+            }
+            send(.heartbeat(heartbeat(for: borrower)), to: borrower)
+        }
+    }
+
+    /// The borrower's heartbeat: the table's epoch and lease list, with every live lease's stamps.
+    /// The key is present, even empty, from this grantor on: the owner learns it stamps.
+    private func heartbeat(for borrower: String) -> LeaseHeartbeat {
+        let base = table.heartbeat(for: borrower)
+        let live = Set(base.leaseIDs)
+        let causal = stamps.filter { live.contains($0.key) }
+            .sorted { $0.key.uuidString < $1.key.uuidString }.flatMap(\.value)
+        return LeaseHeartbeat(
+            grantorEpoch: base.grantorEpoch, leaseIDs: base.leaseIDs, writeBackCausal: causal)
     }
 
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
@@ -305,6 +373,14 @@ actor HydrangeaLeaseGrantor {
                     leaseID: offer.leaseID, sessionID: offer.sessionID,
                     projectUUID: worktree.projectUUID, borrowerDeviceID: borrower,
                     ownerGeneration: offer.ownerGeneration)
+                if let prior = offer.adopt?.priorLeaseID {
+                    // The adopted lease's lane bookkeeping goes with it, and the session's
+                    // checkout follows the new owner in place, reset to its (promoted) lane.
+                    laneInfo[prior] = nil
+                    prepared.remove(prior)
+                    stamps[prior] = nil
+                    await adoptedLease(offer.sessionID, borrower, offer.ownerGeneration)
+                }
             }
             send(.grant(recorded.grant), to: borrower)
         } catch let refusal as WorkspaceLeaseRefusalError {
@@ -591,6 +667,7 @@ actor HydrangeaLeaseGrantor {
         }
         // A superseded owner's undelivered output is discarded with its lease (decision 7).
         borrowers[borrower]?.pump.finish(leaseID: leaseID)
+        stamps[leaseID] = nil
         // Computed first: reading `borrowers` inside its own optional-chained modify traps.
         let doomed = borrowers[borrower]?.execs.filter { $0.leaseID == leaseID } ?? []
         borrowers[borrower]?.execs.subtract(doomed)
@@ -701,9 +778,9 @@ actor HydrangeaLeaseGrantor {
         }
         for revocation in tick.revocations { await apply(revocation, notify: true) }
         for hold in tick.reaped { await serving.release(hold) }
-        for (borrower, heartbeat) in tick.heartbeats.sorted(by: { $0.key < $1.key })
+        for (borrower, _) in tick.heartbeats.sorted(by: { $0.key < $1.key })
         where borrowers[borrower]?.channel != nil {
-            send(.heartbeat(heartbeat), to: borrower)
+            send(.heartbeat(heartbeat(for: borrower)), to: borrower)
         }
         reschedule()
     }

@@ -1,0 +1,102 @@
+{
+  "durationSeconds" : 100,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The guest's rewrite of shared.txt is concurrent with the owner's edit: parked, with the exit's note naming it, once the lane returns at 20 s.",
+        "outcome" : "parked",
+        "reason" : "shared.txt",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 60
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A parked write holds no exit.",
+        "outcome" : "exitDelivered",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 60
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The lane is back inside the 30 s wait: the exit is not pending.",
+        "outcome" : "no:writeBackPending",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build"
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The lease survives the partition.",
+        "outcome" : "held",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 100
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A lease never moves ownership."
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "The owner's edit stays in the worktree: the guest's version is set aside, never written over it.",
+        "role" : "owner"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "lease-partition-during-parking",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "grantor"
+    ],
+    "subject" : "owner"
+  },
+  "summary" : "C5 lease drill. The lane is cut at 4 s. The owner edits shared.txt at 6 s and the guest rewrites it at 7 s, unseen by each other; the command exits at 10 s with its exit held, and the lane returns at 20 s. The grantor holds the forward frame until the owner has the guest's write, the owner parks it with its provenance, and the exit names the parked path. Played by the lease runner: see HydrangeaLeaseDrillRunner.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 4,
+      "fault" : {
+        "from" : [
+          "grantor"
+        ],
+        "kind" : "partition",
+        "role" : "owner"
+      }
+    },
+    {
+      "at" : 20,
+      "fault" : {
+        "kind" : "heal",
+        "role" : "owner"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "dirty",
+      "name" : "build"
+    }
+  ]
+}

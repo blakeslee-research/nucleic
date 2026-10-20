@@ -26,6 +26,11 @@ import HydrangeaPluginGrok
 /// session's grants, scratch containers, armed monitors and Obsidian watch subscriptions persist across
 /// turns, as they did on the Claude actor. `endSession` ends them.
 public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
+    /// Where a session's `linux_container exec` goes when another device lends the workspace (C5
+    /// P10). The platform tools consult it before running a command here; the workspace port
+    /// (``NucleicWorkspaceExec``) installs the router, the app configures it once the node runs.
+    nonisolated let leasedExec = NucleicLeasedExecRoute()
+
     /// The MCP server name every tool lives under (`mcp__nucleic__<tool>`); lease data, so a plugin
     /// never spells it.
     public static let serverName = GrokMCPConfig.serverName
@@ -83,6 +88,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     /// host and container commands, and drop its platform and product tools. Backends call this from
     /// `shutdown` once they lease their tools.
     public func endSession(_ session: SessionID) async {
+        await leasedExec.end(session)
         sessionSettings.removeValue(forKey: session)
         if let product = productTools.removeValue(forKey: session) {
             await product.teardownObsidianWatches()
@@ -362,6 +368,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 emit: { _, _ in }, cancelRun: {}, shellReport: { _ in })
             platformTools[request.sessionID] = tools
         }
+        await tools.bindLeasedContainerExec(leasedExec.router)
         // A scratch container's hydrashell events go to the plugin's observer when it has one, else to
         // the same report route the interceptors use.
         let observed = callbacks.shellObserved
@@ -493,6 +500,52 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
 
 /// A lease's server travels through the port as an opaque handle (``HydrangeaToolEndpointPort/leasedServer(_:)``).
 extension MCPApprovalServer: ToolEndpointServerHandle {}
+
+// MARK: - Leased exec routing (C5 P10)
+
+/// One `linux_container exec` the session may run on another device's workspace: the container the
+/// agent named, the command's shell argv and its working directory. The command's environment is
+/// the guest's own: a leased workspace has no control socket to hook (§7).
+struct LeasedContainerExec: Sendable {
+    let session: SessionID
+    let logicalName: String
+    let spec: ContainerSpec
+    let workdir: String
+    let argv: [String]
+}
+
+/// Runs a session's container exec on a leased workspace, or answers nil to run it here.
+typealias LeasedContainerExecRouter = @Sendable (LeasedContainerExec) async throws -> (any ProcessHandle)?
+
+/// The endpoint's seam for leased execs. Tools registered before the app has configured leasing
+/// still consult whatever is installed when a command runs, so leasing never depends on order.
+final class NucleicLeasedExecRoute: @unchecked Sendable {
+    private let lock = NSLock()
+    private var route: LeasedContainerExecRouter?
+    private var ender: (@Sendable (SessionID) async -> Void)?
+
+    func install(
+        route: LeasedContainerExecRouter?, end: (@Sendable (SessionID) async -> Void)?
+    ) {
+        lock.withLock {
+            self.route = route
+            self.ender = end
+        }
+    }
+
+    var router: LeasedContainerExecRouter {
+        { [self] exec in
+            guard let route = lock.withLock({ self.route }) else { return nil }
+            return try await route(exec)
+        }
+    }
+
+    /// The session ended: its leased workspaces are released.
+    func end(_ session: SessionID) async {
+        guard let ender = lock.withLock({ self.ender }) else { return }
+        await ender(session)
+    }
+}
 
 extension NucleicToolEndpoint {
     /// The plugin kit's adoption seam (A2 P11b, A3's broker ownership) for a backend that owns its

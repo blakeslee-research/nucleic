@@ -43,7 +43,8 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
     ///     policy (C1 D6, `MacVMWorkspaceExecProvider`); nil (or off macOS) leaves `.vm` unserved.
     public init(
         processHost: ProcessHost = ProcessHost(), containerManager: ContainerManager?,
-        endpoint: NucleicToolEndpoint?, macVMManager: MacVMManager? = nil
+        endpoint: NucleicToolEndpoint?, macVMManager: MacVMManager? = nil,
+        remote: (any WorkspaceExecProvider)? = nil
     ) {
         self.adapter = WorkspaceExecAdapter(
             launcher: processHost,
@@ -51,9 +52,20 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
                 containers: containerManager.map { NucleicContainerExecProvider(manager: $0) },
                 vms: macVMManager.flatMap {
                     NucleicWorkspaceHost(managing: nil, macVMManager: $0).vmExecProvider()
-                }),
+                },
+                remote: remote),
             binder: endpoint.map { NucleicEndpointBinder(endpoint: $0) })
+        // The session's container execs may run on a leased workspace (C5 P10): the tool endpoint's
+        // platform tools consult this router before running a command here.
+        let leased = NucleicLeasedWorkspaces()
+        self.leased = leased
+        endpoint?.leasedExec.install(
+            route: { try await leased.route($0) }, end: { await leased.end($0) })
     }
+
+    /// The borrower side of cross-host workspace leases (C5 P10); the app configures it once the
+    /// Hydrangea node runs, and until then it routes nothing.
+    public let leased: NucleicLeasedWorkspaces
 
     public func prepare(
         _ placement: WorkspacePlacement, session: SessionID, endpoint lease: ToolEndpointLease?
@@ -180,7 +192,118 @@ extension NucleicWorkspaceExec {
         }
         switch note {
         case .writeBackPending(let host): return "Write-back pending on \(host)."
+        case .parked(let host, let paths, let pending):
+            let listed = paths.prefix(5).joined(separator: ", ")
+                + (paths.count > 5 ? ", and \(paths.count - 5) more" : "")
+            let parked = "Write-back from \(host) parked \(paths.count == 1 ? "1 path" : "\(paths.count) paths") "
+                + "you also edited (\(listed)): your versions stayed, and the guest's are set aside in "
+                + "Parked Edits."
+            return pending ? parked + " The rest of its write-back is pending." : parked
         }
+    }
+}
+
+/// The borrower side of cross-host workspace leases for this app (hydrangea/docs/
+/// HYDRANGEA_LEASES_C5_PLAN.md §3, C5 P10): routes a session's `linux_container exec` onto another
+/// device's workspace when this Mac should not run it, through the SDK's
+/// ``MeshWorkspaceExecProvider`` over the Hydrangea node's lease client.
+///
+/// Late-bound: the node does not exist when the workspace port is built, so `configure` supplies
+/// the pieces once it does, and until then (and on a Mac that never borrows) nothing is routed.
+/// The grantor is chosen by the node (`leaseGrantorCandidates`, the P7 placement over the peers'
+/// presence), and the node falls to the next candidate on a refusal. A lease is kept per session and
+/// container name, so a second command lands in the same warm guest; the session's end releases them.
+public final class NucleicLeasedWorkspaces: @unchecked Sendable {
+    struct Wiring: Sendable {
+        /// The node's lease client; nil while the node does not yet know its own device.
+        var client: @Sendable () async -> (any WorkspaceLeaseClient)?
+        var offer: MeshWorkspaceExecProvider.Offer
+        var candidates: MeshWorkspaceExecProvider.Candidates
+        var laneCursor: MeshWorkspaceExecProvider.LaneCursor
+        var ownerGeneration: @Sendable (SessionID) async -> UInt64?
+        /// Whether this command should run on a leased workspace rather than here.
+        var shouldLease: @Sendable (LeasedContainerExec) async -> Bool
+    }
+
+    private struct Key: Hashable {
+        let session: SessionID
+        let name: String
+    }
+
+    private let lock = NSLock()
+    private var wiring: Wiring?
+    private var built: MeshWorkspaceExecProvider?
+    private var leases: [Key: WorkspaceLease] = [:]
+
+    public init() {}
+
+    func configure(_ wiring: Wiring) {
+        lock.withLock {
+            self.wiring = wiring
+            built = nil
+        }
+    }
+
+    /// The SDK provider over the node's client, built when the client first exists.
+    private func resolvedProvider() async -> (MeshWorkspaceExecProvider, Wiring)? {
+        let (wiring, existing) = lock.withLock { (self.wiring, built) }
+        guard let wiring else { return nil }
+        if let existing { return (existing, wiring) }
+        guard let client = await wiring.client() else { return nil }
+        return lock.withLock {
+            // Two callers racing to build it share the first.
+            if let built { return (built, wiring) }
+            let provider = MeshWorkspaceExecProvider(
+                client: client, offer: wiring.offer, candidates: wiring.candidates,
+                laneCursor: wiring.laneCursor)
+            built = provider
+            return (provider, wiring)
+        }
+    }
+
+    /// Runs `exec` on a leased workspace, or nil to run it here: leasing is not configured, the
+    /// command should stay local, or no candidate would take the lease (every grantor refused, or
+    /// none qualifies), in which case the command simply runs on this Mac as before.
+    func route(_ exec: LeasedContainerExec) async throws -> (any ProcessHandle)? {
+        guard let (provider, wiring) = await resolvedProvider(), await wiring.shouldLease(exec) else {
+            return nil
+        }
+        let key = Key(session: exec.session, name: exec.logicalName)
+        var lease = lock.withLock { leases[key] }
+        if lease == nil {
+            do {
+                lease = try await provider.acquire(
+                    .container(exec.spec), for: exec.session,
+                    ownerGeneration: await wiring.ownerGeneration(exec.session), kind: .run)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                return nil
+            }
+            lock.withLock { leases[key] = lease }
+        }
+        guard let lease else { return nil }
+        do {
+            return try await provider.exec(
+                WorkspaceExec(
+                    argv: exec.argv, workdir: exec.workdir, stdin: .closed,
+                    attribution: WorkspaceExecAttribution(sessionID: exec.session)),
+                in: lease)
+        } catch {
+            // A lease that is gone (lost, released) is dropped, and the next command asks again.
+            lock.withLock { leases[key] = nil }
+            throw error
+        }
+    }
+
+    /// The session ended: release every workspace it borrowed.
+    func end(_ session: SessionID) async {
+        let doomed = lock.withLock { () -> [WorkspaceLease] in
+            let keys = leases.keys.filter { $0.session == session }
+            return keys.compactMap { leases.removeValue(forKey: $0) }
+        }
+        guard !doomed.isEmpty, let (provider, _) = await resolvedProvider() else { return }
+        for lease in doomed { await provider.release(lease) }
     }
 }
 

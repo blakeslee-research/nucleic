@@ -660,10 +660,54 @@ public struct LeaseExecExit: Sendable, Codable, Hashable {
 public struct LeaseHeartbeat: Sendable, Codable, Hashable {
     public let grantorEpoch: String
     public let leaseIDs: [UUID]
+    /// The grantor's causal stamps for the leases' write-back lanes (C5 P9). Present, even empty,
+    /// only from a grantor that stamps: the owner then moves a write-back baseline past one of its
+    /// own edits only once the stamp covering that edit says the guest's earlier writes are in.
+    /// Nil (the key absent) from a grantor that does not, and the owner keeps the older rule.
+    public let writeBackCausal: [LeaseWriteBackCausal]?
 
-    public init(grantorEpoch: String, leaseIDs: [UUID]) {
+    public init(
+        grantorEpoch: String, leaseIDs: [UUID], writeBackCausal: [LeaseWriteBackCausal]? = nil
+    ) {
         self.grantorEpoch = grantorEpoch
         self.leaseIDs = leaseIDs
+        self.writeBackCausal = writeBackCausal
+    }
+
+    private enum CodingKeys: String, CodingKey { case grantorEpoch, leaseIDs, writeBackCausal }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grantorEpoch = try c.decode(String.self, forKey: .grantorEpoch)
+        leaseIDs = try c.decode([UUID].self, forKey: .leaseIDs)
+        writeBackCausal = try c.decodeIfPresent([LeaseWriteBackCausal].self, forKey: .writeBackCausal)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(grantorEpoch, forKey: .grantorEpoch)
+        try c.encode(leaseIDs, forKey: .leaseIDs)
+        try c.encodeIfPresent(writeBackCausal, forKey: .writeBackCausal)
+    }
+}
+
+/// One causal stamp on a lease's write-back lane (C5 P9): when the grantor's checkout had applied
+/// the owner's session lane through `forward`, its write-back lane stood at `writeBack`, so every
+/// guest write that predates that state is at or below `writeBack`. The write-back lane's frames
+/// and the owner's forward acks travel on different connections and can arrive in either order;
+/// the owner uses the stamp, not the arrival order, to decide that a guest write was based on one
+/// of its own edits (and so applies) rather than concurrent with it (and so parks).
+public struct LeaseWriteBackCausal: Sendable, Codable, Hashable {
+    public let leaseID: UUID
+    /// The owner's session-lane position the grantor's checkout had applied.
+    public let forward: LaneCursor
+    /// The lease's write-back lane position after the guest's writes up to that moment.
+    public let writeBack: LaneCursor
+
+    public init(leaseID: UUID, forward: LaneCursor, writeBack: LaneCursor) {
+        self.leaseID = leaseID
+        self.forward = forward
+        self.writeBack = writeBack
     }
 }
 

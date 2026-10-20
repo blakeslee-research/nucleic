@@ -52,7 +52,15 @@ public actor MeshWorkspaceExecProvider: WorkspaceRunSupervisingProvider {
                 held[lease.id] = lease
                 if offer.spec.worktree != nil { worktreeLeases.insert(lease.id) }
                 return lease.local
-            } catch let error as WorkspaceLeaseRefusalError { refusal = error }
+            } catch let error as WorkspaceLeaseRefusalError {
+                refusal = error
+            } catch {
+                if error is CancellationError { throw error }
+                // A grantor that cannot be reached or that predates the lease channel (the open
+                // fails, the lease is lost while the offer waits) is a candidate that said no:
+                // the next one is asked, and the last answer is what the tool reports.
+                refusal = WorkspaceLeaseRefusalError(.workspaceFailed, detail: "\(error)")
+            }
         }
         throw refusal
     }

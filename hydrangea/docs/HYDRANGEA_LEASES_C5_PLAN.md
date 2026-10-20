@@ -13,8 +13,11 @@ records them as built, with the corrections to the design below (§8.3, §8.5, �
 P6's runtime bridges, mounts, exact cursor and completion note, and P7's placement are built,
 committed in 92eab9d5e0, in §8.11; §8.12 records the prepared-checkout/adoption/parking/trace work for P8.
 P8's first half (the adopt-as-baseline replica option, write-back conflict parking with provenance,
-the prepared checkout) is built, 2026-10-19, uncommitted, Linux green, Darwin not run: §8.13; what
-remains before C5 is done is §8.14.
+the prepared checkout) is built, 2026-10-19, uncommitted, Linux green, Darwin not run: §8.13.
+P9 and P10 are built, 2026-10-20, uncommitted, Linux green, Darwin not run (§8.15): the causal
+stamp that closes the cross-connection reorder race, fenced-lease adoption, the completion note
+that says what parked, the four lease drills, and the app's borrower composition with the parked-edit
+provenance display. What remains before C5 is done is §8.16.
 
 Inputs:
 
@@ -512,8 +515,8 @@ fake engines and the lane fake mesh. No slice needs a VM except P10. Gates on ev
 | **P6 — Runtime providers (built 2026-10-18, §8.11)** | `HydrangeaWorkspaceRuntime/{MeshWorkspaceExecProvider,WorkspaceLeaseServer}.swift`; `WorkspaceExecAdapter` remote routing; `WorkspaceExecCompletionNote` and Runtime completion wrapper; node checkout/client/capture seams; app note rendering | remote fallback on no provider/capacity; grant ID and owner generation; exact cursor; fake provider sees guest mount; checkout absence refuses; held-exit note on relay/LAN and no note after fence lands; revoke and idempotent release | M |
 | **P7 — Placement (built 2026-10-18, §8.11)** | `HydrangeaNode/Lease/HydrangeaLeasePlacement.swift`; host presence/policy composition remains P10 | literal scoring table and permutations; capability/policy/capacity/direct-path filters; refusal → next candidate | S |
 | **P8 — Fence, adoption, trace** | `HydrangeaNode/Leases/HydrangeaLeaseAdoption.swift` (new); `HydrangeaNode/Trace` (ingest `LeaseTraceBatch`, `environment = lease`); `HydrangeaStandbyElection.swift` (the one preference, decision 7) | owner death → `G+1` adopts the warm guest, the checkout resets to the promoted tree, the trace ring reaches B7 and the redo reads evidence; false positive → old frames refused | M |
-| **P9 — Drills** | `Tests/HydrangeaNodeTests/Drills/Scenarios/{lease-exec-roundtrip,lease-grantor-dies,lease-owner-takeover,lease-fenced-return,lease-overflow}.json` and their runner tests (new) | on virtual time over the node runner and the lane fake mesh: zero lost output bytes, write-back fenced before every exit, a dead grantor fails at most the in-flight exec, adoption within 120 s | M |
-| **P10 — App** (Darwin, owner) | Settings, transcript note, Mesh Viewer/VM Monitor rows, the resolver conformance, `Delegates` wiring, platform tools through the adapter | Darwin CI: root `--build-tests`, `nucleic-local`; owner: two Macs, one leases the other's Linux VM, then a Linux `hydrangead` leases a Mac's container | M |
+| **P9 — Drills** (**built 2026-10-20**, §8.15; four scenarios, not the five first listed: the exec round trip, overflow and fence drills are the P3/P5/P8 mesh tests) | `Tests/HydrangeaNodeTests/Drills/Scenarios/{lease-grantor-power-loss,lease-relay-only-write-back-pending,lease-owner-restart-held-exit,lease-partition-during-parking}.json`, `HydrangeaLeaseDrillRunner`, `HydrangeaLeaseDrillTests`; the causal stamp and fenced-lease adoption | on virtual time over the lane fake mesh: a dead grantor fails at most the in-flight exec, a held exit reports `writeBackPending` after 30 s, a restarted owner's old lease is released, a collision across a partition parks and the exit names it | M |
+| **P10 — App** (Darwin, owner; **borrower composition built 2026-10-20**, §8.15, Darwin not run; Settings, the grantor's resolver and the Mesh Viewer rows remain) | the platform tools' leased exec hook, `NucleicLeasedWorkspaces`, the node's `leaseGrantorCandidates`, the parked-edit provenance rows, the completion note | Darwin CI: root `--build-tests`, `nucleic-local`; owner: two Macs, one leases the other's Linux VM, then a Linux `hydrangead` leases a Mac's container | M |
 | **P11 — Run leases** (2b; decision 2; after D1) | `LeaseStreamControl` tunnel in the channel producer and client; `MeshWorkspaceExecProvider` endpoint path | the fake mesh: an MCP round trip through the tunnel to a fake binder; `isListening` plus the end-to-end probe | M |
 | *Phase 3 (a later item)* | the mesh file service plus the FUSE→virtiofs live mount (only what lanes do not cover, e.g. gitignored state); remote screen control over the existing `vm-screen` view | — | XL |
 
@@ -1194,7 +1197,7 @@ test targets. Darwin not run: in hydrangea/, `swift build -j 2` and
 `swift test -j 2 --no-parallel --filter 'LaneAdoptAsBaseline|Lease|Lane|Parked|Convergence|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests'`;
 at root, `swift build --target NucleicCore -j 2`.
 
-### 8.14 What remains for C5 to be done
+### 8.14 What remained after P8's first half (2026-10-19; what is still open is §8.16)
 
 - **P8, second half.** Fence/adoption of a fenced lease: validate the new owner's generation,
   re-attach the forward lane to the new owner (the follow already stops on `ownerChanged`),
@@ -1217,3 +1220,157 @@ at root, `swift build --target NucleicCore -j 2`.
 - **Byte-exact stdin/output** (§8.8's byte-stream port; `ProcessHandle` is line-oriented).
 - **P9 drills, P10 app composition** (resolver, client/checkout/cursor closures, policy-filtered
   placement, capacity refusal), **P11 run leases**, and Darwin CI for P1 to P8.
+
+### 8.15 As built: P9 and P10 (2026-10-20, uncommitted)
+
+Linux only, in a scratch container (`swift:6.3-noble`, `-j 1`, a container-local copy with the
+plugin, MDM, Linux/Darwin-engine, ToolServer and `hydrangead` targets and the runtime tests left
+out: 3 GB of RAM, and a sibling's in-flight `AgentPrewarmPolicyTests.swift` crashes the 6.3.3
+compiler with "Invalid conformance in type-checked AST"). The only wire change is one additive
+optional key; no new message kind.
+
+**The reorder race and the causal stamp.** The grantor's write-back frames (its server connection)
+and its forward acks (its client connection) can reach the owner in either order. P8 held a forward
+frame until the owner acked the write-back it had been handed, but only for 5 s
+(`writeBackHoldLimit`): past that the frame is applied and acked, the ack overtakes the held
+write-back frame, the owner's baseline moves to its own edit on the ack, and the guest's write,
+arriving after, then looked based on it and was applied over the edit with no park. The drill
+reproduces it (`HydrangeaLeaseP9MeshTests.theRaceIsReproducedWithoutTheStamp`: the owner's file
+ends as the guest's). The fix does not depend on arrival order:
+- *The stamp.* When the grantor's checkout applies the owner's lane through `forward`, it records
+  where each write-back lane of that session stood *before* it did (`writeBack`: the lane service
+  flushes and hands off the guest's writes first, `flushWriteBackBeforeApply`, and keeps the
+  positions). `HydrangeaLeaseLanePort.forwardApplied` carries them to `HydrangeaLeaseGrantor`, which
+  rides them on the lease channel as `LeaseHeartbeat.writeBackCausal` (new optional key, a list of
+  `LeaseWriteBackCausal{leaseID, forward, writeBack}`, the last 16 per lease; every heartbeat repeats
+  them, so a lost one is repaired by the next). Present, even empty, the key says the grantor
+  stamps; absent, the owner keeps the P8 rule.
+- *The rule.* `refreshWriteBackBaseline` moves an owner edit into the write-back baseline only when
+  the grantor acked its session-lane op **and** the first stamp at or past that op says the guest's
+  earlier writes are at or below a write-back position the owner has applied (or parked).
+  `WorkspaceLeaseBorrowerTable.causalCoverage` is the lookup; the port answers `.unstamped` (old
+  rule), `.awaiting` (a stamping grantor, no covering stamp yet) or `.requires(cursor)`.
+- *Mux batching.* The lease channel's events ride the live-view mux's flush ticks, while lane frames
+  go at once, so a guest write based on an edit can arrive before the stamp for that edit. Parking it
+  would be safe but wrong (edit-then-format must apply), so an owner holds a write-back frame, unapplied
+  and unacked (the grantor resends it from the cursor), while an acked edit waits only for its stamp,
+  at most 3 s (`writeBackStampHoldLimit`).
+- *Tests.* The race with the stamp parks the guest's write with provenance and keeps the owner's
+  edit; the P8 edit-then-format test still applies; the harness reorders on purpose
+  (`LeaseLaneLink.holdWriteBackFrames`) and `stampsOff` restores the old rule.
+- *Corpus.* `workspace-lease/v1` gained one vector, `event-heartbeat-causal.json`, regenerated
+  deliberately with `HYDRANGEA_UPDATE_WORKSPACE_LEASE_FIXTURES=1`; the 14 earlier vectors are
+  byte-identical, as are `protocol-abi` (541 of 541) and the convergence mapping (549/0).
+
+**Fenced-lease adoption.** The P2 state machine already fenced a lease at a newer owner generation,
+kept its hold warm for `adoptionGrace` (120 s) and admitted an `adopt` offer; what refused it was
+the server and the lanes.
+- `WorkspaceLeaseServer.acquire(_, adopting:)` takes the fenced lease's workspace: the prior hold must
+  be one this server holds, for the same session, logical name and class, else `adoptionExpired`. The
+  new lease is a new provider hold on the same guest, with the same checkout mounted at the same guest
+  path (a deferred lease stays deferred); the grantor retires the prior hold once the new one holds.
+- The checkout survives the fence. `HydrangeaLeaseGrantor.warmLaneGrants()` keeps a fenced lease's
+  forward follow (no write-back lane, no commands), `addLeaseFollows` follows with it, and an
+  adopting grant re-points the follow **in place** (`retargetLeaseFollow`): the replica's baseline is
+  the tree as the guest left it, its cursor is dropped, and the reset to the new owner's lane
+  rewrites the files, removing whatever the interrupted step wrote, in the same directory (the guest's
+  mount stays valid; the test compares the inode). Until the reset completes the checkout reports
+  no cursor, so a command waits at the exec barrier. The grantor makes the call before it sends the
+  grant.
+- A fenced lease nobody adopts is reaped at the grace: the hold is released and the checkout goes.
+- *Found by the owner-restart drill:* the grantor renews every lease of a device on any input from
+  it, so a restarted owner's keepalives held its previous process's orphaned lease alive for good.
+  The borrower now releases any lease a heartbeat lists that it neither holds nor waits on
+  (`WorkspaceLeaseBorrowerTable.unheld`).
+- Trace rings and their ingest are not built (below).
+
+**The completion note.** `WorkspaceExecCompletionNote.parked(host:paths:writeBackPending:)`: the
+borrower asks the node (`leaseParkedPaths`) for the lease's parked records in the write-back range
+its exit covered, and the note says which paths the owner kept and where the guest's versions are.
+`NucleicWorkspaceExec.completionNote` renders it (and still renders `writeBackPending`).
+
+**Lease drills.** Four scenarios in the shared drill format under
+`Tests/HydrangeaNodeTests/Drills/Scenarios/` (the corpus is there; `fixtures/drill-scenarios` does
+not exist and there is no twin), played by `HydrangeaLeaseDrillRunner` on the lease fake mesh and
+the node's virtual clock, kept out of `HydrangeaDrillScenarioLibrary.names` (the node runner has no
+leases to play them on):
+
+| Scenario | Fault | Expected lease outcome |
+|---|---|---|
+| `lease-grantor-power-loss` | the grantor crashes mid-command, no goodbye | suspected at 15 s, probed every 15 s, lost `grantorUnreachable` at about 65 s (the relay keeps a crashed room 30 s); the command fails `leaseLost`; no exit is made up; nothing half-lands |
+| `lease-relay-only-write-back-pending` | the lane wire is cut at 5 s, the relay path keeps the lease channel; heals at 60 s | the 10 s command's exit is held, delivered `writeBackPending` by 50 s; the write lands after the heal; the lease is held to the end, never lost |
+| `lease-owner-restart-held-exit` | the lane is cut, then the owner process dies at 20 s and relaunches at 40 s | the grantor orphans the lease, the relaunched owner releases it and is granted a new one; the held exit is never delivered; nothing lands behind the new process |
+| `lease-partition-during-parking` | the lane is cut at 4 s; owner and guest both rewrite `shared.txt` | healed at 20 s the guest's version parks with provenance, the owner's edit stays, the exit is delivered naming the parked path, not pending |
+
+The scenario model has no lease vocabulary and `HydrangeaProtocol/Drills` is outside this slice, so a
+lease outcome is carried in the `outcome` (and `reason`) fields of an `exactlyOneOwner` liveness
+expectation, marked with the new capability string `workspaceLeases` (the capability type is a
+string wrapper, so older runners report them pending); `outcome` `no:<event>` demands the event
+never happened. Safety expectations are the model's own and evaluated: `exactlyOneOwner` (a lease
+never moves ownership) and `intactOnReturn` for the owner. The scenario files were rewritten with
+`NUCLEIC_UPDATE_DRILL_SCENARIOS=1`; the four hand-written files were already canonical, so no byte
+changed. The whole set replays in about 23 s.
+
+**P10: the borrower composition (Darwin-only code; Linux parse-checked, root type-check owed).**
+- `HydrangeaNode.leaseGrantorCandidates(for:session:policy:capabilities:)` is P7's ranking over the
+  node's own peers (presence cards, paths, round trips) and the leases the session holds. A peer's
+  capabilities are presumed from its card (a published `leasable` class, a direct path) unless the
+  host supplies them; a grantor that turns out not to serve leases fails the open, and
+  `MeshWorkspaceExecProvider` now treats any failure to ask a candidate as that candidate saying no
+  and asks the next (the last answer is what the tool reports).
+- `NucleicLeasedWorkspaces` (in `NucleicWorkspaceExec.swift`) is the late-bound router, installed
+  on the tool endpoint (`NucleicToolEndpoint.leasedExec`) by `NucleicWorkspaceExec.init`. The
+  platform tools' `linux_container exec` asks it before running a command here
+  (`NucleicPlatformTools.bindLeasedContainerExec`); it answers nil to run here, or a process handle
+  from `MeshWorkspaceExecProvider` over the node's lease client. One lease per session and container
+  name serves a session's commands, and the session's end releases it. The adapter's `remote:`
+  slot is open but unused, so agent runs placed in a local container are unchanged (run leases are
+  P11).
+- `AppStore.configureLeasedWorkspaces(node:)` (called once the node exists) supplies the pieces: a
+  portable offer whose worktree is the session's checkout at the owner's own worktree path, the
+  node's candidates (a session whose project opts out of resuscitation borrows nothing, until the
+  borrower has its own setting), the exact lane cursor (`leaseExecCursor`), and the spill-over
+  decision: no container service here, or memory pressure high, and the borrower's kill switch
+  (`nucleic.leases.borrow`, on by default) allows it.
+- The lease already shows on the session summary (`leaseGrantorIDs`, P4); Parked Edits now shows a
+  write-back conflict with its provenance (`ParkedEdit.lease`: lease, grantor, op; the row says
+  "your version is in the worktree" and "guest version from <grantor>'s workspace (lease …, op …)").
+
+**Tests (Linux).** `HydrangeaLeaseP9MeshTests` (6), `HydrangeaLeaseDrillTests` (3 tests, the replay
+over four scenarios), `HydrangeaLeaseP9PlacementTests` (3: the node's candidates over its peers' cards, the host's
+capability override and the policy, the warm preference; the table itself is P7's),
+`WorkspaceLeaseAdoptionRuntimeTests` (4),
+`WorkspaceLeaseCandidateFallthroughTests` (2), the protocol heartbeat/vector tests; app tests in
+`Tests/NucleicCoreTests` (`NucleicLeasedWorkspacesTests`, `ParkedEditsModelTests.leaseProvenance`)
+parse but are not run here. The whole hydrangea package (2925 tests in 301 suites) passes except
+`HydrangeaPersistenceStartupGateTests`, which reads the root app tree a hydrangea-only copy lacks;
+`HydrangeaNodeReplicationProducerRaceTests` failed once in a loaded full run and passes alone, three
+times. The P9 suite and the P5/P8 suites were stable over three runs. Mutation checks: with the
+owner ignoring stamps the race test fails the way the reproduction shows; before the replica was
+re-seeded from the disk the adoption test left the guest's scratch file in the reset checkout.
+Gates: convergence 549 PASS / 0 DRIFT; `protocol-abi` 541/541 byte-identical; purity 180 hits, 8
+unclassified (unchanged).
+
+Darwin, from `hydrangea/`: `swift build -j 2` and `swift test -j 2 --no-parallel --filter
+'Lease|Lane|Parked|Drill|Placement|HydrangeaWorkspacesTests|HydrangeaWorkspaceRuntimeTests|WorkspaceLeaseMessagesTests'`;
+at the root: `swift build --target NucleicCore -j 2` and
+`swift test --filter 'NucleicLeasedWorkspacesTests|ParkedEditsModelTests'`.
+
+### 8.16 What remains for C5 to be done
+
+- **P11 run leases** (after D1): the agent CLI in a remote workspace, the endpoint tunnel.
+- **Trace rings**: the grantor's bounded ring of undelivered trace events, their ingest into the
+  owner's trace under its fence, and their return to B7's redo on adoption.
+- **Byte-stream port** (§8.8): `ProcessHandle` is line-oriented, so output and stdin are re-lined.
+- **Unprotected before the owner follows the write-back lane.** A guest write that a forward op
+  replaces before the owner has ever followed that lane (and before any command ended) is lost
+  unseen: serving the lane earlier does not help, since the owner's first follow resets to the lane's
+  current state, not its history. Closing it needs the grantor to set the guest's version aside
+  before the op lands. The forward hold also costs up to one pass (1 s) after a fresh guest write on
+  a slow ack path.
+- **App**: Settings (serve per class, the borrower's per-project setting), the grantor's
+  `WorkspaceLeaseSpecResolver` and `Delegates.workspaceLeases`, the Mesh Viewer and VM Monitor rows,
+  the VM tools (`mac_vm_exec`/`linux_vm_exec`) through the same router, a transcript spill note ("ran
+  on Desk Mac: no free slot here"), and per-peer `canServeWorkspaceLeases` from the client (the
+  placement presumes it from the card).
+- **Darwin CI** for P1 to P10 and the root `NucleicCore` type-check of the files in §8.15.

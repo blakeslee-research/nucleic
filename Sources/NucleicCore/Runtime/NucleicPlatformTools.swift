@@ -175,43 +175,6 @@ struct NucleicPlatformToolRunLink: Sendable {
     }
 }
 
-/// A synchronous, ordered hand-off from the platform tools into a backend's event stream. The tools
-/// emit from their own actor, and a run's events must reach the stream in the order the tool produced
-/// them (a tool's start note before its result), so the hop cannot be a detached `Task` per event.
-/// The backend keeps the continuation and session id current; sequence numbers are provisional, as
-/// they were when the Claude actor emitted these events itself.
-final class PlatformToolEventPort: @unchecked Sendable {
-    private let lock = NSLock()
-    private let backend: BackendID
-    private var continuation: AsyncThrowingStream<AgentEvent, Error>.Continuation?
-    private var sessionID: SessionID?
-    private var seq: UInt64 = 0
-
-    init(backend: BackendID) { self.backend = backend }
-
-    func setContinuation(_ value: AsyncThrowingStream<AgentEvent, Error>.Continuation?) {
-        lock.withLock { continuation = value }
-    }
-
-    func setSessionID(_ value: SessionID?) {
-        lock.withLock { sessionID = value }
-    }
-
-    func emit(_ kind: AgentEvent.Kind, nativeType: String?, at date: Date) {
-        lock.withLock {
-            seq += 1
-            let event = AgentEvent(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"),
-                seq: seq,
-                at: date,
-                backend: backend,
-                nativeType: nativeType,
-                kind: kind)
-            continuation?.yield(event)
-        }
-    }
-}
-
 // MARK: - Platform tools
 
 /// One session's host-side platform tools. See the file header.
@@ -289,6 +252,13 @@ actor NucleicPlatformTools {
     /// The throwaway containers this session created via `linux_container`, keyed by logical name,
     /// so `list` can enumerate them and `exec` can re-ensure one that idle-stopped between calls.
     private var agentContainerSpecs: [String: ContainerSpec] = [:]
+    /// Where `linux_container exec` goes when another device lends the workspace (C5 P10); nil, or a
+    /// router that answers nil, runs the command here.
+    private var leasedContainerExec: LeasedContainerExecRouter?
+
+    func bindLeasedContainerExec(_ router: LeasedContainerExecRouter?) {
+        leasedContainerExec = router
+    }
     // MARK: - Monitor state (nucleic_monitor)
 
     /// The maximum number of `nucleic_monitor` watches a session may run at once — a backstop so a
@@ -2570,6 +2540,23 @@ actor NucleicPlatformTools {
             } else {
                 timeoutNanos = configuration.containerCommandTimeoutNanos
             }
+            if let route = leasedContainerExec {
+                // Another device lends the workspace (C5 P10): the command runs there, on the
+                // session's checkout, and its write-back is fenced before the exit comes back.
+                do {
+                    if let leased = try await route(LeasedContainerExec(
+                        session: sid, logicalName: logical, spec: spec,
+                        workdir: call.workdir ?? spec.workdir,
+                        argv: CommandInterceptor.agentShellArgv(command)))
+                    {
+                        return await runContainerExec(
+                            leased, command: command, containerName: logical, manager: nil,
+                            timeoutNanos: timeoutNanos)
+                    }
+                } catch {
+                    return .denied(message: "Leased workspace error: \(String(describing: error))")
+                }
+            }
             var startLine: ActivityLine?
             do {
                 // Narrate a cold restart — an idle-stopped container has to be started again before
@@ -2651,7 +2638,7 @@ actor NucleicPlatformTools {
         _ handle: any ProcessHandle,
         command: String,
         containerName: String,
-        manager: ContainerManager,
+        manager: ContainerManager?,
         timeoutNanos: UInt64
     ) async -> MCPApprovalServer.ContainerToolReply {
         containerCommandSeq += 1
@@ -2662,7 +2649,9 @@ actor NucleicPlatformTools {
         let stallID = UUID().uuidString
         let label = Self.hostCommandLabel(command)
         let resourceSampler: @Sendable () async -> ProcessResourceActivity? = {
-            guard let sample = await manager.sampleResourceUsage(name: containerName) else {
+            // A leased command runs on another device: only its output can show it is alive.
+            guard let manager, let sample = await manager.sampleResourceUsage(name: containerName)
+            else {
                 return nil
             }
             return ProcessResourceActivity(

@@ -871,7 +871,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; A6 session-scoped broker reads built 2026-10-19; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish); recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; next P8 fence/adoption of fenced leases and trace rings, then P9 drills and P10 app) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; remaining: P11 run leases, trace rings, the byte-stream port, the app's Settings and grantor resolver, Darwin CI) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1377,6 +1377,23 @@ No wire change; corpora unchanged; convergence 549/0; purity 180 / 8 outside a s
 plugin file. Linux: 247 convergence/workspaces/runtime and 119 lease/lane/parked/convergence node
 tests green, mutation-checked. Open: fenced-lease adoption, trace rings, a residual cross-connection
 reorder race, the app's provenance display, Darwin CI.
+
+*2026-10-20 (C5 P9 and P10's borrower side built, uncommitted; plan §8.15–§8.16).* The grantor stamps
+each forward apply with where its write-back lane stood before it (`LeaseHeartbeat.writeBackCausal`,
+one additive optional key, `workspace-lease/v1` gains `event-heartbeat-causal.json`, the other 14
+vectors and `protocol-abi` byte-identical), and the owner moves an edit into the write-back baseline
+only when the stamp covering it says the guest's earlier writes are in, so a guest write concurrent
+with an owner edit parks whichever connection's frame arrives first (reproduced, then closed). A
+fenced lease's guest and checkout stay warm for the new owner, whose offer adopts them: the checkout
+resets in place from the promoted lane. A restarted owner releases its previous process's lease.
+A command's note names the paths its write-back parked. Four lease drills replay on the lease fake
+mesh (grantor power loss mid-command, relay-only with write-back pending, owner restart with a held
+exit, partition during parking). The app routes a session's `linux_container exec` to a leased
+workspace through the node's placement and shows a write-back conflict's lease, grantor and op in
+Parked Edits. Linux: the hydrangea package's 2925 tests pass but one that reads the root app tree;
+convergence 549/0, purity 180 / 8. Open: P11 run leases, trace rings, the byte-stream port, the
+app's Settings and grantor resolver, a guest write replaced before the owner ever follows the
+write-back lane, Darwin CI and the root `NucleicCore` type-check.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:

@@ -70,6 +70,10 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     /// The relay's answer for a grantor's own room.
     typealias Probe = @Sendable (_ grantor: String) async -> HydrangeaRelayPresenceProbeResult
 
+    /// The paths a lease's write-back parked in the write-back op range `(after, through]`.
+    typealias ParkedPaths = @Sendable (_ leaseID: UUID, _ after: UInt64, _ through: UInt64) async
+        -> [String]
+
     /// No probe installed: the relay cannot be asked, which is never a reason to give a lease up
     /// before the grace.
     static let noProbe: Probe = { _ in .unreachable("no relay presence probe installed") }
@@ -94,6 +98,10 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     private let opener: Opener
     private let clock: HydrangeaNodeClock
     private let probe: Probe
+    private let parkedPaths: ParkedPaths
+    /// The write-back op each lease's parked paths were last reported through, so a command's
+    /// note names what its own write-back parked.
+    private var parkedReported: [UUID: UInt64] = [:]
     private var table: WorkspaceLeaseBorrowerTable
     /// Offers whose workspace is a lane checkout of the session (`spec.worktree`): the leases
     /// whose write-back lane the owner follows.
@@ -117,11 +125,13 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
         deviceID: String, opener: @escaping Opener, clock: HydrangeaNodeClock,
         configuration: WorkspaceLeaseConfiguration = .default,
         stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
-        probe: @escaping Probe = HydrangeaLeaseBorrower.noProbe
+        probe: @escaping Probe = HydrangeaLeaseBorrower.noProbe,
+        parkedPaths: @escaping ParkedPaths = { _, _, _ in [] }
     ) {
         self.opener = opener
         self.clock = clock
         self.probe = probe
+        self.parkedPaths = parkedPaths
         self.stamps = stamps
         self.table = WorkspaceLeaseBorrowerTable(
             borrowerDeviceID: deviceID, configuration: configuration)
@@ -170,6 +180,7 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     func release(_ leaseID: UUID) async {
         let grantor = table.held[leaseID]?.lease.grantorDeviceID
             ?? table.pending[leaseID]?.grantorDeviceID
+        parkedReported[leaseID] = nil
         guard let input = table.release(leaseID) else {
             restamp()
             return
@@ -190,6 +201,16 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     func writeBackApplied(leaseID: UUID, through opSeq: UInt64) async {
         await perform(table.writeBackApplied(leaseID: leaseID, through: opSeq, now: clock.now()))
         reschedule()
+    }
+
+    /// What the grantor's causal stamps say about the owner's edit published as session-lane op
+    /// `forward` (C5 P9), for the lease's write-back baseline.
+    func writeBackCover(leaseID: UUID, forward: LaneCursor) -> HydrangeaLeaseCausalCover {
+        guard table.isCausallyStamped(leaseID) else { return .unstamped }
+        guard let covered = table.causalCoverage(leaseID: leaseID, forward: forward) else {
+            return .awaiting
+        }
+        return .requires(covered)
     }
 
     /// The held leases whose write-back lane this node follows as the session's owner.
@@ -308,6 +329,13 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
             if case .output(let header) = event, effects.contains(.output(header)) {
                 accept(header, bytes: frame.blob ?? Data(), from: grantor)
             }
+            if case .heartbeat(let heartbeat) = event {
+                // A lease this process does not know is a previous process's (this device
+                // restarted): release it, or the grantor renews it on this process's keepalives.
+                for leaseID in table.unheld(heartbeat.leaseIDs) {
+                    try? await send(.release(WorkspaceLeaseRelease(leaseID: leaseID)), to: grantor)
+                }
+            }
         }
         await perform(effects)
         reschedule()
@@ -388,11 +416,26 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
                 hub.yield(.lost(lease, loss))
             case .output:
                 break
-            case .exit(let exit):
+            case .exit(var exit):
                 let key = ExecKey(leaseID: exit.leaseID, execID: exit.execID)
                 // The exit's lengths are what the handle waits for. A completed command leaves
                 // with the next ack, so the grantor's ring always hears its final position.
                 guard let command = commands[key] else { break }
+                if exit.parkedPaths.isEmpty, let through = exit.writeBackOpSeq {
+                    // What this command's write-back parked on the owner (the exit was held for
+                    // it, so the records are in): the completion note says so.
+                    let after = parkedReported[exit.leaseID] ?? 0
+                    let paths = await parkedPaths(exit.leaseID, after, through)
+                    parkedReported[exit.leaseID] = max(after, through)
+                    if !paths.isEmpty {
+                        exit = LeaseExecExit(
+                            leaseID: exit.leaseID, execID: exit.execID, exitCode: exit.exitCode,
+                            signal: exit.signal, stdoutLength: exit.stdoutLength,
+                            stderrLength: exit.stderrLength, writeBackOpSeq: exit.writeBackOpSeq,
+                            writeBackPending: exit.writeBackPending, parkedPaths: paths,
+                            failure: exit.failure)
+                    }
+                }
                 command.process.exited(exit)
                 if command.process.isComplete {
                     acksOwed.insert(command.grantor)
@@ -559,8 +602,13 @@ final class HydrangeaLeaseRemoteProcess: WorkspaceExecCompletionNoting, @uncheck
 
     var completionNote: WorkspaceExecCompletionNote? {
         lock.withLock {
-            guard completed, failure == nil, exit?.writeBackPending == true else { return nil }
-            return .writeBackPending(host: grantorDeviceID)
+            guard completed, failure == nil, let exit else { return nil }
+            if !exit.parkedPaths.isEmpty {
+                return .parked(
+                    host: grantorDeviceID, paths: exit.parkedPaths,
+                    writeBackPending: exit.writeBackPending)
+            }
+            return exit.writeBackPending ? .writeBackPending(host: grantorDeviceID) : nil
         }
     }
 

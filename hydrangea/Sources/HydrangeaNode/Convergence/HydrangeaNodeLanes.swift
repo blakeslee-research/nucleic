@@ -270,6 +270,12 @@ actor HydrangeaNodeLanes {
     /// forward lane's frames are held for it (`flushWriteBackBeforeApply`).
     private var writeBackAcks: [LaneSubject: LaneCursor] = [:]
     private var forwardHeldSince: [LaneSubject: Date] = [:]
+    /// Owner (C5 P9): since when a write-back lane's frames are held for a causal stamp.
+    private var writeBackStampHeldSince: [LaneSubject: Date] = [:]
+    /// Grantor (C5 P9): each write-back lane's position after the flush that preceded the forward
+    /// frame being applied to a checkout (keyed by the checkout's path): the causal stamp's
+    /// write-back half, sent once the frame has landed.
+    private var writeBackStampsBeforeApply: [String: [UUID: LaneCursor]] = [:]
     private var cache: LaneChunkCache?
     private var promotions: [SessionID: HydrangeaLanePromotion] = [:]
     private var lastStreamed: Set<SessionID>?
@@ -510,9 +516,20 @@ actor HydrangeaNodeLanes {
         to desired: inout [LaneSubject: Desired], projects: [HydrangeaConvergenceProject]
     ) async {
         guard let port = environment.leaseLanes else { return }
-        for grant in await port.grants() {
+        let live = await port.grants()
+        // A fenced lease's guest stays warm for adoption (C5 P9): its forward follow, and with it
+        // the checkout the guest mounts, stays too, until the adopting lease re-points it.
+        let warm = await port.warm()
+        for grant in live + warm {
             let subject = LaneSubject.session(sessionID: grant.sessionID)
             guard desired[subject] == nil else { continue }
+            if live.contains(grant) {
+                // An adopted lease follows its new owner: the existing checkout is reset in
+                // place from the new owner's lane, never rebuilt (the guest's mount stays valid).
+                await retargetLeaseFollow(
+                    session: grant.sessionID, owner: grant.borrowerDeviceID,
+                    generation: grant.ownerGeneration)
+            }
             desired[subject] = Desired(
                 owner: grant.borrowerDeviceID, projectUUID: grant.projectUUID,
                 ownerGeneration: grant.ownerGeneration,
@@ -528,6 +545,37 @@ actor HydrangeaNodeLanes {
                 tree: URL(fileURLWithPath: worktree.path), role: .follower,
                 writeBackSession: borrow.sessionID)
         }
+    }
+
+    /// Adoption (C5 P9): a lease granted to a new owner (or the same one at a newer generation)
+    /// over a fenced lease's warm guest re-points the session's `.lease` follow in place. The
+    /// checkout directory is kept, since the guest mounts it; the replica forgets its cursor so
+    /// the next attach resets the tree to the new owner's lane (the promoted worktree), which
+    /// discards whatever the interrupted step left in it. Until that reset completes the
+    /// checkout reports no cursor, so a command waits at the exec barrier.
+    func retargetLeaseFollow(session: SessionID, owner: String, generation: UInt64?) async {
+        let subject = LaneSubject.session(sessionID: session)
+        guard let seen = followed[subject], seen.role == .lease, !seen.frozen, !seen.promoted,
+            seen.owner != owner || seen.ownerGeneration != generation,
+            let key = await environment.laneKey(seen.projectUUID, nil)
+        else { return }
+        // The tree holds whatever the guest wrote since the lane last applied: the reset must
+        // remove what the new owner's lane lacks, so the replica's baseline is the tree as it is.
+        var capturer = LaneCapturer(root: seen.replica.treeRoot.path, key: key)
+        capturer.seed(await LaneCapturer.list(root: seen.replica.treeRoot.path))
+        guard let follow = followed[subject], follow.role == .lease, !follow.frozen,
+            !follow.promoted, follow.owner != owner || follow.ownerGeneration != generation
+        else { return }
+        follow.replica.adoptBaseline(capturer.entries.mapValues { $0 as LaneEntry? }, replacing: true)
+        followed[subject]?.owner = owner
+        followed[subject]?.ownerGeneration = generation
+        follow.replica.setOwnerGeneration(generation)
+        follow.replica.dropCursor()
+        followed[subject]?.attached = false
+        followed[subject]?.endedAt = nil
+        followed[subject]?.lastFrameAt = environment.clock.now()
+        followed[subject]?.lastResetAttach = nil
+        forwardHeldSince[subject] = nil
     }
 
     /// Whether the owner may take its first reset of a write-back lane. A reset makes the
@@ -555,6 +603,9 @@ actor HydrangeaNodeLanes {
             case .session(let session) where granted.contains(session):
                 // The standby's lane is the lease's checkout when this host is both.
                 await port.laneApplied(session, opSeq)
+                if follow.role != .lease {
+                    await stampForwardApplied(session, follow: follow, port: port)
+                }
             case .lease(let leaseID):
                 await port.writeBackApplied(leaseID, opSeq)
             default:
@@ -589,21 +640,25 @@ actor HydrangeaNodeLanes {
     /// when the lane has nothing to wait for (no lane, or no change ever).
     func leaseWriteBackFence(_ leaseID: UUID) async -> UInt64? {
         let subject = LaneSubject.lease(leaseID: leaseID)
-        if served[subject] == nil {
-            // The owner has not followed yet, or let the lane lapse: capture from here, so the
-            // fence has a position and the owner's first follow resets to it.
-            guard let grant = await leaseGrant(leaseID),
-                let tree = leaseCheckoutTree(grant.sessionID),
-                let key = await environment.laneKey(grant.projectUUID, nil)
-            else { return nil }
-            await startServing(
-                subject, path: tree.path, ownerGeneration: grant.ownerGeneration, key: key)
-        }
-        guard served[subject] != nil else { return nil }
+        // The owner has not followed yet, or let the lane lapse: capture from here, so the fence
+        // has a position and the owner's first follow resets to it.
+        guard await startLeaseWriteBackLane(leaseID) else { return nil }
         await flushNow(subject, scope: takePending(subject))
         await flushNow(subject, scope: nil)
         guard let opSeq = served[subject]?.publisher.cursor.opSeq, opSeq > 0 else { return nil }
         return opSeq
+    }
+
+    /// Serves a lease's write-back lane if it is not yet: a capture of the checkout from here.
+    private func startLeaseWriteBackLane(_ leaseID: UUID) async -> Bool {
+        let subject = LaneSubject.lease(leaseID: leaseID)
+        if served[subject] != nil { return true }
+        guard let grant = await leaseGrant(leaseID), let tree = leaseCheckoutTree(grant.sessionID),
+            let key = await environment.laneKey(grant.projectUUID, nil)
+        else { return false }
+        await startServing(
+            subject, path: tree.path, ownerGeneration: grant.ownerGeneration, key: key)
+        return served[subject] != nil
     }
 
     /// A checkout of a session's lane as one consistent reading (C5 P8's prepared seam, and B6's
@@ -653,12 +708,62 @@ actor HydrangeaNodeLanes {
     /// joins it once the grantor acked the session-lane op that carried it (its checkout has it,
     /// so a later guest write to the path is based on it and applies). Until then a guest write to
     /// that path is concurrent with the owner's and is parked.
-    private func refreshWriteBackBaseline(_ subject: LaneSubject) {
+    ///
+    /// The grantor's ack alone is not trusted when the grantor stamps (C5 P9): its frames and its
+    /// acks travel on different connections and can arrive in either order, so an ack proves
+    /// nothing about the write-back frames behind it. The owner's edit joins the baseline only
+    /// once the grantor's causal stamp for it says the guest's earlier writes are at or below a
+    /// write-back position, and this owner has applied (or parked) the lane through it.
+    ///
+    /// Returns true while an edit the grantor has acked is waiting only for its stamp: the lease
+    /// channel's events are batched by the live-view mux, so a stamp can trail the lane frame of a
+    /// guest write that was based on the edit. A frame that arrives in that window is held for
+    /// the stamp (briefly), rather than parked as if the guest had not seen the edit.
+    @discardableResult
+    private func refreshWriteBackBaseline(_ subject: LaneSubject) async -> Bool {
+        guard case .lease(let leaseID) = subject, let snapshot = followed[subject],
+            snapshot.replica.options.parkRoot != nil, snapshot.published != nil,
+            let session = snapshot.writeBackSession,
+            let epoch = served[.session(sessionID: session)]?.publisher.cursor.epoch
+        else { return false }
+        var covers: [UInt64: HydrangeaLeaseCausalCover] = [:]
+        var stamped = false
+        if let port = environment.leaseLanes,
+            await port.writeBackCover(leaseID, LaneCursor(epoch: epoch, opSeq: 0)) != .unstamped
+        {
+            stamped = true
+            for opSeq in Set(snapshot.pendingBaseline.values.map(\.opSeq)) {
+                covers[opSeq] = await port.writeBackCover(
+                    leaseID, LaneCursor(epoch: epoch, opSeq: opSeq))
+            }
+        }
+        return refreshWriteBackBaselineNow(subject, stamped: stamped, covers: covers)
+    }
+
+    /// How long a write-back frame is held for a stamp that has not arrived before it is applied
+    /// as it stands (a stamp that never comes parks, which is safe, rather than wedging the lane).
+    static let writeBackStampHoldLimit: TimeInterval = 3
+
+    /// Whether the owner has applied the write-back lane as far as a stamp requires.
+    private func writeBackCovered(_ cover: HydrangeaLeaseCausalCover?, _ follow: Followed) -> Bool {
+        switch cover {
+        case .none, .awaiting?: return false
+        case .unstamped?: return true
+        case .requires(let needed)?:
+            guard let have = follow.replica.cursor else { return false }
+            return have.epoch != needed.epoch || have.opSeq >= needed.opSeq
+        }
+    }
+
+    private func refreshWriteBackBaselineNow(
+        _ subject: LaneSubject, stamped: Bool, covers: [UInt64: HydrangeaLeaseCausalCover]
+    ) -> Bool {
         guard case .lease = subject, let follow = followed[subject],
             follow.replica.options.parkRoot != nil, var published = follow.published,
             let session = follow.writeBackSession,
             let stream = served[.session(sessionID: session)]
-        else { return }
+        else { return false }
+        var awaitingStamp = false
         let cursor = stream.publisher.cursor
         var pending = follow.pendingBaseline
         if follow.publishedEpoch != cursor.epoch {
@@ -676,6 +781,10 @@ actor HydrangeaNodeLanes {
         var ready: [String: LaneEntry?] = [:]
         if let peer = stream.publisher.followers[follow.owner], peer.resetOpSeq == nil {
             for (path, item) in pending where item.opSeq <= peer.ackedOpSeq {
+                if stamped, !writeBackCovered(covers[item.opSeq], follow) {
+                    if covers[item.opSeq] == .awaiting { awaitingStamp = true }
+                    continue
+                }
                 ready[path] = item.entry
                 pending[path] = nil
             }
@@ -684,6 +793,7 @@ actor HydrangeaNodeLanes {
         followed[subject]?.published = current
         followed[subject]?.publishedEpoch = cursor.epoch
         followed[subject]?.pendingBaseline = pending
+        return awaitingStamp
     }
 
     /// Grantor: before the owner's ops land in a lease checkout, what the guest wrote there goes out
@@ -696,6 +806,12 @@ actor HydrangeaNodeLanes {
     /// current epoch, has not yet acked all of it (it is re-attaching after a partition): the
     /// caller then holds the forward frame, so the owner gets the guest's writes before it can see
     /// the forward ack that would make them look based on its own version.
+    ///
+    /// Each lane's position after the flush is recorded under the tree, for the causal stamp
+    /// (`noteLeaseApplied`) the grantor sends once the forward frame has landed. A write-back lane
+    /// nobody serves yet (no command has finished) is not started here: its history would be
+    /// compacted at the owner's first follow, so capturing the guest's write into it protects
+    /// nothing (§8.14, still open).
     private func flushWriteBackBeforeApply(_ tree: URL) async -> Bool {
         let path = tree.path
         let lanes = served.compactMap { subject, stream -> LaneSubject? in
@@ -703,15 +819,20 @@ actor HydrangeaNodeLanes {
             return subject
         }
         var ownerHasAll = true
+        var stamped: [UUID: LaneCursor] = [:]
         for subject in lanes {
             _ = takePending(subject)
             await flushNow(subject, scope: nil)
             await waitForOutboxes(subject)
+            if case .lease(let leaseID) = subject, let cursor = served[subject]?.publisher.cursor {
+                stamped[leaseID] = cursor
+            }
             guard let cursor = served[subject]?.publisher.cursor, let acked = writeBackAcks[subject],
                 acked.epoch == cursor.epoch
             else { continue }
             if acked.opSeq < cursor.opSeq { ownerHasAll = false }
         }
+        writeBackStampsBeforeApply[path] = stamped
         return ownerHasAll
     }
 
@@ -1489,7 +1610,7 @@ actor HydrangeaNodeLanes {
             if case .lease = subject, !follow.attached, follow.replica.cursor == nil {
                 guard seedWriteBackBaseline(subject) else { continue }
             }
-            refreshWriteBackBaseline(subject)
+            await refreshWriteBackBaseline(subject)
             if !follow.attached {
                 await attach(subject)
             } else if now.timeIntervalSince(follow.lastFrameAt) > Self.stallTimeout {
@@ -1635,7 +1756,23 @@ actor HydrangeaNodeLanes {
             }
         }
         // A write-back frame is adopted against the owner's latest acked state.
-        refreshWriteBackBaseline(frame.subject)
+        let awaitingStamp = await refreshWriteBackBaseline(frame.subject)
+        if case .lease = frame.subject, frame.sealedOps != nil || frame.reset != nil {
+            let now = environment.clock.now()
+            if awaitingStamp,
+                now.timeIntervalSince(writeBackStampHeldSince[frame.subject] ?? now)
+                    < Self.writeBackStampHoldLimit
+            {
+                // The guest may have written on top of an edit of ours whose stamp is still on
+                // the lease channel: not applied, not acked; the next pass replays from the cursor.
+                if writeBackStampHeldSince[frame.subject] == nil {
+                    writeBackStampHeldSince[frame.subject] = now
+                }
+                followed[frame.subject]?.attached = false
+                return
+            }
+            writeBackStampHeldSince[frame.subject] = nil
+        }
         let receipt = follow.replica.receive(frame, sealer: sealer) { accepted in
             guard streaming, let wanted = accepted.transcriptSeq else { return true }
             return heldNow >= wanted
@@ -1709,9 +1846,29 @@ actor HydrangeaNodeLanes {
             await port.writeBackApplied(leaseID, opSeq)
         case .session(let session) where follow.role == .lease:
             await port.laneApplied(session, opSeq)
+            await stampForwardApplied(session, follow: follow, port: port)
         default:
             break
         }
+    }
+
+    /// The causal stamp (C5 P9): the checkout applied the owner's lane through its cursor, and each
+    /// write-back lane of the session stood at the position recorded before the frame landed (a
+    /// lane not served stood at nothing). It rides the lease channel, which the owner reads
+    /// whichever order the lane frames and acks arrive in.
+    private func stampForwardApplied(
+        _ session: SessionID, follow: Followed, port: HydrangeaLeaseLanePort
+    ) async {
+        guard let cursor = follow.replica.cursor else { return }
+        let before = writeBackStampsBeforeApply.removeValue(forKey: follow.replica.treeRoot.path) ?? [:]
+        var stamped: [UUID: LaneCursor] = [:]
+        for grant in await port.grants() where grant.sessionID == session {
+            stamped[grant.leaseID] = before[grant.leaseID]
+                ?? served[.lease(leaseID: grant.leaseID)]?.publisher.cursor
+                ?? LaneCursor(epoch: 0, opSeq: 0)
+        }
+        guard !stamped.isEmpty else { return }
+        await port.forwardApplied(session, cursor, stamped)
     }
 
     // MARK: - Root lane marker (B5 root lanes)

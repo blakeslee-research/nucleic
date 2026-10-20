@@ -72,6 +72,11 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
 
     private var suspected: [String: Suspicion] = [:]
     private var heldExits: [HeldExit] = []
+    /// Grantors whose heartbeats carry causal stamps (C5 P9), and the stamps heard per lease,
+    /// ascending by forward position and bounded.
+    private var stampingGrantors: Set<String> = []
+    private var stamps: [UUID: [LeaseWriteBackCausal]] = [:]
+    private static let stampLimit = 64
 
     /// Commands waiting for their write-back fence, for runtime diagnostics.
     public var heldExitCount: Int { heldExits.count }
@@ -109,6 +114,7 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
     /// The borrower released a lease; returns the input to send, nil when it was not held.
     public mutating func release(_ leaseID: UUID) -> WorkspaceLeaseInput? {
         pending[leaseID] = nil
+        stamps[leaseID] = nil
         guard held.removeValue(forKey: leaseID) != nil else { return nil }
         heldExits.removeAll { $0.exit.leaseID == leaseID }
         return .release(WorkspaceLeaseRelease(leaseID: leaseID))
@@ -156,6 +162,10 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
             for lease in leases(from: grantor) where !listed.contains(lease.id) {
                 effects += lose(lease.id, .forgotten)
             }
+            if let causal = heartbeat.writeBackCausal {
+                stampingGrantors.insert(grantor)
+                noteStamps(causal, from: grantor)
+            }
             return effects
         case .output(let header):
             guard let lease = held[header.leaseID], lease.running.contains(header.execID) else {
@@ -181,6 +191,31 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
         case .unknown:
             return []
         }
+    }
+
+    /// The leases a grantor's heartbeat lists that this borrower neither holds nor waits on (C5
+    /// P9): leases of a previous process of this device, which restarted and no longer knows them.
+    /// The grantor renews every lease of a device on any input from it, so the new process's own
+    /// keepalives would hold them alive forever; the caller releases each.
+    public func unheld(_ leaseIDs: [UUID]) -> [UUID] {
+        leaseIDs.filter { held[$0] == nil && pending[$0] == nil }
+    }
+
+    /// Whether the lease's grantor stamps its write-back lane causally (C5 P9). When it does, the
+    /// owner trusts a forward ack to mean "the guest's earlier writes are in" only through
+    /// ``causalCoverage(leaseID:forward:)``; when it does not, the older ack rule stands.
+    public func isCausallyStamped(_ leaseID: UUID) -> Bool {
+        held[leaseID].map { stampingGrantors.contains($0.lease.grantorDeviceID) } ?? false
+    }
+
+    /// The write-back position the owner must have applied before its own edit, published as the
+    /// session-lane op `forward.opSeq` in `forward.epoch`, may be treated as seen by the guest: the
+    /// stamp of the first forward position at or past it. Nil while no such stamp has arrived (the
+    /// ack outran it, or no later forward frame has been applied yet).
+    public func causalCoverage(leaseID: UUID, forward: LaneCursor) -> LaneCursor? {
+        stamps[leaseID]?.first {
+            $0.forward.epoch == forward.epoch && $0.forward.opSeq >= forward.opSeq
+        }?.writeBack
     }
 
     /// Any frame from `grantor` renews it; a suspected grantor that speaks again is cleared.
@@ -283,8 +318,33 @@ public struct WorkspaceLeaseBorrowerTable: Sendable {
 
     // MARK: - Private
 
+    private mutating func noteStamps(_ causal: [LeaseWriteBackCausal], from grantor: String) {
+        for stamp in causal {
+            guard let lease = held[stamp.leaseID], lease.lease.grantorDeviceID == grantor else {
+                continue
+            }
+            var list = stamps[stamp.leaseID] ?? []
+            if let index = list.firstIndex(where: { $0.forward == stamp.forward }) {
+                // The same forward position stamped again: the later reading is the stronger.
+                if list[index].writeBack.epoch == stamp.writeBack.epoch,
+                    list[index].writeBack.opSeq >= stamp.writeBack.opSeq
+                { continue }
+                list[index] = stamp
+            } else {
+                list.append(stamp)
+                list.sort {
+                    $0.forward.epoch != $1.forward.epoch
+                        ? $0.forward.epoch < $1.forward.epoch : $0.forward.opSeq < $1.forward.opSeq
+                }
+                if list.count > Self.stampLimit { list.removeFirst(list.count - Self.stampLimit) }
+            }
+            stamps[stamp.leaseID] = list
+        }
+    }
+
     private mutating func lose(_ leaseID: UUID, _ loss: WorkspaceLeaseLoss) -> [Effect] {
         guard let lost = held.removeValue(forKey: leaseID) else { return [] }
+        stamps[leaseID] = nil
         heldExits.removeAll { $0.exit.leaseID == leaseID }
         return [.lost(lost.lease, loss, inFlight: lost.running.sorted { $0.uuidString < $1.uuidString })]
     }

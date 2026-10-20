@@ -105,8 +105,12 @@ final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
     private var acquiredHolds: [WorkspaceLease] = []
     private var releasedHolds: [WorkspaceLease] = []
     private var started: [FakeLeaseProcess] = []
+    private var adoptedHolds: [WorkspaceLease] = []
 
     init(classes: Set<WorkspaceClass> = [.linuxVM, .sessionContainer]) { self.classes = classes }
+
+    /// The prior holds the grantor asked this port to adopt (C5 P9), in order.
+    var adopted: [WorkspaceLease] { lock.withLock { adoptedHolds } }
 
     var acquired: [WorkspaceLease] { lock.withLock { acquiredHolds } }
     var released: [WorkspaceLease] { lock.withLock { releasedHolds } }
@@ -122,6 +126,7 @@ final class FakeLeaseServing: WorkspaceLeaseServing, @unchecked Sendable {
             defer { self.refusal = nil }
             return self.refusal
         }) { throw refusal }
+        if let adopting { lock.withLock { adoptedHolds.append(adopting) } }
         // A provider mints its own lease id (§8.3): never the borrower's.
         let hold = WorkspaceLease(
             workspace: WorkspaceID(
@@ -398,12 +403,14 @@ struct LeaseTestMesh {
     func borrower(
         via box: LeaseClientBox, probe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
         configuration: WorkspaceLeaseConfiguration = .default,
-        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps()
+        stamps: HydrangeaLeaseGrantorStamps = HydrangeaLeaseGrantorStamps(),
+        parkedPaths: @escaping HydrangeaLeaseBorrower.ParkedPaths = { _, _, _ in [] }
     ) -> HydrangeaLeaseBorrower {
         HydrangeaLeaseBorrower(
             deviceID: LeaseNodeFixtures.borrowerID,
             opener: { _, resume in try await box.open(resume: resume) },
-            clock: clock.nodeClock, configuration: configuration, stamps: stamps, probe: probe)
+            clock: clock.nodeClock, configuration: configuration, stamps: stamps, probe: probe,
+            parkedPaths: parkedPaths)
     }
 
     func grantor() async throws -> HydrangeaLeaseGrantor {

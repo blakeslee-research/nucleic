@@ -33,25 +33,62 @@ struct HydrangeaLeaseLaneBorrow: Sendable, Equatable {
     let ownerGeneration: UInt64?
 }
 
+/// What the owner may conclude from a grantor's causal stamps (C5 P9) about one of its own edits,
+/// published as session-lane op `forward`, for the lease's write-back baseline.
+enum HydrangeaLeaseCausalCover: Sendable, Equatable {
+    /// The lease's grantor does not stamp: the baseline moves on the grantor's ack alone.
+    case unstamped
+    /// The grantor stamps, but no stamp covers `forward` yet: the guest may not have seen the edit.
+    case awaiting
+    /// The guest saw the edit once the owner has applied the write-back lane through this cursor.
+    case requires(LaneCursor)
+}
+
 struct HydrangeaLeaseLanePort: Sendable {
     /// Grantor: the live leases that need the session lane followed and a write-back lane served.
     var grants: @Sendable () async -> [HydrangeaLeaseLaneGrant] = { [] }
+    /// Grantor: fenced leases whose guest is kept warm for adoption (C5 P9). Their forward follow
+    /// and checkout stay, so the guest's mount survives the takeover, but no write-back lane is
+    /// served for them and nothing runs on them.
+    var warm: @Sendable () async -> [HydrangeaLeaseLaneGrant] = { [] }
+    /// Grantor: a lease was adopted (C5 P9): `session`'s checkout now follows `owner` at
+    /// `generation`, and resets to its lane in place (the guest's mount stays valid).
+    var adopted: @Sendable (_ session: SessionID, _ owner: String, _ generation: UInt64?) async
+        -> Void = { _, _, _ in }
     /// Grantor: the lane checkout of `session` has applied through `opSeq` (the exec barrier).
     var laneApplied: @Sendable (_ session: SessionID, _ opSeq: UInt64) async -> Void = { _, _ in }
+    /// Grantor: the checkout of `session` applied the owner's lane through `forward`, and each of
+    /// the session's write-back lanes stood at the given cursor before it did (the causal stamps).
+    var forwardApplied: @Sendable (
+        _ session: SessionID, _ forward: LaneCursor, _ writeBack: [UUID: LaneCursor]
+    ) async -> Void = { _, _, _ in }
     /// Borrower: the leases held, whose write-back lanes this node follows.
     var borrowed: @Sendable () async -> [HydrangeaLeaseLaneBorrow] = { [] }
     /// Borrower: the owner's worktree has applied the lease's write-back lane through `opSeq`.
     var writeBackApplied: @Sendable (_ leaseID: UUID, _ opSeq: UInt64) async -> Void = { _, _ in }
+    /// Borrower: what the grantor's stamps say about the owner's edit at `forward`.
+    var writeBackCover: @Sendable (_ leaseID: UUID, _ forward: LaneCursor) async
+        -> HydrangeaLeaseCausalCover = { _, _ in .unstamped }
 
     init(
         grants: @escaping @Sendable () async -> [HydrangeaLeaseLaneGrant] = { [] },
+        warm: @escaping @Sendable () async -> [HydrangeaLeaseLaneGrant] = { [] },
+        adopted: @escaping @Sendable (SessionID, String, UInt64?) async -> Void = { _, _, _ in },
         laneApplied: @escaping @Sendable (SessionID, UInt64) async -> Void = { _, _ in },
+        forwardApplied: @escaping @Sendable (SessionID, LaneCursor, [UUID: LaneCursor]) async
+            -> Void = { _, _, _ in },
         borrowed: @escaping @Sendable () async -> [HydrangeaLeaseLaneBorrow] = { [] },
-        writeBackApplied: @escaping @Sendable (UUID, UInt64) async -> Void = { _, _ in }
+        writeBackApplied: @escaping @Sendable (UUID, UInt64) async -> Void = { _, _ in },
+        writeBackCover: @escaping @Sendable (UUID, LaneCursor) async -> HydrangeaLeaseCausalCover
+            = { _, _ in .unstamped }
     ) {
         self.grants = grants
+        self.warm = warm
+        self.adopted = adopted
         self.laneApplied = laneApplied
+        self.forwardApplied = forwardApplied
         self.borrowed = borrowed
         self.writeBackApplied = writeBackApplied
+        self.writeBackCover = writeBackCover
     }
 }

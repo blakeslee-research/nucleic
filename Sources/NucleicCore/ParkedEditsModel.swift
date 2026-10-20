@@ -30,10 +30,13 @@ public struct ParkedEdit: Sendable, Equatable, Identifiable {
     public var holder: String?
     /// When the lock was last asked for, when the node says so. Nil: not known.
     public var lastAsked: Date?
+    /// Where a leased workspace's write-back conflict came from (C5): the guest's version of the
+    /// path was set aside because the owner edited it too. Nil for an implicit-lock park.
+    public var lease: ParkedEditLease?
 
     public init(
         projectUUID: UUID, path: String, since: Date, copies: Int = 1, holder: String? = nil,
-        lastAsked: Date? = nil
+        lastAsked: Date? = nil, lease: ParkedEditLease? = nil
     ) {
         self.projectUUID = projectUUID
         self.path = path
@@ -41,6 +44,22 @@ public struct ParkedEdit: Sendable, Equatable, Identifiable {
         self.copies = copies
         self.holder = holder
         self.lastAsked = lastAsked
+        self.lease = lease
+    }
+}
+
+/// The provenance of a write-back conflict (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §8.13,
+/// C5 P10): the lease, the device whose guest wrote the parked version, and the write-back lane's
+/// op that carried it. The model keeps its own value type so it stays free of the SDK.
+public struct ParkedEditLease: Sendable, Equatable {
+    public var leaseID: UUID
+    public var grantorDeviceID: String
+    public var opSeq: UInt64
+
+    public init(leaseID: UUID, grantorDeviceID: String, opSeq: UInt64) {
+        self.leaseID = leaseID
+        self.grantorDeviceID = grantorDeviceID
+        self.opSeq = opSeq
     }
 }
 
@@ -192,6 +211,9 @@ public struct ParkedEditsModel: Sendable, Equatable {
         /// "asked again 3 s ago", or nil when the retry state is not known.
         public var retryText: String?
         public var copiesText: String?
+        /// A leased workspace's write-back conflict: "guest version from Studio's workspace (lease
+        /// 1EA5E000, op 57)". Nil for a lock park.
+        public var leaseText: String?
     }
 
     public struct ProjectGroup: Sendable, Equatable, Identifiable {
@@ -222,6 +244,11 @@ public struct ParkedEditsModel: Sendable, Equatable {
                 "This list shows what was set aside and when. It can't yet tell whether the lock "
                     + "has been granted since, so an edit that was streamed later still appears.")
         }
+        if groups.contains(where: { $0.rows.contains { $0.leaseText != nil } }) {
+            lines.append(
+                "A guest version from another Mac's workspace was set aside because you edited the "
+                    + "same path; your version stays in the worktree. Discard drops the guest's.")
+        }
         return lines.joined(separator: " ")
     }
 
@@ -244,9 +271,15 @@ public struct ParkedEditsModel: Sendable, Equatable {
                 return Row(
                     id: edit.id, edit: edit, fileName: fileName, directory: directory,
                     sinceText: "set aside " + ageText(since: edit.since, now: now),
-                    lockText: edit.holder.map { "held by \(holderName($0))" } ?? "waiting for the lock",
+                    lockText: edit.lease != nil
+                        ? "your version is in the worktree"
+                        : edit.holder.map { "held by \(holderName($0))" } ?? "waiting for the lock",
                     retryText: edit.lastAsked.map { "asked again " + ageText(since: $0, now: now) },
-                    copiesText: edit.copies > 1 ? "\(edit.copies) copies kept" : nil)
+                    copiesText: edit.copies > 1 ? "\(edit.copies) copies kept" : nil,
+                    leaseText: edit.lease.map {
+                        "guest version from \(holderName($0.grantorDeviceID))'s workspace (lease "
+                            + "\($0.leaseID.uuidString.prefix(8)), op \($0.opSeq))"
+                    })
             }
             return ProjectGroup(
                 id: uuid, projectName: projectNames[uuid] ?? "Unknown project", rows: rows)

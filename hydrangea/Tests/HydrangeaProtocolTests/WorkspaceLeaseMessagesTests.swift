@@ -83,6 +83,17 @@ import Testing
             parkedPaths: ["Sources/App/main.swift"]))),
         ("event-heartbeat", .heartbeat(LeaseHeartbeat(
             grantorEpoch: "boot-7", leaseIDs: [priorLeaseID, leaseID]))),
+        // C5 P9: the grantor's causal stamps for the write-back lanes (an additive optional key).
+        ("event-heartbeat-causal", .heartbeat(LeaseHeartbeat(
+            grantorEpoch: "boot-7", leaseIDs: [priorLeaseID, leaseID],
+            writeBackCausal: [
+                LeaseWriteBackCausal(
+                    leaseID: leaseID, forward: LaneCursor(epoch: 3, opSeq: 41),
+                    writeBack: LaneCursor(epoch: 1, opSeq: 12)),
+                LeaseWriteBackCausal(
+                    leaseID: leaseID, forward: LaneCursor(epoch: 3, opSeq: 44),
+                    writeBack: LaneCursor(epoch: 1, opSeq: 12)),
+            ]))),
         ("event-trace", .trace(LeaseTraceBatch(
             leaseID: leaseID, ownerGeneration: 2, events: [traceEvent]))),
         ("event-revoke", .revoked(WorkspaceLeaseEnd(
@@ -131,7 +142,7 @@ import Testing
         var expected = Set(try Self.vectors().map { "\($0.name).json" })
         expected.insert("README.md")
         #expect(names == expected)
-        #expect(names.count == 15)
+        #expect(names.count == 16)
     }
 
     /// Every message type has a vector, and the type tags are spelled as pinned.
@@ -139,11 +150,12 @@ import Testing
         #expect(Self.inputs.map(\.input.type)
             == ["offer", "exec", "stdin", "signal", "release", "ack"])
         #expect(Self.events.map(\.event.type)
-            == ["grant", "refuse", "output", "exit", "heartbeat", "trace", "revoke"])
+            == ["grant", "refuse", "output", "exit", "heartbeat", "heartbeat", "trace", "revoke"])
         #expect(Self.inputs.filter { $0.input.leaseID == nil }.map(\.input.type) == ["ack"])
         #expect(Self.inputs.filter { $0.input.leaseID != nil }
             .allSatisfy { $0.input.leaseID == Self.leaseID })
-        #expect(Self.events.filter { $0.event.leaseID == nil }.map(\.event.type) == ["heartbeat"])
+        #expect(Self.events.filter { $0.event.leaseID == nil }.map(\.event.type)
+            == ["heartbeat", "heartbeat"])
     }
 
     /// The live-view form: each payload survives the trip through a `JSONValue` body, which is what
@@ -253,6 +265,35 @@ import Testing
         let event = try ProtocolJSON.decode(WorkspaceLeaseEvent.self, fromString: text)
         #expect(event.type == "streamOpen")
         #expect(String(decoding: try ProtocolJSON.encode(event), as: UTF8.self) == text)
+    }
+
+    /// C5 P9: the causal stamps are an additive optional key on the heartbeat. Absent, the
+    /// heartbeat encodes exactly as before and decodes with `nil` (a grantor that does not stamp);
+    /// present, even empty, it names a grantor that does.
+    @Test func writeBackCausalIsOptionalOnTheHeartbeat() throws {
+        let plain = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [Self.leaseID])
+        let plainText = String(decoding: try ProtocolJSON.encode(plain), as: UTF8.self)
+        #expect(!plainText.contains("writeBackCausal"))
+        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(plain))
+            .writeBackCausal == nil)
+        // A stamping grantor with nothing to stamp yet still says so.
+        let empty = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [], writeBackCausal: [])
+        let emptyText = String(decoding: try ProtocolJSON.encode(empty), as: UTF8.self)
+        #expect(emptyText.contains(#""writeBackCausal":[]"#))
+        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(empty))
+            .writeBackCausal == [])
+        let stamp = LeaseWriteBackCausal(
+            leaseID: Self.leaseID, forward: LaneCursor(epoch: 3, opSeq: 41),
+            writeBack: LaneCursor(epoch: 1, opSeq: 12))
+        let stamped = LeaseHeartbeat(grantorEpoch: "boot-7", leaseIDs: [Self.leaseID], writeBackCausal: [stamp])
+        #expect(try ProtocolJSON.decode(LeaseHeartbeat.self, from: ProtocolJSON.encode(stamped))
+            .writeBackCausal == [stamp])
+        #expect(try CBORDecoder().decode(LeaseHeartbeat.self, from: CBOREncoder().encode(stamped))
+            == stamped)
+        // An older grantor's heartbeat, with no such key, still reads.
+        let older = try ProtocolJSON.decode(LeaseHeartbeat.self, fromString:
+            #"{"grantorEpoch":"boot-6","leaseIDs":[]}"#)
+        #expect(older.writeBackCausal == nil)
     }
 
     @Test func theChannelConstantsArePinned() {

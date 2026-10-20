@@ -180,7 +180,7 @@ private struct ParkedEditRow: View {
     }
 
     private var detail: String {
-        [row.sinceText, row.lockText, row.retryText, row.copiesText]
+        [row.sinceText, row.lockText, row.leaseText, row.retryText, row.copiesText]
             .compactMap { $0 }.joined(separator: " · ")
     }
 }

@@ -34,6 +34,21 @@ actor LeaseLaneLink {
     func heal() { cutDirections.removeAll() }
     func isCut(from: String, to: String) -> Bool { cutDirections.contains("\(from)>\(to)") }
 
+    // The reorder the real wire allows (C5 P9): the grantor's write-back frames and its forward
+    // acks travel on different connections. While held, a write-back frame is accepted by the
+    // sink (the grantor sees it handed off) but does not arrive until released, so the forward
+    // ack, which goes on the other connection, overtakes it.
+    private var holdingWriteBack = false
+    private var heldWriteBack: [(frame: LaneFrame, from: String, to: String)] = []
+    func holdWriteBackFrames() { holdingWriteBack = true }
+    var heldWriteBackCount: Int { heldWriteBack.count }
+    func releaseWriteBackFrames() async {
+        holdingWriteBack = false
+        let pending = heldWriteBack
+        heldWriteBack = []
+        for item in pending { _ = await deliver(item.frame, from: item.from, to: item.to) }
+    }
+
     func follow(_ request: LaneFollowRequest, from: String, to: String) async -> Bool {
         guard !isCut(from: from, to: to), let service = services[to] else { return false }
         await service.serve(
@@ -44,6 +59,10 @@ actor LeaseLaneLink {
 
     func deliver(_ frame: LaneFrame, from: String, to: String) async -> Bool {
         guard !isCut(from: from, to: to), let service = services[to] else { return false }
+        if holdingWriteBack, case .lease = frame.subject {
+            heldWriteBack.append((frame, from, to))
+            return true
+        }
         framesDelivered += 1
         await service.receive(frame, from: from)
         return true
@@ -81,9 +100,13 @@ struct LeaseLaneMesh {
     /// session lane is the standby's and the lease shares it.
     /// `holdWriteBack`: while it reads true the owner follows no write-back lane (C5 P8's
     /// first-reset adoption tests let the guest and the owner both write first).
+    /// `stampsOff`: while it reads true the owner ignores the grantor's causal stamps and keeps the
+    /// older rule (an ack alone moves the baseline), so a test can show the race the stamp closes.
     static func make(
         presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil,
-        grantorIsStandby: Bool = false, holdWriteBack: LeaseBox<Bool>? = nil
+        grantorIsStandby: Bool = false, holdWriteBack: LeaseBox<Bool>? = nil,
+        stampsOff: LeaseBox<Bool>? = nil,
+        borrowerProbe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe
     ) async throws -> LeaseLaneMesh {
         let lease = try await LeaseTestMesh.make(presenceProbe: presenceProbe)
         let clock = lease.clock
@@ -98,7 +121,18 @@ struct LeaseLaneMesh {
         let client = try await lease.connect()
         let box = LeaseClientBox(client)
         let stamps = HydrangeaLeaseGrantorStamps()
-        let borrower = lease.borrower(via: box, stamps: stamps)
+        // The owner's parked write-back conflicts, as the node reads them for a completion note.
+        let ownerRef = LeaseBox<HydrangeaNodeLanes?>(nil)
+        let borrower = lease.borrower(
+            via: box, probe: borrowerProbe, stamps: stamps,
+            parkedPaths: { leaseID, after, through in
+                guard let lanes = ownerRef.value else { return [] }
+                let paths = await lanes.leaseParkedEdits().filter {
+                    $0.provenance.leaseID == leaseID && $0.provenance.opSeq > after
+                        && $0.provenance.opSeq <= through
+                }.map(\.path)
+                return Array(Set(paths)).sorted()
+            })
         let link = LeaseLaneLink()
         let ownerDelegate = LaneTestDelegate()
         let grantorDelegate = LaneTestDelegate()
@@ -142,6 +176,10 @@ struct LeaseLaneMesh {
             borrowed: { holdWriteBack?.value == true ? [] : await borrower.laneBorrows() },
             writeBackApplied: { leaseID, opSeq in
                 await borrower.writeBackApplied(leaseID: leaseID, through: opSeq)
+            },
+            writeBackCover: { leaseID, forward in
+                if stampsOff?.value == true { return .unstamped }
+                return await borrower.writeBackCover(leaseID: leaseID, forward: forward)
             })
         var grantorEnvironment = environment(
             local: F.grantorID, peer: F.borrowerID, delegate: grantorDelegate,
@@ -149,6 +187,7 @@ struct LeaseLaneMesh {
         // The grantor half is the node's own wiring: the production port.
         grantorEnvironment.leaseLanes = await lease.node.leaseLanePort()
         let ownerLanes = HydrangeaNodeLanes(environment: ownerEnvironment)
+        ownerRef.set(ownerLanes)
         let grantorLanes = HydrangeaNodeLanes(environment: grantorEnvironment)
         await link.register(ownerLanes, as: F.borrowerID)
         await link.register(grantorLanes, as: F.grantorID)

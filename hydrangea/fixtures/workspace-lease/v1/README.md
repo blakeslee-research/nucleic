@@ -25,11 +25,12 @@ of a body.
 | `event-output.json` | `output`: a stderr header (the `append`/`replace` frame body) |
 | `event-exit.json` | `exit`: a write-back op, write-back pending, a parked path |
 | `event-heartbeat.json` | `heartbeat`: the epoch and two live leases |
+| `event-heartbeat-causal.json` | `heartbeat` from a grantor that stamps its write-back lanes (C5 P9): the optional `writeBackCausal` key, two stamps (the forward position the checkout applied, the write-back position before it). Added after `v1` froze its first 14 vectors; every one of those is byte-identical |
 | `event-trace.json` | `trace`: one minimal trace event (the `trace/v1` processExec minimum) |
 | `event-revoke.json` | `revoke`: `fenced` with a detail |
 
 `WorkspaceLeaseMessagesTests` (HydrangeaProtocolTests) checks every vector byte for byte, decodes it
-back to the same value, pins the file set (these 14 plus this README), and round-trips each payload
+back to the same value, pins the file set (these 15 plus this README), and round-trips each payload
 through a `JSONValue` live-view body over CBOR. Regenerate after an intentional change from the
 `hydrangea/` package root:
 
