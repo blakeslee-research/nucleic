@@ -173,6 +173,46 @@ import Testing
             sessionID: SessionID(rawValue: "buildrun:p"), excludingLaunch: "x", limit: 10).count == 1)
     }
 
+    // MARK: Engine sink (E1)
+
+    private func engineSinkTrace(enabled: Bool) -> HydrangeaNodeTrace {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trace-engine-sink-\(UUID().uuidString)", isDirectory: true)
+        let key = try! HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 9, count: 32))
+        return HydrangeaNodeTrace(
+            configuration: .init(enabled: enabled, durabilityStoreRoot: root),
+            store: HydrangeaTraceStore(shardStoreRoot: root, keyProvider: { _ in key }),
+            keyring: HydrangeaTraceKeyring(provider: { _ in key }),
+            dependencies: .init(
+                resolveSession: { _ in nil }, ownerDeviceID: { "this-mac" },
+                sleep: { _ in try await Task.sleep(for: .seconds(3_600)) }))
+    }
+
+    @Test func theEngineSinkIsReplacedPerNodeNotAdded() {
+        let trace = engineSinkTrace(enabled: false)
+        let installs = HydrangeaGateTraceFeed.engineSinkInstalls
+        let first = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
+        let second = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
+        #expect(HydrangeaGateTraceFeed.engineSinkInstalls == installs + 2)
+        #expect(HydrangeaGateTraceFeed.engineSink === second)
+        // An engine still holding the first sink hands it nothing the node would see.
+        let observation = HydrangeaTraceObservation.brokerCredentialRead(
+            sessionID: session, label: "l", consumer: "c", atMs: 1)
+        first.observe(observation)
+        #expect(first.readout.rejectedAfterClose == 1)
+        second.observe(observation)
+        #expect(second.readout.rejectedAfterClose == 0)
+    }
+
+    @Test func theEngineSinkReadsDisabledWhileTheTraceIsOffAndActiveWhenItIsOn() {
+        let off = AppStore.replaceHydrangeaTraceEngineSink(over: engineSinkTrace(enabled: false))
+        off.observe(.brokerCredentialRead(sessionID: session, label: "l", consumer: "c", atMs: 1))
+        #expect(off.status == .disabled && off.readout.ignoredWhileDisabled == 1)
+        #expect(off.readout.delivered == 0)
+        let on = AppStore.replaceHydrangeaTraceEngineSink(over: engineSinkTrace(enabled: true))
+        #expect(on.status == .active)
+    }
+
     // MARK: Gate fields (A1)
 
     @Test func aRawGateEventKeepsItsSubjectCgroupGenerationAndDropCounter() {

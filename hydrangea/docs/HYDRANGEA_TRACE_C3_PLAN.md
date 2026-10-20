@@ -1654,6 +1654,28 @@ observable at any moment.
   - The engine feeds `HydrangeaNodeTrace.ingest` directly.
   - A1's kernel half, A3's providers and A5 move with it.
   - The app taps for agent and shell events stay until A3 (runtime) moves them.
+  - **[~] Built 2026-10-20 (uncommitted, Linux green, Darwin not run); the exec/stop half only.**
+    C1's E1 row has the detail.
+    - `HydrangeaWorkspaces/Trace/` holds `WorkspaceTraceSink` (a bounded queue over the port
+      `WorkspaceTraceIngestPort`) and the engines' observer. `HydrangeaNodeTrace` conforms to the
+      port, so the node needs no change to ingest.
+    - The Darwin, host-kernel and microVM container engines and the app's macOS VM engine report an
+      attributed exec once it runs, and a container stop, as ordinary `kernel` and `environment`
+      observations. They are filed under the exec's session and placed on its step by `atMs`.
+    - Engine records use the generation `engine:<n>` and their own sequence, never the gate's.
+    - A gated container's exec is held back, because the kernel reports it. A stop records coverage
+      `none` for the sessions that ran an exec there.
+    - With the trace off the sink reads `disabled`; a full queue is a `deliverySink` loss.
+    - **A1's kernel half, A3's providers and A5 did not move.** The gate coordinator's stream still
+      reaches the trace through the app (`feedHydrangeaTrace(gateEvents:)` and the environment tap),
+      so no tap was removed. `feedHydrangeaTrace(agentExec:)` has no caller; the agent-pid mark is A3's.
+    - **A1's acceptance (Darwin, trace on) must confirm:**
+      - a gated session container records each exec once;
+      - an unavailable gate's execs are not lost: `kernelReports` is `gate != nil`, not the
+        container's status, so they may be missing;
+      - a stop's `none` coverage is replaced by the gate's next `environment` after a restart;
+      - the engine's physical container name matches the gate's logical one;
+      - a disabled trace leaves the node's `processedBatches` at 0.
 - **E2. `hydrangead` traces without the app.** In D1, the runtime port's `shellObserved`, the
   runtime's agent events and the engines' kernel records all reach the same ingest.
 - **E3. C4's sources.** KVM microVMs, the Hyper-V utility VM, ES in macOS VM guests, and the Linux VM

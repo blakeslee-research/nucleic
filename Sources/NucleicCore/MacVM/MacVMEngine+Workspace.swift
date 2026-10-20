@@ -20,6 +20,11 @@ extension MacVMEngine: VMWorkspaceEngine {
 
     public func probe() async -> WorkspaceHostProfile { workspaceProfile() }
 
+    /// The trace's engine-side sink (C3 E1).
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        observer.setSink(sink)
+    }
+
     public func reconcileDisk(keep: WorkspaceKeepSet) async {
         await reconcileWorkspaceDisk(keep: keep)
     }
@@ -166,6 +171,11 @@ extension MacVMEngine {
             remoteBody: body, longRunning: longRunning != nil, logPath: longRunning?.logPath)
         if case .closed = exec.stdin { handle.closeStdin() }
         exec.report(.started)
+        // The trace (C3 E1). A guest has no kernel gate yet, so the engine's report of the exec is
+        // the only one; the handle's id is not a guest pid, so none is given.
+        observer.execStarted(
+            container: name, generation: nil, execID: UUID().uuidString, exec: exec, pid: nil,
+            kernelReports: false)
         return handle
     }
 }

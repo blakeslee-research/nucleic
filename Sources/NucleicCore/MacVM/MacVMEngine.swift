@@ -24,6 +24,11 @@ import Virtualization
 /// entitlement required is `com.apple.security.virtualization` (already carried by the app and the
 /// spike) — macOS guests use it too, and NAT networking needs no extra, restricted entitlement.
 public actor MacVMEngine {
+    /// Where the engine reports attributed execs and stops for the trace (C3 E1), installed through
+    /// ``setObservationSink(_:)``; a no-op without a sink.
+    /// Named as the shell feed names a guest (`mac-vm:<name>`), so both feeds agree on the id.
+    nonisolated let observer = WorkspaceEngineObserver(environmentKind: .macVM, namePrefix: "mac-vm:")
+
     /// One live macOS guest the engine is currently running.
     struct LiveVM {
         /// Distinguishes successive VZ instances that reuse the same clone name. Delegate stop
@@ -999,6 +1004,7 @@ public actor MacVMEngine {
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
         emitRegistryChanged()
+        observer.containerStopped(container: name, generation: nil)
     }
 
     /// Suspend the named running guest, **freeing its concurrency slot** so another VM can boot in its

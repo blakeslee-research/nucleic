@@ -21,6 +21,12 @@ enum HydrangeaGateTraceFeed {
     }
     static var environments: [Key: HydrangeaTraceEnvironment] = [:]
 
+    /// The sink the engines report attributed execs and stops through (C3 E1): one per node, so a
+    /// re-created node closes the previous node's before installing its own.
+    static var engineSink: WorkspaceTraceSink?
+    /// How many sinks have been installed this process, for the exactly-once-per-node check.
+    static var engineSinkInstalls = 0
+
     static func takeShed(total: UInt64) -> UInt64 {
         defer { lastShed = total }
         return total > lastShed ? total - lastShed : 0
@@ -113,6 +119,45 @@ extension AppStore {
         }
         observations += Self.hydrangeaTraceKernelObservations(events, fallbackNow: now())
         trace.ingest(observations)
+    }
+
+    // MARK: Engine observations (C3 E1)
+
+    /// Install the engines' observation sink over `trace`: the container engine and the macOS VM
+    /// engine report attributed execs and stops through it, as `kernel` and `environment`
+    /// observations the node files under the exec's session. Called once per node creation
+    /// (`AppStore+HydrangeaNode.swift`), so a re-created node replaces its predecessor's sink
+    /// rather than adding a second one; the engines hold one sink each.
+    ///
+    /// The sink is installed whatever the trace's setting: with the trace off it reports
+    /// `disabled` (``WorkspaceTraceSink/status``) and hands the node nothing. The kernel gate
+    /// reports the exec of a gated container itself, so the engine copy is held back for those
+    /// (`WorkspaceObservedExec.kernelReports`); what the engines add is the exec of an ungated
+    /// container, the macOS VM's execs, and a stop's coverage change.
+    @discardableResult
+    func installHydrangeaTraceEngineSink(_ trace: HydrangeaNodeTrace) -> WorkspaceTraceSink {
+        let sink = Self.replaceHydrangeaTraceEngineSink(over: trace)
+        let containerEngine = containerManager?.engine
+        #if os(macOS)
+        let vmManager = macVMManager
+        #endif
+        Task {
+            await containerEngine?.setObservationSink(sink)
+            #if os(macOS)
+            await vmManager?.setObservationSink(sink)
+            #endif
+        }
+        return sink
+    }
+
+    /// The process's one engine sink, over `trace`: the previous one (a re-created node's) is
+    /// closed, so an engine still holding it hands nothing to a node that is gone.
+    static func replaceHydrangeaTraceEngineSink(over trace: HydrangeaNodeTrace) -> WorkspaceTraceSink {
+        HydrangeaGateTraceFeed.engineSink?.close()
+        let sink = WorkspaceTraceSink(port: trace)
+        HydrangeaGateTraceFeed.engineSink = sink
+        HydrangeaGateTraceFeed.engineSinkInstalls += 1
+        return sink
     }
 
     // MARK: Broker credential reads (C3 A6)

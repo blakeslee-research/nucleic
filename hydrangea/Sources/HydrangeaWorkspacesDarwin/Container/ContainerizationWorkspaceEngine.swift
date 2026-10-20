@@ -150,6 +150,14 @@ public actor ContainerizationWorkspaceEngine {
     /// Independent of this actor's executor so confirmed-dead recovery can still request VZ stop.
     nonisolated private let emergencyVMs = ContainerEmergencyRegistry()
 
+    /// Where the engine reports attributed execs and stops for the trace (C3 E1). Installed through
+    /// ``setObservationSink(_:)``; a no-op without a sink.
+    nonisolated private let observer = WorkspaceEngineObserver()
+
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        observer.setSink(sink)
+    }
+
     /// One live container the engine is currently running.
     struct LiveContainer {
         let container: LinuxContainer
@@ -981,6 +989,11 @@ public actor ContainerizationWorkspaceEngine {
             exec.report(.starting, generation: generation)
             try await process.start()
             try Task.checkCancellation()
+            // The trace (C3 E1): an attributed exec is reported once it runs. The guest's gate
+            // reports the exec itself when one is configured, so the engine's copy is held back.
+            observer.execStarted(
+                container: name, generation: generation, execID: execID, exec: exec,
+                pid: Int32(process.pid), kernelReports: configuration.gate != nil)
             return ContainerizedProcessHandle(
                 process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
                 stdoutLines: outStream, stderrLines: errStream, stopWatch: live.stopWatch,
@@ -1054,6 +1067,7 @@ public actor ContainerizationWorkspaceEngine {
         try? network?.releaseInterface(name)
         syncBackgroundActivity()
         await configuration.gate?.containerStopped(name)
+        observer.containerStopped(container: name, generation: entry.container.generation)
     }
 
     /// The kernel gate transport for `name`'s current VM generation (vendored patch #21), or nil

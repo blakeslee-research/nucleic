@@ -165,6 +165,11 @@ public actor MacVMManager {
         }
     }
 
+    /// Install (or with `nil`, remove) the engine's trace sink (C3 E1); forwards to the engine.
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        await engine.setObservationSink(sink)
+    }
+
     /// Run `argv` inside the named VM over SSH, returning a process handle (forwards to the engine; no
     /// lifecycle effect). Satisfies the same ``ProcessHandle`` contract a host/container exec does.
     public func exec(

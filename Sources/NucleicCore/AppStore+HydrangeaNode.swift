@@ -299,6 +299,7 @@ extension AppStore {
         configureLeasedWorkspaces(node: node)
         installHydrangeaTraceShellFeed(node.trace)
         installHydrangeaTraceAgentFeed(node.trace)
+        installHydrangeaTraceEngineSink(node.trace)
         installHydrangeaTraceHydration(node.trace)
         hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
