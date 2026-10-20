@@ -116,6 +116,7 @@ public final class LANChannel: FrameChannel, @unchecked Sendable {
     private let accumulator = FrameAccumulator()
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
+    private let backlog = OutboundBacklog()
 
     init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
@@ -140,8 +141,17 @@ public final class LANChannel: FrameChannel, @unchecked Sendable {
 
     public func frames() -> AsyncStream<Data> { stream }
 
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
     public func send(_ frame: Data) {
-        connection.send(content: WireFraming.frame(frame), completion: .idempotent)
+        // Network.framework queues every send in process memory until the peer's receive window
+        // takes it, so the completion is the only signal of how far behind the peer is.
+        let framed = WireFraming.frame(frame)
+        let count = framed.count
+        backlog.enqueued(count)
+        connection.send(content: framed, completion: .contentProcessed { [backlog] _ in
+            backlog.written(count)
+        })
     }
 
     public func close() {

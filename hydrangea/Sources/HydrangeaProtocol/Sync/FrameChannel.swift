@@ -19,9 +19,29 @@ public protocol FrameChannel: AnyObject, Sendable {
     /// method, keeping the Noise per-direction nonce order identical to the wire order.
     func send(_ frame: Data)
     func close()
+    /// Bytes handed to `send` that the transport has not finished writing yet (length prefixes
+    /// included), or nil when the channel cannot tell. `send` never blocks, so a peer that drains
+    /// slower than the host writes grows this without bound; `ConnectionHandler` reads it to defer
+    /// wholesale snapshots and to drop a connection that falls too far behind.
+    var outboundBacklogBytes: Int? { get }
 }
 
 extension FrameChannel {
     /// Default: a channel doesn't know its transport. Host-accepted channels override this.
     public var transport: SyncTransportHint? { nil }
+    /// Default: a channel doesn't track its write queue. Host-accepted channels override this.
+    public var outboundBacklogBytes: Int? { nil }
+}
+
+/// The write-queue byte count behind `FrameChannel.outboundBacklogBytes`: `enqueued` when a frame
+/// is handed to the transport, `written` from the transport's completion for that frame.
+public final class OutboundBacklog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = 0
+
+    public init() {}
+
+    public var bytes: Int { lock.withLock { pending } }
+    public func enqueued(_ count: Int) { lock.withLock { pending += count } }
+    public func written(_ count: Int) { lock.withLock { pending = max(0, pending - count) } }
 }

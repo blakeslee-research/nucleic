@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import HydrangeaProtocol
+import HydrangeaTestSupport
 
 @testable import HydrangeaMesh
 
@@ -75,6 +76,51 @@ struct NIOLANTransportTests {
         #expect(withUnsafeBytes(of: &length) { write(fd, $0.baseAddress, 4) } == 4)
         var serverFrames = server.frames().makeAsyncIterator()
         #expect(await serverFrames.next() == nil)
+    }
+
+    @Test("The outbound backlog counts bytes a non-reading peer has not taken, then drains")
+    func outboundBacklogTracksUnwrittenBytes() async throws {
+        let listener = NIOLANListener(preferredPorts: [0], bindHost: "127.0.0.1")
+        let accepted = try listener.start()
+        defer { listener.stop() }
+        let port = try #require(listener.assignedPort)
+
+        // A raw socket that reads nothing until the test drains it.
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(connected == 0)
+        var acceptedIterator = accepted.makeAsyncIterator()
+        let server = try #require(await acceptedIterator.next())
+        #expect(server.outboundBacklogBytes == 0)
+
+        // 32 MiB, far more than loopback socket buffers hold, so most of it stays queued.
+        let frame = Data(count: 4 * 1024 * 1024)
+        let frames = 8
+        for _ in 0..<frames { server.send(frame) }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect((server.outboundBacklogBytes ?? 0) > 8 * 1024 * 1024)
+
+        var remaining = frames * (frame.count + 4)
+        var buffer = [UInt8](repeating: 0, count: 1 << 16)
+        while remaining > 0 {
+            let count = read(fd, &buffer, buffer.count)
+            guard count > 0 else { break }
+            remaining -= count
+        }
+        #expect(remaining == 0)
+        let drained = await poll { server.outboundBacklogBytes == 0 ? [true] : [] }
+        #expect(drained.first == true)
+        server.close()
     }
     #endif
 

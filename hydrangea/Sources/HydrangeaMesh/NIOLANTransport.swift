@@ -153,6 +153,7 @@ public final class NIOLANChannel: FrameChannel, @unchecked Sendable {
     private let channel: any Channel
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
+    private let backlog = OutboundBacklog()
 
     fileprivate init(
         channel: any Channel, frames: AsyncStream<Data>,
@@ -202,12 +203,18 @@ public final class NIOLANChannel: FrameChannel, @unchecked Sendable {
 
     public func frames() -> AsyncStream<Data> { stream }
 
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
     public func send(_ frame: Data) {
         // `writeAndFlush` off the loop enqueues in call order, which is the Noise nonce order the
         // caller's actor produced.
         var buffer = channel.allocator.buffer(capacity: frame.count + 4)
         buffer.writeBytes(WireFraming.frame(frame))
-        channel.writeAndFlush(buffer, promise: nil)
+        let count = buffer.readableBytes
+        backlog.enqueued(count)
+        let promise = channel.eventLoop.makePromise(of: Void.self)
+        promise.futureResult.whenComplete { [backlog] _ in backlog.written(count) }
+        channel.writeAndFlush(buffer, promise: promise)
     }
 
     public func close() {
