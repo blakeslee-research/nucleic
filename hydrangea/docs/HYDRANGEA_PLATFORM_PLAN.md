@@ -207,7 +207,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | done 2026-10-20, uncommitted, pending the Darwin CI leg (P8's remainder: the token proxy and translation engine moved into `HydrangeaPluginClaude` as its `AgentModelProxy`, with host spellings injected and a Linux streaming leg that found and fixed two corelibs-only proxy defects; `PlatformToolEventPort` removed; P12's doc paths updated; D1 slice 4b committed in 1e31334f2). History: P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18 (committed in 92eab9d5e0); P11b built 2026-10-19, uncommitted, Linux green: the five backends moved into their plugins, each built from the kit's `AgentBackendHost` plus plugin host data, with app-side adapters only, per-lessee container token-proxy attribution, and `loadUnavailableBackendSessions` on `SessionMetadataStore`) |
+| A2 Backends become plugins | XL | DONE 2026-10-20, pending the Darwin CI leg (P12). Close-out in 1203fce92 (P8's remainder: the token proxy and translation engine moved into `HydrangeaPluginClaude` as its `AgentModelProxy`, with host spellings injected and a Linux streaming leg that found and fixed two corelibs-only proxy defects; `PlatformToolEventPort` removed; P12's doc paths updated; D1 slice 4b committed in 1e31334f2). History: P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18 (committed in 92eab9d5e0); P11b built 2026-10-19, uncommitted, Linux green: the five backends moved into their plugins, each built from the kit's `AgentBackendHost` plus plugin host data, with app-side adapters only, per-lessee container token-proxy attribution, and `loadUnavailableBackendSessions` on `SessionMetadataStore`) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -508,9 +508,9 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; picker, iOS, doc todo |
+| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); iOS, doc todo |
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
-| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
+| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
 
@@ -1714,8 +1714,9 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 
 ## Risks
 
-- **F2's cutover gate is set by fleet measurement**, not engineering effort. Everything in A, C1,
-  C3 and D1 waits on it.
+- **F2's cutover gate was set by fleet measurement**, not engineering effort. *Historical:* A, C1,
+  C3 and D1 waited on it until the flip. The Mesh Viewer fleet gate passed and the v2 and
+  dual-write switches went on 2026-10-10, so that wait is over.
 - **A2 is XL.** The Claude backend is deeply tied to app machinery.
 - **Mid-turn resume (F4) may fail for a backend.** That backend then needs a native loop, the
   biggest possible schedule hit.
@@ -1736,11 +1737,20 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 
 ## Open questions
 
-1. **Automatic failover default.** AGENT_RESUSCITATION's 2026-10-05 decision made it opt-in. With
-   standby on for every session, this plan proposes **on for standby-covered sessions**. Not yet
-   confirmed.
+1. **Automatic failover default.** Should failover turn **on for standby-covered sessions**? It
+   stays opt-in per project (`resuscitationPolicy.automaticProjectIDs`) under AGENT_RESUSCITATION
+   decision 5 (2026-10-05). This plan once proposed the change; it is not decided. The 2026-10-20
+   "on by default" decision covers final-path staging (`nucleic.resuscitation.stageAtFinalPath`),
+   not failover.
 2. **Sub-second eligibility thresholds.** Proposal: p99 RTT ≤ 5 ms over 60 s on a direct LAN/wired
    path, both ends on AC. Final numbers come from F4.
 3. **The app's node.** Proposal: the app keeps its in-process node; attaching to a local
    `hydrangead` waits until after D2.
 4. **Licensing.** Needed before the consolidated child repo is made visible to anyone.
+5. **C5 P11 run leases.** Keep and build run leases (the agent CLI in a remote workspace, with its
+   endpoint tunnel and credentials proxy) after D1, or defer them because a session move already
+   covers the need? C5 decision 2 (2026-10-16) builds them only if a session move does not already cover the need.
+6. **D1 transcript retention.** Retain full history until the session is removed (the default in
+   the Mac's transcript mirror, [SDK_DESIGN §5.5](HYDRANGEA_SDK_DESIGN.md)), or cap each daemon
+   session at a per-session limit with a truncation marker? Today the daemon's store keeps only the
+   latest `sessions.eventBacklog` (2048) events per session; the full transcript is D2's store work.
