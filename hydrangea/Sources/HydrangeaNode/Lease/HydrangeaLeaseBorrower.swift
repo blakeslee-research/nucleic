@@ -596,21 +596,28 @@ actor HydrangeaLeaseBorrower: WorkspaceLeaseClient {
     /// Waits until the trace ring the lease's (adopting) grant promised is in the owner's trace:
     /// the point at which B7's redo decision may read the interrupted step by the grantor's
     /// evidence. True at once for a grant that promised none. False if the lease is not held (or
-    /// ends meanwhile), or `timeout` seconds of the node clock pass first.
+    /// ends meanwhile), `timeout` seconds of the node clock pass first, or the waiting task is
+    /// cancelled (a caller with its own deadline, on any clock, ends the wait with it).
     func awaitAdoptedTrace(leaseID: UUID, timeout: TimeInterval = 10) async -> Bool {
         guard table.held[leaseID] != nil else { return false }
         if traceComplete(leaseID) { return true }
         let id = UUID()
         let clock = clock
-        return await withCheckedContinuation { continuation in
-            let expiry = Task { [weak self] in
-                do { try await clock.sleep(.milliseconds(Int64((timeout * 1000).rounded(.up)))) } catch {
-                    return
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let expiry = Task { [weak self] in
+                    do { try await clock.sleep(.milliseconds(Int64((timeout * 1000).rounded(.up)))) } catch {
+                        return
+                    }
+                    await self?.expireTraceWaiter(leaseID, id)
                 }
-                await self?.expireTraceWaiter(leaseID, id)
+                traceWaiters[leaseID, default: [:]][id] = TraceWaiter(
+                    continuation: continuation, timeout: expiry)
+                // Cancelled before the waiter was registered: the handler found nothing to end.
+                if Task.isCancelled { expireTraceWaiter(leaseID, id) }
             }
-            traceWaiters[leaseID, default: [:]][id] = TraceWaiter(
-                continuation: continuation, timeout: expiry)
+        } onCancel: {
+            Task { [weak self] in await self?.expireTraceWaiter(leaseID, id) }
         }
     }
 

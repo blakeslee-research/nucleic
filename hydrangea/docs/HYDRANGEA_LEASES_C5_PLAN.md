@@ -1530,7 +1530,9 @@ keeps its ring (it is the evidence for the lease that adopts the guest) and take
 
 **Adoption and B7.** At an adopting grant (`adoptTrace`, taken before the grantor's first
 suspension) the fenced lease's ring becomes the new lease's, renumbered and unsent, and the grant
-carries `traceThrough` (the ring's tip). The events and the loss marker, if any, follow the grant on
+carries `traceThrough` (the ring's tip). The renumbered ring is held out of the flush's reach and
+installed in the same step that queues the grant (no suspension between), so the events can never
+be on the wire ahead of it. The events and the loss marker, if any, follow the grant on
 the new lease with the new owner's generation. The adopting borrower waits for them with
 `awaitAdoptedTrace` (`HydrangeaNode.awaitAdoptedLeaseTrace`): true once everything the grant promised
 is in the owner's trace (at once when it promised nothing), false if the lease ends or the node
@@ -1550,6 +1552,22 @@ evidence. This ring is **not** B5's standby lane tail: `LaneFrame.traceTail` is 
 numbering to 1, so the next events were all deduplicated away by the owner, silently. The ring is kept
 for the lease's life. (2) A ring adopted after a partial acknowledgement began at a position past the
 new receiver's cursor, which read as a hole and produced a false loss marker. Adoption renumbers.
+(3) *An intermittent hang of the two adoption tests in whole-package runs (wave 23 verifier).* The
+adopted ring went live in `traceRings` at `adoptTrace`, before the grantor's awaits (releasing the
+retired lease, re-pointing the lane checkout) and before `send(.grant)`. Any input from the borrower
+in that window (an `ack`, a `release`, a mux resync) kicks the view's drain, and the flush sent the
+ring's trace first. The hang did not reproduce on the unfixed tree (3 whole-target runs, 1
+whole-package run, 15 trace-suite runs under CPU load); the ordering was shown by a gated-release
+test, not by catching the race. The owner holds no such lease until the
+grant arrives, so the table dropped the batch; the ring counted it sent, and the only resend is
+`resendStaleTrace` on a heartbeat interval, a tick the mesh's virtual clock never delivers, so
+`awaitAdoptedTrace` (whose timeout is on the same clock) never returned. A cancelled test did not
+help either: the wait's continuation did not observe cancellation. Fixed at the cause: the adopted
+ring is installed with the grant (`admit`, `adoptTrace` returns it instead of installing it), pinned
+by `adoptedTraceFollowsItsGrant` (red before the fix: the trace frame preceded the grant). The wait
+now ends with its task (`withTaskCancellationHandler`, and a task cancelled before it registers),
+and the two adoption tests wait through a real-time deadline that cancels it and fails with the
+position the owner had reached, so a lost delivery fails instead of hanging the process.
 
 **Residuals.** (1) The ring is memory only: a grantor restart (a new epoch ends the lease anyway)
 loses it. (2) The owner's and the grantor's wall clocks place events: skew within the late grace

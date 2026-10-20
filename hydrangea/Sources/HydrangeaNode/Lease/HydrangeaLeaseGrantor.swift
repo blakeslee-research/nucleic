@@ -388,8 +388,9 @@ actor HydrangeaLeaseGrantor {
                 emulated: resolution.emulated, guestWorktreePath: resolution.guestWorktreePath,
                 now: clock.now())
             // An adoption inherits the fenced lease's undelivered trace (C5 §8.16): taken before
-            // any suspension, while the fenced lease is still the ring's owner of record.
-            let grant = adoptTrace(for: offer, grant: recorded.grant)
+            // any suspension, while the fenced lease is still the ring's owner of record. It is
+            // held here, out of every flush's reach, until the grant is queued (below).
+            let (grant, inherited) = adoptTrace(for: offer, grant: recorded.grant)
             if let retired = recorded.retiredPrior { await serving.release(retired) }
             if let worktree = offer.spec.worktree, worktree.sessionID == offer.sessionID {
                 laneInfo[offer.leaseID] = HydrangeaLeaseLaneGrant(
@@ -406,6 +407,14 @@ actor HydrangeaLeaseGrantor {
                 }
             }
             // The grant says how far the inherited trace runs; its events follow on this lease.
+            // The ring goes live in the step that queues the grant, with no suspension between:
+            // the awaits above let any input kick a flush, and a ring already live then put its
+            // events on the wire ahead of the grant, to an owner that holds no such lease yet and
+            // drops them (the ring counts them sent and sends them again only after a heartbeat
+            // interval without an ack).
+            if let inherited, table.entry(offer.leaseID)?.isLive == true {
+                traceRings[offer.leaseID] = inherited
+            }
             send(.grant(grant), to: borrower)
         } catch let refusal as WorkspaceLeaseRefusalError {
             refuse(offer, refusal.reason, detail: refusal.detail, to: borrower)
@@ -917,20 +926,22 @@ actor HydrangeaLeaseGrantor {
     /// An adopting grant: the fenced lease's ring becomes the new lease's, renumbered from 1 and
     /// unsent (the events and, when the ring overflowed, its loss marker), and the grant names
     /// the position the new owner will have ingested them through. The fenced lease is retired.
+    /// The ring is returned, not installed: it goes live with the grant (see `admit`), because a
+    /// trace frame ahead of the grant reaches an owner that does not hold the lease yet.
     private func adoptTrace(for offer: WorkspaceLeaseOffer, grant: WorkspaceLeaseGrant)
-        -> WorkspaceLeaseGrant
+        -> (grant: WorkspaceLeaseGrant, ring: LeaseTraceRing?)
     {
         guard let prior = offer.adopt?.priorLeaseID, var ring = traceRings.removeValue(forKey: prior)
-        else { return grant }
+        else { return (grant, nil) }
         traceSentAt[prior] = nil
-        guard !ring.isEmpty else { return grant }
+        guard !ring.isEmpty else { return (grant, nil) }
         ring.renumber()
-        traceRings[offer.leaseID] = ring
-        return WorkspaceLeaseGrant(
+        let adopting = WorkspaceLeaseGrant(
             hold: grant.hold, grantorDeviceID: grant.grantorDeviceID,
             borrowerDeviceID: grant.borrowerDeviceID, grantorEpoch: grant.grantorEpoch,
             architecture: grant.architecture, emulated: grant.emulated,
             guestWorktreePath: grant.guestWorktreePath, grantedAt: grant.grantedAt,
             traceThrough: ring.tip)
+        return (adopting, ring)
     }
 }

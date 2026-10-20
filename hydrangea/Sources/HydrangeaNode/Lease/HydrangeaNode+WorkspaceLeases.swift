@@ -147,8 +147,8 @@ extension HydrangeaNode {
 
     /// Waits for the trace a fenced lease left, which the adopting lease's grant promised, to be in
     /// this node's trace (true at once when none was promised; false if the lease is not held or
-    /// the wait passes `timeout` seconds). A new owner calls it after adopting, before B7's redo
-    /// decision reads the interrupted step.
+    /// the wait passes `timeout` seconds of the node clock, or the calling task is cancelled). A new
+    /// owner calls it after adopting, before B7's redo decision reads the interrupted step.
     public func awaitAdoptedLeaseTrace(leaseID: UUID, timeout: TimeInterval = 10) async -> Bool {
         guard let borrower = leaseBorrower else { return false }
         return await borrower.awaitAdoptedTrace(leaseID: leaseID, timeout: timeout)

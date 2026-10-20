@@ -325,6 +325,28 @@ struct HydrangeaLeaseTraceRingTests {
 
     // MARK: Adoption and B7
 
+    /// Waits for the adopted trace on a real-time deadline. The lease timers (and the wait's own
+    /// timeout) run on the mesh's virtual clock, which nothing here advances, so a trace that never
+    /// comes would hang the test: the deadline cancels the wait instead, and the test fails with
+    /// what the owner had ingested.
+    func adoptedTraceArrived(
+        _ owner: HydrangeaLeaseBorrower, _ leaseID: UUID, within seconds: Int = 30
+    ) async -> Bool {
+        let waiter = Task { await owner.awaitAdoptedTrace(leaseID: leaseID, timeout: 3_600) }
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(seconds))
+            waiter.cancel()
+        }
+        defer { deadline.cancel() }
+        let arrived = await waiter.value
+        if !arrived {
+            let through = await owner.traceIngestedThrough(leaseID)
+            Issue.record(
+                "the adopted trace did not arrive in \(seconds) s (ingested through \(through))")
+        }
+        return arrived
+    }
+
     /// The takeover: the dead owner's lease (generation 1) held events its owner never took; the
     /// new owner (generation 2, the trace `T` here) adopts the guest. Returns what the adopting
     /// borrower's trace holds and B7's decision once the adopted trace is in.
@@ -375,7 +397,7 @@ struct HydrangeaLeaseTraceRingTests {
             leaseID: UUID(), sessionID: F.session, ownerGeneration: 2, spec: F.spec(),
             adopt: WorkspaceLeaseAdoption(priorLeaseID: first.id))
         let second = try await owner.offer(adopting, to: F.grantorID)
-        let adopted = await owner.awaitAdoptedTrace(leaseID: second.id, timeout: 30)
+        let adopted = await adoptedTraceArrived(owner, second.id)
         let decision = await decide(trace)
 
         // The fenced lease's ring is the new lease's now, and drains once acknowledged.
@@ -485,7 +507,7 @@ struct HydrangeaLeaseTraceRingTests {
                 leaseID: UUID(), sessionID: F.session, ownerGeneration: 2, spec: F.spec(),
                 adopt: WorkspaceLeaseAdoption(priorLeaseID: first.id)),
             to: F.grantorID)
-        #expect(await owner.awaitAdoptedTrace(leaseID: second.id, timeout: 30))
+        #expect(await adoptedTraceArrived(owner, second.id))
         #expect(await owner.traceIngestedThrough(second.id) == 2, "renumbered from 1")
 
         let stored = try await trace.storedEvents(sessionID: F.session)
@@ -508,5 +530,174 @@ struct HydrangeaLeaseTraceRingTests {
         }
         #expect(result.decision.action == .ask)
         #expect(result.decision.reasons.contains(.networkReach))
+    }
+
+    // MARK: Order on the wire, and the wait's own bounds
+
+    /// Records the frames the grantor queues on a lease view, in order.
+    final class FrameSink: HydrangeaLeaseChannelSink, @unchecked Sendable {
+        private let lock = NSLock()
+        private var log: [WorkspaceLeaseEvent] = []
+        let path = LiveViewPath(pathClass: .local, budgetBytesPerSecond: nil)
+        var isCongested: Bool { false }
+        var isOpen: Bool { true }
+        func waitForCredit() async {}
+
+        func emit(epoch: String, mode: LiveViewFrameMode, body: JSONValue, blob: Data?) -> UInt64? {
+            lock.withLock {
+                if let event = try? WorkspaceLeaseEvent(body: body) { log.append(event) }
+                return UInt64(log.count)
+            }
+        }
+
+        var events: [WorkspaceLeaseEvent] { lock.withLock { log } }
+    }
+
+    /// A provider whose releases wait for the test once held: the grantor suspends inside an
+    /// adopting grant (it releases the retired lease there), where any other input may run.
+    final class GatedServing: WorkspaceLeaseServing, @unchecked Sendable {
+        private let base = FakeLeaseServing()
+        private let lock = NSLock()
+        private var gated = false
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+
+        func hold() { lock.withLock { gated = true } }
+        /// A release is waiting for ``open()``.
+        var isWaiting: Bool { lock.withLock { !waiting.isEmpty } }
+
+        func open() {
+            let all = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+                gated = false
+                defer { waiting = [] }
+                return waiting
+            }
+            for continuation in all { continuation.resume() }
+        }
+
+        var leasableClasses: Set<WorkspaceClass> { get async { await base.leasableClasses } }
+
+        func acquire(_ offer: WorkspaceLeaseOffer, adopting: WorkspaceLease?) async throws
+            -> (lease: WorkspaceLease, resolution: WorkspaceLeaseResolution)
+        {
+            try await base.acquire(offer, adopting: adopting)
+        }
+
+        func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle {
+            try await base.exec(exec, in: lease)
+        }
+
+        func release(_ lease: WorkspaceLease) async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                let proceed = lock.withLock { () -> Bool in
+                    guard gated else { return true }
+                    waiting.append(continuation)
+                    return false
+                }
+                if proceed { continuation.resume() }
+            }
+            await base.release(lease)
+        }
+    }
+
+    @Test("An adopted ring is queued behind its grant: an input that lands while the grantor releases the retired lease cannot put the events ahead of it")
+    func adoptedTraceFollowsItsGrant() async throws {
+        let clock = HydrangeaDrillVirtualClock(start: F.t0)
+        let serving = GatedServing()
+        let grantor = HydrangeaLeaseGrantor(
+            deviceID: F.grantorID, serving: serving, servedClasses: [.linuxVM],
+            clock: clock.nodeClock)
+        let sink = FrameSink()
+        _ = await grantor.attach(borrower: F.borrowerID, sink: sink, resume: nil)
+
+        // The dead owner's lease holds two events its owner never took.
+        let first = F.offer(generation: 1)
+        await grantor.receive(.offer(first), blob: nil, from: F.borrowerID)
+        #expect(await grantor.noteTrace(leaseID: first.leaseID, events: Self.writes(1...2)))
+
+        // The new owner adopts. The grantor is inside the grant (releasing the retired lease)
+        // when the owner's next input arrives and wakes the view's drain.
+        serving.hold()
+        let second = WorkspaceLeaseOffer(
+            leaseID: UUID(), sessionID: F.session, ownerGeneration: 2, spec: F.spec(),
+            adopt: WorkspaceLeaseAdoption(priorLeaseID: first.leaseID))
+        let adopting = Task { await grantor.receive(.offer(second), blob: nil, from: F.borrowerID) }
+        #expect(await leaseEventually { serving.isWaiting })
+        await grantor.receive(.ack(LeaseChannelAck()), blob: nil, from: F.borrowerID)
+        try await Task.sleep(for: .milliseconds(200))
+        serving.open()
+        await adopting.value
+
+        @Sendable func isGrant(_ event: WorkspaceLeaseEvent) -> Bool {
+            if case .grant(let grant) = event { return grant.leaseID == second.leaseID }
+            return false
+        }
+        @Sendable func isTrace(_ event: WorkspaceLeaseEvent) -> Bool {
+            if case .trace(let batch) = event { return batch.leaseID == second.leaseID }
+            return false
+        }
+        #expect(await leaseEventually { sink.events.contains(where: isTrace) })
+        let events = sink.events
+        let grantIndex = try #require(events.firstIndex(where: isGrant))
+        let traceIndex = try #require(events.firstIndex(where: isTrace))
+        #expect(grantIndex < traceIndex, "the owner holds the lease before it is sent its events")
+        guard case .grant(let grant) = events[grantIndex] else { return }
+        #expect(grant.traceThrough == 2)
+        // And once: nothing was sent early to be sent again.
+        #expect(events.filter(isTrace).count == 1)
+    }
+
+    @Test("Waiting for an adopted trace that does not come ends with the waiting task, not with a virtual clock nothing advances")
+    func awaitingAnAdoptedTraceEndsWithItsTask() async throws {
+        let mesh = try await LeaseTestMesh.make()
+        defer { Task { await mesh.stop() } }
+        let grantor = try await mesh.grantor()
+        let deadSink = Sink(accepting: false)
+        let dead = mesh.borrower(over: try await mesh.connect(), traceIngest: deadSink.ingest)
+        let first = try await dead.offer(F.offer(generation: 1), to: F.grantorID)
+        _ = await grantor.noteTrace(leaseID: first.id, events: Self.writes(1...2))
+        #expect(await leaseEventually { deadSink.calls.flatMap(\.events).count >= 2 })
+        await dead.stop()
+
+        // The new owner's trace takes nothing: the adopted events are promised and never settle.
+        let sink = Sink(accepting: false)
+        let owner = mesh.borrower(over: try await mesh.reconnect(), traceIngest: sink.ingest)
+        let second = try await owner.offer(
+            WorkspaceLeaseOffer(
+                leaseID: UUID(), sessionID: F.session, ownerGeneration: 2, spec: F.spec(),
+                adopt: WorkspaceLeaseAdoption(priorLeaseID: first.id)),
+            to: F.grantorID)
+        #expect(await leaseEventually { !sink.calls.isEmpty })
+
+        let answered = Latch()
+        let waiter = Task { () -> Bool in
+            let answer = await owner.awaitAdoptedTrace(leaseID: second.id, timeout: 3_600)
+            answered.set()
+            return answer
+        }
+        // Let the wait register; its timeout is on the virtual clock, which nothing advances.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(!answered.isSet)
+        waiter.cancel()
+        #expect(await leaseEventually { answered.isSet }, "the cancelled wait ends")
+        if answered.isSet { #expect(await waiter.value == false) }
+
+        // A wait that starts cancelled does not register at all.
+        let lateAnswered = Latch()
+        let late = Task { () -> Bool in
+            withUnsafeCurrentTask { $0?.cancel() }
+            let answer = await owner.awaitAdoptedTrace(leaseID: second.id, timeout: 3_600)
+            lateAnswered.set()
+            return answer
+        }
+        #expect(await leaseEventually { lateAnswered.isSet })
+        if lateAnswered.isSet { #expect(await late.value == false) }
+        await owner.stop()
+    }
+
+    final class Latch: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func set() { lock.withLock { value = true } }
+        var isSet: Bool { lock.withLock { value } }
     }
 }
