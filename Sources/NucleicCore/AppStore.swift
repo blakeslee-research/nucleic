@@ -12011,7 +12011,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
         }
         commandLog.notice(
-            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(op.label, privacy: .public)")
+            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
     }
 
     /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
@@ -12064,7 +12064,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // no residue to capture. The Hydrashell Viewer's in-flight row above is the whole point of
             // it; here it is a trace line, and the `exec` that follows does the real work.
             commandLog.debug(
-                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=exec-start argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public)")
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=hydrashell kind=exec-start argv=\(CommandLabelRedaction.redact(argv: argv), privacy: .public) cwd=\(cwd, privacy: .public)")
         case .exec(let argv, let cwd, let exitCode, let durationMs, _):
             guard let head = argv.first else { return }
             if head == "git" {
@@ -12145,7 +12145,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for call in calls {
             if case .exec(let argv, let cwd, let exitCode, _, _) = call.kind {
                 commandLog.debug(
-                    "CMDTRACE origin=\(origin, privacy: .public) src=hydrashell kind=exec argv=\(argv.joined(separator: " "), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
+                    "CMDTRACE origin=\(origin, privacy: .public) src=hydrashell kind=exec argv=\(CommandLabelRedaction.redact(argv: argv), privacy: .public) cwd=\(cwd, privacy: .public) exit=\(exitCode, privacy: .public)"
                 )
             }
         }
