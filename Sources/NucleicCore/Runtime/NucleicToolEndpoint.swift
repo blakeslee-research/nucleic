@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import HydrangeaToolServer
 import HydrangeaPluginCodex
 import HydrangeaPluginGrok

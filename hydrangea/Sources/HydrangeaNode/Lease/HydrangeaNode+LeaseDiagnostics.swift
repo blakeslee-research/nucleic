@@ -82,12 +82,14 @@ extension HydrangeaNode {
     /// has started. A served lease without a lane checkout (no worktree) is not listed: the grantor
     /// keeps no readable record of it outside its private table (a follow-up for its owner).
     public func leaseDiagnostics() async -> HydrangeaLeaseDiagnostics {
-        var parked: [UUID: Int] = [:]
+        // An immutable, Sendable snapshot: the grantor's closures below run across isolation.
+        var counts: [UUID: Int] = [:]
         if let service = laneService {
             for record in await service.leaseParkedEdits() {
-                parked[record.provenance.leaseID, default: 0] += 1
+                counts[record.provenance.leaseID, default: 0] += 1
             }
         }
+        let parked = counts
         var diagnostics = HydrangeaLeaseDiagnostics()
         if let borrower = leaseBorrower {
             diagnostics.pendingOffers = await borrower.pendingOfferCount()
