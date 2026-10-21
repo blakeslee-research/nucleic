@@ -157,7 +157,7 @@
   },
   {
     "prompt": "Small fix: the date badge shows tomorrow",
-    "purpose": "debugging"
+    "purpose": "quickFix"
   },
   {
     "prompt": "Extract the parsing logic into its own module",

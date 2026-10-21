@@ -2438,6 +2438,12 @@ struct AppStoreTests {
                 name: "demo", rootPath: repo.root, defaultBranch: "main"))
             sessionID = try await store.createSession(in: project, title: "kept", prompt: "go")
             await waitFor { store.summaries.first { $0.id == sessionID }?.status == .awaitingInput }
+            // Let the turn's async classification land before archiving — a late
+            // `setDisposition` persist would otherwise overwrite the archived row and leave the
+            // chat ineligible for the sweep below.
+            await waitFor {
+                store.summaries.first { $0.id == sessionID }?.disposition == .completed
+            }
             await store.setSessionArchived(sessionID, true)
         }
 

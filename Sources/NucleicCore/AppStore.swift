@@ -18006,7 +18006,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // pass retries. Detached so neither the archive I/O nor gzip runs a single
             // cycle on the main actor.
             await Task.detached(priority: .background) {
-                try? SessionStorageArchiver.compress(sessionDir: dir)
+                do {
+                    try SessionStorageArchiver.compress(sessionDir: dir)
+                } catch {
+                    NSLog("%@", "Session storage compression failed for \(id.rawValue): \(error)")
+                }
             }.value
             self?.sessionStorageMaintenanceTasks[id] = nil
         }

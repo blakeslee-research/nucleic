@@ -280,7 +280,17 @@ struct PurposeMLClassifierTests {
     /// Runs the shipped runtime—not PyTorch or ONNX—over the canonical frozen corpus. This is
     /// intentionally a normal Darwin test: a tokenizer or Core ML conversion drift must block a
     /// release, and the warm model evaluates the ~1.2K prompts in only a few seconds.
-    @Test func bundledW8A8MeetsFrozenRuntimeGates() async throws {
+    ///
+    /// `frozen-test-v1.jsonl` is gitignored, so the gate runs only where that data is present
+    /// and is skipped (not failed) elsewhere.
+    @Test(.enabled(
+        if: FileManager.default.fileExists(
+            atPath: URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent()
+                .appendingPathComponent("ml/purpose-classifier/data/frozen-test-v1.jsonl").path),
+        "ml/purpose-classifier/data/frozen-test-v1.jsonl is gitignored and absent"))
+    func bundledW8A8MeetsFrozenRuntimeGates() async throws {
         let defaults = UserDefaults.standard
         let oldEnabled = defaults.object(forKey: PurposeMLClassifier.enabledKey)
         let oldModel = defaults.object(forKey: PurposeMLClassifier.modelKey)
