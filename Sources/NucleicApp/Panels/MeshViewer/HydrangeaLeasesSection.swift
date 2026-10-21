@@ -1,5 +1,6 @@
 import SwiftUI
 import NucleicCore
+import HydrangeaNode
 
 /// The Mesh Viewer's **Workspace leases** section (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §8.20):
 /// the workspaces this Mac borrows from other devices and the ones it lends them, each with who
