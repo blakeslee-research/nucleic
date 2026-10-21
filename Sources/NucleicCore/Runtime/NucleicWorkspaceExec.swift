@@ -290,7 +290,7 @@ public final class NucleicLeasedWorkspaces: @unchecked Sendable {
             name: exec.logicalName, guestOS: exec.guestOS, cpus: exec.cpus, memoryGiB: exec.memoryGiB,
             workdir: exec.workdir, idleTimeout: 600, guestUser: ""))
         return try await run(
-            spec, key: Key(session: exec.session, name: "vm:" + exec.logicalName),
+            spec, key: Key(session: exec.session, name: "vm:\(exec.guestOS.rawValue):" + exec.logicalName),
             session: exec.session, argv: exec.argv, workdir: exec.workdir, provider: provider,
             wiring: wiring)
     }
