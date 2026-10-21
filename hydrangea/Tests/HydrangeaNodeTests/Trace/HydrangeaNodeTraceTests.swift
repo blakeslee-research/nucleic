@@ -443,4 +443,35 @@ struct HydrangeaNodeTraceTests {
         await trace.process([.agent(sessionID: Self.session, signal: .runStarted, atMs: rig.nowMs)])
         #expect(await trace.diagnostics.unattributedObservations == 1)
     }
+
+    /// C3 A6: a broker serve is one `credentialRead(via: broker)` in the named session's trace, with
+    /// the consumer as the process and the label as the whole of what is named; no path, no value.
+    @Test func aBrokerCredentialReadIsAttributedToItsSessionAlone() async throws {
+        let rig = try HydrangeaNodeTraceRig()
+        rig.own(Self.session)
+        rig.own(Self.other)
+        let trace = rig.trace()
+        let t0 = rig.nowMs
+        await trace.process([
+            .agent(sessionID: Self.session, signal: .runStarted, atMs: t0),
+            .brokerCredentialRead(
+                sessionID: Self.session, label: "claude-oauth-token", consumer: "claude-token-proxy",
+                atMs: t0 + 1),
+        ])
+        _ = try await trace.quiesce(sessionID: Self.session)
+        _ = try await trace.quiesce(sessionID: Self.other)
+        let mine = try await Self.stored(trace).filter { $0.body.kind == .credentialRead }
+        #expect(mine.count == 1)
+        let event = try #require(mine.first)
+        #expect(event.attribution.source == .known(.broker))
+        #expect(event.attribution.process?.comm == "claude-token-proxy")
+        guard case .credentialRead(let read) = event.body else {
+            Issue.record("expected a credentialRead body")
+            return
+        }
+        #expect(read.label == "claude-oauth-token" && read.path == nil)
+        #expect(read.via == .known(.broker))
+        let theirs = try await Self.stored(trace, Self.other).filter { $0.body.kind == .credentialRead }
+        #expect(theirs.isEmpty)
+    }
 }

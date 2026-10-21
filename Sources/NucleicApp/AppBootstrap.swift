@@ -17,6 +17,7 @@ enum AppBootstrap {
         guard !started else { return }
         started = true
         installAppLifetimeHooks(store: store)
+        CPURunawayReporter.shared.start(watcherCounts: { AppStore.treeWatchDiagnosticsLine() })
         Task { await hydrate(store: store) }
     }
 

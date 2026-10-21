@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginClaude
 import NucleicProjection
 import HydrangeaProtocol
 import Testing

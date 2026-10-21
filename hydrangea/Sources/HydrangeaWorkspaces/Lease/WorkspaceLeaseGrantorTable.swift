@@ -35,6 +35,8 @@ public struct WorkspaceLeaseGrantorTable: Sendable {
         public internal(set) var seen: Set<UUID>
         /// A revoke waiting for the lease's running commands to finish (`departing`).
         public internal(set) var revokeAtIdle: WorkspaceLeaseEndReason?
+        /// P11 admits one backend run for the life of a .run hold, including reconnects.
+        public internal(set) var runExecID: UUID? = nil
 
         public var borrowerDeviceID: String { lease.borrowerDeviceID }
         public var isLive: Bool {
@@ -88,6 +90,7 @@ public struct WorkspaceLeaseGrantorTable: Sendable {
         /// Answer with a revoke carrying `reason` (an ended lease), or ignore an unknown lease.
         case ended(WorkspaceLeaseEndReason)
         case unknownLease
+        case runAlreadyStarted
     }
 
     /// What the clock produced.
@@ -288,7 +291,11 @@ public struct WorkspaceLeaseGrantorTable: Sendable {
         heard(from: entry.borrowerDeviceID, now: now)
         entry = entries[request.leaseID] ?? entry
         guard entry.seen.insert(request.execID).inserted else { return .duplicate }
-        if let wanted = request.laneOpSeq, (laneAppliedOpSeq ?? 0) < wanted {
+        if request.run != nil {
+            guard entry.runExecID == nil, entry.running.isEmpty else { return .runAlreadyStarted }
+            entry.runExecID = request.execID
+        } else if entry.runExecID != nil { return .runAlreadyStarted }
+        if let wanted = request.laneOpSeq, laneAppliedOpSeq.map({ $0 < wanted }) ?? true {
             let deadline = now.addingTimeInterval(configuration.execBarrier)
             waiting.append(Waiting(request: request, opSeq: wanted, deadline: deadline))
             entries[request.leaseID] = entry

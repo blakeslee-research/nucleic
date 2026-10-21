@@ -6,10 +6,11 @@
 // - `Workspaces/`: the daemon's own `WorkspaceHost` (naming and policy from the configuration, a
 //   delegate over its session table, no gate on the shell-only rung) and its host process launcher.
 // - `Runtime/`: the `HydrangeaRuntimeHost` a plugin backend reaches: per-session approval brokers,
-//   the generic approval policy, credentials (none yet), process supervision, the workspace adapter
-//   and the SDK tool endpoint; the session controller behind starts and input.
-// - `Plugins/`: the backend registry keyed by `BackendID`; every backend is "not installed on this
-//   host" until the plugin targets land (A2 P9).
+//   the generic approval policy, credentials (static keys in the rooted secrets directory), process
+//   supervision, the workspace adapter and the SDK tool endpoint; the `BackendHostFactory` built on
+//   it; the session controller that runs a backend per session and serves its event log.
+// - `Plugins/`: the backend registry keyed by `BackendID`, linking the four plugin targets with a
+//   per-session constructor each; an id nothing serves is "not installed on this host".
 // - `Node/`: the headless node's observation and control delegates, the pending pairing requests,
 //   and the durability source.
 // - `Check/`: the host ladder and profile `hydrangead --check` prints.

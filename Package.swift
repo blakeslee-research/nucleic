@@ -216,10 +216,16 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaWorkspaceRuntime"),
+            hydrangea("HydrangeaToolServer"),
+            // The macOS container engine (C1 W5 move); an empty module elsewhere.
+            .product(
+                name: "HydrangeaWorkspacesDarwin", package: "hydrangea",
+                condition: .when(platforms: [.macOS])),
             hydrangea("HydrangeaPluginKit"),
             hydrangea("HydrangeaPluginCodex"),
             hydrangea("HydrangeaPluginACP"),
             hydrangea("HydrangeaPluginGrok"),
+            hydrangea("HydrangeaPluginClaude"),
             hydrangea("HydrangeaTailnet"),
             hydrangea("HydrangeaCore"),
             hydrangea("HydrangeaMesh"),
@@ -511,10 +517,17 @@ let crossPlatformTargets: [Target] = [
                 hydrangea("HydrangeaProtocol"),
                 hydrangea("HydrangeaRuntime"),
                 hydrangea("HydrangeaWorkspaceRuntime"),
+                hydrangea("HydrangeaToolServer"),
+                // The Apple-containerization engine (C1 W5 move; Container/ContainerEngine+Product.swift
+                // aliases it). macOS only, like the Containerization products below.
+                .product(
+                    name: "HydrangeaWorkspacesDarwin", package: "hydrangea",
+                    condition: .when(platforms: [.macOS])),
                 hydrangea("HydrangeaPluginKit"),
                 hydrangea("HydrangeaPluginCodex"),
                 hydrangea("HydrangeaPluginACP"),
                 hydrangea("HydrangeaPluginGrok"),
+                hydrangea("HydrangeaPluginClaude"),
                 hydrangea("HydrangeaTailnet"),
                 hydrangea("HydrangeaCore"),
                 hydrangea("HydrangeaMesh"),
@@ -627,12 +640,10 @@ let package = Package(
 // visible to the earlier `crossPlatformTargets` literal, and by the time that literal is
 // evaluated the `onLinux`/`onWindows` lets it reads are initialized).
 func computeNucleicCoreExcludes() -> [String] {
+    // The container engine and its helpers moved into the SDK's HydrangeaWorkspacesDarwin (C1 W5
+    // move), and the manager into HydrangeaWorkspaces; their app product files compile everywhere
+    // behind `#if canImport(Containerization)` / `#if !os(Linux)`.
     let appleOnlyEngineFiles = [
-        "Container/ContainerEngine.swift",
-        "Container/ContainerEngine+Rootfs.swift",
-        "Container/OCIArtifact.swift",
-        "Container/ContainerizedProcessHandle.swift",
-        "Container/MemoryBalloon.swift",
         "MacVM/MacVMAgentClient.swift",
         "MacVM/MacVMEngine.swift",
         "MacVM/MacVMEngine+Base.swift",
@@ -662,7 +673,7 @@ func computeNucleicCoreExcludes() -> [String] {
     let windowsOnlyDirs = ["Windows", "Container/Windows"]
     if onWindows { return appleOnlyEngineFiles }
     if onLinux {
-        return appleOnlyEngineFiles + ["Container/ContainerManager.swift"] + windowsOnlyDirs
+        return appleOnlyEngineFiles + windowsOnlyDirs
     }
     return windowsOnlyDirs
 }

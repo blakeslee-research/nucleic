@@ -185,6 +185,8 @@ public struct WorkspaceLeaseOffer: Sendable, Codable, Hashable {
 
 /// Run one command in a granted workspace.
 public struct LeaseExecRequest: Sendable, Codable, Hashable {
+    /// P11 backend run; nil leaves the ordinary exec byte streams untouched.
+    public let run: LeaseRunRequest?
     public let leaseID: UUID
     /// The borrower's choice, unique within the lease; a re-sent request with a known id is a no-op.
     public let execID: UUID
@@ -205,8 +207,9 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
     public init(
         leaseID: UUID, execID: UUID, argv: [String], env: [String: String] = [:], workdir: String,
         user: WorkspaceLeaseUser? = nil, memoryLimitBytes: UInt64? = nil, stdinClosed: Bool = false,
-        laneOpSeq: UInt64? = nil
+        laneOpSeq: UInt64? = nil, run: LeaseRunRequest? = nil
     ) {
+        self.run = run
         self.leaseID = leaseID
         self.execID = execID
         self.argv = argv
@@ -219,13 +222,14 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case leaseID, execID, argv, env, workdir, user, memoryLimitBytes, stdinClosed, laneOpSeq
+        case leaseID, execID, argv, env, workdir, user, memoryLimitBytes, stdinClosed, laneOpSeq, run
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         leaseID = try c.decode(UUID.self, forKey: .leaseID)
         execID = try c.decode(UUID.self, forKey: .execID)
+        run = try c.decodeIfPresent(LeaseRunRequest.self, forKey: .run)
         argv = try c.decode([String].self, forKey: .argv)
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
         workdir = try c.decode(String.self, forKey: .workdir)
@@ -239,6 +243,7 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(leaseID, forKey: .leaseID)
         try c.encode(execID, forKey: .execID)
+        try c.encodeIfPresent(run, forKey: .run)
         try c.encode(argv, forKey: .argv)
         if !env.isEmpty { try c.encode(env, forKey: .env) }
         try c.encode(workdir, forKey: .workdir)
@@ -319,26 +324,47 @@ public struct LeaseOutputPosition: Sendable, Codable, Hashable {
     }
 }
 
+/// How far the owner ingested a lease's trace ring (C5 §8.16): every ring event with `seq` at or
+/// below `through` is in the owner's trace (or deliberately dropped there), so the grantor may
+/// discard it.
+public struct LeaseTracePosition: Sendable, Codable, Hashable {
+    public let leaseID: UUID
+    public let through: UInt64
+
+    public init(leaseID: UUID, through: UInt64) {
+        self.leaseID = leaseID
+        self.through = through
+    }
+}
+
 /// The borrower's acknowledgement, and its liveness. A live-view producer never sees the mux's
 /// credit acks, so the borrower reports what it holds itself: the grantor frees its output ring up
 /// to these positions and resends from them after a resync. Sent at least every heartbeat interval
-/// while the channel is open; an ack with no positions is the idle keepalive. `outputs` is
-/// encoded only when non-empty.
+/// while the channel is open; an ack with no positions is the idle keepalive. `outputs` and `trace`
+/// are encoded only when non-empty.
 public struct LeaseChannelAck: Sendable, Codable, Hashable {
     public let outputs: [LeaseOutputPosition]
+    /// The trace ring positions the owner ingested (C5 §8.16): the grantor discards what they
+    /// cover. Additive.
+    public let trace: [LeaseTracePosition]
 
-    public init(outputs: [LeaseOutputPosition] = []) { self.outputs = outputs }
+    public init(outputs: [LeaseOutputPosition] = [], trace: [LeaseTracePosition] = []) {
+        self.outputs = outputs
+        self.trace = trace
+    }
 
-    private enum CodingKeys: String, CodingKey { case outputs }
+    private enum CodingKeys: String, CodingKey { case outputs, trace }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         outputs = try c.decodeIfPresent([LeaseOutputPosition].self, forKey: .outputs) ?? []
+        trace = try c.decodeIfPresent([LeaseTracePosition].self, forKey: .trace) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         if !outputs.isEmpty { try c.encode(outputs, forKey: .outputs) }
+        if !trace.isEmpty { try c.encode(trace, forKey: .trace) }
     }
 }
 
@@ -401,13 +427,17 @@ public struct WorkspaceLeaseGrant: Sendable, Codable, Hashable {
     /// The owner's worktree path as the guest mounts it; nil without a worktree.
     public let guestWorktreePath: String?
     public let grantedAt: Date
+    /// An adoption (C5 §8.16): the fenced lease's undelivered trace ring follows the grant as
+    /// `trace` events whose ring positions end at this one, so the new owner knows when the
+    /// evidence is whole (B7's redo reads it). Nil for a grant with nothing owed. Additive.
+    public let traceThrough: UInt64?
 
     public var leaseID: UUID { hold.id }
 
     public init(
         hold: WorkspaceLeaseHold, grantorDeviceID: String, borrowerDeviceID: String,
         grantorEpoch: String, architecture: String, emulated: Bool = false,
-        guestWorktreePath: String? = nil, grantedAt: Date
+        guestWorktreePath: String? = nil, grantedAt: Date, traceThrough: UInt64? = nil
     ) {
         self.hold = hold
         self.grantorDeviceID = grantorDeviceID
@@ -417,11 +447,12 @@ public struct WorkspaceLeaseGrant: Sendable, Codable, Hashable {
         self.emulated = emulated
         self.guestWorktreePath = guestWorktreePath
         self.grantedAt = grantedAt
+        self.traceThrough = traceThrough
     }
 
     private enum CodingKeys: String, CodingKey {
         case hold, grantorDeviceID, borrowerDeviceID, grantorEpoch, architecture, emulated
-        case guestWorktreePath, grantedAt
+        case guestWorktreePath, grantedAt, traceThrough
     }
 
     public init(from decoder: Decoder) throws {
@@ -434,6 +465,7 @@ public struct WorkspaceLeaseGrant: Sendable, Codable, Hashable {
         emulated = try c.decodeIfPresent(Bool.self, forKey: .emulated) ?? false
         guestWorktreePath = try c.decodeIfPresent(String.self, forKey: .guestWorktreePath)
         grantedAt = try c.decode(Date.self, forKey: .grantedAt)
+        traceThrough = try c.decodeIfPresent(UInt64.self, forKey: .traceThrough)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -446,6 +478,7 @@ public struct WorkspaceLeaseGrant: Sendable, Codable, Hashable {
         if emulated { try c.encode(true, forKey: .emulated) }
         try c.encodeIfPresent(guestWorktreePath, forKey: .guestWorktreePath)
         try c.encode(grantedAt, forKey: .grantedAt)
+        try c.encodeIfPresent(traceThrough, forKey: .traceThrough)
     }
 }
 
@@ -660,16 +693,109 @@ public struct LeaseExecExit: Sendable, Codable, Hashable {
 public struct LeaseHeartbeat: Sendable, Codable, Hashable {
     public let grantorEpoch: String
     public let leaseIDs: [UUID]
+    /// The grantor's causal stamps for the leases' write-back lanes (C5 P9). Present, even empty,
+    /// only from a grantor that stamps: the owner then moves a write-back baseline past one of its
+    /// own edits only once the stamp covering that edit says the guest's earlier writes are in.
+    /// Nil (the key absent) from a grantor that does not, and the owner keeps the older rule.
+    public let writeBackCausal: [LeaseWriteBackCausal]?
+    /// How much stdin the grantor holds of each running command (C5 §8.19): the borrower frees what
+    /// it kept up to there and sends the rest again, which is how stdin lost with a dropped
+    /// connection arrives. Nil (the key absent) when no command is running or from a grantor that
+    /// does not report it; additive.
+    public let stdin: [LeaseStdinPosition]?
 
-    public init(grantorEpoch: String, leaseIDs: [UUID]) {
+    public init(
+        grantorEpoch: String, leaseIDs: [UUID], writeBackCausal: [LeaseWriteBackCausal]? = nil,
+        stdin: [LeaseStdinPosition]? = nil
+    ) {
         self.grantorEpoch = grantorEpoch
         self.leaseIDs = leaseIDs
+        self.writeBackCausal = writeBackCausal
+        self.stdin = stdin
+    }
+
+    private enum CodingKeys: String, CodingKey { case grantorEpoch, leaseIDs, writeBackCausal, stdin }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        grantorEpoch = try c.decode(String.self, forKey: .grantorEpoch)
+        leaseIDs = try c.decode([UUID].self, forKey: .leaseIDs)
+        writeBackCausal = try c.decodeIfPresent([LeaseWriteBackCausal].self, forKey: .writeBackCausal)
+        stdin = try c.decodeIfPresent([LeaseStdinPosition].self, forKey: .stdin)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(grantorEpoch, forKey: .grantorEpoch)
+        try c.encode(leaseIDs, forKey: .leaseIDs)
+        try c.encodeIfPresent(writeBackCausal, forKey: .writeBackCausal)
+        if let stdin, !stdin.isEmpty { try c.encode(stdin, forKey: .stdin) }
+    }
+}
+
+/// How much of a running command's stdin the grantor has applied (C5 §8.19): `offset` bytes, in
+/// order from the first, and whether it has closed the command's stdin.
+public struct LeaseStdinPosition: Sendable, Codable, Hashable {
+    public let leaseID: UUID
+    public let execID: UUID
+    public let offset: UInt64
+    public let closed: Bool
+
+    public init(leaseID: UUID, execID: UUID, offset: UInt64, closed: Bool = false) {
+        self.leaseID = leaseID
+        self.execID = execID
+        self.offset = offset
+        self.closed = closed
+    }
+
+    private enum CodingKeys: String, CodingKey { case leaseID, execID, offset, closed }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        leaseID = try c.decode(UUID.self, forKey: .leaseID)
+        execID = try c.decode(UUID.self, forKey: .execID)
+        offset = try c.decode(UInt64.self, forKey: .offset)
+        closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(leaseID, forKey: .leaseID)
+        try c.encode(execID, forKey: .execID)
+        try c.encode(offset, forKey: .offset)
+        if closed { try c.encode(true, forKey: .closed) }
+    }
+}
+
+/// One causal stamp on a lease's write-back lane (C5 P9): when the grantor's checkout had applied
+/// the owner's session lane through `forward`, its write-back lane stood at `writeBack`, so every
+/// guest write that predates that state is at or below `writeBack`. The write-back lane's frames
+/// and the owner's forward acks travel on different connections and can arrive in either order;
+/// the owner uses the stamp, not the arrival order, to decide that a guest write was based on one
+/// of its own edits (and so applies) rather than concurrent with it (and so parks).
+public struct LeaseWriteBackCausal: Sendable, Codable, Hashable {
+    public let leaseID: UUID
+    /// The owner's session-lane position the grantor's checkout had applied.
+    public let forward: LaneCursor
+    /// The lease's write-back lane position after the guest's writes up to that moment.
+    public let writeBack: LaneCursor
+
+    public init(leaseID: UUID, forward: LaneCursor, writeBack: LaneCursor) {
+        self.leaseID = leaseID
+        self.forward = forward
+        self.writeBack = writeBack
     }
 }
 
 /// Trace events a leased guest produced, attributed to the lease's owner; the owner ingests them
 /// into its own trace under its fence. `ownerGeneration` is the lease's, so an owner drops a batch
 /// for a generation that is not its own.
+///
+/// The grantor numbers the events of a lease's trace ring in each event's `seq` (from 1, with
+/// `generation` 0: the owner's producer assigns the real position when it records them), so a batch
+/// is a contiguous run the owner deduplicates and acknowledges by `seq` (`LeaseChannelAck.trace`).
+/// A ring that overflowed leads with an explicit `gap` event standing for what it dropped: a lost
+/// event is never silent (C5 §8.16).
 public struct LeaseTraceBatch: Sendable, Codable, Hashable {
     public let leaseID: UUID
     public let ownerGeneration: UInt64?
@@ -850,5 +976,15 @@ public enum WorkspaceLeaseEvent: Sendable, Codable, Hashable {
 enum WorkspaceLeaseBody {
     static func encode<T: Encodable>(_ value: T) throws -> JSONValue {
         try JSONValue(parsing: ProtocolJSON.encode(value))
+    }
+}
+
+/// Portable backend data. Owner identity and generation come only from the admitted lease.
+public struct LeaseRunRequest: Sendable, Codable, Hashable {
+    public let backend: String
+    public let specification: JSONValue
+    public init(backend: String, specification: JSONValue) {
+        self.backend = backend
+        self.specification = specification
     }
 }

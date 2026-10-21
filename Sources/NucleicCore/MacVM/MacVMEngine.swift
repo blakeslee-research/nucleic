@@ -24,6 +24,11 @@ import Virtualization
 /// entitlement required is `com.apple.security.virtualization` (already carried by the app and the
 /// spike) — macOS guests use it too, and NAT networking needs no extra, restricted entitlement.
 public actor MacVMEngine {
+    /// Where the engine reports attributed execs and stops for the trace (C3 E1), installed through
+    /// ``setObservationSink(_:)``; a no-op without a sink.
+    /// Named as the shell feed names a guest (`mac-vm:<name>`), so both feeds agree on the id.
+    nonisolated let observer = WorkspaceEngineObserver(environmentKind: .macVM, namePrefix: "mac-vm:")
+
     /// One live macOS guest the engine is currently running.
     struct LiveVM {
         /// Distinguishes successive VZ instances that reuse the same clone name. Delegate stop
@@ -353,13 +358,21 @@ public actor MacVMEngine {
         /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
         /// read because it holds the engine; `nil` keeps the engine's own base resolution.
         public var baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)?
+        /// The host's live VM settings (C1 D4 groundwork): hardware, prebuilt bases, restore images,
+        /// the Linux artifact sources and the base-build switches, read at each decision.
+        public var settings: any VMEngineSettings
+        /// The product strings written into guests, share tags, markers and temp names (C1 D4
+        /// groundwork). Only part of the engine reads it yet; the rest move to it with the files.
+        public var guestBranding: VMGuestBranding
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
             guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
             activityReason: String,
             queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
-            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
+            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil,
+            settings: any VMEngineSettings = Configuration.productSettings,
+            guestBranding: VMGuestBranding = Configuration.productGuestBranding
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
@@ -367,6 +380,8 @@ public actor MacVMEngine {
             self.activityReason = activityReason
             self.queueLabelPrefix = queueLabelPrefix
             self.baseImageProvisioner = baseImageProvisioner
+            self.settings = settings
+            self.guestBranding = guestBranding
         }
 
         /// Clones, bases and caches under ``storageRoot`` (C1 D4).
@@ -989,6 +1004,7 @@ public actor MacVMEngine {
         syncBackgroundActivity()
         signalSlotFreed()  // a slot just freed — wake a boot parked on the admission queue
         emitRegistryChanged()
+        observer.containerStopped(container: name, generation: nil)
     }
 
     /// Suspend the named running guest, **freeing its concurrency slot** so another VM can boot in its

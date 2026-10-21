@@ -2,6 +2,11 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+#if canImport(Containerization)
+// The engine's nested types (`ContainerEngine.ControlPlaneProbe`, `.Configuration`) are declared in
+// the SDK target it moved to (C1 W5 move), which a file must import to name them.
+import HydrangeaWorkspacesDarwin
+#endif
 
 /// Regression coverage for the `linux_container exec` lifecycle. These tests use the real
 /// ContainerManager/backend policy over an in-memory mechanism, so they exercise ownership recovery,

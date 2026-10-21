@@ -1,6 +1,6 @@
 # Hydrangea C3: the trace model
 
-Status: **plan, 2026-10-13; T1–T3, N1–N6, A1 and A2 landed 2026-10-14 (N2–N4 are committed as 4c017d583; the rest is uncommitted). Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6 and G1.** Implementation plan for item C3 of
+Status: **plan, 2026-10-13; T1–T3, N1–N6, A1 and A2 landed 2026-10-14 (N2–N4 are committed as 4c017d583; the rest is uncommitted). Open: A3 (gate projection for evidence), A4 (the viewer), A5, A6 and G1. A6's session-scoped broker reads built 2026-10-19 (see A6).** Implementation plan for item C3 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
 
 > `HydrangeaTrace` events: agent step, shell command (`hydrashell-observe`), process exec, file
@@ -937,6 +937,21 @@ that none did. So `shellOnly` never yields `notObserved` for writes or network.
 | Cloud runner (Firecracker) | shellOnly (a permanent gap) | Same | Same |
 | Windows (`wslc`) | shellOnly or none | Same | full (the Hyper-V utility VM) |
 
+**macOS guest coverage without ES.** Until the ES system extension is installed and entitled (the
+owner-gated grant in the platform plan's C4 section, not blocking), a macOS VM guest reports `shellOnly`:
+`shellCommands` from `hydrashell-darwin`, with redirect writes as weak, positive-only `fileWrites`
+evidence. The table's `processExec` and `fileWrites` facets are absent, and `network` stays absent. B7
+treats those missing facets as unknown evidence, so a step that can act asks with `traceUnavailable`.
+When the extension is installed and entitled, the runtime capability check turns the ES facets on
+(`processExec` and `fileWrites` from the kernel), and the change is recorded as an `environment` event
+the same way a gate change is (see Coverage changes below). It does not turn on `network`, which is
+absent on macOS guests with or without ES.
+
+**macOS VM ES client bundle ID.** The Endpoint Security client in macOS VM guests is the guest agent's
+system extension, `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; decided 2026-10-21, see the
+platform plan's decisions). It is not a host-app client, and the rename lands with C1's D4+M3 move.
+The `macOS VM` row's C4 column refers to this extension.
+
 Coverage changes are recorded as `environment` events when they happen, for example when a
 container's gate becomes `unavailable` mid-session. A query can therefore always say what was
 observable at any moment.
@@ -1472,6 +1487,29 @@ observable at any moment.
     own connects carrying `agentRuntime`, are unchecked.
   - **Tests.** Projection (`HydrangeaGateEvidenceProjectionTests`, 7), environment feed
     (`TraceIngestEnvironmentTests`, 2), summarizer (1), node (2).
+  - **Close-out, 2026-10-20 (uncommitted).** No source change: the as-built above already covers the
+    roots (worktree, git dir, scratch mounts, and the agent home, which is a writable mount of the
+    session container at its host path), the report-only rules, and `agentPid` marking. Added tests,
+    run on Linux (`HydrangeaWorkspacesTests` Gate|Projection, `HydrangeaNodeTests` Trace: 120 tests,
+    20 suites, passing): `HydrangeaGateProjectionA3Tests` (normalization, dedup, relative paths
+    dropped, scratch boxes ignore shared roots, locks never truncate credential rules, `off` carries
+    neither), `HydrangeaNodeTraceAgentAttributionTests` (the agent pid's first exec, writes and
+    reads are `agentRuntime`; a child pid and a missing agent pid are not; a canary written to a
+    credential file appears in no encoded event, since a kernel record carries a path only), and an
+    app test that the credential paths are normalized, unique and become report-only rules.
+    GateGoldenTests and the trace fixtures are unchanged (the plan gained no field).
+  - **Still open.** The engine's session exec must call `feedHydrangeaTrace(agentExec:container:pid:)`
+    with `LinuxProcess.pid` (E1 owns the hook); until then the CLI's own events carry `unknown`.
+  - **Owner acceptance (macOS VM, `-nucleic6` pinned locally, trace on via
+    `defaults write <bundle-id> hydrangeaTraceEnabled -bool YES`).**
+    1. Start a containerized Claude session and let it run one turn.
+    2. In the session's shell run `echo x > ~/probe` (the agent home); the trace shows a `fileWrite`
+       with scope `sharedMount`, verdict observed, in observe mode.
+    3. Run `cat ~/.netrc` (create it first); the trace shows a `credentialRead` with `via: kernel`,
+       the path, no contents, and the command still succeeds in `enforce` mode too.
+    4. Check that the CLI's own connects and transcript writes carry `process.role = agentRuntime`
+       (needs the E1 exec call), while the `cat` is `unknown`.
+    5. Read the stored events (`trace` query) and confirm no token text appears.
 
 **A4. The trace timeline viewer.**
 - Depends on N5 and A1.
@@ -1558,12 +1596,117 @@ observable at any moment.
   - in a real container, `curl https://example.com` yields a `networkConnect` with
     `hostname: example.com` and basis `exactAnswer`;
   - sessions that share a subject get `precision: exact`.
+- **Workspace-side seam (built 2026-10-19 by C1 X1; the ingest and the publish remain A5's).**
+  The gate files moved into the SDK (C1 W3/W5), so A5's "decode the records" scope now lands on
+  these seams rather than `HydrangeaGateContainerTransport.swift`:
+  - `HydrangeaGateStreamRecord` (`.events`, `.resolver(HydrangeaGateResolverRecord)`,
+    `.binding(HydrangeaGateBindingRecord)`), in `HydrangeaWorkspaces/Gate/HydrangeaGateRecords.swift`,
+    field for field the vendored patch #22 types.
+  - `HydrangeaGateTransport.records(onRecords:)` and `HydrangeaGateGuestDialer.streamGateRecords`,
+    both defaulted to the event batches alone; the Darwin dialer
+    (`HydrangeaWorkspacesDarwin/Gate/LinuxContainerGateTransport.swift`) implements it over
+    `LinuxContainer.gateRecords(onRecord:)`.
+  - `WorkspaceHost.gateTransport(_:name:)` (by logical name; `NucleicWorkspaceHost` answers with
+    the container engine's transport for the manager's physical name) and the convenience
+    `WorkspaceHost.gateRecords(_:name:onRecords:)`.
+  - Nothing subscribes yet: the coordinator still reads `events(onBatch:)`, `capture` is not set on
+    the engine's DNS, and the trace ingests nothing new. A5 switches the coordinator (or the store's
+    feed) to `records`, adds the binding table and sets `capture`, after the `-nucleic7` publish.
+    Tests: `WorkspaceHostRoutingTests` (fake-fed record order through the host, defaults) and the
+    Darwin dialer's record mapping in `LinuxContainerGateDialerTests`.
+- **Pre-publish half, as built 2026-10-21 (uncommitted; Linux-validated, Darwin not run).** The part
+  of A5 that needs no kernel publish:
+  - **Subscription.** `HydrangeaGateCoordinator` now reads `transport.records(onRecords:)` instead of
+    `events(onBatch:)`. A transport without resolver/binding records takes the defaulted
+    events-only path, so every existing transport and test is unchanged. `.events` records are
+    delivered as before; `.resolver` and `.binding` records go to the container's table, and a record
+    of a replaced VM generation is dropped.
+  - **The table.** `HydrangeaGateBindingTable` (`Gate/HydrangeaGateBindingTable.swift`), one per
+    attached container generation, held in the coordinator's `Attached` state
+    (`bindingTable(container:)` reads it). It keeps: address → answers (name, `afterSeq`, answered
+    time, ttl); cgroup → (execID, subject) from binding records; pid → the named connects of the pid's
+    current process. Bounds: 4,096 addresses (least recently answered goes first), 1,024 cgroups, 512
+    pids × 16 contacts. Only rcode 0 A/AAAA answers with addresses are taken (the rest count in
+    `ignoredAnswers`); names lowercase, trailing dot dropped.
+  - **Time bound and order.** An answer names its address for `max(ttl, 600 s)`: within the TTL it is
+    `exactAnswer` (one name) or `ambiguous` (several, newest first); past it, `stale`; past the
+    retention the address is forgotten. Joining is by stream order (an answer names a connect only if
+    its `afterSeq` is below the connect's `seq`), the same rule as the node's `HydrangeaTraceResolverJoin`.
+    Records carry no pid (patch #22's resolver record has no requesting pid, and a binding is
+    cgroup → exec/subject), so the pid view is built from the events: an `exec` of a pid, or a pid
+    seen under a different cgroup, ends its previous process (pid reuse) and clears its contacts.
+  - **Enrichment.** `HydrangeaGateEvent.resolution` (`HydrangeaGateNameResolution`: hostname, basis,
+    candidates), nil unless the connect's `tcp4`/`tcp6` address was answered earlier on the stream.
+    The coordinator names a connect as it delivers it; nothing else about the event changes, so the
+    gate golden is unchanged. The node's join over `resolver` observations stays the chain's
+    authority for `hostname`/`hostnameBasis`; the event field is the gate-side view (viewer/log), and
+    the app's feed (`hydrangeaTraceKernelObservations`) does not read it (no edit to
+    `AppStore+HydrangeaGate.swift` was needed or made).
+  - **Not done, by design.** `capture` is not set on the engine's DNS and the resolver shim is not
+    activated, so no resolver record ever arrives and the table stays empty in practice; the
+    coverage table does not claim DNS attribution. The trace ingests nothing new (no `.resolver` /
+    `.binding` observation is produced from the records yet).
+  - **Tests.** `HydrangeaGateBindingTableTests` (Linux, HydrangeaWorkspacesTests): answer-before-connect
+    naming; stream order beats arrival order; interleaved answers, bindings and events; ambiguity,
+    newest first; TTL → stale → forgotten and a long TTL outliving the minimum retention; failed and
+    non-address answers ignored; pid reuse by exec and by cgroup change; non-IP connects unnamed;
+    bounds; and the coordinator fed a fake record stream (enriched event, no names without records).
+    The Darwin dialer mapping test gained nil-exec binding, failed IPv6 answer and event-order cases
+    (`LinuxContainerGateDialerTests`; Darwin, not run here). Trace fixtures, protocol-abi and
+    `GateGoldenTests` untouched; `Gate|Record|Binding` (173 tests) and all of `HydrangeaNodeTests`
+    (868) pass on Linux.
+  - **What the `-nucleic7` publish unlocks.** Setting `capture` on the container's DNS (the
+    `ContainerEngine` one-liner) so the shim relays answers; the app/node feed turning the records into
+    `.resolver` and `.binding` observations (the node half exists); the real-container acceptance
+    (`curl https://example.com` → `hostname: example.com`, `exactAnswer`); and flipping the coverage
+    table's DNS facet.
 
 **A6. Broker credential reads.**
 - Depends on A1.
 - Scope: only the credential-broker serve sites (token proxy, gh helper), with one ingest call each.
 - Accept when: a token served to a session appears as a `credentialRead(via: broker)` in that
   session's trace.
+- **As built 2026-10-19 (committed in 92eab9d5e0; Darwin tests left to CI).** Owner decision 2026-10-18: A6
+  covers only credential deliveries with explicit session context; shared CLI/cache auth reads
+  (the app's `gh` bridge, UI reads, the app's own host git) stay untraced.
+  - **Wire.** Unchanged. `brokerCredentialRead(sessionID, label, consumer, atMs)` and its node
+    mapping (`credentialRead`, `via: broker`, process `comm` = consumer, no path) already existed;
+    `HydrangeaNodeTraceTests` gained a test that it lands in the named session only. Trace and
+    protocol-abi corpora are byte-identical.
+  - **The tap.** `BrokerCredentialTap` (in `GitHubCredentials.swift`, SessionTraceTap-style, one
+    process-wide handler, one lock when none is installed). It carries session, label, consumer and
+    time, never a value. Identical (session, label, consumer) deliveries inside 30 s coalesce to the
+    first, so a turn's many token-bearing requests are one event. `AppStore.activateHydrangeaGate`
+    installs it (`installHydrangeaTraceBrokerFeed`); the handler hops to the main actor and
+    ingests only while the trace is enabled.
+  - **Emission sites.**
+    1. `ClaudeTokenProxy` (both serve paths) calls an optional `credentialServed` observer, with its
+       consumer label `claude-token-proxy`, after a non-empty bearer replaced `Authorization`.
+       API-key mode (no bearer) and an unbound proxy report nothing. The proxy has no request-level
+       session metadata (it does not authenticate inbound requests), so attribution is by binding.
+    2. Host proxy: `ClaudeCodeBackend.ensureHostTokenProxyBaseURL` binds the backend's `sessionID`
+       to the observer right after construction; the proxy is per session.
+    3. Container proxy: `startContainerTokenProxy` wraps the token provider
+       (`brokerAttributed`) so a successful read reports for the backend's session.
+    4. `GitHubCredentialProvisioner.provisionHost(_:session:)` reports `github-token` or
+       `github-ssh-key` (consumer `host_exec`) when a session is passed and the env carries a
+       credential; `NucleicPlatformTools.runOnHost` passes its session. Nucleic's own host git
+       passes none. The container-side `provision` (spec-time file write in SessionController) is
+       not a read and is not instrumented.
+  - **Limitation.** The container proxy is one listener per container, and
+    `ApprovalServerRegistry.acquireTokenProxy` keeps only the first lessee's token provider. Only
+    that first lessee is attributed, and its trace also records tokens served to later lessees'
+    requests; later lessees are unattributed. Fix path: per-lessee attribution in
+    `acquireTokenProxy` when P11b reshapes the registry. `BrokerCredentialAttributionTests` pins
+    that the first lessee is attributed.
+  - **Tests.** `BrokerCredentialAttributionTests` (new, serial suite: tap delivery and coalescing;
+    proxy serve reports consumer only and never the token; no report without a token or binding;
+    bound host proxy; first-lessee wrapper; GitHub label never the value; no event for global or
+    unconfigured reads), `TraceIngestWiringTests` (observation shape and a session-scoped
+    `credentialRead` in a node trace), `HydrangeaNodeTraceTests` (broker mapping, other session
+    empty). Run on Linux: the `HydrangeaNodeTraceTests` and `ProtocolABIFixture` filter passed
+    (42 tests) and `NucleicCore` builds; the NucleicCoreTests above are Darwin-only.
+  - **Darwin.** `swift test --filter 'BrokerCredentialAttribution|TraceIngestWiring|ClaudeTokenProxy|GitHubCredentials'`.
 
 ### Waits for C1 (engine-side capture)
 
@@ -1572,6 +1715,28 @@ observable at any moment.
   - The engine feeds `HydrangeaNodeTrace.ingest` directly.
   - A1's kernel half, A3's providers and A5 move with it.
   - The app taps for agent and shell events stay until A3 (runtime) moves them.
+  - **[~] Built 2026-10-20 (uncommitted, Linux green, Darwin not run); the exec/stop half only.**
+    C1's E1 row has the detail.
+    - `HydrangeaWorkspaces/Trace/` holds `WorkspaceTraceSink` (a bounded queue over the port
+      `WorkspaceTraceIngestPort`) and the engines' observer. `HydrangeaNodeTrace` conforms to the
+      port, so the node needs no change to ingest.
+    - The Darwin, host-kernel and microVM container engines and the app's macOS VM engine report an
+      attributed exec once it runs, and a container stop, as ordinary `kernel` and `environment`
+      observations. They are filed under the exec's session and placed on its step by `atMs`.
+    - Engine records use the generation `engine:<n>` and their own sequence, never the gate's.
+    - A gated container's exec is held back, because the kernel reports it. A stop records coverage
+      `none` for the sessions that ran an exec there.
+    - With the trace off the sink reads `disabled`; a full queue is a `deliverySink` loss.
+    - **A1's kernel half, A3's providers and A5 did not move.** The gate coordinator's stream still
+      reaches the trace through the app (`feedHydrangeaTrace(gateEvents:)` and the environment tap),
+      so no tap was removed. `feedHydrangeaTrace(agentExec:)` has no caller; the agent-pid mark is A3's.
+    - **A1's acceptance (Darwin, trace on) must confirm:**
+      - a gated session container records each exec once;
+      - an unavailable gate's execs are not lost: `kernelReports` is `gate != nil`, not the
+        container's status, so they may be missing;
+      - a stop's `none` coverage is replaced by the gate's next `environment` after a restart;
+      - the engine's physical container name matches the gate's logical one;
+      - a disabled trace leaves the node's `processedBatches` at 0.
 - **E2. `hydrangead` traces without the app.** In D1, the runtime port's `shellObserved`, the
   runtime's agent events and the engines' kernel records all reach the same ingest.
 - **E3. C4's sources.** KVM microVMs, the Hyper-V utility VM, ES in macOS VM guests, and the Linux VM

@@ -98,6 +98,9 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
     /// The kernel ring's cumulative drop counter as of this record: a jump between records means
     /// events were lost in the guest.
     public let guestDropped: UInt64
+    /// For a `.connect` to an address the guest's resolver answered: the name it was resolved from
+    /// (C3 A5, from the coordinator's binding table). nil until the guest sends resolver records.
+    public let resolution: HydrangeaGateNameResolution?
 
     public var id: String { "\(containerID)#\(seq)" }
 
@@ -106,8 +109,9 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
         timestamp: Date, seq: UInt64, pid: UInt32, command: String,
         writeOperation: WriteOperation? = nil, port: UInt32? = nil,
         subjectID: UInt64 = 0, cgroupID: UInt64? = nil, generationID: String = "",
-        guestDropped: UInt64 = 0
+        guestDropped: UInt64 = 0, resolution: HydrangeaGateNameResolution? = nil
     ) {
+        self.resolution = resolution
         self.subjectID = subjectID
         self.cgroupID = cgroupID
         self.generationID = generationID
@@ -123,6 +127,15 @@ public struct HydrangeaGateEvent: Sendable, Hashable, Identifiable {
         self.command = command
         self.writeOperation = writeOperation
         self.port = port
+    }
+
+    /// This event with its connect named.
+    public func resolved(_ resolution: HydrangeaGateNameResolution?) -> HydrangeaGateEvent {
+        HydrangeaGateEvent(
+            containerID: containerID, sessionID: sessionID, kind: kind, target: target,
+            verdict: verdict, timestamp: timestamp, seq: seq, pid: pid, command: command,
+            writeOperation: writeOperation, port: port, subjectID: subjectID, cgroupID: cgroupID,
+            generationID: generationID, guestDropped: guestDropped, resolution: resolution)
     }
 
     /// Attribute and type one raw guest event.

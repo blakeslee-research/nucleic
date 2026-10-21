@@ -4,6 +4,7 @@ import HydrangeaRuntime
 import HydrangeaToolServer
 import HydrangeaWorkspaceRuntime
 import HydrangeaWorkspaces
+import HydrangeadControl
 import HydrangeadCore
 import Testing
 
@@ -122,9 +123,19 @@ import Testing
 }
 
 @Suite struct HydrangeadPluginRegistryTests {
-    @Test("every backend reports not installed until a plugin links it")
-    func nothingInstalled() {
+    @Test("manifests linked without constructors serve all nine ids once and build nothing")
+    func manifestsLinkedNothingRunnable() {
         let registry = HydrangeadPluginRegistry()
+        #expect(registry.plugins.map(\.name) == ["claude", "codex", "grok", "acp"])
+        #expect(registry.plugins.map { $0.backends.map(\.rawValue) } == [
+            ["claudeCode"], ["codex", "codexExec"], ["grok"],
+            ["opencode", "openclaw", "hermes", "cursorAgent", "acp"],
+        ])
+        #expect(registry.plugins.allSatisfy { !$0.runnable })
+        #expect(
+            Set(registry.plugins.flatMap(\.backends)) == Set(HydrangeadPluginRegistry.allBackends))
+        // Pending manifests claim nothing: the SDK registry sees no installed id.
+        #expect(registry.claims.isEmpty)
         #expect(registry.installed.isEmpty)
         #expect(registry.report.count == 9)
         for (id, availability) in registry.report {
@@ -132,19 +143,56 @@ import Testing
         }
     }
 
-    @Test("making an absent backend throws its reason")
+    @Test("an unlinked registry reports the same text")
+    func unlinked() {
+        let registry = HydrangeadPluginRegistry.unlinked()
+        #expect(registry.plugins.isEmpty)
+        #expect(registry.report.allSatisfy {
+            $0.1 == .notInstalled(reason: HydrangeadPluginRegistry.notInstalledReason($0.0))
+        })
+    }
+
+    @Test("making an absent backend throws the SDK's text, and the lookup form logs and answers nil")
     func makeAbsent() throws {
-        let daemon = HydrangeadDaemon(configuration: HydrangeadConfiguration())
-        #expect(throws: (any Error).self) {
-            _ = try HydrangeadPluginRegistry().makeBackend(.grok, host: daemon.runtimeHost)
-        }
+        let registry = HydrangeadPluginRegistry()
         do {
-            _ = try HydrangeadPluginRegistry().makeBackend(.grok, host: daemon.runtimeHost)
-        } catch let BackendError.unsupported(reason) {
-            #expect(reason == "grok is not installed on this host")
+            _ = try registry.makeBackend(.grok)
+            Issue.record("a backend was built")
         } catch {
-            Issue.record("unexpected \(error)")
+            #expect("\(error)" == "grok is not installed on this host")
+            #expect(error.localizedDescription == "grok is not installed on this host")
         }
+        #expect(registry.backend(.codexExec) == nil)
+    }
+
+    @Test("a session start for every id the registry cannot build answers notInstalled with the SDK text and that id")
+    func startPathPerBackend() async throws {
+        let daemon = HydrangeadDaemon(
+            configuration: HydrangeadConfiguration(), plugins: HydrangeadPluginRegistry())
+        for id in HydrangeadPluginRegistry.allBackends {
+            let session = SessionID(rawValue: "S-\(id.rawValue)")
+            do {
+                _ = try await daemon.sessionController.start(
+                    ControlSessionStart(sessionID: session, backend: id))
+                Issue.record("\(id.rawValue) started")
+            } catch let error as ControlError {
+                #expect(error.code == .notInstalled)
+                #expect(error.message == "\(id.rawValue) is not installed on this host")
+                #expect(error.backend == id)
+                #expect(error.sessionID == session)
+            }
+        }
+        #expect(await daemon.sessionController.list().allSatisfy { $0.state == .unavailable })
+    }
+
+    @Test("the control answer carries the SDK text, the id and the session")
+    func controlAnswer() {
+        let error = HydrangeadPluginRegistry.notInstalledError(
+            .acp, session: SessionID(rawValue: "S-1"))
+        #expect(error.code == .notInstalled)
+        #expect(error.message == "acp is not installed on this host")
+        #expect(error.backend == .acp)
+        #expect(error == ControlError.notInstalled(.acp, session: SessionID(rawValue: "S-1")))
     }
 }
 
@@ -165,6 +213,12 @@ import Testing
         #expect(text.contains("rung 3 shellOnly: CHOSEN"))
         #expect(text.contains("offer host: engine"))
         #expect(text.contains("claudeCode: claudeCode is not installed on this host"))
+        #expect(text.contains(
+            "linked claude: serves [claudeCode], not available: linked without a backend constructor"))
+        #expect(text.contains("linked codex: serves [codex, codexExec], not available"))
+        #expect(text.contains("linked grok: serves [grok], not available"))
+        #expect(text.contains(
+            "linked acp: serves [opencode, openclaw, hermes, cursorAgent, acp], not available"))
         #expect(text.contains("SDK tools: approve"))
         #if os(Linux)
         #expect(report.ladder.rungs.map(\.name) == ["microVM", "hostKernel", "shellOnly"])

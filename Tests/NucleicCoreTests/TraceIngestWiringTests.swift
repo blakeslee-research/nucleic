@@ -173,6 +173,46 @@ import Testing
             sessionID: SessionID(rawValue: "buildrun:p"), excludingLaunch: "x", limit: 10).count == 1)
     }
 
+    // MARK: Engine sink (E1)
+
+    private func engineSinkTrace(enabled: Bool) -> HydrangeaNodeTrace {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trace-engine-sink-\(UUID().uuidString)", isDirectory: true)
+        let key = try! HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 9, count: 32))
+        return HydrangeaNodeTrace(
+            configuration: .init(enabled: enabled, durabilityStoreRoot: root),
+            store: HydrangeaTraceStore(shardStoreRoot: root, keyProvider: { _ in key }),
+            keyring: HydrangeaTraceKeyring(provider: { _ in key }),
+            dependencies: .init(
+                resolveSession: { _ in nil }, ownerDeviceID: { "this-mac" },
+                sleep: { _ in try await Task.sleep(for: .seconds(3_600)) }))
+    }
+
+    @Test func theEngineSinkIsReplacedPerNodeNotAdded() {
+        let trace = engineSinkTrace(enabled: false)
+        let installs = HydrangeaGateTraceFeed.engineSinkInstalls
+        let first = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
+        let second = AppStore.replaceHydrangeaTraceEngineSink(over: trace)
+        #expect(HydrangeaGateTraceFeed.engineSinkInstalls == installs + 2)
+        #expect(HydrangeaGateTraceFeed.engineSink === second)
+        // An engine still holding the first sink hands it nothing the node would see.
+        let observation = HydrangeaTraceObservation.brokerCredentialRead(
+            sessionID: session, label: "l", consumer: "c", atMs: 1)
+        first.observe(observation)
+        #expect(first.readout.rejectedAfterClose == 1)
+        second.observe(observation)
+        #expect(second.readout.rejectedAfterClose == 0)
+    }
+
+    @Test func theEngineSinkReadsDisabledWhileTheTraceIsOffAndActiveWhenItIsOn() {
+        let off = AppStore.replaceHydrangeaTraceEngineSink(over: engineSinkTrace(enabled: false))
+        off.observe(.brokerCredentialRead(sessionID: session, label: "l", consumer: "c", atMs: 1))
+        #expect(off.status == .disabled && off.readout.ignoredWhileDisabled == 1)
+        #expect(off.readout.delivered == 0)
+        let on = AppStore.replaceHydrangeaTraceEngineSink(over: engineSinkTrace(enabled: true))
+        #expect(on.status == .active)
+    }
+
     // MARK: Gate fields (A1)
 
     @Test func aRawGateEventKeepsItsSubjectCgroupGenerationAndDropCounter() {
@@ -254,6 +294,42 @@ import Testing
         SessionTraceTap.install(nil)
         SessionTraceTap.emit(session, .runFinished, at: at)
         #expect(heard.all.count == 1)
+    }
+
+    // MARK: Broker credential reads (A6)
+
+    @Test func aBrokerServeBecomesOneBrokerCredentialReadInTheNamedSessionsTrace() async throws {
+        let observation = AppStore.hydrangeaTraceBrokerObservation(
+            sessionID: session, label: "claude-oauth-token", consumer: "claude-token-proxy", at: at)
+        guard case .brokerCredentialRead(let sessionID, let label, let consumer, let atMs) = observation
+        else {
+            Issue.record("expected a brokerCredentialRead observation")
+            return
+        }
+        #expect(sessionID == session && label == "claude-oauth-token")
+        #expect(consumer == "claude-token-proxy" && atMs == 1_790_000_000_000)
+
+        let trace = try makeTrace(db: try GRDBMetadataStore(path: nil))
+        trace.ingest([observation])
+        // `ingest` only queues the batch for the node's drain task, so wait for the read to land first.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            let landed = try await trace.storedEvents(sessionID: session)
+                .contains { $0.body.kind == .credentialRead }
+            if landed { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        _ = try await trace.quiesce(sessionID: session)
+        let reads = try await trace.storedEvents(sessionID: session)
+            .filter { $0.body.kind == .credentialRead }
+        #expect(reads.count == 1)
+        guard case .credentialRead(let read)? = reads.first?.body else {
+            Issue.record("expected a credentialRead body")
+            return
+        }
+        #expect(read.via == .known(.broker) && read.label == "claude-oauth-token" && read.path == nil)
+        #expect(reads.first?.sessionID == session)
+        #expect(reads.first?.attribution.process?.comm == "claude-token-proxy")
     }
 
     // MARK: Dual-read (A2)

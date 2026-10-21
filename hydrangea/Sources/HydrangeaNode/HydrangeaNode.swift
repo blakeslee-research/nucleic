@@ -189,7 +189,8 @@ public actor HydrangeaNode {
                 hostObservation: delegates.hostObservation,
                 hostControl: delegates.hostControl,
                 appMessages: delegates.appMessages,
-                liveViews: delegates.liveViews))
+                liveViews: delegates.liveViews,
+                persistenceRoot: configuration.persistenceRoot))
     }
 
     /// Shared by both public construction routes (the facade and the dependency-injected one).
@@ -297,7 +298,7 @@ public actor HydrangeaNode {
                 HydrangeaDrillTransferPersistence(
                     wrapping: dependencies.transferPersistence, drills: controller)
             } ?? dependencies.transferPersistence,
-            repository: dependencies.transferRepository,
+            repository: HydrangeaStagedLaneYieldingRepository(wrapping: dependencies.transferRepository, yield: standbyAssignments.stagedLaneYield),
             transport: dependencies.transferTransport,
             mirrorSource: dependencies.transferMirrorSource,
             claimAuthority: transferClaimAuthority,

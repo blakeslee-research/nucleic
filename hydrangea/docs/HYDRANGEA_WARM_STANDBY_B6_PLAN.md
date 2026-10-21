@@ -1,7 +1,10 @@
 # Hydrangea B6: Warm standby
 
-Status: **first slice landed, uncommitted, 2026-10-15.** It covers the per-session election, the
-second-path confirmation, the `.lane` code source and the warm-standby drill. Still open: §6.
+Status: **slice 2 built, 2026-10-20, uncommitted (§10): an elected standby stages the lane and its
+native file at the session's final path, so the slice-1 policy prewarms for real and promotion
+moves nothing.** The pre-spawn contract slice was committed in 92eab9d5e0 (§9). Codex prewarm runs
+by default; Claude stays behind `nucleic.resuscitation.claudePrewarm`; automatic failover stays
+opt-in. Linux green, Darwin not run. What remains for B6 to be done: §10.9.
 
 This is the plan and as-built record for item B6 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md):
@@ -37,6 +40,11 @@ B6 starts from what B5 supplies ([HYDRANGEA_CONVERGENCE_B5_PLAN.md](HYDRANGEA_CO
   once, is a follow-up (§6).
 - **The confirmation window and the relay cadence are configuration**, and both read the node
   clock.
+- **Final-path staging is on by default** (owner, through the supervisor, 2026-10-20) for an
+  explicitly elected standby: the owner's summary names this host. The B5 "Standby Mac" fallback
+  never stages. `nucleic.resuscitation.stageAtFinalPath` = false turns it off. It changes only
+  where the elected standby keeps its lane, plus the native copy; automatic failover stays opt-in
+  and Claude prewarm stays behind its own setting.
 
 ## 1. The `.lane` code source
 
@@ -236,15 +244,18 @@ Runner changes:
 
 ## 6. Still open
 
-- **The prepared workspace image and the pre-spawned backend** (the platform plan's "warm" half
-  beyond the lane): not started. They need the backends (A2) and C1's workspace engines.
+- **Pre-spawned backend:** contract, both adapters and host wiring built 2026-10-18 (§9); the
+  final-path staging that ungates production spawning built 2026-10-20 (§10). Real-CLI acceptance
+  is still open (§9.4). **Prepared workspace image:** still open, depending on C1's workspace
+  engines.
 - **The Standby Mac picker UI**: built 2026-10-16, see §8.1. Not run on Darwin.
 - **A `processCrash` drill fault** whose relay socket closes at once, so the corpus covers both
   the ~0.3 s and the ~3.3 s outcomes. It needs an additive fault kind in
   `HydrangeaProtocol/Drills` and the codec fixture.
 - **`automaticFailoverObservations` passing `designatedBackup`**: done 2026-10-16, see §8.3.
 - **The F4 follow-up spike**, which would let Claude roll back to a tool-result cut.
-- **Codex rollout location** in the app (lanes carry no Codex native file yet).
+- ~~**Codex rollout location** in the app (lanes carry no Codex native file yet).~~ Built
+  2026-10-20 for host runs (§10.5); containerized Codex is still open.
 - **B7**: redo or ask after a takeover.
 - **Real hardware**: two Macs on a LAN, an elected standby, a pulled cable under 3 s (no
   failover), and a killed owner. Record the handoff and the time to first output.
@@ -331,10 +342,14 @@ trace shows it reached the network or wrote outside the worktree; then it asks t
   (the owner traced nothing or streamed nothing, the standby restarted since) or the owner died
   with a backlog it had not sent (`openTail`). The residual window is B5's cadence, 50 ms to 1 s.
   `takeover-redo-clean-tail` drills it: the standby re-runs step 5 with no trace handed to it.
-- The app never calls `noteStepCheckpoint` yet (B5's rolling checkpoints), step boundaries are
-  off by default (A4/A5), Claude lanes keep their tip until the F4 follow-up, and Codex lanes
-  carry no rollout file in the app. Until those land, a real takeover has no checkpoint and no
-  decision: the session waits for the user as before.
+- B5 now publishes rolling step fences (`HydrangeaNodeLanes.fenceCompletedSteps`); the older
+  statement that no rolling fences exist is superseded. Step boundaries remain off by default,
+  Claude lanes keep their tip until the F4 follow-up, and the app's `nativeTranscript` lane
+  source still locates Claude files only. Codex step transfers ship a rollout as an extra
+  payload (`AppStore+Transfer.stageCodexRollout`), which does not close the continuous standby
+  lane's native-rollout gap. A takeover without a backend checkpoint still waits for the user.
+  *2026-10-20:* the gap is closed for host-run Codex (§10.5): the lane streams the rollout
+  continuously and every step fence waits for its bytes. Containerized Codex is not covered.
 
 ### 7.6 Validation (2026-10-16)
 
@@ -431,3 +446,344 @@ without a standby on the summary.
   `swift test --skip-build --filter 'Standby|Parked|Redo|Resuscitat|Settings|RemoteAccess|TraceViewer'`.
 - **Still open:** a look at the three views on a Mac (Settings pane layout, the card under its
   note, the sheet), and the phone.
+
+## 9. Pre-spawn contract slice (2026-10-18, committed in 92eab9d5e0)
+
+### 9.1 Contract and policy
+
+`HydrangeaRuntime/Backend/AgentBackendPrewarm.swift` adds the optional `AgentBackendPrewarm`
+surface: `prewarm(for:) -> AgentPrewarmHandle`, `promote(_:claimedGeneration:)`, `discard(_:)`.
+Promotion authorizes the existing backend to resume; it does not submit input. This preserves
+B7's ask-before-redo path. The ordinary `resume` or `resume(at:spec:)` releases the held first
+input and forwards the warm process's event stream, with no second launch.
+
+Identity includes session, owner generation, workspace generation, lane operation cursor,
+transcript cursor, final checkout path, native path/revision and provider session ID. Adapters
+also retain the exact native-file bytes and reject promotion if those bytes changed. Changed
+model, effort, container, container environment or path uses the cold path after teardown.
+
+`AgentPrewarmPolicy` reserves before asynchronous preparation, owns at most one process per
+session, and requires the elected designation plus staged material. Demotion, project opt-out,
+standby loss, material changes and idle expiry discard it, including a pending spawn. The default
+idle budget is 60 seconds; the app reads `nucleic.resuscitation.prewarmIdleSeconds` at store
+construction. A cancellable expiry task also tears down when polling stops; its sleep is
+injectable for tests. An owner that is alive but idle beyond the budget gets no warm process.
+
+Promotion requires exactly owner-generation + 1. The policy refreshes credentials before
+authorizing reuse, and the adapter refreshes its host credential port again: changed environment
+credentials require a cold launch because a child cannot inherit a replacement environment.
+File/proxy credentials can refresh at their existing address. The existing claim and second-path
+confirmation are unchanged; automatic failover remains separately opt-in.
+
+### 9.2 Provider paths and evidence
+
+- **Codex:** the ordinary `app-server` launch, `initialize`/`initialized`, then `thread/resume`.
+  It waits before `sessionStarted`, step tracking, and `turn/start`. Promotion and subsequent
+  resume use that same JSON-RPC connection. A checkpoint resume still submits `input: []`.
+- **Claude:** the existing `-p --input-format stream-json --output-format stream-json --resume
+  <id>` launch, with stdin held open and empty. No first message or EOF is sent until promotion
+  and resume. Direct `send` before the claim is rejected. **Off by default**, via
+  `nucleic.resuscitation.claudePrewarm`, because F4 demonstrated promptless continuation but
+  did not establish that this open-stdin flag combination is inert.
+- **Fake contracts:** `BackendPrewarmContractTests` runs real child processes with scripted
+  provider protocols. Codex records initialize/resume without turn/start before the claim and
+  one PID through promotion. Claude records no stdin, simulated output/hook/tool activity before
+  promotion, then the first user envelope and activity from the same PID. These fakes establish
+  the adapter boundary; they do not prove real CLI flag semantics or real provider network use.
+- **Cold path:** launch arguments, environment and tool registration are unchanged. No launch,
+  environment or registered-tool golden was edited. Protocol ABI, trace and drill corpora were
+  not regenerated; the drill's ownership/timing expectations are unchanged.
+
+### 9.3 App wiring
+
+The standby-candidate pass and assignment callback reconcile the policy; automatic-failover
+installation and observation sampling do too. `preparedLaneMaterial(for:)` is an additive,
+read-only node query. Today it reports a followed checkout/cursor with `nativeFilesStaged: false`
+(or nil), so production performs no speculative provider spawn. The host factory can prepare
+the normal controller's RunSpec from a private transcript copy once staging is available.
+
+`restoreResuscitatedLane` discards attachments against material that adoption will move.
+`activateTransferredSession` checks the persisted local claim, exact identity/path/cursor and
+credentials, then passes the warm backend into `reconstructController`; nil retains the existing
+factory and missing-plugin error. Activation failure tears down the warm attachment. No model
+turn starts at reconstruction or merely at promotion.
+
+### 9.4 Slice 2 and real-CLI acceptance
+
+*Slice 2 is built (2026-10-20, §10); the real-CLI acceptance below is still open.*
+
+The supervisor explicitly accepted this prerequisite-gated first slice. Slice 2 must pre-stage
+the lane and native material **at the final path under the standby lease**, depending on C5 P8's
+adopt-as-baseline `LaneReplica` option and closing the continuous Codex native-rollout gap above.
+The prepared-lane query must return an atomic generation/cursor/native revision, and promotion
+must revalidate it after quiescing lane changes. A process attaches to the final path before
+promotion; renaming a checkout after attach is not treated as reuse.
+
+*2026-10-19: the C5 P8 half of the prerequisite is built* ([C5 plan §8.13](HYDRANGEA_LEASES_C5_PLAN.md)).
+`LaneReplicaOptions.parkRoot` adopts a reset (and every op) into an existing tree without writing
+over a local version that differs from the baseline the caller set with
+`LaneReplica.adoptBaseline(_:replacing:)`: such a path keeps its version and the lane's is set
+aside under `<parkRoot>/<stamp>/<path>` and reported in `LaneReceipt.parked`; the cursor moves on.
+`preparedLaneMaterial(for:)` now reads in one step and adds `laneEpoch`, `ownerDeviceID` and
+`ownerGeneration`; `nativeFilesStaged` (false) and `workspaceGeneration` (nil) remain slice 2's to
+fill. Slice 2 can assume a standby lane opened over the final path need not start empty; it
+still has to choose that lane's baseline (a baseline read from the tree itself makes every local
+version "known", so the lane overwrites it; to keep local versions the baseline must be the common
+ancestor), place the tree there (`laneCheckoutPath`), and close the Codex native-rollout gap. Parking does
+not notify the undo journal: a parked path's baseline moves but nothing is journalled, so a
+standby that both journals and parks must treat rollback across a parked path as unavailable.
+
+Real-CLI two-Mac acceptance must pin both CLI versions and record process IDs and timestamps:
+
+1. Claude: with a real F4 deferred `PreToolUse` transcript, leave this exact stream-json attach's
+   stdin open and empty beyond the idle budget. Observe raw stdout/stderr, hook requests, tool
+   side effects and model traffic; **none may continue before the claim**. Test no-prompt/EOF
+   checkpoint continuation separately from a held user message. If the CLI resumes eagerly,
+   leave the setting off and use cold resume; fake success cannot waive this gate.
+2. Codex: prove real `thread/resume` does not start a turn, and same-PID `turn/start` continues
+   the staged rollout at the expected checkpoint. Verify refreshed auth is actually consumed;
+   reject cached/stale auth and fall back cold if the process cannot reload it.
+3. Both: changed workspace/native cursor, demotion, loss, opt-out, expiry and credential rotation
+   must terminate the warm process. Kill the owner and exercise the 2 s wired-cut non-takeover;
+   promotion still follows the generation CAS and second-path confirmation, with B7 ask honored.
+   Record handoff and first-output latency independently. Do not enable automatic failover as
+   part of this test or change its default.
+
+### 9.5 Validation
+
+Linux validation uses a scratch `docker.io/library/swift:6.3-noble` container, `-j 2`, the required
+archive/compression/SSL/SQLite development packages, and container-local dependency checkouts.
+Scratch paths: `hydrangea/.build/b6pre` and `.build/b6pre-root`; index storage is disabled because
+the shared filesystem failed index-record creation.
+
+- SDK build passed. The requested `Resuscitat|Standby|Prewarm|Runtime` selection ran through a
+  Swift Testing runner linked against the actual compiled test objects: 201 tests, 200 passed,
+  one failure in the concurrent P11a `AgentProcessHostTests.largeLineIsNotTruncatedAndStreamContinues`
+  extraction (no stdout, 60-second timeout). Normal SwiftPM discovery was blocked by a missing
+  index unit on the shared filesystem even with indexing disabled.
+- All eight `AgentPrewarmPolicyTests` passed, including a final rebuild/rerun after making
+  idle expiry atomic with first-input release. Lifecycle coverage includes changed workspace,
+  lane and transcript cursors, generation claims, credential failure and preparation races.
+- Both new NucleicCore test files type-check on Linux. Controller-test checking used the real
+  support traits without the unrelated fixture loader, whose `Data.split` is ambiguous on
+  Swift 6.3 Linux. Fake CLI tests were type-checked, not executed; Darwin execution remains open.
+- NucleicCore emitted its module, but a complete root build/type-check remained blocked by
+  concurrent P11a `ChildProcess` visibility/module changes and an MCPApprovalServer source
+  change during compilation. This is not reported as a passing root build.
+- Convergence: **549 PASS / 0 DRIFT**. Purity: **180 hits / 8 unclassified**, zero stale entries.
+  Launch/environment/tool goldens and ABI/trace/drill corpus contents are unchanged by B6;
+  `NUCLEIC_UPDATE_DRILL_SCENARIOS` was not used. `git diff --check` passed.
+
+The scratch build directories and container are removed after validation. No VM, commit or
+real-provider end-to-end run was performed.
+
+Darwin is deferred to CI (no VM used by this worker):
+
+```sh
+NUCLEIC_CHANNEL=dev swift build --build-tests -j 2
+NUCLEIC_CHANNEL=dev swift test --skip-build --filter 'Prewarm|FakeClaudeContract|CodexStepBoundary|ClaudeStepBoundary|Resuscitat|Standby|BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden'
+swift test --package-path hydrangea -j 2 --filter 'Resuscitat|Standby|Prewarm|Runtime'
+```
+
+## 10. Slice 2: staging at the final path (2026-10-20, uncommitted)
+
+Slice 2 builds on C5 P8 ([C5 plan §8.13](HYDRANGEA_LEASES_C5_PLAN.md)): the adopt-as-baseline
+replica option and the one-step `preparedLaneMaterial` read. No new wire kind and no new wire
+field: the standby "lease" is the existing standby assignment (the owner's summary names this host)
+plus the existing `.standby` follow role.
+
+### 10.1 Where the lane lives
+
+- **The path.** When the owner's summary names this host its standby (B6's election), the lane is
+  staged at the session's final path: the `<worktree base>/<slug>` the resuscitator restores to,
+  `slug` being the branch without `nucleic/`, else the session ID. The node asks the host through
+  a new defaulted delegate method,
+  `HydrangeaConvergenceHostDelegate.standbyStaging(project:session:branch:)`, which returns a
+  `HydrangeaStandbyStaging`: the worktree path and a `nativePlacement` closure. Nil, the default,
+  keeps B5's placement (`laneCheckoutPath`, `<worktree base>/.lanes/<session>`).
+- **When it does not stage.** It never stages for the "Standby Mac" fallback (a summary naming
+  nobody), when the host answers nil (`nucleic.resuscitation.stageAtFinalPath` = false, no local
+  project for the namespace, an unsafe slug), after the lane made way for an arriving transfer at
+  this owner generation, or when something that is not this lane is already at the path (a chat
+  of this host's, an arrival, a leftover). The lane then follows unstaged; a staged lane is never
+  adopted into a tree it did not create.
+- **Bookkeeping.** A staged lane's state is `<convergence>/staged/<session>/`, apart from unstaged
+  lanes' `lanes/`, with `staging.json` (the tree path and the workspace generation) written before
+  the tree exists, so a tree at the path without a record is never this lane's. A record whose tree
+  has gone (removed by hand, or by an activation's cleanup) is dropped and the lane starts over.
+  Parked lane versions go to `<convergence>/standby-parked/<session>/`, outside the state.
+
+### 10.2 The baseline: the common ancestor
+
+The staged replica runs with `LaneReplicaOptions(journal: true, parkRoot:)`. Its baseline is its
+own last applied state (`lane.json`): what the standby already has, never a reading of the tree.
+A fresh lane starts from an empty tree it created, so its first reset writes everything. After
+that a path whose local version is neither what the lane last applied there nor what the lane now
+puts there is parked: the local version stays, the lane's is set aside whole, and the cursor moves
+on (`LaneReceipt.parked`, kept per session in `stagedParked`, `stats.standbyParked`, a log line). A
+reset after a long gap is adopted the same way against that state. Parking does not notify the undo
+journal, so a park since the last accepted checkpoint makes a promotion keep the tip instead of
+rolling back (`parkedSinceCheckpoint`).
+
+### 10.3 Native staging and the prepared material
+
+- After every frame and on every pass, the staged lane copies its native file (the one its
+  accepted checkpoint names, else the only one, else the newest) to where the backend resumes it
+  from the final path, as the host's `nativePlacement` names it: Claude's JSONL in the CLI's
+  project directory for that path (`~/.claude/projects/<dir(final)>/<id>.jsonl`), a Codex rollout
+  at its own path under `CODEX_HOME`. A file that only grew is appended to, so a process holding it
+  keeps the same file; otherwise it is replaced whole. Unchanged size and modification time cost
+  nothing. A sandboxed project stages no native file (its CLI home is per chat).
+- `preparedLaneMaterial(for:)` now fills `nativeFilesStaged` (true once the lane is settled, has no
+  partial path, and the placement holds the lane's whole copy), `nativePath`, `nativeRevision`
+  (SHA-256 of those bytes), `backendSessionID` (from the file's name) and `workspaceGeneration`. The
+  generation moves when the tree is placed afresh, when a reset completes, and when an in-place
+  promotion is put back. Any lane not staged reports `nativeFilesStaged: false`, as before.
+- With that, the slice-1 policy's fail-closed check passes for an elected standby of a session
+  whose owner was active within the idle budget, and the app prepares the warm backend with
+  `run.worktree` = the final path (`reconcileStandbyPrewarm`, unchanged apart from its comment).
+
+### 10.4 Promotion in place, demotion, transfers
+
+- **In place.** `HydrangeaLaneAdoption` skips the move (and the move back on abort or on a branch
+  failure) when the lane is the destination, leaves a native placement that is already byte for
+  byte what it would write alone (same inode), and reports `Adopted.inPlace`;
+  `HydrangeaLaneRestore.inPlace` carries it to the resuscitator. `restoreResuscitatedLane` keeps
+  the warm attach only when the staged material matches its identity exactly (path, owner
+  generation, lane cursor, workspace generation, native revision); `promotedStandbyBackend` compares
+  the paths canonically.
+- **The resuscitator** (`stagedLane` and `yieldStagedLane`, defaulted environment hooks the app
+  wires to `node.stagedStandbyLane` and `node.yieldStagedStandbyLane`): a staged lane at the
+  worktree path is not cleared as a crashed attempt's leftover; a failure after an in-place adoption
+  puts the lane back and removes only the transcript the attempt placed (`discardAttempt`); a
+  restore that does not use the lane (shards, branch) asks it to give the path up first.
+- **Demotion** (the owner names another standby, or its owner or generation moves) sets the staged
+  lane down: following stops, the tree and state stay where they are, so nothing local is lost, and
+  a re-election resumes it by cursor with no reset. The warm process goes because the prepared
+  material does (the policy's demotion path). A set-down lane goes once the ledger no longer offers
+  the session: removed, or moved aside whole to `<convergence>/standby-set-aside/` and unlinked from
+  git when it kept a local version.
+- **An arriving transfer** of the same session needs that path. The node wraps the host's transfer
+  repository (`HydrangeaStagedLaneYieldingRepository`, bound through
+  `HydrangeaStandbyAssignments.stagedLaneYield` when the lane service starts): before
+  `stageWorktree`, a staged lane at the destination makes way (removed, or moved aside when it kept
+  a local version) and is not staged again at that owner generation.
+
+### 10.5 The Codex rollout on the lane (§7.5's gap)
+
+The owner's lane now streams a Codex chat's rollout as it streams Claude's JSONL. The app's
+`hydrangeaLaneNativeTranscript` answers a `.codex` session with the rollout path its backend
+reported for the thread (`sessionStarted.nativeTranscriptPath`, kept as
+`Session.nativeTranscriptPath`), else the thread's `rollout-…-<thread>.jsonl` found under this
+Mac's `CODEX_HOME` (`AppStore.locateCodexRollout`, remembered once found, a miss retried after
+30 s). `nativeTranscript(_:)` names it on the lane by its path under `CODEX_HOME`
+(`CodexAppServerBackend.laneRolloutRelativePath`), and a standby stages it at the same path under
+its own `CODEX_HOME` (`CodexAppServerBackend.stagedRolloutPlacement`, which also reads the thread
+from the file name), where `thread/resume` and the A5 checkpoint resume look for it.
+
+Replication is continuous: the lane's native tail polls the file within 50 ms of a transcript
+append, on every 1 s pass and before every fence, so the standby trails by that cadence. At a
+step boundary the fence carries the native cut (`fenceCompletedSteps` now finds a location for
+Codex too), and a fence is accepted only with those bytes, so at every accepted boundary the
+standby holds the rollout through it. Not covered: a containerized Codex run (its rollout lives
+in the container's `CODEX_HOME`, which the host neither reads nor stages into), and sandboxed
+projects (no native staging at all).
+
+### 10.6 Tests
+
+- `HydrangeaNodeTests/Convergence/HydrangeaNodeLanesStagingTests.swift` (7), on the lane fake mesh:
+  staged at the final path with a differing local file parked (local kept, the lane's version set
+  aside, the untouched file following the owner, the tree ID the owner's, and the promotion keeping
+  the tip across the park); the Standby Mac fallback and a taken path never stage; promotion at the
+  staged path moves nothing (directory and native inode unchanged, native appended in place, branch
+  attached); an aborted in-place promotion keeps the tree, follows again and moves the workspace
+  generation; demotion sets the tree down, re-election resumes by cursor with no reset, and leaving
+  the ledger removes it; an arriving transfer succeeds once the staged lane yields (and fails
+  without the decorator), and the session follows unstaged after; a Codex rollout written mid-turn
+  is staged on the standby, appended to the same file, by the next step boundary, with the fence's
+  native cut accepted.
+- `HydrangeaNodeTests/Resuscitation/HydrangeaResuscitatorStagedLaneTests.swift` (3): a staged lane at
+  the final path is not cleared and is adopted in place; a failed activation puts it back and
+  leaves the tree; a restore that does not use it asks it to make way first.
+  `DrillResuscitationPorts.resuscitator` gained the two optional hooks.
+- `HydrangeaConvergenceTests/LaneAdoptionInPlaceTests.swift` (2): in-place adoption and abort leave
+  the directory (same inode) and roll back and forward in place; a byte-identical native placement
+  keeps its inode and a different one is replaced.
+- `HydrangeaRuntimeTests/AgentPrewarmPolicyTests` (+1): staged material read the same on every pass
+  keeps one process; a lane cursor move replaces it; the promotion hands back the warm backend
+  itself.
+- `Tests/NucleicCoreTests/PrewarmStandbyStagingTests.swift` (3, Darwin only): the Codex rollout's
+  lane name and staged placement, the `CODEX_HOME` lookup and its miss window, the path checks.
+- Mutation checks: staging without `parkRoot`, adoption without the in-place skip, and the
+  resuscitator without the staged check each fail exactly their tests.
+
+### 10.7 Validation (2026-10-20)
+
+- **Linux**, scratch `swift:6.3-noble` container, container-local copy, `-j 2`, `--no-parallel`, a
+  disposable manifest keeping three test targets:
+  - SDK build and test build clean;
+  - `Staging|StagedLane|InPlace|AgentPrewarmPolicy`: 23 of 23;
+  - `Resuscitat|Standby|Prewarm|Lane|Parked|HydrangeaConvergenceTests|HydrangeaDrill|InPlace|Staging`:
+    253 of 253;
+  - `HydrangeaNodeTests|HydrangeaConvergenceTests|AgentPrewarmPolicy` on the final tree: 880 tests,
+    879 pass; the one failure, `HydrangeaPersistenceStartupGateTests`, reads the app's `Sources/`,
+    which the hydrangea-only copy does not have.
+  - An earlier run on a mid-edit tree failed two C5 lease mesh tests (P8 edit-then-format, P9
+    stamps) in a sibling's in-flight work; with slice 2's staging paths disabled they failed the
+    same way, and they pass on the final tree.
+- **Gates.** No new wire kind or field: protocol-abi 541 of 541 byte-identical, convergence 549
+  PASS / 0 DRIFT, purity 180 hits / 8 unclassified (unchanged). No golden, corpus or drill scenario
+  changed; `NUCLEIC_UPDATE_DRILL_SCENARIOS` was not used.
+- **NucleicCore**: see §10.8.
+- **Darwin: not run** (no VM for this worker). CI, at the repo root:
+
+```sh
+NUCLEIC_CHANNEL=dev swift build --build-tests -j 2
+NUCLEIC_CHANNEL=dev swift test --skip-build --filter 'Prewarm|Resuscitat|Standby|ProjectConvergence|BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden'
+swift test --package-path hydrangea -j 2 --no-parallel --filter 'Staging|StagedLane|InPlace|Resuscitat|Standby|Prewarm|Lane|Parked|Lease|HydrangeaConvergenceTests'
+```
+
+### 10.8 NucleicCore
+
+`NUCLEIC_CHANNEL=dev swift build --target NucleicCore -j 2` at the repo root, in the same
+container on a container-local copy of the tree (siblings' in-flight edits included), builds
+clean, with no warning in the touched regions. `PrewarmStandbyStagingTests.swift` type-checks
+against that module (`swiftc -typecheck`, `@testable import NucleicCore`); it was not executed,
+since `NucleicCoreTests` runs on Darwin only. The app-side code paths (`standbyStaging`, the Codex
+branch of `hydrangeaLaneNativeTranscript`, `restoreResuscitatedLane`'s exact-match check, the
+resuscitator hooks in `makeHydrangeaResuscitator`) are compiled, not exercised: they need the
+Darwin store fixtures.
+
+### 10.9 What remains for B6 to be done
+
+- **Real-CLI two-Mac acceptance** (§9.4 items 1–3), now runnable because production prewarm is
+  live for Codex; Claude stays off until item 1 passes.
+- **Darwin CI** for slices 1 and 2.
+- **Warm-process churn: done.** The identity includes the lane cursor and native revision, so
+  the policy now holds the existing warm process while the material changes and replaces it only
+  after the new identity has held still for `AgentPrewarmPolicy.Configuration.settleInterval`
+  (default 10 s; `0` restores immediate replacement). Each change restarts the window and each
+  replacement does too, so a process is replaced at most once per interval. A promotion during the
+  window promotes only an exact identity match, else the cold backend runs. The window is judged on
+  the `now` each reconcile pass is given, so a replacement lands on the first pass after the
+  interval, not on a timer. The app passes no override (default applies; no settings key added,
+  since the construction site is in `AppStore.swift`).
+- **Set-down lanes across a restart.** The set-down list is in memory: after a restart a set-down
+  lane resumes if this host is elected again, and is otherwise left on disk.
+- **Upgrade path.** A lane followed unstaged (the B5 fallback, or a pre-slice-2 run) is not moved
+  to the final path until it is reopened (a restart, or the owner or generation moving).
+- **Containerized Codex and sandboxed projects** stage no native file, so they never prewarm.
+- **A transfer aborted after the lane yielded** leaves the session unstaged until its owner
+  generation moves.
+- The prepared workspace image (C1), the F4 follow-up for Claude cuts, and decision 5's default
+  after the hardware run, as before.
+
+**What the two-Mac drill must confirm:** the elected standby's lane appears at
+`<worktree base>/<slug>` (not `.lanes/`) with the native file at the Claude or Codex path; a local
+edit on the standby survives an owner edit of the same file (parked, set aside under
+`standby-parked/`); `preparedLaneMaterial` reports staged and a Codex warm process starts with
+`cwd` = the final path; killing the owner promotes with `Adopted.inPlace` (no rename, same inode)
+and the same PID takes the first input after B7's decision; a 2 s wired cut neither promotes nor
+tears the staged tree down; re-electing another standby tears the warm process down and leaves the
+tree; "Bring it here" to the standby succeeds after the lane yields; and handoff and
+time-to-first-output are recorded separately, with both CLI versions pinned.

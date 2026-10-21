@@ -158,11 +158,7 @@ public struct BundleMDMIdentityStore: MDMIdentityStore {
 extension MacOSBaseBuildOptions {
     /// The options the app's settings ask for right now; read once when a build starts.
     public static func nucleicCurrent() -> MacOSBaseBuildOptions {
-        MacOSBaseBuildOptions(
-            policyLane: MacVMSettings.policyLane == .mdm ? .mdm : .datastore,
-            holdBaseOnMDMFailure: MacVMSettings.holdBaseOnMDMFailure,
-            carryForwardAppPaths: MacVMSettings.pendingBaseCarryApps,
-            carryForwardPackageIDs: MacVMSettings.pendingBaseCarryPackages)
+        NucleicVMEngineSettings().baseBuildOptions
     }
 }
 #endif

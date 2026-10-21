@@ -143,64 +143,57 @@ public enum NucleicHeadless {
             conflictCoordinator: conflictCoordinator,
             runtimeHost: runtimeHost
         ) { session in
-            switch session.backend {
-            case .codex, .codexExec:
-                // Resolved through the backend registry under the Codex plugin (A2 P9a). The
-                // backends still construct here; a miss falls back to the same constructors.
-                let codex: NucleicBackendRegistry.Factory = { id in
-                    if id == .codexExec {
-                        return CodexExecBackend(
-                            containerManager: containerManager,
-                            macVMManager: macVMManager,
-                            conflictCoordinator: conflictCoordinator,
-                            approvalServerRegistry: approvalServerRegistry,
-                            host: runtimeHost)
-                    }
-                    return CodexAppServerBackend(
-                        containerManager: containerManager,
-                        macVMManager: macVMManager,
-                        conflictCoordinator: conflictCoordinator,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
-                }
-                return NucleicBackendRegistry.linked(codex: codex)
-                    .makeBackend(session.backend, fallback: codex)
-            case .claudeCode:
-                return ClaudeCodeBackend(
+            // Every backend id resolves through the registry under the plugin that serves it (A2
+            // P9a–e). Each plugin's backend is built over these services with the host factory
+            // (`runtimeHost`, A2 P11b); an id whose plugin this build does not link answers nil, and
+            // the store surfaces that session as unavailable.
+            let claude: NucleicBackendRegistry.Factory = { _ in
+                ClaudeCodeBackend(
                     configuration: .init(closeStdinAfterPrompt: true),
                     containerManager: containerManager,
                     macVMManager: macVMManager,
                     conflictCoordinator: conflictCoordinator,
                     approvalServerRegistry: approvalServerRegistry,
                     oauthTokenProvider: claudeOAuthTokenProvider,
-                    host: runtimeHost)
-            case .grok:
-                // Resolved under the Grok plugin (A2 P9b); a miss falls back to the same constructor.
-                let grok: NucleicBackendRegistry.Factory = { _ in
-                    GrokBuildBackend(
-                        conflictCoordinator: conflictCoordinator,
-                        containerManager: containerManager,
-                        approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
-                }
-                return NucleicBackendRegistry.linked(grok: grok)
-                    .makeBackend(session.backend, fallback: grok)
-            case .opencode, .openclaw, .hermes, .cursorAgent, .acp:
-                // Resolved under the ACP plugin (A2 P9c), which serves all five ids; a miss falls
-                // back to the same constructor.
-                let acp: NucleicBackendRegistry.Factory = { id in
-                    let agent = ACPAgent.forBackend(id) ?? .opencode
-                    return ACPBackend(
-                        configuration: .init(agent: agent),
-                        conflictCoordinator: conflictCoordinator,
+                    hostFactory: runtimeHost)
+            }
+            let codex: NucleicBackendRegistry.Factory = { id in
+                if id == .codexExec {
+                    return CodexExecBackend(
                         containerManager: containerManager,
                         macVMManager: macVMManager,
+                        conflictCoordinator: conflictCoordinator,
                         approvalServerRegistry: approvalServerRegistry,
-                        host: runtimeHost)
+                        hostFactory: runtimeHost)
                 }
-                return NucleicBackendRegistry.linked(acp: acp)
-                    .makeBackend(session.backend, fallback: acp)
+                return CodexAppServerBackend(
+                    containerManager: containerManager,
+                    macVMManager: macVMManager,
+                    conflictCoordinator: conflictCoordinator,
+                    approvalServerRegistry: approvalServerRegistry,
+                    hostFactory: runtimeHost)
             }
+            let grok: NucleicBackendRegistry.Factory = { _ in
+                GrokBuildBackend(
+                    conflictCoordinator: conflictCoordinator,
+                    containerManager: containerManager,
+                    approvalServerRegistry: approvalServerRegistry,
+                    hostFactory: runtimeHost)
+            }
+            // The ACP plugin serves all five ACP ids.
+            let acp: NucleicBackendRegistry.Factory = { id in
+                let agent = ACPAgent.forBackend(id) ?? .opencode
+                return ACPBackend(
+                    configuration: .init(agent: agent),
+                    conflictCoordinator: conflictCoordinator,
+                    containerManager: containerManager,
+                    macVMManager: macVMManager,
+                    approvalServerRegistry: approvalServerRegistry,
+                    hostFactory: runtimeHost)
+            }
+            return NucleicBackendRegistry.linked(
+                claude: claude, codex: codex, grok: grok, acp: acp
+            ).backend(session.backend)
         }
         // Headless runners accumulate the same per-session build output as the cockpit. Start the
         // process-lifetime minute sweep here because they have no NucleicApp initializer.

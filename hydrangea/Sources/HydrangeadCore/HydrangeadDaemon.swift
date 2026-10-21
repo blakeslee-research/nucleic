@@ -20,15 +20,16 @@ import HydrangeaWorkspacesLinux
 ///   hydrangeaOS host kernel with the gate, the daemon as uid 0 in the kernel's writer cgroup,
 ///   `crun` installed), a ``HydrangeadContainerExecProvider`` over K2's host-kernel engine.
 ///   Everywhere else the daemon is shell-only and runs as any user.
-/// - A ``HydrangeadRuntimeHost`` tying the ports together for plugin backends, and the
-///   ``HydrangeadPluginRegistry`` (every backend not installed until A2 P9).
+/// - A ``HydrangeadRuntimeHost`` tying the ports together for plugin backends (slice 4b), the
+///   ``HydrangeadBackendHostFactory`` over it, and the ``HydrangeadPluginRegistry`` linking the four
+///   plugins with a per-session constructor each.
 /// - A headless `HydrangeaNode` with the ``HydrangeadNodeControl`` scope, built and started by
 ///   ``start()``.
 /// - The ``HydrangeadSessionController`` behind starts and input from the control socket and peers.
 /// - The local control socket, API v1 (``HydrangeadControlEndpoint``), and the slice-1 v0 socket
 ///   only when `control.legacyV0` asks for it (``HydrangeadControlServer``).
 public final class HydrangeadDaemon: @unchecked Sendable {
-    public static let version = "hydrangead 0.3.0 (D1 slice 3, host-kernel rung)"
+    public static let version = "hydrangead 0.4.0 (D1 slice 7, packaging)"
 
     public let configuration: HydrangeadConfiguration
     public let configurationPath: String?
@@ -48,6 +49,12 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     public let hostKernel: HydrangeadHostKernel
     #endif
     public let runtimeHost: HydrangeadRuntimeHost
+    /// The stored provider logins and their refresh (D1 slice 5b): what the credential port serves
+    /// the OAuth kinds from.
+    public let oauthCredentials: HydrangeadOAuthCredentials
+    /// What a plugin backend is built from: the runtime host, the host-run launcher, a log sink and
+    /// the host policy.
+    public let backendHostFactory: HydrangeadBackendHostFactory
     public let plugins: HydrangeadPluginRegistry
     public let sessionController: HydrangeadSessionController
     public let pairing: HydrangeadPairingRequests
@@ -64,7 +71,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
 
     public init(
         configuration: HydrangeadConfiguration, configurationPath: String? = nil,
-        plugins: HydrangeadPluginRegistry = HydrangeadPluginRegistry(),
+        plugins: HydrangeadPluginRegistry? = nil,
         tokenSource: (@Sendable () -> String)? = nil,
         peerCredentials: any HydrangeadPeerCredentialSource = HydrangeadSystemPeerCredentials()
     ) {
@@ -118,21 +125,51 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                 gateAttachment: host.gateAttachment(for: hostKernel.engine))
             containerProvider = provider
             providers.containers = provider
+            host.adopt(containers: hostKernel.engine, provider: provider)
         }
         #endif
         self.containerProvider = containerProvider
+        let hostLauncher = HydrangeadHostLauncher()
         let workspaces = WorkspaceExecAdapter(
-            launcher: HydrangeadHostLauncher(), providers: providers, binder: binder,
+            launcher: hostLauncher, providers: providers, binder: binder,
             hostWorkdir: { workdir })
         self.workspaces = workspaces
-        self.runtimeHost = HydrangeadRuntimeHost(
-            brokers: brokers, approvalPolicy: policy, credentials: HydrangeadCredentialPort(),
+        let oauth = configuration.makeOAuthCredentials()
+        self.oauthCredentials = oauth
+        let runtimeHost = HydrangeadRuntimeHost(
+            brokers: brokers, approvalPolicy: policy,
+            credentials: HydrangeadCredentialPort(
+                directory: configuration.secretsDirectory, oauth: oauth),
             workspaces: workspaces, toolEndpoint: server,
             supervision: HydrangeadProcessSupervision())
+        self.runtimeHost = runtimeHost
+        let hostFactory = HydrangeadBackendHostFactory(
+            runtime: runtimeHost, hostRuns: hostLauncher, log: HydrangeadLogSink(),
+            endpointServerName: endpoint.serverName)
+        self.backendHostFactory = hostFactory
+        let plugins =
+            plugins
+            ?? HydrangeadPluginRegistry(
+                host: hostFactory, settings: configuration.plugins, log: HydrangeadLogSink())
         self.plugins = plugins
+        // On rung 2 a session's agent runs in the session's container; its removal at stop goes
+        // through the workspace host, which drives the engine the provider serves.
+        var placement: HydrangeadSessionPlacement?
+        var teardown: (@Sendable (SessionID) async -> Void)?
+        if containerProvider != nil {
+            placement = HydrangeadSessionPlacement(configuration: configuration)
+            teardown = { [host] id in
+                _ = await host.teardown(owner: id, in: .containers, waitForActive: true)
+            }
+        }
         self.sessionController = HydrangeadSessionController(
             sessions: sessions, plugins: plugins, brokers: brokers, toolServer: server,
-            maxUnavailable: configuration.sessions.maxUnavailable)
+            maxUnavailable: configuration.sessions.maxUnavailable, workdir: workdir,
+            eventBacklog: configuration.sessions.eventBacklog,
+            store: HydrangeadSessionStore(
+                directory: configuration.sessionsDirectory,
+                backlog: configuration.sessions.eventBacklog),
+            placement: placement, teardown: teardown)
         self.pairing = HydrangeadPairingRequests()
         self.nodeControl = HydrangeadNodeControl(
             pairing: pairing, brokers: brokers, controller: sessionController,
@@ -185,8 +222,18 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         if let controlGroup { runtimeAttributes[.groupOwnerAccountID] = NSNumber(value: controlGroup) }
         try fm.setAttributes(runtimeAttributes, ofItemAtPath: configuration.runtimeDirectory)
 
+        // Sessions an earlier run stored come back before anything can ask about them.
+        await sessionController.rehydrate()
+
+        // Provider logins are refreshed once now (a daemon that was down past a token's life) and
+        // then on the configured interval; a run also refreshes the login it is about to use.
+        let oauth = oauthCredentials
+        Task { await oauth.refreshAll() }
+        await oauth.startTimer(interval: configuration.credentials.refreshCheckSeconds)
+
         let hostID = try resolveHostID()
-        let node = try HydrangeadNodeFactory.make(configuration, hostID: hostID, control: nodeControl)
+        let node = try HydrangeadNodeFactory.make(
+            configuration, hostID: hostID, control: nodeControl, sessions: sessionController)
         lock.withLock {
             self.hostID = hostID
             self.node = node
@@ -229,12 +276,15 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         let (control, legacy, node) = lock.withLock { (self.control, self.legacyControl, self.node) }
         control?.stop()
         legacy?.stop()
+        // The agents the daemon runs end with it, and their logs close for any reader still parked.
+        await sessionController.stopAll()
         // Containers do not outlive the daemon that gates them: their subjects would stay
         // registered in the kernel with nobody to unbind them.
         #if os(Linux)
         if containerProvider != nil { await hostKernel.engine.stopAllForRelocation() }
         #endif
         lock.withLock { gateEvents }?.cancel()
+        await oauthCredentials.stopTimer()
         await toolServer.stop()
         await node?.stop()
         lock.withLock {
@@ -264,6 +314,9 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                     "persistence \(gate.source.rawValue): \(gate.state.rawValue): "
                         + String(describing: gate.failure!))
             }
+        }
+        for login in report.credentials.logins where login.needsLogin {
+            problems.append("credentials \(login.name): \(login.summary)")
         }
         return ControlStatus(
             daemon: Self.version, hostID: hostIdentifier ?? "", hostName: configuration.hostName,

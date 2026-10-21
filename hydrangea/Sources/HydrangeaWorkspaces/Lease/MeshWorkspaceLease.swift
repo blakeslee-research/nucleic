@@ -155,12 +155,25 @@ public struct WorkspaceLeaseConfiguration: Sendable, Equatable {
     public var writeBackWait: TimeInterval
     /// Output buffered per command before the grantor stops reading the command's pipes.
     public var outputRingBytes: Int
+    /// How long a silent grantor stays suspected while its relay presence probe does not report
+    /// it absent (present, or the relay unreachable), before the borrower gives its leases up
+    /// anyway. The grantor reaps an unacknowledged lease `orphanAfter + orphanGrace` after the
+    /// borrower last reached it, which the default matches (C5 P4).
+    public var grantorSuspectGrace: TimeInterval
+    /// The borrower coalesces output acknowledgements: one `ack` per this interval, or sooner once
+    /// `ackBatchBytes` of new output arrived, whichever comes first. The empty keepalive every
+    /// `heartbeatInterval` is unchanged.
+    public var ackBatchInterval: TimeInterval
+    /// New output bytes that force an acknowledgement before `ackBatchInterval` ends.
+    public var ackBatchBytes: Int
 
     public init(
         heartbeatInterval: TimeInterval = 5, orphanAfter: TimeInterval = 15,
         orphanGrace: TimeInterval = 120, adoptionGrace: TimeInterval = 120,
         grantorSilence: TimeInterval = 15, execBarrier: TimeInterval = 5,
-        writeBackWait: TimeInterval = 30, outputRingBytes: Int = 8 * 1024 * 1024
+        writeBackWait: TimeInterval = 30, outputRingBytes: Int = 8 * 1024 * 1024,
+        grantorSuspectGrace: TimeInterval = 120, ackBatchInterval: TimeInterval = 0.05,
+        ackBatchBytes: Int = 64 * 1024
     ) {
         self.heartbeatInterval = max(0, heartbeatInterval)
         self.orphanAfter = max(0, orphanAfter)
@@ -170,6 +183,9 @@ public struct WorkspaceLeaseConfiguration: Sendable, Equatable {
         self.execBarrier = max(0, execBarrier)
         self.writeBackWait = max(0, writeBackWait)
         self.outputRingBytes = max(1, outputRingBytes)
+        self.grantorSuspectGrace = max(0, grantorSuspectGrace)
+        self.ackBatchInterval = max(0, ackBatchInterval)
+        self.ackBatchBytes = max(1, ackBatchBytes)
     }
 
     public static let `default` = WorkspaceLeaseConfiguration()

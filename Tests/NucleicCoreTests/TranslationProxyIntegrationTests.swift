@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import HydrangeaCore
 
+@testable import HydrangeaPluginClaude
 @testable import NucleicCore
 
 @Suite struct TranslationProxyIntegrationTests {

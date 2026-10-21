@@ -35,6 +35,10 @@ public struct HydrangeadCheckReport: Sendable {
     public let ladder: HydrangeadLadderReport
     public let profile: WorkspaceHostProfile
     public let plugins: [(BackendID, HydrangeadPluginRegistry.Availability)]
+    /// The plugin targets this build links, with the ids each serves.
+    public let linkedPlugins: [HydrangeadPluginRegistry.Plugin]
+    /// The provider logins and keys the daemon holds, and the state of each login.
+    public let credentials: HydrangeadCredentialReport
 
     /// The ladder's rung 2 is the one in use.
     public var onHostKernelRung: Bool { ladder.chosen == "hostKernel" }
@@ -54,7 +58,8 @@ public struct HydrangeadCheckReport: Sendable {
         let (ladder, profile) = await probeHost(configuration: configuration, hostInUse: hostInUse)
         return HydrangeadCheckReport(
             configurationPath: path, configuration: configuration, ladder: ladder,
-            profile: profile, plugins: plugins.report)
+            profile: profile, plugins: plugins.report, linkedPlugins: plugins.plugins,
+            credentials: HydrangeadCredentialReport.read(configuration: configuration))
     }
 
     #if os(Linux)
@@ -201,18 +206,29 @@ public struct HydrangeadCheckReport: Sendable {
         lines.append("  SDK tools: approve")
         lines.append("")
         lines.append("plugins")
+        for plugin in linkedPlugins {
+            lines.append(
+                "  linked \(plugin.name): serves [\(plugin.backends.map(\.rawValue).joined(separator: ", "))], "
+                    + plugin.availability)
+        }
         for (id, availability) in plugins {
             switch availability {
-            case .installed: lines.append("  \(id.rawValue): installed")
+            case .installed(let plugin): lines.append("  \(id.rawValue): installed (\(plugin))")
             case .notInstalled(let reason): lines.append("  \(id.rawValue): \(reason)")
             }
         }
+        lines.append("")
+        lines.append("credentials")
+        lines += credentials.rendered
         lines.append("")
         lines.append("node")
         lines.append(
             "  profile headless, kind \(configuration.node.kind), transports "
                 + "[\(configuration.node.transports.map(\.rawValue).sorted().joined(separator: ", "))], "
                 + "store \(configuration.nodeStoreRoot.path)")
+        lines.append(
+            "  persistence: identity, paired devices, settings and secrets below the store "
+                + "(not the account's home)")
         lines.append("")
         lines.append("control")
         let control = configuration.control

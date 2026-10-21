@@ -100,7 +100,7 @@ extension MacVMEngine {
     /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
     func ensureBaseBundle(for os: GuestOS = .macOS) async throws -> MacVMBundle {
         if os == .linux { return try ensureLinuxBaseBundle() }
-        if let prebuilt = MacVMSettings.basePrebuiltPath {
+        if let prebuilt = configuration.settings.prebuiltBasePath(for: .macOS) {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
             if bundle.isComplete { return bundle }
             throw MacVMError.baseImageMissing(
@@ -155,7 +155,7 @@ extension MacVMEngine {
     /// for the settings panel. Prefers a configured prebuilt bundle, else the engine-built base;
     /// all-false when neither is complete.
     public func currentBaseStatus() -> MacVMBaseStatus {
-        let bundle = MacVMSettings.basePrebuiltPath.map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
+        let bundle = configuration.settings.prebuiltBasePath(for: .macOS).map { MacVMBundle(root: URL(fileURLWithPath: $0)) }
             ?? MacVMBundle(root: builtBaseDir)
         guard bundle.isComplete else { return MacVMBaseStatus() }
         var status = readBaseStatus(bundle)
@@ -236,7 +236,7 @@ extension MacVMEngine {
         // (docs/MACOS_VM.md §9.1). The current "Included apps" / "Common packages" settings are re-staged
         // regardless; this preserves the extras that had dropped off those lists.
         let outgoing = readBaseStatus(MacVMBundle(root: builtBaseDir))
-        MacVMSettings.setPendingBaseCarry(
+        configuration.settings.recordBaseCarry(
             apps: outgoing.installedAppPaths, packages: outgoing.installedPackageIDs)
 
         let fm = FileManager.default
@@ -509,7 +509,7 @@ extension MacVMEngine {
         // install and rerun the recipe-v8 minimal-agent → MDM → full-provisioning sequence. This
         // updates policy/agent identity without consuming declarative first boot again.
         let existingBase = MacVMBundle(root: builtBaseDir)
-        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil,
+        if existingBase.isComplete, configuration.settings.prebuiltBasePath(for: .macOS) == nil,
             readBaseStatus(existingBase).accountProvisioned
         {
             // Reentrant re-provision: the account already exists, so this is a normal boot (no
@@ -521,10 +521,10 @@ extension MacVMEngine {
             try await provisionAndFinalize(
                 bundle: existingBase, base: status, declarativeFirstBoot: false,
                 carryAppPaths: Self.orderedUnion(
-                    status.installedAppPaths, MacVMSettings.pendingBaseCarryApps),
+                    status.installedAppPaths, configuration.settings.baseBuildOptions.carryForwardAppPaths),
                 carryPackageIDs: Self.orderedUnion(
-                    status.installedPackageIDs, MacVMSettings.pendingBaseCarryPackages))
-            MacVMSettings.clearPendingBaseCarry()
+                    status.installedPackageIDs, configuration.settings.baseBuildOptions.carryForwardPackageIDs))
+            configuration.settings.clearBaseCarry()
             return
         }
         // If a base is installed but has no key-authorized `agent` account, the macOS-27 declarative
@@ -533,7 +533,7 @@ extension MacVMEngine {
         // below: it re-runs install + declarative first boot end-to-end and carries this base's
         // apps/packages forward (`priorBase`, further down). The IPSW is cached, so it's a reinstall,
         // not a re-download.
-        if existingBase.isComplete, MacVMSettings.basePrebuiltPath == nil {
+        if existingBase.isComplete, configuration.settings.prebuiltBasePath(for: .macOS) == nil {
             baseProgress = MacVMBaseProgress(
                 phase: .installing, fraction: nil,
                 detail: "Reinstalling — the previous install had no agent account")
@@ -578,15 +578,15 @@ extension MacVMEngine {
             try createInstallPlatform(into: tmpBundle, requirements: requirements)
             try Self.createDiskImage(
                 at: tmpBundle.diskImageURL,
-                sizeBytes: UInt64(MacVMSettings.baseDiskGiB) * 1024 * 1024 * 1024)
+                sizeBytes: UInt64(configuration.settings.hardware.baseDiskGiB) * 1024 * 1024 * 1024)
 
             // The install MAC is reused for the (macOS 27+) first-boot provisioning pass below —
             // the DHCP lease keyed to it is how that pass finds the guest's IP.
             let installMAC = Self.randomMAC()
             let config = try Self.makeConfiguration(
                 bundle: tmpBundle,
-                cpus: max(requirements.minimumSupportedCPUCount, MacVMSettings.defaultVMCPUs),
-                memoryGiB: MacVMSettings.defaultVMMemoryGiB,
+                cpus: max(requirements.minimumSupportedCPUCount, configuration.settings.hardware.defaultCPUs),
+                memoryGiB: configuration.settings.hardware.defaultMemoryGiB,
                 mac: installMAC, mounts: [])
 
             let instance = MacVMInstance(configuration: config, label: "base-install")
@@ -603,9 +603,9 @@ extension MacVMEngine {
             // OS-version-update path, where the bundle was already removed). Empty on a first-ever build.
             let priorBase = readBaseStatus(MacVMBundle(root: builtBaseDir))
             let carryApps = Self.orderedUnion(
-                priorBase.installedAppPaths, MacVMSettings.pendingBaseCarryApps)
+                priorBase.installedAppPaths, configuration.settings.baseBuildOptions.carryForwardAppPaths)
             let carryPackages = Self.orderedUnion(
-                priorBase.installedPackageIDs, MacVMSettings.pendingBaseCarryPackages)
+                priorBase.installedPackageIDs, configuration.settings.baseBuildOptions.carryForwardPackageIDs)
 
             // Publish the clean install FIRST (so a later provisioning failure can't discard the
             // multi-GB install), then provision it in place. `accountProvisioned` starts false and is
@@ -655,7 +655,7 @@ extension MacVMEngine {
                 carryAppPaths: target.carryApps, carryPackageIDs: target.carryPackages)
             // The replacement base's `bundle.json` now records the carried set, so the delete-time
             // stash has done its job — clear it (a provisioning failure above leaves it for a retry).
-            MacVMSettings.clearPendingBaseCarry()
+            configuration.settings.clearBaseCarry()
         }
     }
 
@@ -688,15 +688,15 @@ extension MacVMEngine {
     /// publishes a newer version, `latestSupported.url`'s filename changes, so a fresh image is fetched
     /// instead of a stale one being reused forever.
     private func resolveRestoreImage(localPath: String?) async throws -> URL {
-        if let localPath = localPath ?? MacVMSettings.restoreImagePath {
+        if let localPath = localPath ?? configuration.settings.restoreImagePath {
             let url = URL(fileURLWithPath: localPath)
             guard FileManager.default.fileExists(atPath: url.path) else {
                 throw MacVMError.installFailed("restore image not found at \(localPath)")
             }
             return url
         }
-        MacVMSettings.retireRestoreImagePicker()
-        if let urlString = MacVMSettings.restoreImageURL, let remote = URL(string: urlString) {
+        configuration.settings.retireRestoreImagePicker()
+        if let urlString = configuration.settings.restoreImageURL, let remote = URL(string: urlString) {
             return try await downloadRestoreImageIfNeeded(from: remote)
         }
         // Resolve the latest image's metadata first (a cheap network call) so the cache key tracks the

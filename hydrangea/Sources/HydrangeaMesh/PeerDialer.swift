@@ -120,6 +120,7 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
     private let ready = ReadyGate()
+    private let backlog = OutboundBacklog()
 
     public static func dial(
         host: String, port: UInt16, timeout: Duration = .seconds(4)
@@ -200,8 +201,15 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
 
     public func frames() -> AsyncStream<Data> { stream }
 
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
     public func send(_ frame: Data) {
-        connection.send(content: WireFraming.frame(frame), completion: .idempotent)
+        let framed = WireFraming.frame(frame)
+        let count = framed.count
+        backlog.enqueued(count)
+        connection.send(content: framed, completion: .contentProcessed { [backlog] _ in
+            backlog.written(count)
+        })
     }
 
     public func close() {

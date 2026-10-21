@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginClaude
 
 /// Nucleic's provider credentials behind the SDK's credential port (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md
 /// §3.2). It reads what the app's credential machinery already holds: the Claude subscription login
@@ -285,8 +286,8 @@ public struct NucleicCredentialPort: HydrangeaCredentialPort {
     }
 }
 
-// The translation engine's host defaults, declared here so `Claude/Translation` names no app type
-// (A2 P9d moves it into the Claude plugin while these stay with the app's port).
+// The translation engine's host defaults, declared here beside the app's port: the engine lives in
+// the Claude plugin (A2 P8) and names no app type.
 
 extension TranslationCredentials.Sources {
     /// The app's stores, through the app's own credential port.

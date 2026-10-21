@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaToolServer
+import HydrangeaPluginClaude
 
 /// Vends one shared ``MCPApprovalServer`` per **control container**.
 ///
@@ -29,11 +31,22 @@ public actor ApprovalServerRegistry {
     private struct TokenProxyEntry {
         let proxy: ClaudeTokenProxy
         var leases: [TokenProxyRoute: Int]
+        /// The sessions leasing the listener, whose traces each credential it serves reaches.
+        let lessees: TokenProxyLessees
     }
     private var tokenProxies: [String: TokenProxyEntry] = [:]
     #endif
 
     public init() {}
+
+    /// Register app tools with the generic MCP dispatcher. Their schemas and policies stay here.
+    static func registerHostTools(
+        on core: inout MCPServerCore, token: String,
+        tools: @escaping @Sendable () async -> [JSONValue],
+        call: @escaping @Sendable (JSONValue, String?, JSONValue?) async -> MCPServerCore.Response
+    ) {
+        core.registerHost(token: token, surface: .init(tools: tools, call: call))
+    }
 
     /// The shared server for `containerName`, created on first use. The caller starts it
     /// (idempotently) and registers its per-session token; teardown only unregisters that token, so
@@ -50,11 +63,16 @@ public actor ApprovalServerRegistry {
     /// `credentialPort` is where the physical proxy's translated lanes read provider keys (the
     /// leasing backend's host credentials; nil = the app's own stores). The first lease builds the
     /// listener, so later leases share its port, which is the same host's in practice.
+    ///
+    /// `session` is the lessee (C3 A6): every credential the shared listener serves is reported to
+    /// each session leasing it at that moment, because the listener cannot tell which lessee's
+    /// request a token went to. A lease without a session is never attributed.
     public func acquireTokenProxy(
         for containerName: String,
         socketPath: String,
         target: TranslationTarget? = nil,
         credentialPort: (any HydrangeaCredentialPort)? = nil,
+        session: SessionID? = nil,
         tokenProvider: @escaping ClaudeTokenProxy.TokenProvider
     ) async -> Bool {
         #if canImport(Network)
@@ -66,6 +84,7 @@ public actor ApprovalServerRegistry {
             claudeAuthLog.debug(
                 "Claude token proxy (container) re-leased; tokenProvider identity is not comparable for \(containerName, privacy: .public)")
             existing.leases[route, default: 0] += 1
+            existing.lessees.add(session)
             tokenProxies[containerName] = existing
             return true
         }
@@ -83,9 +102,14 @@ public actor ApprovalServerRegistry {
                 credentials: {
                     await TranslationCredentials.resolve(provider: $0, sources: credentialSources)
                 }))
+        // The listener is shared, so its serves are attributed by lease, not by its first lessee.
+        let lessees = TokenProxyLessees()
+        lessees.add(session)
+        await proxy.setCredentialServedObserver(lessees.observer())
         do {
             try await proxy.start(unixSocketPath: socketPath)
-            tokenProxies[containerName] = TokenProxyEntry(proxy: proxy, leases: [route: 1])
+            tokenProxies[containerName] = TokenProxyEntry(
+                proxy: proxy, leases: [route: 1], lessees: lessees)
             return true
         } catch {
             claudeAuthLog.error(
@@ -93,15 +117,16 @@ public actor ApprovalServerRegistry {
             return false
         }
         #else
-        _ = (containerName, socketPath, target, tokenProvider)
+        _ = (containerName, socketPath, target, session, tokenProvider)
         return false
         #endif
     }
 
-    /// Release one backend's proxy lease. The listener remains until the final session using that
-    /// container releases it, so ending chat A can never interrupt chat B.
+    /// Release one backend's proxy lease (its `session`'s, when it leased with one). The listener
+    /// remains until the final session using that container releases it, so ending chat A can never
+    /// interrupt chat B.
     public func releaseTokenProxy(
-        for containerName: String, target: TranslationTarget? = nil
+        for containerName: String, target: TranslationTarget? = nil, session: SessionID? = nil
     ) async {
         #if canImport(Network)
         guard var existing = tokenProxies[containerName] else { return }
@@ -112,6 +137,7 @@ public actor ApprovalServerRegistry {
         } else {
             existing.leases.removeValue(forKey: route)
         }
+        existing.lessees.remove(session)
         guard existing.leases.isEmpty else {
             tokenProxies[containerName] = existing
             return
@@ -119,7 +145,17 @@ public actor ApprovalServerRegistry {
         tokenProxies.removeValue(forKey: containerName)
         await existing.proxy.stop()
         #else
-        _ = (containerName, target)
+        _ = (containerName, target, session)
+        #endif
+    }
+
+    /// The sessions a credential served by `containerName`'s shared listener is attributed to now.
+    func tokenProxyLessees(for containerName: String) -> Set<SessionID> {
+        #if canImport(Network)
+        return tokenProxies[containerName]?.lessees.sessions ?? []
+        #else
+        _ = containerName
+        return []
         #endif
     }
 
@@ -197,5 +233,50 @@ public actor ApprovalServerRegistry {
     /// the AF_UNIX `sun_path` cap. Relayed into the guest at ``WorkspaceGuestContract/nucleicProxy``.
     public nonisolated static func proxySocketPath(for containerName: String) -> String {
         "\(NucleicPaths.runDirectory.path)/\(containerName)-proxy.sock"
+    }
+}
+
+/// The sessions leasing one container's shared token-proxy listener, with their lease counts (C3 A6,
+/// per-lessee attribution). The listener has no request-level session metadata, so a credential it
+/// serves is reported to every session leasing it at that moment: each lessee's trace records the
+/// broker reads of the listener it was using, and no lessee is left out. Lock-protected because the
+/// proxy reports a serve synchronously from its own actor.
+final class TokenProxyLessees: @unchecked Sendable {
+    private let lock = NSLock()
+    private var counts: [SessionID: Int] = [:]
+
+    /// One more lease by `session`; a lease without a session is not attributed.
+    func add(_ session: SessionID?) {
+        guard let session else { return }
+        lock.lock()
+        counts[session, default: 0] += 1
+        lock.unlock()
+    }
+
+    /// One lease by `session` ended.
+    func remove(_ session: SessionID?) {
+        guard let session else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let count = counts[session] else { return }
+        if count > 1 { counts[session] = count - 1 } else { counts.removeValue(forKey: session) }
+    }
+
+    /// The sessions leasing now.
+    var sessions: Set<SessionID> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(counts.keys)
+    }
+
+    /// The listener's served-credential observer: the label and consumer reach each lessee's trace,
+    /// never the token.
+    func observer() -> ClaudeTokenProxy.CredentialServedObserver {
+        { [self] consumer in
+            for session in sessions.sorted(by: { $0.rawValue < $1.rawValue }) {
+                BrokerCredentialTap.emit(
+                    session, label: ClaudeCodeBackend.brokerCredentialLabel, consumer: consumer)
+            }
+        }
     }
 }

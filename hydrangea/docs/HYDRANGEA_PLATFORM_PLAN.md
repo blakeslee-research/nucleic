@@ -32,6 +32,7 @@ they ride on changes already being made (Track E).
 | Repo | **Phase 8 cutover first**, then `os/`, `shell/` and `third_party/containerization` move **under `hydrangea/`** | — |
 | Cutover pacing | **Prepare the cutover and hold the flip until fleet evidence** (2026-10-08); F3 runs after the F2 flip merges | — |
 | Priority | **Continuity first**, then tracing, then the daemon, then leases; scale and outage last | — |
+| Bundle IDs (owner, 2026-10-21) | Hydrangea platform bundle identifiers use the **`xyz.blakeslee.hydrangea.*`** prefix, not `org.hydrangea.*`. Wire namespaces such as `org.hydrangea.workspace.lease` are not bundle IDs and stay. The macOS VM guest agent becomes `xyz.blakeslee.hydrangea.vmagent`, and its Endpoint Security extension `xyz.blakeslee.hydrangea.vmagent.<segment>` (suggested `.es`). The rename lands with C1's D4+M3 move, because every base image is rebuilt and TCC grants are re-keyed then; the UAMDM base build follows the rename ([C1 plan §2.3.3](HYDRANGEA_WORKSPACES_C1_PLAN.md)) | — |
 
 ## Starting point (verified 2026-10-08)
 
@@ -207,7 +208,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | Item | Size | Status |
 |---|---|---|
 | A1 `HydrangeaRuntime` port | M | done 2026-10-09 |
-| A2 Backends become plugins | XL | in progress (P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; the backend moves and the proxy-lease move wait for the hostless fallbacks, A3 and the remaining plugin targets) |
+| A2 Backends become plugins | XL | DONE 2026-10-20, pending the Darwin CI leg (P12). Close-out in 1203fce92 (P8's remainder: the token proxy and translation engine moved into `HydrangeaPluginClaude` as its `AgentModelProxy`, with host spellings injected and a Linux streaming leg that found and fixed two corelibs-only proxy defects; `PlatformToolEventPort` removed; P12's doc paths updated; D1 slice 4b committed in 1e31334f2). History: P0–P7, P8's credential half and the D5-independent P9 prerequisites done; P6's container launch through `host.workspaces` landed 2026-10-16; P9 prerequisites wave 2 (placement, post-mortem, recovery and spawn observation through the port; every exec attributed to the lease owner) landed 2026-10-16; P9a's `HydrangeaPluginCodex` target (decoders, decision mapping, step boundary, gate-ownership core) and the app's backend registry (`notInstalled`, no stub) landed 2026-10-16, with the Codex backends still app-side; P9b's `HydrangeaPluginGrok` and P9c's `HydrangeaPluginACP` (one plugin for the five ACP ids; decoders, mapping, handshake/command-line rendering, Grok config writers) landed 2026-10-16, registered at both factory switches, with the Grok and ACP backends still app-side; P9d's `HydrangeaPluginClaude` (stream decoder, permission-reply mapping, step boundary with the host's defer wording as data, command-line pieces) and P9e's SDK `AgentPluginRegistry` (every id resolved with no fallback, an optional `BackendFactory` surfacing a missing plugin as an unavailable session, the plugin re-exports dropped) landed 2026-10-17; P10's provider sign-in split (a kit `AgentLoginFlow` on each manifest, the three OAuth flows and credential-file codecs in their plugins, storage/browser/loopback/brokers app-side) and the `GRDBMetadataStore` unknown-id fix (kept, surfaced as not installed, never retargeted) landed 2026-10-18; P11a's process host, MCP approval core and defaulted host-factory seam built 2026-10-18 (committed in 92eab9d5e0); P11b built 2026-10-19, uncommitted, Linux green: the five backends moved into their plugins, each built from the kit's `AgentBackendHost` plus plugin host data, with app-side adapters only, per-lessee container token-proxy attribution, and `loadUnavailableBackendSessions` on `SessionMetadataStore`) |
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
@@ -376,6 +377,90 @@ the five ACP ids at both factory switches, with the same-constructor fallback. G
 under `hydrangea/Plugins`) and corpora are unchanged. Darwin verification was not run (VMs disabled) and is
 deferred to CI ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
+*2026-10-17 (P9d and P9e, committed in 315a2077b).* The fourth plugin target, `HydrangeaPluginClaude`, holds the pure
+Claude pieces, moved by `git mv` with their tests:
+- the `stream-json` decoder;
+- the permission-reply mapping, now over the SDK reply;
+- the A4 step boundary (the `PreToolUse` http hook, its `defer` protocol, the A5 resume plan), with the
+  host's defer wording passed in as data;
+- new command-line pieces cut from the backend.
+
+The Claude backend stays app-side behind thin adapters, as do the token proxy and translation layer
+(Nucleic-spelled env names) and the login files. The app's backend registry now conforms to a new SDK
+`AgentPluginRegistry` in the plugin kit. Both factory switches became one registry resolution covering all
+nine ids, with Claude added and no fallback. The store's backend factory may now answer nil. A session no
+linked plugin serves is then refused at creation, or kept and surfaced as unavailable with "<id> is not
+installed on this host"; it never lands on another backend. The app links every plugin, so behaviour
+changes only for a host missing one. The per-backend plugin re-exports are gone, and the files that name
+plugin types import them. Goldens are unchanged, purity has zero hits under `hydrangea/Plugins`, and the
+corpora are byte-identical. Darwin verification was not run (VMs disabled) and is deferred to CI
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-18 (P10, committed in 789e4a663).* Provider sign-in is split. The plugin kit gains `AgentLoginFlow`: PKCE
+material, the consent URL, the token-endpoint requests and their decoders, and a credential-file codec. It
+also gains a host-transport driver that tells a rejected refresh token apart from a transient failure.
+Each plugin manifest now vends its flow. `ClaudeOAuth`, `CodexOAuth` and `GrokOAuth` moved into their
+plugins by `git mv`, with their tests, and every expected value is unchanged. Each plugin also gained a
+credential-file codec over the SDK's freshness formats. The app keeps the Keychain or secret storage, the
+browser, the loopback listener, remote capture, the locked `auth.json` mirrors, the brokers and their
+wording. The store no longer rewrites an unknown stored backend id to Claude. Such a row is skipped by the
+loaders, kept byte for byte, surfaced at restore with "<id> is not installed on this host", and deleted
+with its project. The translation lanes' override keys and the proxy's queue label became host data.
+Linux: the SDK build and the plugin, login and registry tests pass, and `NucleicCore` type-checks.
+Purity, convergence and the corpora are unchanged. Darwin was not run (VMs disabled) and is deferred to CI
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-18 (P11a, committed in 92eab9d5e0).* The portable process host moved by `git mv` into
+`HydrangeaRuntime/Host/AgentProcessHost.swift`; the app keeps login-shell environment policy in a small
+adapter. WorkspacesDarwin forwards its W5 framing and timeout copies to the SDK originals. The existing
+`HydrangeaToolServer` now owns the app's MCP framing and approval round-trip through `MCPServerCore`;
+`approve` remains its only built-in tool, with every product tool host-registered. Product listing and
+dispatch bodies are byte-identical. `BackendHostFactory` supplies process launch plus the runtime host's
+credential, execution and tool-endpoint ports; all five backend constructors accept it optionally.
+Lease bytes and golden values are unchanged. Purity remains 180 / 8, with zero brand hits in moved code;
+convergence is 549 PASS / 0 DRIFT. The full Linux SDK build passed and the new tests compiled; test
+execution and final SDK/root incremental verification are deferred to the integrated wave verifier
+after shared container-host pressure prevented further process starts. Darwin is deferred to CI
+(no VM used). P11b moves the backend implementations and resolves their remaining app defaults and host
+spellings ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-19 (P11b, uncommitted).* The five backend implementations moved by `git mv` into their plugins:
+`ClaudeCodeBackend` into `HydrangeaPluginClaude`, the two Codex backends into `HydrangeaPluginCodex`,
+`GrokBuildBackend` into `HydrangeaPluginGrok`, and `ACPBackend` with the ACP agent profiles into
+`HydrangeaPluginACP`. Each is built from the plugin kit's `AgentBackendHost` plus its plugin's host data.
+The host carries the runtime host's ports (or an embedder's own), the host-run launcher, the backend's
+approval broker, A3's adoption seam, a log sink and an `AgentHostPolicy` that holds the host's guards,
+wording and run scope as data. The token proxy became a kit port, `AgentModelProxy`, whose implementation
+stays app-side. The app keeps thin adapters: a typealias per backend, the legacy initializers, the
+Nucleic statics and host data, and `NucleicBackendServices`, which resolves what each backend used to
+resolve for itself. Both factory switches pass the runtime host as the `BackendHostFactory`. The shared
+container token proxy now attributes each serve to every leasing session, closing C3 A6's first-lessee
+limitation, and `SessionMetadataStore` carries `loadUnavailableBackendSessions`. Goldens are unchanged,
+purity stays at 180 / 8 with zero hits under `hydrangea/Plugins`, convergence is 549 PASS / 0 DRIFT, and
+the corpora are byte-identical. Linux: the SDK builds and its plugin, runtime, tool-server and registry
+tests pass (480, 33 of them new), the root `NucleicCore` builds, and the Darwin-only app tests type-check
+against it (the remaining errors are Linux-platform ones). Darwin is deferred to CI (no VM used).
+Remaining for A2: P12, the Darwin leg, the token-proxy code move (an owner call) and D1 slice 4b
+([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
+
+*2026-10-20 (A2 DONE, uncommitted, pending the Darwin CI leg).* The token proxy and the translation
+engine moved by `git mv` into `HydrangeaPluginClaude`. The former app actor is the plugin's
+`ClaudeModelProxy`, built from a `ClaudeModelProxyHost`. The app injects its spellings: the
+`NUCLEIC_TRANSLATION_*` keys through a target resolver, the upload pump's queue label, its auth log, its
+credential port, the A6 credential-served observer, and the registry's shared container listener behind a
+leasing port. A NIO loopback fake gives the live-transport tests a Linux leg, and that leg found two
+corelibs-only defects, both fixed under `FoundationNetworking`; Darwin is unchanged:
+- suspending a data task makes libcurl re-deliver stream bytes, so the bridge no longer suspends there;
+- a blocking upload stream stalls the work queue that every `URLSession` in the process shares, so the
+  body is collected within the existing caps instead.
+
+The unused `PlatformToolEventPort` is gone, the plugin comments say "the host", and `docs/ADAPTERS.md`
+gives the moved paths. Goldens are untouched. Purity is 180 / 8 with zero plugin hits, convergence is
+549 / 0, and the corpora are byte-identical. On Linux (whole tree), 527 SDK tests pass, `NucleicCore`
+builds, and the app tests type-check with only the known Linux-platform errors. The
+Darwin CI commands are in
+[HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress) (P12).
+
 **A3 Approvals and session control in the SDK.** Move the approval pipeline and
 interrupt/skip/monitor controls behind the port, so a headless host runs complete sessions.
 
@@ -424,9 +509,9 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; picker, iOS, doc todo |
-| B6 Warm standby | L | in progress (per-session election, second-path confirmation, `.lane` code source and the warm-standby drill landed 2026-10-15, uncommitted; failover stays opt-in; Standby Mac picker and monitor `designatedBackup` built 2026-10-16, Darwin not run; open: pre-spawned backend, workspace image, real-hardware run) |
-| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; open: trace tail on the lane, rolling checkpoints, chat card) |
+| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); one shared watcher per root (B5 §12, 2026-10-21, uncommitted: Linux green, Darwin SDK green, root app test blocked by an unrelated NucleicApp break); iOS, doc todo |
+| B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
+| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
 
@@ -609,6 +694,8 @@ clock) and item 4 (automatic failover). Then the detection tiers:
 A false positive is handled by the fence: the returning original self-tombstones and discards its
 post-claim output (AGENT_RESUSCITATION decision 7).
 
+A dying gasp (a departing host's last presence signal) is surveyed, not built: [AGENT_RESUSCITATION §13](../../docs/AGENT_RESUSCITATION.md).
+
 **B5 Live state streaming.** Move LiveProjectConvergence into the SDK and finish its phases 2–5.
 Phase 5's per-chat worktree lanes are the standby's live copy, and leases (C5) use them too.
 Stream transcript mirrors and step checkpoints to the standby continuously instead of on the 90 s
@@ -710,6 +797,31 @@ rebuilt. The app's provider reads the node, so Retry and Discard are on (Discard
 new wire kind; both corpora are unchanged. The Lock-files switch stays off by default. Darwin: not
 run (VMs disabled); CI runs the app suites.
 
+*2026-10-21 (one watcher per root, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §12](HYDRANGEA_CONVERGENCE_B5_PLAN.md)).* This fixes Canary 0.10.1
+(1019)'s 53 FSEvents threads. Every project root, worktree and lane watch now goes through one
+`HydrangeaTreeWatchRegistry`:
+- One stream per distinct root, with nested roots served by prefix and adopted by a broader root.
+- One delivery queue, and one inotify reader thread on Linux.
+- `.git` and nested watches filtered before buffering; coalesced per subscriber, with the stat
+  after the 50 ms window.
+- A bounded buffer: an overflow is one `.rescan` burst.
+- One `git check-ignore --stdin -z` per root at a time.
+- FSEvents without `NoDefer` or `UseCFTypes`, with the root's `.git` excluded in the kernel and
+  `IgnoreSelf` off.
+
+The app logs a `TREEWATCH` line with watcher, subscriber, buffered-path and burst counts. Consumers
+see the same `HydrangeaTreeChange` semantics. No wire change: convergence 549/0, purity 180/8.
+
+Results:
+- Linux: 292 tests green in the convergence, host-sensing and node convergence/lane/standby/drill
+  filters; `NucleicCore` builds.
+- Darwin: the SDK and 34 focused tests are green, including a real-FSEvents test (1 stream for 21
+  subscribers, a 10,000-file burst, longest queue call 7.6 ms, 0 `.git` events).
+- Not run: the root `TreeWatchDiagnosticsTests`, blocked by an unrelated NucleicApp compile error
+  (`HydrangeaLeaseDiagnostics` in `HydrangeaLeasesSection.swift`), and a Darwin re-measure after
+  the last hot-path change.
+
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,
 transcript, latest checkpoint and a prepared workspace image, and keeps a pre-spawned backend
@@ -754,6 +866,37 @@ is bounded by the backend resume latency measured in F4.
   summary), closing the gap B6 recorded. B7's ask also has a chat card (§8.2).
 - Darwin: not run (VMs disabled); the models and their tests pass on Linux.
 
+*2026-10-18 (pre-spawn contract slice built, committed in 92eab9d5e0;
+[HYDRANGEA_WARM_STANDBY_B6_PLAN.md §9](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+Both adapters implement the SDK warm-process contract. Codex holds after `thread/resume` and
+before `turn/start`; Claude holds stream-json stdin/EOF and defaults off pending real-CLI
+inertness. The elected-only policy owns one process per session, expires idle processes after a
+configurable budget, invalidates changed material and refreshes credentials before claimed
+promotion. App reuse follows the existing ownership CAS and second-path confirmation; B7 still
+controls input. Production spawning is prerequisite-gated: the prepared-lane query reports
+unstaged native material. Slice 2 stages at the final path under the standby lease, depending on
+C5 P8 baseline adoption and continuous Codex rollout delivery. Cold goldens and drill/ABI/trace
+corpora are untouched. Linux validation is in §9.5; Darwin and real two-Mac acceptance are open.
+
+*2026-10-20 (slice 2 built, uncommitted; [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §10](HYDRANGEA_WARM_STANDBY_B6_PLAN.md)).*
+An elected standby stages the lane at the session's final path (`<worktree base>/<slug>`, the
+host's new `standbyStaging`), adopting against the lane's last applied state so a differing local
+file is parked, and stages the native file where the backend resumes it. The owner's lane now
+streams host-run Codex rollouts continuously, and step fences wait for their bytes.
+`preparedLaneMaterial` reports staged material with revision and workspace generation, so the
+slice-1 policy prewarms for real (Codex by default; Claude behind its setting). Promotion adopts in
+place with no rename; demotion sets the lane down; an arriving transfer makes it yield. On by
+default (owner decision 2026-10-20, kill switch `nucleic.resuscitation.stageAtFinalPath`);
+failover stays opt-in. No wire change; convergence 549/0, purity 180/8. Darwin and real two-Mac
+acceptance are open.
+
+*2026-10-20 (settle window built, uncommitted; B6 plan §10.9).* The prewarm policy now keeps a warm
+process while its prepared material (lane cursor, native revision, workspace generation) changes,
+and replaces it only after the new identity has held still for `settleInterval` (default 10 s),
+while the host is still the elected standby. Promotion still needs an exact identity match, so a
+stale one cold-launches. Teardown on demotion, opt-out, loss and idle expiry is unchanged. Linux
+`swift test --filter Prewarm` green (14 tests); Darwin not run.
+
 **B7 Redo policy.** Classify the interrupted step from its trace slice (C3): network access or
 writes outside the worktree mean ask; anything else is re-run. Before C3 lands, any step whose tool
 can reach the network is treated as "ask".
@@ -789,11 +932,11 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 
 | Item | Size | Status |
 |---|---|---|
-| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step) |
+| C1 Workspace engines into the SDK | XL | in progress (plan APPROVED 2026-10-14; W1 model and W2 word gate landed; W4 and D1 container seams landed; W5/D2 shed and reshape steps built 2026-10-15, uncommitted, SDK leg green, Darwin unverified (VM cap); the manager and engine now name no app type, so the W5/D2 moves are renames; real-container e2e an owner step; D3 VM seams and M1 in progress; 2026-10-16: D5 built in two halves (the WorkspaceHost, then the exec adapter in the new HydrangeaWorkspaceRuntime target), uncommitted, Linux green, Darwin not run (VMs disabled); W3 and D4 in the same wave, L3 and M2 alongside, see their rows; D6's gate, VM-readout and `.vm` half built 2026-10-16, uncommitted, Linux green, Darwin not run, the other `AppStore` sites remain; K2 (rung 2: crun host-kernel engine + host gate transport) built 2026-10-16, uncommitted, Linux green incl. a real crun lifecycle, no QEMU boot; L2 (rung 1: the vendored `LinuxContainer` over a cloud-hypervisor `VirtualMachineManager`) built 2026-10-16, uncommitted, Linux green against a fake cloud-hypervisor plus real virtiofsd, the real cloud-hypervisor run only to its no-KVM exit, a KVM boot an owner step; 2026-10-17: the W5 move built, committed in 7dc79d26f (manager → `HydrangeaWorkspaces`, engine → new `HydrangeaWorkspacesDarwin`), Darwin root build and container suites green (only the known failure), Linux green; 2026-10-18: D6's lifecycle half (reconcile/teardown/relocation/reclaim/prefetch/environment profile/inventory/`.pin` through `WorkspaceHost`) and X1's `WorkspaceControlPlane` and single gate transport built, committed in 2e582ec21 (lifecycle half, control plane, gate transport) and 92eab9d5e0 (Control/VM half, X1 retirements), Linux green, Darwin SDK green, root Darwin test run owed (a sibling's test file blocks the bundle); D6 Control buttons/readouts and VM operations now route through the host; X1 uses the portable manager on Linux and retires two zero-caller declarations; validation recorded in the dated note and C1 plan; 2026-10-19: D6's remaining integrations built, uncommitted (`.vm` through the host from `NucleicRuntimeHost`, M3 routing entry, the A5 gate-records seam, `hydrangead`'s host lifecycle over its rung-2 engine) and X1's Darwin framing/timeout forwarders deleted; Linux green, Darwin root run owed (P11b's in-flight plugin move); 2026-10-20: D4 host-data groundwork built, uncommitted (`VMEngineSettings` and `VMGuestBranding` SDK ports, the app's values, the generic engine files' settings reads through the engine configuration); the D4 and M3 moves re-planned as one slice that needs an iterative Darwin loop (C1 plan §2.3.3); 2026-10-20: E1 built, uncommitted (the engine observation sink and ingest port, the exec/stop hooks in the Darwin, host-kernel, microVM and macOS VM engines, the app's install; Linux green, Darwin not run; the gate-derived app taps stay), see the dated note; left: the D4+M3 move (then the `NucleicMDM` shim and the process-handle twins), E1's Darwin acceptance and tap retirement, A5's ingest, W2b, K1, N1–N3 and the owner steps) |
 | C2 Kernel gate G3 | M | in progress |
-| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; open: A3 gate roots/credential rules, A5 DNS wiring (waits on the `-nucleic7` publish), A6 broker reads; recording stays off by default, now gated on the viewer's acceptance) |
-| C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; next P4 borrower wiring, P7 placement) |
+| C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; A6 session-scoped broker reads built 2026-10-19 (committed in 92eab9d5e0; Darwin tests left to CI); A3 gate roots/credential rules built and tested 2026-10-20 (real-container acceptance and the engine's agent-pid call open); A5's pre-publish half built 2026-10-21, committed in 6322bef16 (the gate coordinator subscribes to guest records and keeps a per-container binding table; Linux green, Darwin not run; capture stays off until the `-nucleic7` publish); open: A5 DNS wiring (waits on the `-nucleic7` publish, then the real-container acceptance); recording stays off by default, now gated on the viewer's acceptance) |
+| C4 Coverage of every host type | L | todo. macOS VM guests: the ES client's extension ID is `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; bundle-ID decision 2026-10-21, see the decisions table). The entitlement request names it, because the submitted `xyz.blakeslee.nucleic.desktop.*` wildcard does not cover it; no host-app ES client is planned. ES gating (owner, 2026-10-21): the grant gates only the macOS guest's ES facets, the slice is built behind a runtime capability check with a fake ES feed, and only the real-guest acceptance waits for the grant, which is not blocking |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; a guest write replaced by a forward op before the owner follows the write-back lane is kept and parked (plan §8.17, 2026-10-20, uncommitted, Linux green); trace rings (the grantor's bounded ring with an explicit loss marker, the owner's fenced ingest, the undelivered trace returned to B7's redo on adoption; plan §8.18, 2026-10-20, uncommitted, Linux green); the byte-stream port (`ProcessHandle` stdout/stderr as raw chunks and a byte-exact stdin writer with the line API kept as an adapter, the grantor's and borrower's pumps byte-exact, stdin lost to a dropped connection sent again from the grantor's reported position; plan §8.19, 2026-10-20, uncommitted, Linux green); P11 run-lease core and endpoint/approval/event tunnel built 2026-10-21, committed in dbbcff7b4 (plan §8.21, Linux build and focused tests green); the app's lease items (per-class Lend and Borrow settings, off by default, the grantor's spec resolver and `Delegates.workspaceLeases`, `mac_vm_exec`/`linux_vm_exec` through the leased router, the grantor's gate tap feeding the lease trace ring, the Mesh Viewer's lease rows, and corpus vectors for the three late additive keys; plan §8.20, 2026-10-21, committed in dbbcff7b4, Linux green, Darwin not run); remaining: run-capable host provisioning and backend-selection UI, the borrower's per-project setting, the VM Monitor rows and spill note, VM-guest trace evidence, Darwin CI and root NucleicCore type-check) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -973,6 +1116,119 @@ Real cloud-hypervisor v54.0 is run only to `--version` and to its no-KVM exit ("
 hypervisor", before the API socket exists). Booting a guest, TAP and nftables, and a session turn
 with gate events need a host with `/dev/kvm` (an owner step).
 
+*2026-10-17 (the W5 move built, committed in 7dc79d26f; details in the W5 row and §2.1 of the C1 plan).* The
+container manager and the Apple-containerization engine now live in the SDK, moved by `git mv`:
+- `ContainerWorkspaceManager` in `HydrangeaWorkspaces` (portable, because Windows runs the real
+  manager over the wslc engine); its health lines go through a new `WorkspaceLog` port.
+- `ContainerizationWorkspaceEngine` (+ rootfs, the guest process handle, the memory balloon,
+  `OCIBlobArtifact`, the gate transport) in the new macOS-only target `HydrangeaWorkspacesDarwin`.
+  The kernel artifact's credential is now host-supplied (`Configuration.artifactCredentials`).
+
+The app keeps `ContainerManager`/`ContainerEngine` as typealiases plus its product files, so no
+call site changed. Darwin (owner's Mac): root build green, 266 container/gate/naming/host/golden
+tests with only the known `sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec` failure, and
+the SDK's Darwin suites 109/109. Linux: 397 SDK tests green. Purity 180 / 8 is unchanged. The
+other `AppStore` sites of D6 remain.
+
+*2026-10-18 (D6 lifecycle and Control/VM halves, X1 cleanup; details in the D6/X1 rows
+and §2.1/§2.4 of the C1 plan).*
+- **Lifecycle and Control on the host.** Defaulted `WorkspaceHost` requirements cover lifecycle,
+  inventory, pins, Control buttons/readouts and VM operations, each with its family scope.
+  `NucleicWorkspaceHost` forwards the old manager calls, and reclamation measures host-provided
+  storage roots. The app's existing VM presentation types are associated host values until that
+  manager moves; no duplicate readout model was introduced.
+- **Linux uses the portable manager.** `LinuxSupport.swift` no longer mirrors container policy or
+  naming. The runner's disabled local service is an explicit unavailable engine; a host may inject
+  an SDK engine. Portable targets still have no Containerization dependency.
+- **X1 cleanup.** Retired zero-caller `MaterializedContainerEntry` and deprecated
+  `MacVMManager.setEvictionPolicy` (including its stub mirror); aliases and the legacy spec init
+  with callers remain. `ContainerControlPlane` is the SDK's `WorkspaceControlPlane` with an app
+  alias. Both guest engines use one SDK `HydrangeaGateGuestTransport` over their own dialers;
+  RPCs, wire bytes and the golden expectations are unchanged.
+
+Validation for the Control/VM half is recorded in the C1 plan. Purity remains 180 / 8;
+convergence 549/0 and protocol-ABI fixtures 541/541 byte-identical. All three allowed Darwin
+host calls ran: build 1 hit B6's spawn Sendable error and a concurrent source edit (the D6
+forwarding error it also found was corrected); build 2 hit P11a's in-flight `HydrangeaToolServer`
+import/dependency change and an edit during compilation; build 3 hit B6's
+`AppStore+ProjectConvergence.swift:154` private `controllers` access and C5's
+`NucleicPlatformTools.swift:2713` `stderr` redeclaration, plus another concurrent source edit.
+Both requested root test
+filter groups remain unrun because no fresh root bundle linked. Logs are under
+`.build/c1d6b-darwin-{build,build-fix,final-build}.log`. The earlier lifecycle half's Darwin SDK
+run was green (382 tests). Linux live-tree validation encountered C5's in-flight test and shared
+filesystem ENFILE; the supervisor authorized container-local HEAD-plus-slice validation. The SDK
+build passes, its filter passes 482 Swift Testing tests in 123 suites plus 36 XCTest tests, and the
+root `NucleicCore` build and updated host-test type-check pass on an isolated HEAD-plus-slice
+snapshot. Stale vendored modules from the SDK test scratch were removed before the root build;
+no portable dependency or source guard changed. The shared scratch and temporary containers are
+removed after validation. Integrated live-tree gates remain with the wave verifier.
+
+*2026-10-19 (D6's remaining integrations and the rest of X1, uncommitted; details in the D6 items
+(9)–(12), M3 and X1 rows and the dated note of the C1 plan).* No behaviour change.
+- **`.vm` through the host (A2 P6).** `NucleicRuntimeHost` passes its VM manager; the exec
+  adapter's `.vm` provider comes from the new `WorkspaceHost.vmExecProvider()`. No product path
+  builds a `.vm` placement yet, and the tool endpoint still refuses one.
+- **M3 routing entry.** `WorkspaceHost` supplies the macOS base branding, host port and
+  provisioner, and `HydrangeaWorkspacesMDM` gained host-taking `MDMServerController` entry points.
+  The pipeline move, base build and UAMDM remain (after D4; owner-gated).
+- **C3 A5 seam.** SDK gate stream records, a defaulted `records(onRecords:)` on the transport, the
+  Darwin dialer over `LinuxContainer.gateRecords`, and `WorkspaceHost.gateTransport(_:name:)` /
+  `gateRecords`. Nothing subscribes yet; the ingest and the `-nucleic7` publish are A5's.
+- **`hydrangead` lifecycle.** `HydrangeadWorkspaceHost` drives reconcile, teardown, relocation,
+  reclaim, prefetch, inventory and pins over the rung-2 engine the daemon adopts; a shell-only
+  daemon keeps the defaults.
+- **X1.** The Darwin `LineSplitter`/`ActivityClock`/`withTimeout` forwarders are deleted (scoped
+  imports of `HydrangeaRuntime`). Every remaining alias and the legacy spec init have callers; the
+  `NucleicMDM` shim (callers in five MacVM files, `mdm-spike`, a golden test) and the
+  Darwin/microVM process-handle twins (platform-exclusive targets) wait for M3 and D4.
+
+Linux: SDK build green; `Workspace|Container|Gate|Seam|MDM|Hydrangead` 474 + 46 XCTest pass except
+one source-inspection test that needs the `.git` marker the container copy omitted; root
+`NucleicCore` build and the host-test type-check green. Darwin: the SDK workspace, Darwin and MDM
+targets compiled; the root build stopped in P11b's in-flight `HydrangeaPluginClaude/ClaudeCodeBackend.swift`,
+so the root filters remain owed. Purity 180 / 8, convergence 549/0, protocol-ABI 541/541.
+
+*2026-10-20 (D4 host-data groundwork, uncommitted; details in the D4 row, §2.3.3 and the dated note
+of the C1 plan).* No behaviour change and no file moved.
+
+- **Why no move.** The VM engine and the macOS base pipeline call into each other, so they move
+  together. That is 31 files and about 15.5k macOS-only lines, which needs an iterative Darwin
+  loop; §2.3.3 of the C1 plan briefs it.
+- **New SDK ports.** `VMEngineSettings` (hardware, prebuilt bases, restore images, Linux artifact
+  sources, base-build switches, setting-key names) and `VMGuestBranding` (agent app and bundle id,
+  log path, sudoers file, guest paths, share tags, file stem, marker prefix, log subsystem).
+- **The app's side.** The app answers both from `MacVMSettings` and today's literals. The generic
+  engine files' settings reads go through the engine configuration.
+
+Linux: SDK subset 171 Swift Testing + 36 XCTest green; the full SDK and root `NucleicCore` builds
+stopped only in siblings' in-flight files (`HydrangeaNode`, the A2 Claude move). Darwin: root
+`--build-tests` green. The C1 filter ran 556 tests; the only failures were the known sandbox-guidance
+test and four `SessionControllerTests`, none of them VM-related. The MacVM, macOS-base, container
+and gate goldens passed. Purity 180 / 8, convergence 549/0, protocol-ABI 541/541.
+
+*2026-10-20 (E1 built, uncommitted; details in the E1 row of the C1 plan and the E1 note in the C3
+plan).* The engines now report to the trace. Darwin is not run.
+
+- **SDK.** `HydrangeaWorkspaces/Trace/` holds the engines' observation vocabulary and mapper, the
+  engine-side observer, the ingest port `WorkspaceTraceIngestPort`, and `WorkspaceTraceSink`: a
+  bounded queue that sheds into a `deliverySink` loss, and reads `disabled` while the trace is off.
+  `HydrangeaNodeTrace` conforms to the port.
+- **Engines.** The Darwin, host-kernel and microVM container engines and the app's macOS VM engine
+  report an attributed exec once it runs, and a container stop. A gated container's exec is held
+  back, since the kernel reports it, so nothing is recorded twice.
+- **App.** One sink per node, installed at node creation next to the shell and agent feeds; the
+  trace stays default off.
+- **No tap removed.** The gate coordinator's stream (kernel records, environment changes, shed
+  loss) still reaches the trace through the app: the engines do not see it. The one exec tap in
+  the app, `feedHydrangeaTrace(agentExec:)`, has no caller. Retiring the stream taps needs the
+  coordinator to own a sink; that is left for C3's A1 acceptance on Darwin.
+
+Linux: `swift build --build-tests` green; `Trace|Observation|Engine|ProtocolABIFixture|Workspace|Gate`
+669 tests, the only failure the known source-inspection test that needs the repo's `Sources/`; the
+root `NucleicCore` target builds (the macOS-only VM files are reviewed by eye). Trace fixtures and
+protocol-abi byte-identical, convergence 549/0, purity 180 / 8.
+
 **C2 Kernel gate G3** ([HYDRANGEAOS_KERNEL_GATE](../../docs/HYDRANGEAOS_KERNEL_GATE.md)). Host
 subscription to `GateEvents`; lock projection from `HydrangeaLockManager.setLockEventHandler` into
 gate rules; fix `ensureKernel` caching (it doesn't key on `ProjectSandbox.kernelImage`). User
@@ -1083,13 +1339,59 @@ redo decision on a standby therefore reads the interrupted step by its evidence 
 this host produces the session, and the ring, byte-identically, otherwise. Darwin is left to CI.
 Open: as before, A3's real-container acceptance, A5, A6, the `-nucleic7` publish.
 
+*2026-10-19 (C3 A6, committed in 92eab9d5e0):* a credential a broker hands to one named session now reaches the
+trace as the existing `brokerCredentialRead` (wire unchanged, corpora identical): the Claude token
+proxy serving a session-bound request and the session-scoped GitHub helper under `host_exec`, label
+and consumer only. Shared CLI/cache auth reads stay untraced (owner decision 2026-10-18). Detail:
+HYDRANGEA_TRACE_C3_PLAN.md A6. Darwin tests left to CI. Open: A5 and the real-container acceptance.
+
+*2026-10-20 (C3 A3 close-out, uncommitted):* no source change was needed: the gate projection already
+supplies the normalized writable roots and the report-only credential rules, and the node already
+marks the agent pid's records `agentRuntime`. What was missing was proof, now added and passing on
+Linux (120 tests): normalization, dedup and cap tests, first-exec attribution, and a test that no
+credential value reaches a trace event. Gate golden and trace fixtures untouched. Open: the engine's
+`feedHydrangeaTrace(agentExec:)` call (E1) and the real-container acceptance (owner steps in
+HYDRANGEA_TRACE_C3_PLAN.md A3).
+
+*2026-10-21 (C3 A5 pre-publish half, committed in 6322bef16):* the gate coordinator now subscribes to the
+guest's gate records (`transport.records(onRecords:)`; a transport without resolver or binding records
+takes the events-only default, so existing transports and tests are unchanged). `.events` records are
+delivered as before. `.resolver` and `.binding` records go to a per-container `HydrangeaGateBindingTable`
+(`Gate/HydrangeaGateBindingTable.swift`, readable via `bindingTable(container:)`); records from a replaced
+VM generation are dropped. The table maps address to resolver answers, cgroup to exec and subject, and pid
+to the named connects of its current process. A connect is named only when its answer came earlier in the
+stream, under the TTL rules of the C3 plan. `HydrangeaGateEvent.resolution` is set on such a connect and is
+nil otherwise; the node's resolver join stays the authority for the chain's hostname. DNS capture stays off,
+so the table is empty in practice until the `-nucleic7` publish. Linux: `Gate|Record|Binding` (173 tests)
+and all of `HydrangeaNodeTests` (868) pass; Darwin not run. Open: capture on the container's DNS, the
+app's feed turning the records into `.resolver`/`.binding` observations, and the real-container acceptance,
+all after the publish (as-built detail: HYDRANGEA_TRACE_C3_PLAN.md A5).
+
 **C4 Coverage of every host type.**
 - **Linux:** KVM microVMs. Without KVM, offer to install hydrangeaOS as the host OS; otherwise run
   shell-only observation, shown as a lower coverage level in the UI and trace.
 - **Windows:** the Hyper-V utility VM on the hydrangeaOS kernel; the user's own WSL is untouched.
 - **macOS VM guests:** an Endpoint Security client (system extension) plus `hydrashell-darwin`,
   feeding C3. User actions: apply for Apple's ES entitlement; sign and notarize the extension.
+  - **Owner-gated, not blocking (decided 2026-10-21): the ES entitlement request.** It names the extension
+    ID `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment). The submitted `xyz.blakeslee.nucleic.desktop.*`
+    wildcard does not cover it. Filing the request is an owner step. It unlocks only the macOS guest's
+    kernel-level facets (`processExec`, `fileWrites` from the ES extension) and the real-guest acceptance;
+    nothing else in C4 or the platform waits on it.
 - **Remaining bypasses:** route `nucleic-runner` host runs and wslc execs through the gated engines.
+
+*2026-10-21 (owner direction, ES gating).* The Endpoint Security entitlement gates only the macOS VM
+guest's kernel-level coverage facet: `processExec` and `fileWrites` from the ES system extension
+`xyz.blakeslee.hydrangea.vmagent.<segment>`. Until that extension can be installed, macOS guests keep
+shell coverage (`hydrashell-darwin`), and the coverage table reports the ES facets as absent. B7 already
+treats that as `traceUnavailable` and asks. Canary and later releases ship with that truthful gap, and
+nothing else in C4 or the platform waits on Apple. C4's macOS slice is restructured so the extension
+target, its vsock relay to the guest agent and the host-side ingest are built and tested behind a
+runtime capability check (extension present and entitled: facets on; otherwise off), with a fake ES
+event feed for tests. Only the real-guest acceptance and the UAMDM base image's SystemExtensions
+pre-approval payload (team `L7UDTQ6F5W`, the extension's bundle ID) wait for the grant. Approval is
+often development-only first, so the development-approved stage serves the guest acceptance while
+Developer ID distribution is re-applied for. Coverage detail: [HYDRANGEA_TRACE_C3_PLAN.md §6](HYDRANGEA_TRACE_C3_PLAN.md#6-coverage-levels-for-c4).
 
 **C5 Cross-host workspace leases** ([HYDRANGEA_RUNNER §4.1](HYDRANGEA_RUNNER.md)). Phase 2: the
 `envOpen`/`envExec`/`envRelease` commands with a capability flag, fenced idle-reaped
@@ -1140,6 +1442,172 @@ live-view channel, with no new wire kind and the corpora byte-identical.
   549/0; purity 180 hits, 8 unclassified, unchanged. Validated on a HEAD copy because a sibling's
   in-flight `HydrangeaMesh` file did not build. Darwin not run.
 
+*2026-10-17 (P4 built, committed in 05992e114; plan §8.7).* The borrower is wired to the rest of the node, with
+no new wire kind and the corpora byte-identical.
+- **Probe.** A grantor silent for 15 s is asked of the relay through B4's presence probe (the
+  resuscitation monitor's `relayPresence(of:)`); only `hostAbsent` loses its leases early. Present,
+  or a relay that cannot be asked, leaves the lease suspected, asked again every 15 s, until
+  `grantorSuspectGrace` (120 s) gives it up.
+- **Summary stamp.** `SessionSummary.leaseGrantorIDs` is published from the node's stamps; a lease
+  granted, released or lost republishes the row through `standbyAssignmentsChanged`.
+- **Lane role.** An owner serves `.lease` follows to its stamped grantors (and the host's own lease
+  holders).
+- **Wire.** Tests on the fake mesh cover reconnect with `resume` and a grantor restart (new epoch),
+  with output continuity and the write-back fence. Output acks are batched (one per 50 ms or 64 KiB;
+  500 KB in 22 frames took 5 to 6 acks).
+- Gates: HydrangeaWorkspacesTests, HydrangeaNodeTests and HydrangeaProtocolTests 1478 green on Linux;
+  convergence 549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux.
+  Darwin not run.
+
+*2026-10-18 (P5 built, committed in d58292093; plan §8.9).* A leased workspace now carries its files over lanes
+both ways, with no new wire kind (`laneFollow`, `laneAck`, `laneFrame` and the lease live view only)
+and the corpora byte-identical.
+- **Forward.** The grantor follows the owner's session lane as `.lease` into a checkout (a standby
+  grantor shares its one standby follow), reports how far it has applied, and a command held at the
+  exec barrier runs the moment the checkout reaches the owner's cursor.
+- **Back.** The grantor serves `LaneSubject.lease(leaseID)` over that checkout to the lease's
+  borrower only; a finished command's exit names the lane position after its last write, and the
+  owner holds the exit until its worktree has applied through it (the borrower's `writeBackApplied`
+  is fed from the owner's applied cursor). Apply echoes are suppressed both ways.
+- **Presence probe source.** `Delegates.leasePresenceProbe`, which the app wires to
+  `confirmOwnerGone`, answers for a node without a resuscitation monitor, so a borrower without
+  automatic failover learns a silent grantor is gone from the relay instead of at the 120 s grace.
+- **Open:** the owner still overwrites a local edit that raced the first write-back reset (it is
+  backed up first, not parked); parking is the B5 §10 surface and goes with P8.
+- Gates: the node, workspaces, protocol and convergence suites 1548 green on Linux (the P5 wire
+  suite 9, stable over three runs, and shown to fail with the owner's feed disabled); convergence
+  549/0; purity 180 hits, 8 unclassified, unchanged; `NucleicCore` type-checks on Linux from a HEAD
+  snapshot with these hunks. Darwin not run.
+
+*2026-10-18 (C5 P6/P7 built, committed in 92eab9d5e0; plan §8.11–§8.12).* Runtime bridges send the flushed
+`laneOpSeq`, mount the grantor's lane checkout at the owner's guest path, and carry a structured
+write-back-pending completion note into the tool result after the 30 s fence wait. Placement
+requires lease serving, lane follow, policy, direct path and capacity, then ranks warm, native,
+RTT, always-on, load and device ID with a pinned table. Worktree guests acquire at first exec
+after the lane reset; P8 must replace the logical reservation before physical guest generation
+and adoption are authoritative. Linux SDK build and 336 tests are green; the app files parse,
+and the root type-check is assigned to the integrated wave verifier. Darwin CI remains owed.
+Corpora unchanged; convergence 549/0 and purity 180 / 8.
+
+*2026-10-19 (C5 P8 first half built, uncommitted; plan §8.13–§8.14).* `LaneReplicaOptions.parkRoot`
+(off by default) adopts a reset and every op three ways against a caller-set baseline: the lane's
+changes are written, the tree's own stay, and a path both changed is parked (the lane's version set
+aside, the cursor moving on). The owner's write-back lane uses it against the owner's published
+state, which joins the baseline as the grantor acks it, so a guest write concurrent with an owner
+edit parks with its lease, grantor and op seq, listed and discarded through
+`HydrangeaNode.parkedEdits`/`discardParkedEdit`; `lease-backups/` is retired. The grantor captures
+the write-back lane before applying forward ops and holds them (5 s at most) while a re-attaching
+owner lacks it. A grantor already holding the checkout acquires the guest at the grant; otherwise
+`WorkspaceLeaseServing.prepare` acquires it when the lane reports the checkout, before the first
+command; `preparedLaneMaterial` reads in one step with epoch, owner and generation for B6 slice 2.
+No wire change; corpora unchanged; convergence 549/0; purity 180 / 8 outside a sibling's in-flight
+plugin file. Linux: 247 convergence/workspaces/runtime and 119 lease/lane/parked/convergence node
+tests green, mutation-checked. Open: fenced-lease adoption, trace rings, a residual cross-connection
+reorder race, the app's provenance display, Darwin CI.
+
+*2026-10-20 (C5 P9 and P10's borrower side built, uncommitted; plan §8.15–§8.16).* The grantor stamps
+each forward apply with where its write-back lane stood before it (`LeaseHeartbeat.writeBackCausal`,
+one additive optional key, `workspace-lease/v1` gains `event-heartbeat-causal.json`, the other 14
+vectors and `protocol-abi` byte-identical), and the owner moves an edit into the write-back baseline
+only when the stamp covering it says the guest's earlier writes are in, so a guest write concurrent
+with an owner edit parks whichever connection's frame arrives first (reproduced, then closed). A
+fenced lease's guest and checkout stay warm for the new owner, whose offer adopts them: the checkout
+resets in place from the promoted lane. A restarted owner releases its previous process's lease.
+A command's note names the paths its write-back parked. Four lease drills replay on the lease fake
+mesh (grantor power loss mid-command, relay-only with write-back pending, owner restart with a held
+exit, partition during parking). The app routes a session's `linux_container exec` to a leased
+workspace through the node's placement and shows a write-back conflict's lease, grantor and op in
+Parked Edits. Linux: the hydrangea package's 2925 tests pass but one that reads the root app tree;
+convergence 549/0, purity 180 / 8. Open: P11 run leases, trace rings, the byte-stream port, the
+app's Settings and grantor resolver, a guest write replaced before the owner ever follows the
+write-back lane, Darwin CI and the root `NucleicCore` type-check.
+
+*2026-10-20 (C5's lost-write gap closed, uncommitted; plan §8.17).* A guest write that a forward op
+replaces before the owner has ever followed the write-back lane is no longer lost. The grantor serves
+the write-back lane from the moment the checkout is ready, so guest writes are ops in its log; for a
+lane no owner has taken, the paths the guest changed are withheld from capture across the forward
+frame and, where it replaced one, the guest's entry stays in the lane's shadow (bytes in the op log)
+until the owner's first reset is acked. The owner leaves an edit the grantor's causal stamp does not
+vouch for out of its first-attach baseline, so that reset parks the guest's version with the usual
+lease provenance (now with the owner generation, an optional key in the parked record). No wire kind
+or field, corpora unchanged (`workspace-lease/v1`, `protocol-abi` 541/541), no engine change;
+convergence 549/0, purity 180 / 8. Linux: eight new mesh tests, mutation-checked, and the P4/P5/P8/P9
+suites and lease drills unchanged. Open: as above, minus this item.
+
+*2026-10-20 (C5 trace rings built, uncommitted; plan §8.18).* The grantor keeps each live lease's
+undelivered trace events in a bounded ring (256 events / 256 KiB, the tail's bounds); a ring that
+overflows drops its oldest and leads with one explicit loss marker (a `gap`) counting them, so a loss
+is never silent. The events ride the lease channel as `trace` frames only while the view has credit,
+are sent again after a reconnect, a resync or a heartbeat without an ack, and are discarded when the
+owner acknowledges ingesting them. The owner records them in its own trace for the session under its
+fence generation (a batch below it is refused, a disabled trace discards them), placing each by when
+it happened, not by when it arrived. A fenced lease keeps its ring; the lease that adopts the guest
+inherits it, renumbered, and the grant names where it ends, so the new owner waits for it
+(`awaitAdoptedLeaseTrace`) and B7's redo then reads the interrupted step by the grantor's evidence: a
+connect asks `networkReach`, clean events re-run, a lost or absent trace asks `traceUnavailable`.
+This is not B5's standby lane tail (`LaneFrame.traceTail` is unchanged). Two additive optional keys
+(`LeaseChannelAck.trace`, `WorkspaceLeaseGrant.traceThrough`), no new wire kind, `workspace-lease/v1`
+and `protocol-abi` (541/541) byte-identical; convergence 549/0, purity 180 / 8. Linux: 26 new tests
+(the ring, the wire keys, the lease fake mesh against a real `HydrangeaNodeTrace` and B7's real
+evaluator), mutation-checked; 430 lease, trace, redo and drill tests pass. Open: the app feeding
+`HydrangeaNode.noteLeaseTrace` from the grantor's gate coordinator, Darwin CI.
+
+*2026-10-20 (C5 byte-stream port built, uncommitted; plan §8.19).* A leased command's output and
+stdin now cross the lease as the bytes the command wrote and the tool wrote. `ProcessHandle` gained
+four additive requirements, each defaulted so no existing conformer changes: `hasByteStreams`,
+`stdoutBytes`/`stderrBytes` and `writeBytes(_:)`. The line API is an adapter over them for a
+byte-native handle (the Darwin container, the Linux micro-VM and host-kernel handles and the
+borrower's remote process), and the byte port is the lines with a newline each for a line-only one
+(the app's VM exec channel and the Windows handle). The grantor's output pump and stdin delivery and
+the borrower's reassembly no longer split, add or join at a newline, so an embedded NUL, a CRLF and a
+missing final newline arrive as written, in chunks of any size (a 9 MiB write through the 8 MiB ring);
+the borrower cuts stdin into 256 KiB inputs, under the live view's 1 MiB input limit. No wire kind and
+no field the existing bytes change for; one additive optional key, `LeaseHeartbeat.stdin`, carries the
+grantor's applied stdin offset per running command, so stdin lost with a dropped connection (which
+left a gap the grantor refused for the rest of the command) is sent again from the exact byte; the
+borrower keeps unacknowledged stdin, bounded at 16 MiB. `workspace-lease/v1` and `protocol-abi`
+(541/541) are byte-identical; convergence 549/0, purity 180 / 8. Linux: 40 new tests across the
+SDK, the node's lease fake mesh, the Linux handles over real pipes and the runtime seam,
+mutation-checked; 653 lease, process, engine, drill and fixture tests pass. Open: Darwin CI (the container
+handle and its engine call sites are untested here), a byte-native `MacVMExecChannel` and
+`WslcProcessHandle`.
+
+*2026-10-21 (C5 P11 run leases built, committed in dbbcff7b4; plan §8.21).* A `.run` hold can now start the
+session backend on the grantor through `WorkspaceLeaseServer` and an `AgentBackendHost` factory.
+The sole optional wire key is `LeaseExecRequest.run`; length-prefixed `LeaseStreamControl` frames
+inside the existing byte streams inherit replay, deduplication, backpressure, epoch loss and the
+write-back fence. The grantor's tool listener leases from the owner's endpoint: registered tools,
+knowledge, approvals and the authoritative transcript remain on the owner. Terminal agent events
+wait for write-back. Grantor restart remains `lost(grantorRestarted)` and B7 reads the trace ring;
+transport does not rerun. The daemon factory and the app's explicit borrower entry are additive;
+automatic backend selection/UI and run-capable guest provisioning remain host composition. The
+new `input-run` and `input-run-resume` vectors were deliberately generated with
+`HYDRANGEA_UPDATE_WORKSPACE_LEASE_FIXTURES=1`; old vectors and protocol-abi are unchanged. Full Linux
+package build and 32 focused tests pass. The broad 549-test run had four issues in three existing
+tests; all three passed their targeted rerun (§8.21). Convergence 549/0, purity 180/8, ABI 541/541.
+Darwin and NucleicCore type-check
+remain unrun under this Linux-only task's constraints.
+
+*2026-10-21 (C5's app items built, committed in dbbcff7b4; plan §8.20).* Per workspace class (a scratch
+container, a Linux VM, a macOS VM) the app has two switches, **off by default**: *Lend* (this Mac
+serves the class) and *Borrow* (its chats may use another device's); the earlier borrow kill switch
+stays the master. The SDK owns their meaning (`WorkspaceLeaseServePolicy`, `WorkspaceLeaseBorrowPolicy`,
+`WorkspaceLeaseOfferBuilder`, `PolicyWorkspaceLeaseSpecResolver`); lending applies at the next launch
+and turning a class off refuses the next offer at once. The grantor's `Delegates.workspaceLeases` is a
+`WorkspaceLeaseServer` over the Mac's container and VM providers; `mac_vm_exec` and `linux_vm_exec`
+run on a lender's guest through the same leased router as `linux_container exec` when this Mac was
+turned away for the VM cap, cannot run VMs, or is under memory pressure (never a long-running
+command). The grantor's gate tap hands a leased container's events, with the guest's `environment`
+and coverage first, to `HydrangeaNode.noteLeaseTrace` under the lease owner's session, so B7 reads the
+guest's evidence end to end; a leased VM has no gate there yet and reads as unobserved. The Mesh Viewer
+lists held and lent leases with grantor, borrower, class, kind, state and the parked-edit count (a
+lent lease without a session checkout is not yet listed). `workspace-lease/v1` gained
+`input-ack-trace`, `event-heartbeat-stdin` and `event-grant-trace-through` for the keys §8.18–§8.19
+added without a vector; every earlier vector and `protocol-abi` (541/541) are byte-identical,
+convergence 549/0, purity 180 / 8. Linux: 20 new SDK and mesh tests pass; the app code is parse-checked
+and its settings and viewer model type-check against the SDK; Darwin and the root NucleicCore
+type-check are unrun.
+
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
 microVM snapshot and live migration (cloud-hypervisor), VZ saved state (configuration-exact;
@@ -1153,7 +1621,7 @@ handoff.
 
 | Item | Size | Status |
 |---|---|---|
-| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e) |
+| D1 `hydrangead` | L | in progress (plan [HYDRANGEA_HYDRANGEAD_D1_PLAN.md](HYDRANGEA_HYDRANGEAD_D1_PLAN.md); slice 1 committed fb553c68a: the SDK tool server `HydrangeaToolServer` with its lease golden, and a shell-only `hydrangead` with `--check`; slice 2 built 2026-10-16, uncommitted, Linux green: control protocol v1 (`HydrangeadControl`, CBOR envelope, corpus `fixtures/hydrangead-control/v1`), `SO_PEERCRED` auth, node control scope, `hydrangead control`; Darwin not run; slice 3 built 2026-10-16, uncommitted, Linux green: K2's host-kernel rung in the daemon (rung-2 `--check`, a container exec provider and gate coordinator, `workspaces.*` config, the unavailable-session cap, a `posix_spawn` launcher), real crun e2e; slice 7 built 2026-10-17, committed in d1095f98f, Linux green: packaging, i.e. the node's persistence rooted at `stateDirectory`, a systemd unit plus a rung-2 drop-in, a launchd plist (not run on Darwin), `hydrangead pair --open/--code`, and `hydrangead_<version>_<arch>.deb` installed and checked; slice 4a built 2026-10-18, committed in fdb386d96, Linux green: the registry on the SDK's `AgentPluginRegistry` linking the four plugin manifests (no backend constructor until A2 P11), `--check` plugin report, rooted LAN-port persistence; slice 4b built 2026-10-20, committed in 1e31334f2, Linux green: plugins run, i.e. the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm streaming `AgentEvent`s over the additive control verb `sessionEvents`, approvals on the existing verbs, a real-binary e2e on a fake CLI; slice 5 built 2026-10-20, uncommitted, Linux green: a stored provider key into every run through the credential port, sessions persisted under the rooted node store and resumable after a restart (in process, over the socket and with the real binary), the node's session summaries, rung-2 container placement for sessions (a real-crun session exec); Darwin not run; the full per-session transcript on disk (retained until the session is removed) built later 2026-10-20, uncommitted, Linux green; slice 5b built 2026-10-21, committed in dc5f970e1, Linux green: provider login and OAuth refresh (the OAuth kinds stored as the providers' own credential files and served by the credential port, refreshed through the plugins' login flows before a run and on a timer, a rejected token reported as needs-login, `hydrangead login <provider>` with a paste flow, CLI only so the control corpus is unchanged); left: Codex and Grok logins in session containers, the node's credential delegate on the store, and the D2 package items (apt publish, amd64, real systemd, launchd run)) |
 | D2 Retire `nucleicd` | M | todo |
 | D3 SDK Phases 10, 12 and 13 | M each | todo |
 
@@ -1276,6 +1744,109 @@ because siblings' edits broke the live build):
 
 Not run: a hydrangeaOS host kernel with the writer parameter (K2's QEMU item), and Darwin.
 
+*2026-10-17 (slice 7 built, committed in d1095f98f; D1 plan §3.9–§3.10).* `hydrangead` is packaged and a
+non-root daemon can pair.
+
+- **Persistence root.** `HydrangeaNode.Configuration.persistenceRoot` (additive, nil by default and
+  not encoded) roots the node's documents, secrets and legacy defaults below one directory;
+  `hydrangead` passes its node store. Two daemons under one user and one `HOME` no longer collide,
+  and a daemon under an account with no home (uid 65534) no longer fails its paired-devices gate.
+  The app's `.live` path is unchanged.
+- **Packaging.** A systemd unit (dedicated `hydrangead` user), an opt-in rung-2 drop-in (uid 0,
+  `Delegate=yes`, the writer cgroup documented), a launchd plist (parsed, not run on Darwin) and
+  `packaging/deb/build.sh`, which built a 27 MB arm64 `hydrangead_0.4.0_arm64.deb`. Installed with
+  `dpkg -i` in a scratch container, `hydrangead --check` and a v1 `status` run from the unit's own
+  `ExecStart` as the service account. systemd itself did not run.
+- **Pairing.** `hydrangead pair --open` prints the code and waits for the device (y/N at a
+  terminal), `hydrangead pair --code <code>` joins. Two real daemons as a non-root user paired.
+- **A bug the non-root e2e found** (`HydrangeaMesh/NIOLANTransport.swift`): TCP_NODELAY was set at
+  `SOL_SOCKET`, where its value 1 is `SO_DEBUG`. A root process set that silently; any other uid got
+  `EACCES`, so a non-root node could neither dial nor accept over NIO LAN. Fixed (two tokens).
+- Purity 180/8, convergence 549/0, corpora byte-identical. Darwin not run.
+
+*2026-10-18 (slice 4a built, committed in fdb386d96; D1 plan §3.11).* `hydrangead` links the four agent plugin
+targets and reports their availability; backends still do not run (A2 P11).
+
+- **Registry.** `HydrangeadPluginRegistry` now conforms to the SDK's `AgentPluginRegistry` (A2 P9e).
+  It links the Claude, Codex, Grok and ACP manifests as *pending* (no constructor yet), so every id
+  answers the SDK's `<id> is not installed on this host`. `--check` lists each linked plugin with
+  the ids it serves, then each id's availability; the control session-start path returns that text
+  with the requested id. No verb or fixture changed.
+- **A finding closed:** the NIO/LAN listener's remembered port (`nucleic.sync.lanPort`) is written
+  below the rooted node's directory when `persistenceRoot` is set (a defaulted
+  `HydrangeaLANPortStore`); the app's path still uses the user defaults.
+- Purity 180/8, convergence 549/0. Darwin not run.
+
+*2026-10-20 (slice 4b built, uncommitted; D1 plan §3.12–§3.13).* `hydrangead` runs the agent plugins:
+a session started over the control socket (or by a paired peer) runs on a real plugin backend, and a
+client follows its events.
+
+- **Host.** `HydrangeadBackendHostFactory` is a `BackendHostFactory` over the daemon's runtime host
+  (per-session approval brokers, the SDK tool server as endpoint and approval server, a credential
+  port over the rooted secrets, the workspace adapter). `HydrangeadPluginRegistry` links Claude,
+  Codex, Grok and ACP as `LinkedAgentPlugin`s whose constructors are built per session, from the
+  plugins' plain host data plus `plugins.*` in the configuration file. Host runs launch through the
+  daemon's `posix_spawn` launcher.
+- **Sessions.** `HydrangeadSessionController`'s installed arm starts a backend, runs a turn per
+  process (start, then resume on the native id; follow-ups queue while a turn runs), interrupts,
+  and stops. Every `AgentEvent` is filed under a daemon cursor and read with the new control verb
+  `sessionEvents` (a read from a cursor that can wait), `hydrangead control events|follow`.
+  Approvals a backend raises are on the existing `approvals` / `approvalResolve` verbs.
+- **Protocol.** `sessionEvents` is an additive v1 tag: 4 new corpus vectors and one changed
+  (`reply/welcome`, whose verb list is derived); the other 76 and `protocol-abi` are byte-identical.
+- **Validation.** Linux: 102 tests in 24 suites (including real plugin backends over shell and
+  Python fake CLIs, a Claude approval round trip, a purity test of `HydrangeadCore`), and a real
+  `hydrangead` binary driven by `hydrangead control` against a fake `codex`. Purity 180/8,
+  convergence 549/0. Darwin not run. Left: the rung-2 container placement, node-side session
+  observation, and a stored provider key into a cold run (slice 5).
+
+*2026-10-20 (slice 5 built, uncommitted; D1 plan §3.14–§3.15).* The three items 4b left, and a stored
+provider key into every run; the software half of D2's runner switch is now in the daemon.
+
+- **Credentials.** The daemon wraps the two ports a backend launches through (the host launcher and
+  the workspace port) so each merges the kit's `agentEnvironment(for:placement:)` into the process
+  spec: a `credential.<kind>` file under the rooted secrets reaches a first turn, a resumed one, a
+  host run and a container exec. No plugin changed. Provider login and OAuth refresh (A2 P10) are
+  not done.
+- **Sessions survive a restart.** The session table and the latest `sessions.eventBacklog` events of
+  each are on disk under `<stateDirectory>/node/hydrangea/sessions/`; `stopAll()` (daemon stop) ends
+  the agents without finishing the sessions; the next start brings them back under the new open
+  state `resumable`, and the next input resumes the provider's session. Tested in process, over the
+  real control socket and with the real binary (SIGTERM, restart, `control input`).
+- **Observation.** `HydrangeadNodeObservation` lists the daemon's sessions as `SessionSummary` (no new
+  field; the pin is untouched), with a snapshot and a transcript batch from the same ring.
+- **Rung 2.** On the host-kernel rung a session's `RunSpec`/`ResumeSpec` carries its container
+  (`HydrangeadSessionPlacement`); the plugins exec in it through the container provider with the
+  session as lease owner. A real-crun e2e ran one session turn in its container with the stored key
+  and removed the container at stop.
+- **Validation.** Linux (a scratch container, root with crun, busybox and cgroup2): 116 tests in 25
+  suites, three clean runs. Purity 180/8, convergence 549/0; `hydrangead-control/v1` and
+  `protocol-abi` byte-identical (no body gained a field). Darwin not run. Left for D2: apt publish and
+  `amd64`, the unit under a real systemd, the launchd plist on a Mac, the runner client's move to
+  the v1 verbs, a durable transcript, login and refresh.
+
+*2026-10-20 (D1 durable transcript, uncommitted; D1 plan §3.16).* The store now keeps each session's
+complete `<id>.events.jsonl` (no trim) until the session is removed, with a sparse (cursor, offset)
+index so `sessionEvents` and the node's `transcriptBatch` serve any cursor from disk when it falls
+before the in-memory ring (still `sessions.eventBacklog`). Supervisor default pending the owner's
+call on decision 6 below: retain until removal. A torn last record is dropped on load with a log
+line; cursors stay monotonic across restarts; `missed` appears only for a cursor before what disk
+holds. No wire body changed (`hydrangead-control/v1` byte-identical). Linux green, Darwin not run.
+
+*2026-10-21 (D1 slice 5b built, committed in dc5f970e1; D1 plan §3.17).* Provider login and OAuth refresh (A2
+P10) on the daemon, the credential half of D2. The OAuth kinds are stored in the rooted secrets as
+each provider's own credential file (0600, plus a status file) and served by the credential port:
+Claude's access token in `CLAUDE_CODE_OAUTH_TOKEN` (host or container), a daemon-kept
+`CODEX_HOME`/`GROK_HOME` for a host run. Each login is refreshed through its plugin's
+`AgentLoginFlow.refresh` before a run and on a timer; a rejected refresh token marks the kind needs-login
+(`--check` and `control status` say so, the port stops serving it). `hydrangead login <provider>`
+signs in with no browser on the host: it prints the consent address and takes the pasted code or
+redirect address. CLI only: no control verb was added, so `hydrangead-control/v1` is byte-identical.
+Linux green (34 new tests, a real-binary login/refresh/rejection run against a fake token server),
+purity 180/8, convergence 549/0, protocol-abi 541/541; Darwin not run. Left for D2: Codex and Grok
+logins inside rung 2 session containers (the daemon's home mounted per backend), the node's
+credential delegate on this store, one real provider sign-in.
+
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;
 attaching it to a local `hydrangead` is a later option.
@@ -1341,8 +1912,9 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 
 ## Risks
 
-- **F2's cutover gate is set by fleet measurement**, not engineering effort. Everything in A, C1,
-  C3 and D1 waits on it.
+- **F2's cutover gate was set by fleet measurement**, not engineering effort. *Historical:* A, C1,
+  C3 and D1 waited on it until the flip. The Mesh Viewer fleet gate passed and the v2 and
+  dual-write switches went on 2026-10-10, so that wait is over.
 - **A2 is XL.** The Claude backend is deeply tied to app machinery.
 - **Mid-turn resume (F4) may fail for a backend.** That backend then needs a native loop, the
   biggest possible schedule hit.
@@ -1363,11 +1935,17 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 
 ## Open questions
 
-1. **Automatic failover default.** AGENT_RESUSCITATION's 2026-10-05 decision made it opt-in. With
-   standby on for every session, this plan proposes **on for standby-covered sessions**. Not yet
-   confirmed.
+1. **Automatic failover default.** Should failover turn **on for standby-covered sessions**? It
+   stays opt-in per project (`resuscitationPolicy.automaticProjectIDs`) under AGENT_RESUSCITATION
+   decision 5 (2026-10-05). This plan once proposed the change; it is not decided. The 2026-10-20
+   "on by default" decision covers final-path staging (`nucleic.resuscitation.stageAtFinalPath`),
+   not failover.
 2. **Sub-second eligibility thresholds.** Proposal: p99 RTT ≤ 5 ms over 60 s on a direct LAN/wired
    path, both ends on AC. Final numbers come from F4.
 3. **The app's node.** Proposal: the app keeps its in-process node; attaching to a local
    `hydrangead` waits until after D2.
 4. **Licensing.** Needed before the consolidated child repo is made visible to anyone.
+5. **C5 P11 run leases — DECIDED 2026-10-21:** Build them after D1 (the agent CLI in a remote
+   workspace, with its endpoint tunnel and credentials proxy).
+6. **D1 transcript retention — DECIDED 2026-10-21:** Keep the full history until the session is
+   removed; the 82c7e1101 default stands.

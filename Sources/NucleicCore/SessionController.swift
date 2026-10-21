@@ -3,6 +3,7 @@ import HydrangeaCore
 import HydrangeaContinuity
 import HydrangeaTransfer
 import HydrangeaProtocol
+import HydrangeaPluginClaude
 
 /// The agent half of the Hydrangea trace's ingest (hydrangea/docs/HYDRANGEA_TRACE_C3_PLAN.md §3.7):
 /// the step-relevant agent events every session controller records, handed to one process-wide
@@ -2160,6 +2161,34 @@ public actor SessionController {
             let knowledgeBriefing = await knowledgeBriefingText()
             return TurnPreparation(container: container, mcp: mcp, knowledgeBriefing: knowledgeBriefing)
         }.value
+    }
+
+    /// B6 preparation only: no parent merge, status change, user message or backend run.
+    /// The standby uses a private transcript copy so diagnostics cannot write the mirror.
+    func preparedPrewarmRunSpec() async -> RunSpec {
+        let container = await preparedContainerSpec()
+        let mcp = await preparedMCPLaunchSpec(container: container)
+        let briefing = await knowledgeBriefingText()
+        return RunSpec(
+            sessionID: session.id, worktree: worktreePath, prompt: AgentInput(parts: []),
+            model: session.model, effort: resolvedEffort, autoApprove: session.auto,
+            approvalPolicy: .interactive, container: container, allowHostExec: allowsHostExec,
+            allowMacVMExec: allowsMacVMExec, allowMacVMComputer: allowsMacVMComputer,
+            allowLinuxVMExec: allowsLinuxVMExec, allowLinuxVMComputer: allowsLinuxVMComputer,
+            allowAgentContainers: allowsAgentContainers, vmShareRoots: vmShareRoots,
+            orchestraActive: orchestraActive,
+            orchestraWorkerSpawner: activeOrchestraWorkerSpawner,
+            blockingWorkerSpawner: activeBlockingWorkerSpawner,
+            orchestraPlanHandler: activeOrchestraPlanHandler,
+            orchestraSuperviseHandler: activeOrchestraSuperviseHandler,
+            orchestraReplyToWorkerHandler: activeOrchestraReplyToWorkerHandler,
+            orchestraArchiveSubsessionHandler: activeOrchestraArchiveSubsessionHandler,
+            orchestraUpdateWorkerHandler: activeOrchestraUpdateWorkerHandler,
+            orchestraAskSupervisorHandler: orchestraAskSupervisorHandler,
+            meshMessaging: meshMessagingHandlers, knowledge: knowledgeHandlers,
+            obsidian: obsidianWiring, obsidianEvents: obsidianEventSink,
+            pullRequestReview: activePullRequestReviewHandlers, monitorEventSink: monitorEventSink,
+            mcp: mcp, appendSystemPrompt: appendedSystemPrompt(knowledgeBriefing: briefing))
     }
 
     /// Begin a fresh run. Idempotent: a second call while running is a no-op.

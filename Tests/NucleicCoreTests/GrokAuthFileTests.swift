@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginGrok
 import HydrangeaProtocol
 import Testing
 

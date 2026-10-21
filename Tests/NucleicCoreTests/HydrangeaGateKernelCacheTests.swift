@@ -3,6 +3,9 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The kernel cache's provenance helpers are module-internal to the SDK target the engine moved to
+// (C1 W5 move).
+@testable import HydrangeaWorkspacesDarwin
 
 /// `ContainerEngine.ensureKernel` keys its `vmlinux-arm64` cache on the requested
 /// `ProjectSandbox.kernelImage` (kernel gate G3: bumping the pin to the hydrangeaOS gate kernel must

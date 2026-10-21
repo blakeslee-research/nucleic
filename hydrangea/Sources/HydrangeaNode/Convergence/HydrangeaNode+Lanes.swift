@@ -15,15 +15,20 @@ public struct HydrangeaLaneRestore: Sendable {
     /// The backend checkpoint the lane was rolled back to (B7): what a re-run of the interrupted
     /// step resumes from. Nil when the lane kept its tip or its cut carried no checkpoint.
     public var checkpoint: AgentStepCheckpoint?
+    /// The lane was staged at the worktree path already (B6 slice 2): nothing was moved, and a
+    /// failed activation must not remove the worktree, which is the lane again once put back.
+    public var inPlace: Bool
 
     public init(
         restored: HydrangeaRestore.RestoredSession, nativeTranscript: URL? = nil,
-        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil
+        rolledBackToStep: Int? = nil, checkpoint: AgentStepCheckpoint? = nil,
+        inPlace: Bool = false
     ) {
         self.restored = restored
         self.nativeTranscript = nativeTranscript
         self.rolledBackToStep = rolledBackToStep
         self.checkpoint = checkpoint
+        self.inPlace = inPlace
     }
 
     init(_ adopted: HydrangeaLaneAdoption.Adopted) {
@@ -35,7 +40,8 @@ public struct HydrangeaLaneRestore: Sendable {
                 indexUnavailable: true),
             nativeTranscript: adopted.nativeTranscript,
             rolledBackToStep: adopted.rolledBack ? adopted.cut?.stepIndex : nil,
-            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil)
+            checkpoint: adopted.rolledBack ? adopted.cut?.checkpoint : nil,
+            inPlace: adopted.inPlace)
     }
 }
 
@@ -43,6 +49,41 @@ public struct HydrangeaLaneRestore: Sendable {
 /// `HydrangeaNodeLanes` wired to the node's key custody, client runtime, transcript source,
 /// mirror store and configuration.
 public extension HydrangeaNode {
+    /// What a warm backend may attach to (B6), read in one step. An elected standby's lane staged
+    /// at the session's final path (slice 2, the host's `standbyStaging`) reports
+    /// `nativeFilesStaged` once its native file is whole where the backend resumes it, with that
+    /// file's path, revision (SHA-256 of its bytes) and backend session, and the staged
+    /// workspace's generation. Any other lane (unstaged, mid reset, a lease checkout) reports
+    /// `nativeFilesStaged: false`: promotion would move or rewrite it. It is also C5 P8's
+    /// prepared-checkout seam: the checkout a lease's guest mounts (path, lane epoch and cursor,
+    /// owner and generation), so a caller can revalidate exactly what it staged against.
+    func preparedLaneMaterial(for session: SessionID) async -> HydrangeaPreparedLaneMaterial? {
+        guard let service = laneService,
+              let prepared = await service.preparedCheckout(session) else { return nil }
+        let native = prepared.native
+        return HydrangeaPreparedLaneMaterial(
+            checkoutPath: prepared.tree.path, laneOpSeq: prepared.cursor.opSeq,
+            nativeFilesStaged: native != nil && prepared.workspaceGeneration != nil,
+            nativePath: native?.placement.url.path, nativeRevision: native?.revision,
+            backendSessionID: native?.placement.backendSessionID,
+            workspaceGeneration: prepared.workspaceGeneration,
+            laneEpoch: prepared.cursor.epoch,
+            ownerDeviceID: prepared.ownerDeviceID, ownerGeneration: prepared.ownerGeneration)
+    }
+
+    /// Where `session`'s standby lane is staged at its final path (B6 slice 2); nil when it is not.
+    /// A resuscitation adopting it there moves nothing (`HydrangeaLaneAdoption.Adopted.inPlace`).
+    func stagedStandbyLane(for session: SessionID) async -> URL? {
+        await laneService?.stagedTree(session)
+    }
+
+    /// Makes a standby lane staged at `worktree` give the path up (removed, or moved aside when it
+    /// kept a local version): a restore that is not the lane's needs it. False when none is there.
+    @discardableResult
+    func yieldStagedStandbyLane(at worktree: URL) async -> Bool {
+        await laneService?.yieldStagedLane(at: worktree) ?? false
+    }
+
     /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
     /// owns: its lane's pending changes go out, then a step fence to every follower (B5 §3.5).
     func noteStepCheckpoint(
@@ -105,7 +146,9 @@ public extension HydrangeaNode {
     // MARK: Parked edits (B5 L1 operator surface; B5 plan §10)
 
     /// Every edit this host is withholding from its root lanes because another holder has the
-    /// path's implicit lock, newest parking first. Empty when implicit locks are off.
+    /// path's implicit lock, newest parking first; none when implicit locks are off. Also every
+    /// guest write a lease's write-back lane parked against an owner edit (C5 P8), whatever the
+    /// lock setting: one entry per path, with the newest parking's provenance (`lease`).
     func parkedEdits() async -> [HydrangeaParkedEdit] {
         guard let service = laneService else { return [] }
         var result: [HydrangeaParkedEdit] = []
@@ -117,6 +160,19 @@ public extension HydrangeaNode {
                     copies: parkedAsideCopies(namespace: namespace, path: state.path)))
             }
         }
+        var leased: [String: HydrangeaParkedEdit] = [:]
+        for record in await service.leaseParkedEdits() {
+            let key = "\(record.namespace.uuidString)|\(record.path)"
+            var edit = leased[key] ?? HydrangeaParkedEdit(
+                namespace: record.namespace, path: record.path, since: record.since,
+                lastAsked: record.since, holder: record.provenance.grantorDeviceID, copies: 0)
+            edit.lastAsked = max(edit.lastAsked, record.since)
+            edit.holder = record.provenance.grantorDeviceID
+            edit.lease = record.provenance
+            if record.aside != nil { edit.copies += 1 }
+            leased[key] = edit
+        }
+        result += leased.values
         return result.sorted {
             $0.since != $1.since ? $0.since > $1.since
                 : ($0.namespace.uuidString, $0.path) < ($1.namespace.uuidString, $1.path)
@@ -133,12 +189,16 @@ public extension HydrangeaNode {
     /// Drops one parked edit: the local file is put back to the lane's version, the aside copies
     /// are removed and the path stops being parked. This is the only verb that loses user work
     /// (the app confirms it). Nothing changes unless the lane's version could be rebuilt.
+    /// A write-back conflict (C5 P8) is the other way round: the owner's version is already in
+    /// the worktree and stays; the parked guest versions and their copies go.
     @discardableResult
     func discardParkedEdit(namespace: UUID, path: String) async -> HydrangeaParkedEditDiscard {
         switch await laneService?.discardParkedEdit(namespace, path: path) {
         case .discarded?: return .discarded
         case .laneVersionUnavailable?: return .laneVersionUnavailable
-        case .notParked?, nil: return .notParked
+        case .notParked?, nil:
+            let leased = await laneService?.discardLeaseParkedEdit(namespace, path: path) ?? false
+            return leased ? .discarded : .notParked
         }
     }
 
@@ -184,6 +244,44 @@ public extension HydrangeaNode {
     }
 }
 
+/// Facts only: presence of a lane does not imply a provider can resume it in place.
+public struct HydrangeaPreparedLaneMaterial: Sendable, Equatable {
+    public let checkoutPath: String
+    public let laneOpSeq: UInt64
+    /// The lane is staged at the session's final path and its native file is whole where the
+    /// backend resumes it (B6 slice 2): a warm backend attached here survives promotion.
+    public let nativeFilesStaged: Bool
+    public let nativePath: String?
+    /// The staged native file's SHA-256 (hex): a byte change is a different revision.
+    public let nativeRevision: String?
+    public let backendSessionID: String?
+    /// The staged workspace's generation: moves when the tree is placed afresh, reset, or put back
+    /// after an aborted promotion. Nil for a lane not staged at the final path.
+    public let workspaceGeneration: UInt64?
+    /// The lane epoch `laneOpSeq` belongs to (C5 P8): a reset or an owner restart moves it, so
+    /// (epoch, opSeq) names the checkout's content exactly. Read together with the rest.
+    public let laneEpoch: UInt64?
+    /// The owner the checkout follows, and the owner generation it follows at.
+    public let ownerDeviceID: String?
+    public let ownerGeneration: UInt64?
+    public init(checkoutPath: String, laneOpSeq: UInt64, nativeFilesStaged: Bool,
+                nativePath: String? = nil, nativeRevision: String? = nil,
+                backendSessionID: String? = nil, workspaceGeneration: UInt64? = nil,
+                laneEpoch: UInt64? = nil, ownerDeviceID: String? = nil,
+                ownerGeneration: UInt64? = nil) {
+        self.checkoutPath = checkoutPath
+        self.laneOpSeq = laneOpSeq
+        self.nativeFilesStaged = nativeFilesStaged
+        self.nativePath = nativePath
+        self.nativeRevision = nativeRevision
+        self.backendSessionID = backendSessionID
+        self.workspaceGeneration = workspaceGeneration
+        self.laneEpoch = laneEpoch
+        self.ownerDeviceID = ownerDeviceID
+        self.ownerGeneration = ownerGeneration
+    }
+}
+
 /// One edit this host is withholding from its root lane until it holds the path's implicit lock.
 public struct HydrangeaParkedEdit: Sendable, Equatable {
     /// The project's Hydrangea namespace.
@@ -198,10 +296,14 @@ public struct HydrangeaParkedEdit: Sendable, Equatable {
     public var holder: String?
     /// How many aside copies are kept.
     public var copies: Int
+    /// A lease's write-back conflict (C5 P8): the guest's version is the parked one (the owner's
+    /// stays in the session's worktree, `path` is relative to it), and this names where it came
+    /// from. Nil for an implicit-lock parking. `holder` is then the grantor.
+    public var lease: HydrangeaParkedEditLease?
 
     public init(
         namespace: UUID, path: String, since: Date, lastAsked: Date, holder: String? = nil,
-        copies: Int = 1
+        copies: Int = 1, lease: HydrangeaParkedEditLease? = nil
     ) {
         self.namespace = namespace
         self.path = path
@@ -209,6 +311,7 @@ public struct HydrangeaParkedEdit: Sendable, Equatable {
         self.lastAsked = lastAsked
         self.holder = holder
         self.copies = copies
+        self.lease = lease
     }
 }
 
@@ -238,6 +341,10 @@ extension HydrangeaNode {
         guard let delegate = delegates.convergence else { return nil }
         let service = HydrangeaNodeLanes(environment: makeLanesEnvironment(delegate))
         laneService = service
+        // An arriving transfer's worktree path may hold a staged standby lane (B6 slice 2).
+        standbyAssignments.stagedLaneYield.bind { [weak service] url in
+            await service?.yieldStagedLane(at: url) ?? false
+        }
         return service
     }
 
@@ -337,6 +444,8 @@ extension HydrangeaNode {
                 log.append(subsystem: .durability, message: line, at: clock.now())
                 await delegate.convergenceDidLog(line)
             })
+        environment.leaseGrantorIDs = { [stamps = leaseGrantorStamps] in stamps.grantorIDs(for: $0) }
+        environment.leaseLanes = leaseLanePort()
         environment.transcriptTap = laneTranscriptTap
         environment.transcriptEvents = { id, afterSeq in
             guard let served = await bridge.transcriptEvents(id, afterSeq: afterSeq) else {

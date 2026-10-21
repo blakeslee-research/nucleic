@@ -433,18 +433,8 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
             let name = message["params"]?["name"]?.stringValue ?? ""
             let arguments = message["params"]?["arguments"] ?? .object([:])
             if name == Self.approvalToolName {
-                guard let prompt = binding.callbacks.permissionPrompt else {
-                    return ToolServerWire.toolText(
-                        id: id,
-                        ToolServerWire.permissionReply(
-                            .deny(message: "Approvals are handled natively for this agent.")))
-                }
-                let call = PermissionPromptCall(
-                    toolName: arguments["tool_name"]?.stringValue ?? "unknown",
-                    input: arguments["input"] ?? .object([:]),
-                    toolUseID: arguments["tool_use_id"]?.stringValue)
-                // The bridge: the HTTP response suspends until the plugin's prompt is answered.
-                let reply = await prompt(call)
+                let reply = await MCPServerCore.permissionReply(
+                    arguments: arguments, handler: binding.callbacks.permissionPrompt)
                 return ToolServerWire.toolText(id: id, ToolServerWire.permissionReply(reply))
             }
             guard let tool = binding.tools.first(where: { $0.name == name }) else {
@@ -492,19 +482,7 @@ public actor ToolEndpointServer: HydrangeaToolEndpointPort, ToolEndpointServerHa
     }
 
     static func approvalListing(description: String) -> JSONValue {
-        .object([
-            "name": .string(approvalToolName),
-            "description": .string(description),
-            "inputSchema": .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "tool_name": .object(["type": .string("string")]),
-                    "input": .object(["type": .string("object")]),
-                    "tool_use_id": .object(["type": .string("string")]),
-                ]),
-                "required": .array([.string("tool_name"), .string("input")]),
-            ]),
-        ])
+        MCPServerCore.approvalListing(description: description)
     }
 }
 
@@ -512,5 +490,17 @@ extension ToolEndpointServer.Response {
     /// A JSON body given as already-encoded text (the hook routes' canonical replies).
     static func json(text: String) -> Self {
         Self(status: 200, reason: "OK", contentType: "application/json", body: Data(text.utf8))
+    }
+}
+
+extension ToolEndpointServer {
+    /// Owner-side P11 tunnel acceptance, using exactly the token's ordinary dispatch path.
+    public func acceptRunLease(_ lease: ToolEndpointLease, path: String, body: Data)
+        async -> RunLeaseHTTPReply {
+        let binding = binding(forToken: lease.token)
+        let reply = await respond(method: "POST", path: path, body: body,
+                                  message: try? ProtocolJSON.decode(JSONValue.self, from: body),
+                                  binding: binding)
+        return RunLeaseHTTPReply(status: reply.status, contentType: reply.contentType, body: reply.body)
     }
 }

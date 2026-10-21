@@ -130,6 +130,39 @@ public struct HydrangeaSessionWorktree: Sendable, Equatable {
     }
 }
 
+/// Where an elected standby stages a peer session (B6 slice 2): the lane lives at the session's
+/// final worktree path, the one a promotion leaves it at, and the lane's native resume file is
+/// kept where the backend resumes it from there, so a warm backend can attach before promotion
+/// and promotion moves nothing.
+public struct HydrangeaStandbyStaging: Sendable {
+    /// The session's worktree path on this host after a promotion (the resuscitator's
+    /// `<worktree base>/<slug>`).
+    public var worktreePath: String
+    /// Where the backend resumes a native file the lane carries, named by its path under the
+    /// owner's backend home, once the session lives at `worktreePath`. Nil: that file is not
+    /// staged (and the lane does not count as prepared).
+    public var nativePlacement: @Sendable (_ relativePath: String) -> HydrangeaStagedNativePlacement?
+
+    public init(
+        worktreePath: String,
+        nativePlacement: @escaping @Sendable (String) -> HydrangeaStagedNativePlacement? = { _ in nil }
+    ) {
+        self.worktreePath = worktreePath
+        self.nativePlacement = nativePlacement
+    }
+}
+
+/// A staged native resume file: where it goes and the backend session it resumes.
+public struct HydrangeaStagedNativePlacement: Sendable, Equatable {
+    public var url: URL
+    public var backendSessionID: String
+
+    public init(url: URL, backendSessionID: String) {
+        self.url = url
+        self.backendSessionID = backendSessionID
+    }
+}
+
 /// What the host supplies to the node's live project convergence (B5 §2.2), in the pattern of
 /// `HydrangeaStepHandoffDelegate`. The node runs the follow loop, watcher-triggered capture and
 /// the standby registry; the host only says what it holds. Git runs in the node, through
@@ -161,6 +194,13 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// Where a followed session's lane lives on this host. Nil: the node's own directory under
     /// its durability root.
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String?
+    /// B6 slice 2: where this host stages a peer session whose owner elected it standby (the
+    /// owner's summary names this host; the "Standby Mac" fallback never stages). Nil: the lane
+    /// stays at `laneCheckoutPath` and nothing is staged. A staged lane adopts into what is
+    /// already at the path: a local version that differs from what the lane last applied there
+    /// is parked, never overwritten.
+    func standbyStaging(project: UUID, session: SessionID, branch: String?) async
+        -> HydrangeaStandbyStaging?
     /// Devices holding a workspace lease on `id` (C5), which may follow its lane as `.lease`.
     func laneLeaseHolders(_ id: SessionID) async -> Set<String>
     /// Where the backend keeps the native resume file of a session this host owns, which its
@@ -185,6 +225,8 @@ public extension HydrangeaConvergenceHostDelegate {
     func convergenceDidLog(_ line: String) async {}
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }
+    func standbyStaging(project: UUID, session: SessionID, branch: String?) async
+        -> HydrangeaStandbyStaging? { nil }
     func laneLeaseHolders(_ id: SessionID) async -> Set<String> { [] }
     func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? { nil }
     func followsRootLanes() async -> Bool { false }

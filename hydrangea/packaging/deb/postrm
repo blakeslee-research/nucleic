@@ -1,0 +1,30 @@
+#!/bin/sh
+# hydrangead postrm: remove drops the program and keeps the state; purge deletes the node's
+# identity and the account as well.
+set -e
+
+case "$1" in
+remove)
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    ;;
+purge)
+    rm -rf /var/lib/hydrangead /etc/hydrangead
+    if getent passwd hydrangead >/dev/null; then
+        if command -v deluser >/dev/null 2>&1; then
+            deluser --system hydrangead >/dev/null 2>&1 || true
+        else
+            userdel hydrangead >/dev/null 2>&1 || true
+        fi
+    fi
+    if getent group hydrangead >/dev/null; then
+        delgroup --system hydrangead >/dev/null 2>&1 || groupdel hydrangead >/dev/null 2>&1 || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload || true
+    fi
+    ;;
+esac
+
+exit 0

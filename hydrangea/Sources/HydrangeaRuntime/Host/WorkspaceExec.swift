@@ -1,6 +1,22 @@
 import Foundation
 import HydrangeaProtocol
 
+/// A command's completion, including optional metadata separate from child output.
+public struct WorkspaceCommandCompletion: Sendable, Equatable {
+    public let exitCode: Int32
+    public let note: WorkspaceExecCompletionNote?
+
+    public init(exitCode: Int32, note: WorkspaceExecCompletionNote? = nil) {
+        self.exitCode = exitCode
+        self.note = note
+    }
+
+    public static func wait(for handle: any ProcessHandle) async -> Self {
+        let code = await handle.wait()
+        return Self(exitCode: code, note: (handle as? any WorkspaceExecCompletionNoting)?.completionNote)
+    }
+}
+
 // MARK: - Workspace exec (HYDRANGEA_RUNTIME_PORT §3.3)
 
 /// Where an agent process runs.

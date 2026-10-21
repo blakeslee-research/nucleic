@@ -109,6 +109,13 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
     private var specs: [String: ContainerSpec] = [:]
     private var starting: [String: Task<WorkspaceStarted, Error>] = [:]
     private var progress: WorkspaceDownloadProgress?
+    /// Where the engine reports attributed execs and stops for the trace (C3 E1); a no-op without
+    /// a sink.
+    private nonisolated let observer = WorkspaceEngineObserver()
+
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        observer.setSink(sink)
+    }
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -323,6 +330,7 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
         try? await entry.container.stop()
         await configuration.network?.detach(name)
         await configuration.execGate?.containerStopped(name)
+        observer.containerStopped(container: name, generation: entry.generation)
     }
 
     @discardableResult
@@ -357,8 +365,8 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
         let (outStream, outContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         let (errStream, errContinuation) = AsyncThrowingStream<Data, Error>.makeStream()
         let stdin = MicroVMStdin()
-        let outWriter = MicroVMLineWriter(outContinuation)
-        let errWriter = MicroVMLineWriter(errContinuation)
+        let outWriter = MicroVMOutputWriter(outContinuation)
+        let errWriter = MicroVMOutputWriter(errContinuation)
         let execID = "exec-\(UUID().uuidString.prefix(8))"
         let uid = exec.user?.uid ?? 0
         let gid = exec.user?.gid ?? 0
@@ -394,9 +402,13 @@ public actor MicroVMContainerEngine: ContainerWorkspaceEngine {
             throw error
         }
         exec.report(.started, generation: generation)
+        // The trace (C3 E1). The guest's gate reports the exec itself when one is configured.
+        observer.execStarted(
+            container: name, generation: generation, execID: execID, exec: exec,
+            pid: Int32(process.pid), kernelReports: configuration.execGate != nil)
         return MicroVMProcessHandle(
             process: process, stdin: stdin, stdoutWriter: outWriter, stderrWriter: errWriter,
-            stdoutLines: outStream, stderrLines: errStream)
+            stdoutBytes: outStream, stderrBytes: errStream)
     }
 
     public func runCapturing(

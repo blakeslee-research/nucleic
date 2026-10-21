@@ -162,4 +162,18 @@ import HydrangeaCore
         #expect(paths.contains("/sessions/s1/claude-home/.nucleic-git-credentials"))
         #expect(!paths.contains { $0.hasSuffix("/.ssh") || $0.hasSuffix(".ssh/config") })
     }
+
+    @Test func credentialPathsAreNormalizedAbsoluteAndUnique() {
+        let paths = AppStore.hydrangeaGateCredentialPaths(home: "/sessions/s1/claude-home")
+        #expect(Set(paths).count == paths.count)
+        #expect(paths.allSatisfy { HydrangeaGateProjection.normalizedAbsolute($0) == $0 })
+        // Fed through the projection they become report-only rules and nothing else.
+        let plan = HydrangeaGateProjection.plan(
+            container: .init(containerID: "p", logicalName: "c", kind: .session,
+                             writableMounts: ["/sessions"]),
+            execBindings: [("e", a)], members: members(), holds: [], mode: .enforce,
+            sharedRoots: ["/sessions/s1/claude-home"], credentialPaths: paths)
+        #expect(plan.rules.count == paths.count && plan.rules.allSatisfy { !$0.enforce && !$0.write })
+        #expect(plan.roots.contains("/sessions/s1/claude-home"))
+    }
 }

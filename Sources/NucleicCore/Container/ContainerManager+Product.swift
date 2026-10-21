@@ -1,25 +1,53 @@
 // Nucleic's values for the container policy actor (C1 W4, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
 // §2.2): the build channel, every container name, the Control panel labels, the construction shims
-// over `NucleicWorkspaceHost` (D5), and the product-only maintenance actions. ContainerManager.swift reads none of these
-// directly — it takes a `WorkspaceNaming`, a policy, a delegate and a provisioner — so moving it into
-// the SDK (W5) is a rename, and this file stays in the app.
+// over `NucleicWorkspaceHost` (D5), the health log's destination, and the product-only maintenance
+// actions. The actor itself is the SDK's `ContainerWorkspaceManager`
+// (hydrangea/Sources/HydrangeaWorkspaces/Container/ContainerWorkspaceManager.swift, moved by the C1 W5
+// move), which reads none of these directly; `ContainerManager` is the app's name for it.
 //
-// Compiled wherever ContainerManager.swift is (macOS and Windows); Linux builds the LinuxSupport.swift
-// stub instead, which keeps its own statics.
-#if !os(Linux)
+// Compiled on every platform; Linux uses the same portable manager and naming values.
 import Foundation
 import HydrangeaCore
 #if canImport(os)
 import os
 #endif
+#if canImport(Containerization)
+import HydrangeaWorkspacesDarwin
+#endif
+
+/// The app's name for the SDK's container policy actor (C1 W5 move), so no call site changed.
+public typealias ContainerManager = ContainerWorkspaceManager
 
 let containerHealthLog = Logger(subsystem: "com.nucleic", category: "container.health")
+
+extension WorkspaceLog {
+    /// The manager's health lines into the app's `com.nucleic` / `container.health` log, each at the
+    /// level the manager chose and wholly public, as the manager logged them before the move.
+    static let nucleicContainerHealth = WorkspaceLog { level, message in
+        switch level {
+        case .debug: containerHealthLog.debug("\(message, privacy: .public)")
+        case .info: containerHealthLog.info("\(message, privacy: .public)")
+        case .notice: containerHealthLog.notice("\(message, privacy: .public)")
+        case .error: containerHealthLog.error("\(message, privacy: .public)")
+        case .fault: containerHealthLog.fault("\(message, privacy: .public)")
+        }
+    }
+}
 
 // `WorkspaceNaming.nucleic` is in ContainerSpecBuilders.swift, which every platform compiles (the
 // legacy spec builder derives a spec's role from it). The host delegate, the spawn-timeout source
 // and the construction proper are `NucleicWorkspaceHost`'s (NucleicWorkspaceHost.swift, C1 D5).
 
 extension ContainerManager {
+    #if os(Linux)
+    /// Preserve the runner's construction shim while sharing the portable policy actor.
+    public init(onSharedContainerRemoved: (@Sendable (String) async -> Void)? = nil) {
+        self.init(
+            engine: UnavailableContainerWorkspaceEngine(),
+            host: NucleicWorkspaceHost(onSharedWorkspaceRemoved: onSharedContainerRemoved))
+    }
+    #endif
+
     #if canImport(Containerization)
     /// The app's manager built by a fresh ``NucleicWorkspaceHost`` (C1 D5), for call sites that
     /// build no host themselves (tests and the fakes they drive); the app, headless and hostd build
@@ -49,13 +77,14 @@ extension ContainerManager {
     #endif
 
     /// The manager over `engine`, with every port from `host` (C1 D5): its naming, live policy,
-    /// delegate, provisioner, gate and spawn timeouts. ``NucleicWorkspaceHost/containerManager(engine:)``
-    /// is the public spelling.
+    /// delegate, provisioner, gate and spawn timeouts, and the app's health log.
+    /// ``NucleicWorkspaceHost/containerManager(engine:)`` is the public spelling.
     init(engine: any ContainerWorkspaceEngine, host: NucleicWorkspaceHost) {
         self.init(
             engine: engine, naming: host.naming, policy: host.policyProvider,
             delegate: host.hostDelegate, provisioner: host.provisioner,
-            gate: host.gateAttachment(for: engine), spawnTimeouts: host.spawnTimeouts)
+            gate: host.gateAttachment(for: engine), spawnTimeouts: host.spawnTimeouts,
+            log: .nucleicContainerHealth)
     }
 
     /// The SDK engine the manager drives for an app `SandboxEngine`: the Apple-containerization engine
@@ -111,6 +140,13 @@ extension ContainerManager {
         #else
         nil
         #endif
+    }
+
+    /// The app's host delegate this manager reports to, when a ``NucleicWorkspaceHost`` built it
+    /// (every app construction path does), so ``NucleicWorkspaceHost/init(managing:macVMManager:)``
+    /// recovers the same one.
+    public nonisolated var nucleicHostDelegate: NucleicWorkspaceHostDelegate? {
+        hostDelegate as? NucleicWorkspaceHostDelegate
     }
 
     // MARK: - Names (app shims over `WorkspaceNaming.nucleic`)
@@ -252,9 +288,13 @@ extension ContainerManager {
     /// The default image is always kept, whatever the caller passes.
     @discardableResult
     public func pruneUnusedImages(projectImages: Set<String>) async -> Int {
+        #if canImport(Containerization)
         guard let engine = engine as? ContainerEngine else { return 0 }
         return await engine.pruneUnusedImages(
             keeping: projectImages.union([ProjectSandbox.defaultImage]))
+        #else
+        return 0
+        #endif
     }
 
     /// Refresh the npm-based agent CLIs (Codex + Claude Code) **in place** inside every running
@@ -402,4 +442,3 @@ struct SandboxEngineWorkspaceAdapter: ContainerWorkspaceEngine {
 
     func sessionHostGateway() async throws -> String? { try await base.sessionHostGateway() }
 }
-#endif

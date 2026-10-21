@@ -112,20 +112,3 @@ public struct NucleicLogSink: HydrangeaLogSink {
         }
     }
 }
-
-/// The app's token proxies log to its "claudeauth" category. These overloads live host-side so the
-/// proxy itself names no app logger (it moves into the Claude plugin in A2 P9d).
-extension ClaudeTokenProxy {
-    public init(
-        tokenProvider: @escaping TokenProvider,
-        upstream: @escaping Upstream = ClaudeTokenProxy.liveUpstream
-    ) {
-        self.init(tokenProvider: tokenProvider, upstream: upstream, log: NucleicLogSink.claudeAuth)
-    }
-
-    init(tokenProvider: @escaping TokenProvider, upstream: @escaping Upstream, limitPolicy: LimitPolicy) {
-        self.init(
-            tokenProvider: tokenProvider, upstream: upstream, limitPolicy: limitPolicy,
-            log: NucleicLogSink.claudeAuth)
-    }
-}

@@ -39,6 +39,7 @@ public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
     private let accumulator = FrameAccumulator()
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
+    private let backlog = OutboundBacklog()
 
     /// Wrap a connected, bidirectional fd. The channel takes ownership: the fd is closed
     /// exactly once, when the channel closes (or fails).
@@ -59,11 +60,17 @@ public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
 
     public func frames() -> AsyncStream<Data> { stream }
 
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
     public func send(_ frame: Data) {
         let framed = WireFraming.frame(frame)
+        let count = framed.count
         let dispatchData = framed.withUnsafeBytes { DispatchData(bytes: $0) }
-        io.write(offset: 0, data: dispatchData, queue: queue) { [weak self] done, _, error in
-            if done, error != 0 { self?.teardown() }
+        backlog.enqueued(count)
+        io.write(offset: 0, data: dispatchData, queue: queue) { [weak self, backlog] done, _, error in
+            guard done else { return }
+            backlog.written(count)
+            if error != 0 { self?.teardown() }
         }
     }
 

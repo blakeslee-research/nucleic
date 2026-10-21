@@ -3,6 +3,11 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+#if canImport(Containerization)
+// The engine's nested types (`ContainerEngine.ControlPlaneProbe`, `.Configuration`) are declared in
+// the SDK target it moved to (C1 W5 move), which a file must import to name them.
+import HydrangeaWorkspacesDarwin
+#endif
 
 /// Pins every container (and VM) name the app produces, byte for byte, across the C1 seams (W4,
 /// D1): the names now derive from `WorkspaceNaming.nucleic`, and the launch-time disk GC keeps only

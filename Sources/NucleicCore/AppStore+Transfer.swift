@@ -7,6 +7,7 @@ import Crypto
 import HydrangeaProtocol
 import HydrangeaTransfer
 import HydrangeaNode
+import HydrangeaPluginClaude
 
 // The app's step-boundary port (hydrangea/docs/HYDRANGEA_PLATFORM_PLAN.md B2). The node drives a
 // step-handoff move (`HydrangeaNodeTransferStepHandoff.swift`); the store only pauses and

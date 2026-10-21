@@ -37,6 +37,17 @@ public actor HydrangeadSessionTable {
             worktree: worktree)
     }
 
+    /// Put back a session an earlier run of the daemon recorded, with its original start (and
+    /// finish). It holds no workspaces yet: a container comes back when its next turn leases it.
+    public func restore(
+        _ session: SessionID, backend: BackendID, startedAt: Date, finishedAt: Date?,
+        worktree: String?
+    ) {
+        records[session] = Record(
+            sessionID: session, backend: backend, startedAt: startedAt, finishedAt: finishedAt,
+            workspaces: [], worktree: worktree)
+    }
+
     public func finish(_ session: SessionID) {
         records[session]?.finishedAt = now()
     }
@@ -122,6 +133,12 @@ public struct HydrangeadGateDelegate: HydrangeaGateDelegate {
 /// delegate over its session table, no provisioner. Shell-only hosts relay nothing and have no
 /// gate; on rung 2 the guest contract names the control socket the host-kernel engine relays and
 /// `gateAttachment` hands a started host-kernel container to the daemon's gate coordinator.
+///
+/// The lifecycle requirements (C1 D6/X1) drive the container engine the daemon hands over with
+/// ``adopt(containers:provider:)`` (rung 2). Until then (a shell-only daemon) every lifecycle call
+/// keeps the SDK's do-nothing default. The daemon runs no VM engine, so the `.vms` family is always
+/// empty. An owner's containers are its session container, its scratch boxes and every workspace
+/// its session-table record holds.
 public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     public let naming: WorkspaceNaming
     public let delegate: any WorkspaceHostDelegate
@@ -129,7 +146,38 @@ public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     /// The daemon's one gate coordinator (`gated: true`); it reads the live policy's gate mode at
     /// every push, so a reload reaches running containers at their next exec.
     public let gate: HydrangeaGateCoordinator?
+    /// Who owns which workspace, for the lifecycle calls.
+    public let sessions: HydrangeadSessionTable
+    /// How long a teardown that waits for active runs waits for the provider's holds to drain.
+    public let teardownDrainTimeout: Duration
     private let policyCell: PolicyCell
+    private let adopted = AdoptedCell()
+
+    /// The rung-2 engine and its lease provider, and the pinned owners.
+    private final class AdoptedCell: @unchecked Sendable {
+        private let lock = NSLock()
+        private var engine: (any ContainerWorkspaceEngine)?
+        private var provider: HydrangeadContainerExecProvider?
+        private var pinned: Set<SessionID> = []
+
+        func adopt(_ engine: any ContainerWorkspaceEngine, _ provider: HydrangeadContainerExecProvider) {
+            lock.withLock {
+                self.engine = engine
+                self.provider = provider
+            }
+        }
+
+        var containers: (engine: any ContainerWorkspaceEngine, provider: HydrangeadContainerExecProvider)? {
+            lock.withLock {
+                guard let engine, let provider else { return nil }
+                return (engine, provider)
+            }
+        }
+
+        func pin(_ owner: SessionID) { _ = lock.withLock { pinned.insert(owner) } }
+        func unpin(_ owner: SessionID) { _ = lock.withLock { pinned.remove(owner) } }
+        var pinnedOwners: Set<SessionID> { lock.withLock { pinned } }
+    }
 
     private final class PolicyCell: @unchecked Sendable {
         private let lock = NSLock()
@@ -150,11 +198,14 @@ public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     public init(
         naming: WorkspaceNaming, policy: WorkspacePolicy, sessions: HydrangeadSessionTable,
         guestContract: WorkspaceGuestContract = HydrangeadWorkspaceHost.noGuestContract,
-        gated: Bool = false, gateLog: HydrangeaGateLog = .silent
+        gated: Bool = false, gateLog: HydrangeaGateLog = .silent,
+        teardownDrainTimeout: Duration = .seconds(30)
     ) {
         let cell = PolicyCell(policy)
+        self.teardownDrainTimeout = teardownDrainTimeout
         self.naming = naming
         self.policyCell = cell
+        self.sessions = sessions
         self.delegate = HydrangeadWorkspaceDelegate(sessions: sessions)
         self.guestContract = guestContract
         self.gate = gated
@@ -165,12 +216,14 @@ public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     public convenience init(
         configuration: HydrangeadConfiguration, sessions: HydrangeadSessionTable,
         guestContract: WorkspaceGuestContract = HydrangeadWorkspaceHost.noGuestContract,
-        gated: Bool = false, gateLog: HydrangeaGateLog = .silent
+        gated: Bool = false, gateLog: HydrangeaGateLog = .silent,
+        teardownDrainTimeout: Duration = .seconds(30)
     ) {
         self.init(
             naming: configuration.naming.workspaceNaming,
             policy: configuration.policy.workspacePolicy, sessions: sessions,
-            guestContract: guestContract, gated: gated, gateLog: gateLog)
+            guestContract: guestContract, gated: gated, gateLog: gateLog,
+            teardownDrainTimeout: teardownDrainTimeout)
     }
 
     public func currentPolicy() -> WorkspacePolicy { policyCell.value }
@@ -190,5 +243,120 @@ public final class HydrangeadWorkspaceHost: WorkspaceHost, @unchecked Sendable {
     {
         guard let gate, engine.kind == .linuxHostKernel else { return nil }
         return HydrangeaGateEngineAttachment(coordinator: gate, engine: engine)
+    }
+}
+
+// MARK: - Lifecycle over the daemon's engine (C1 D6/X1)
+
+extension HydrangeadWorkspaceHost {
+    /// Hand the host the rung-2 container engine and its lease provider, so the lifecycle calls
+    /// drive them. Called once by the daemon after it builds them; a shell-only daemon never calls
+    /// it, and its lifecycle calls stay no-ops.
+    public func adopt(containers engine: any ContainerWorkspaceEngine, provider: HydrangeadContainerExecProvider) {
+        adopted.adopt(engine, provider)
+    }
+
+    /// Whether `name` is one of `owner`'s containers: its session container, one of its scratch
+    /// boxes, or a workspace its session record holds.
+    private func owns(_ owner: SessionID, _ name: String, recorded: Set<String>) -> Bool {
+        name == naming.sessionContainer(for: owner)
+            || name.hasPrefix(naming.scratchPrefix(for: owner)) || recorded.contains(name)
+    }
+
+    private func recorded(_ owner: SessionID) async -> Set<String> {
+        await sessions.record(owner)?.workspaces ?? []
+    }
+
+    /// The disk reconcile keeps the listed owners' containers (and anything still starting or
+    /// running, which the engine never reaps).
+    public func reconcile(keep: WorkspaceOwnerKeep) async {
+        guard let owners = keep.containers, case let (engine, _)? = adopted.containers else { return }
+        var keepSet = WorkspaceKeepSet()
+        for owner in owners {
+            keepSet.names.insert(naming.sessionContainer(for: owner))
+            keepSet.names.formUnion(await recorded(owner))
+            keepSet.prefixes.insert(naming.scratchPrefix(for: owner))
+        }
+        await engine.reconcileDisk(keep: keepSet)
+    }
+
+    /// Remove `owner`'s containers (after their holds drain, up to ``teardownDrainTimeout``, when
+    /// `waitForActive`); the first that survives is the residue. Its pin is dropped.
+    public func teardown(owner: SessionID, in families: WorkspaceFamilies, waitForActive: Bool)
+        async -> WorkspaceTeardownResidue
+    {
+        var residue = WorkspaceTeardownResidue()
+        guard families.contains(.containers), case let (engine, provider)? = adopted.containers else {
+            return residue
+        }
+        adopted.unpin(owner)
+        let recorded = await recorded(owner)
+        var names = Set(await engine.list().filter { owns(owner, $0, recorded: recorded) })
+        names.insert(naming.sessionContainer(for: owner))
+        names.formUnion(recorded)
+        for name in names.sorted() {
+            if waitForActive { await drain(name, provider: provider) }
+            let removed = await engine.remove(name: name)
+            if !removed, await engine.containerExists(name), residue.container == nil {
+                residue.container = name
+            }
+        }
+        return residue
+    }
+
+    private func drain(_ name: String, provider: HydrangeadContainerExecProvider) async {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: teardownDrainTimeout)
+        while await provider.holdCount(name) > 0, clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    public func stopAllForRelocation(_ families: WorkspaceFamilies) async {
+        guard families.contains(.containers), case let (engine, _)? = adopted.containers else { return }
+        await engine.stopAllForRelocation()
+    }
+
+    /// Stop running containers that no lease holds, no pin covers, and whose owner is not in
+    /// `keep`. Scratch boxes are left to the provider's own idle timer (it has the idle clock);
+    /// `scratchRetention` is therefore unused here.
+    public func reclaim(_ families: WorkspaceFamilies, keep: [SessionID], scratchRetention: TimeInterval?)
+        async
+    {
+        guard families.contains(.containers), case let (engine, provider)? = adopted.containers else { return }
+        var kept: [(SessionID, Set<String>)] = []
+        for owner in Set(keep).union(adopted.pinnedOwners) { kept.append((owner, await recorded(owner))) }
+        for name in await engine.list() where !name.hasPrefix(naming.scratchNamePrefix) {
+            guard await provider.holdCount(name) == 0,
+                !kept.contains(where: { owns($0.0, name, recorded: $0.1) })
+            else { continue }
+            await engine.stop(name: name)
+        }
+    }
+
+    public func prefetch() async {
+        guard case let (engine, _)? = adopted.containers else { return }
+        await engine.prefetchDefaultImage()
+    }
+
+    /// The engine's running containers (its names are both logical and physical).
+    public func inventory(_ families: WorkspaceFamilies) async -> WorkspaceInventory {
+        guard families.contains(.containers), case let (engine, _)? = adopted.containers else {
+            return WorkspaceInventory()
+        }
+        return WorkspaceInventory(containers: await engine.list().sorted().map {
+            WorkspaceInventoryEntry(logicalName: $0, physicalName: $0, running: true)
+        })
+    }
+
+    /// Mark `owner` pinned: ``reclaim(_:keep:scratchRetention:)`` keeps its containers. Nothing is
+    /// booted. (The provider's own per-container idle timer is not held by a pin.)
+    public func pin(_ owner: SessionID, ownerGeneration: UInt64?) async -> WorkspacePinLease {
+        adopted.pin(owner)
+        return WorkspacePinLease(owner: owner, ownerGeneration: ownerGeneration, acquiredAt: Date())
+    }
+
+    public func releasePins(of owner: SessionID) async {
+        adopted.unpin(owner)
     }
 }

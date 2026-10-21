@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginGrok
 
 /// Nucleic's spellings over the Grok plugin's `GrokMCPConfig` core (platform plan A2 P9b): the MCP
 /// server name, the sentinel markers around Nucleic's block, and the launch-spec rendering the app's

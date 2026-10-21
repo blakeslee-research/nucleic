@@ -38,6 +38,20 @@ final class LaneTestDelegate: HydrangeaConvergenceHostDelegate, @unchecked Senda
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? {
         lock.withLock { lanePath }
     }
+    private var staging: HydrangeaStandbyStaging?
+    private var stagingAsks = 0
+    /// Where an elected standby stages a session (the host's `standbyStaging`, B6 slice 2); nil:
+    /// nothing is staged.
+    func setStaging(_ value: HydrangeaStandbyStaging?) { lock.withLock { staging = value } }
+    var stagingAskCount: Int { lock.withLock { stagingAsks } }
+    func standbyStaging(
+        project: UUID, session: SessionID, branch: String?
+    ) async -> HydrangeaStandbyStaging? {
+        lock.withLock {
+            stagingAsks += 1
+            return staging
+        }
+    }
 
     func convergenceProjects() async -> [HydrangeaConvergenceProject] { lock.withLock { projects } }
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { source }

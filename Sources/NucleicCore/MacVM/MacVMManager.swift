@@ -165,6 +165,11 @@ public actor MacVMManager {
         }
     }
 
+    /// Install (or with `nil`, remove) the engine's trace sink (C3 E1); forwards to the engine.
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        await engine.setObservationSink(sink)
+    }
+
     /// Run `argv` inside the named VM over SSH, returning a process handle (forwards to the engine; no
     /// lifecycle effect). Satisfies the same ``ProcessHandle`` contract a host/container exec does.
     public func exec(
@@ -684,22 +689,6 @@ public actor MacVMManager {
         await engine.setSurfaceHost(host)
     }
 
-    /// Inject the app-layer admission/eviction policy for the concurrent-VM ceiling (called once at
-    /// startup, like ``setSurfaceHost(_:)``). Given the VM names currently holding slots, the closure
-    /// returns those whose owning chat is *done* (no turn in flight), stalest-interaction first — so a
-    /// boot that would exceed the ceiling reclaims the stalest done chat's VM instead of failing, and a
-    /// session queues only when every slot is a busy chat. The `AppStore` supplies it (it alone knows
-    /// chat state). Without it, the engine keeps the old hard throw-on-full behavior. See
-    /// ``MacVMEngine/ensureRunning(_:)``.
-    ///
-    /// Superseded in C1 D5: the ranking is the host delegate's
-    /// (``WorkspaceHostDelegate/rankEvictableVMs(_:)``), which the app binds through
-    /// `NucleicWorkspaceHostDelegate.bindEvictionRanking(_:)`.
-    @available(*, deprecated, message: "Pass a WorkspaceHostDelegate that ranks evictable VMs (C1 D5)")
-    public func setEvictionPolicy(_ ranker: @escaping @Sendable ([String]) async -> [String]) async {
-        await engine.setEvictionRanker(ranker)
-    }
-
     /// Kick off (or no-op if already present) the golden base image build. Long-running; progress is
     /// polled via ``baseProgress()``.
     public func buildBaseImage(localRestoreImagePath: String? = nil) async throws {
@@ -795,6 +784,15 @@ public actor MacVMManager {
 
     /// Where the VM engine keeps its clones and caches, for reclamation byte accounting.
     public nonisolated var storageRoot: URL { engine.storageRoot }
+
+    /// The engine's base-image host port, for ``NucleicWorkspaceHost/macOSBaseImageHost(_:)``
+    /// (C1 M3 routing).
+    public nonisolated var baseImageHost: NucleicMacOSBaseImageHost { engine.baseImageHost }
+
+    /// The engine's base-image provisioner, for ``NucleicWorkspaceHost/baseImageProvisioner(_:)``.
+    public nonisolated var baseImageProvisioner: any VMBaseImageProvisioner {
+        engine.baseImageProvisioner
+    }
 
     /// Power off every VM this process is running, so the VM storage root can be moved out from
     /// under the engine.

@@ -100,6 +100,30 @@ public struct LaneReceipt: Sendable, Equatable {
     public var touched: [String: String?] = [:]
     /// Local edits a protected replica moved aside before overwriting them.
     public var backedUp: [String] = []
+    /// Paths an adopting replica (`LaneReplicaOptions.parkRoot`) left as they were, the lane's
+    /// version set aside instead of written.
+    public var parked: [LaneParked] = []
+}
+
+/// One path an adopting replica did not write (C5 P8, B5 §10): the tree's own version differed both
+/// from what the replica last knew there and from what the lane put there, so it stayed, and the
+/// lane's version was adopted as the baseline and set aside.
+public struct LaneParked: Sendable, Equatable {
+    public var path: String
+    /// What the lane put at the path; nil when the lane removed it.
+    public var entry: LaneEntry?
+    /// The op (or the reset's position) that carried it.
+    public var opSeq: UInt64
+    /// Where the lane's version was set aside, relative to `parkRoot` (`<stamp>/<path>`); nil when
+    /// there was nothing to keep (a removal, or a path held by digest only).
+    public var aside: String?
+
+    public init(path: String, entry: LaneEntry?, opSeq: UInt64, aside: String? = nil) {
+        self.path = path
+        self.entry = entry
+        self.opSeq = opSeq
+        self.aside = aside
+    }
 }
 
 /// How a replica treats the tree it writes into.
@@ -111,10 +135,21 @@ public struct LaneReplicaOptions: Sendable, Equatable {
     /// before replacing or removing it: "the host wins, keeping a backup of the local version".
     /// Nil: the tree is the replica's own and is simply overwritten.
     public var backupRoot: URL?
+    /// Adopt-as-baseline (C5 P8; nil, the default, is off): the replica writes into a tree its
+    /// owner edits too and never overwrites, removes or renames over the tree's own version of a
+    /// path when that version is neither what the replica last knew there (its baseline) nor what
+    /// the lane puts there now. Such a path is *parked*: the tree keeps its version, the lane's
+    /// entry becomes the baseline as if applied (the cursor moves on), and the lane's version is
+    /// set aside under `<parkRoot>/<stamp>/<path>`. A reset is adopted the same way, path by path,
+    /// so a first reset writes only what the lane changed against the baseline. The caller sets the
+    /// baseline (`adoptBaseline`) to its own last published state, which makes the comparison
+    /// three-way. Parking takes precedence over `backupRoot` for the paths it parks.
+    public var parkRoot: URL?
 
-    public init(journal: Bool = false, backupRoot: URL? = nil) {
+    public init(journal: Bool = false, backupRoot: URL? = nil, parkRoot: URL? = nil) {
         self.journal = journal
         self.backupRoot = backupRoot
+        self.parkRoot = parkRoot
     }
 }
 
@@ -179,6 +214,10 @@ public final class LaneReplica: @unchecked Sendable {
     private var touched: [String: String?] = [:]
     private var backedUp: [String] = []
     private var backupStamp: String?
+    private var parked: [LaneParked] = []
+    private var parkStamp: String?
+    /// The op (or reset position) being applied, for `LaneParked.opSeq`.
+    private var applyingOpSeq: UInt64 = 0
 
     public init(
         subject: LaneSubject, treeRoot: URL, stateRoot: URL, cache: LaneChunkCache,
@@ -235,6 +274,23 @@ public final class LaneReplica: @unchecked Sendable {
         persist()
     }
 
+    /// Adopt-as-baseline: takes `changes` as what the tree holds from the replica's point of view
+    /// (nil: the path is not there), without touching the tree. With `replacing`, the baseline is
+    /// exactly `changes`' entries (before a reset: the caller's whole published state). The
+    /// cursor does not move.
+    public func adoptBaseline(_ changes: [String: LaneEntry?], replacing: Bool = false) {
+        guard replacing || !changes.isEmpty else { return }
+        if replacing {
+            state.entries = changes.compactMapValues { $0 }
+            state.seededPaths = nil
+        } else {
+            for (path, entry) in changes { state.entries[path] = entry }
+        }
+        state.partialPaths = state.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
+            .keys.sorted()
+        persist()
+    }
+
     /// The lane's copy of a native resume file, when it is held.
     public func nativeFile(_ relativePath: String) -> URL? {
         guard let url = nativeURL(relativePath),
@@ -274,9 +330,11 @@ public final class LaneReplica: @unchecked Sendable {
     ) -> LaneReceipt {
         touched.removeAll()
         backedUp.removeAll()
+        parked.removeAll()
         var receipt = handle(frame, sealer: sealer, ready: ready)
         receipt.touched = touched
         receipt.backedUp = backedUp
+        receipt.parked = parked
         return receipt
     }
 
@@ -405,6 +463,7 @@ public final class LaneReplica: @unchecked Sendable {
                 missing.formUnion(lacking)
                 break
             }
+            applyingOpSeq = state.appliedOpSeq + 1
             switch apply(op) {
             case .applied(let files):
                 receipt.filesWritten += files
@@ -475,9 +534,11 @@ public final class LaneReplica: @unchecked Sendable {
 
     private func finishReset(_ pending: PendingReset, _ receipt: inout LaneReceipt) {
         var written = 0
+        applyingOpSeq = pending.reset.opSeq
         for path in state.entries.keys.sorted() where pending.entries[path] == nil {
+            let parkedBefore = parked.count
             remove(path)
-            written += 1
+            if parked.count == parkedBefore { written += 1 }
         }
         for path in pending.entries.keys.sorted() {
             let entry = pending.entries[path]!
@@ -487,6 +548,7 @@ public final class LaneReplica: @unchecked Sendable {
                 state.entries[path] = entry
                 continue
             }
+            let parkedBefore = parked.count
             if case .missing(let ids) = apply(entry.op(at: path)) {
                 // A chunk in the cache did not assemble to the digest: ask for it afresh.
                 receipt.reattach = true
@@ -494,7 +556,7 @@ public final class LaneReplica: @unchecked Sendable {
                 for id in ids { cache.remove(id) }
                 return
             }
-            written += 1
+            if parked.count == parkedBefore { written += 1 }
         }
         state.entries = pending.entries
         state.partialPaths = pending.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
@@ -586,6 +648,10 @@ public final class LaneReplica: @unchecked Sendable {
             let entry = LaneEntry(
                 kind: .file, executable: executable, size: size, digest: digest, chunks: chunks)
             guard let chunks else {
+                if collides(path, with: entry) {
+                    park(path, entry: entry, data: nil)
+                    return .applied(0)
+                }
                 prepare(path)
                 remove(path, prepared: true)
                 state.entries[path] = entry
@@ -604,6 +670,10 @@ public final class LaneReplica: @unchecked Sendable {
                 for id in chunks { cache.remove(id) }
                 return .missing(chunks)
             }
+            if collides(path, with: entry) {
+                park(path, entry: entry, data: data)
+                return .applied(0)
+            }
             prepare(path)
             guard write(data, to: path, executable: executable) else { return .applied(0) }
             state.entries[path] = entry
@@ -612,6 +682,13 @@ public final class LaneReplica: @unchecked Sendable {
             return .applied(1)
         case .symlink(let path, let target):
             guard let url = safeURL(path) else { return .applied(0) }
+            let linked = LaneEntry(
+                kind: .symlink, size: UInt64(target.utf8.count),
+                digest: HydrangeaLaneKey.digest(Data(target.utf8)), target: target)
+            if collides(path, with: linked) {
+                park(path, entry: linked, data: nil)
+                return .applied(0)
+            }
             prepare(path)
             let temp = url.deletingLastPathComponent()
                 .appendingPathComponent(".lane-\(UUID().uuidString)")
@@ -636,6 +713,12 @@ public final class LaneReplica: @unchecked Sendable {
             guard let source = safeURL(from), let destination = safeURL(to),
                 let entry = state.entries[from]
             else { return .applied(0) }
+            if options.parkRoot != nil,
+                collides(from, with: nil) || collides(to, with: entry)
+                    || !FileManager.default.fileExists(atPath: source.path)
+            {
+                return adoptRename(from: from, to: to, entry: entry)
+            }
             prepare(from)
             prepare(to)
             try? FileManager.default.createDirectory(
@@ -696,6 +779,118 @@ public final class LaneReplica: @unchecked Sendable {
         if (try? fm.copyItem(at: url, to: target)) != nil { backedUp.append(path) }
     }
 
+    // MARK: - Adopt-as-baseline (C5 P8)
+
+    /// Whether the tree's own version of `path` stands in the lane's way: an adopting replica finds
+    /// it neither what it last knew there (its baseline) nor what the lane puts there now.
+    private func collides(_ path: String, with lane: LaneEntry?) -> Bool {
+        guard options.parkRoot != nil, let url = safeURL(path) else { return false }
+        let local = Self.localVersion(url)
+        func same(_ entry: LaneEntry?) -> Bool {
+            guard let local else { return entry == nil }
+            guard let entry else { return false }
+            return local.kind == entry.kind && local.digest == entry.digest
+        }
+        return !same(state.entries[path]) && !same(lane)
+    }
+
+    /// The kind and digest of what is at `url` now (a symlink's target, not what it points at);
+    /// nil when nothing is.
+    private static func localVersion(_ url: URL) -> (kind: LaneEntry.Kind, digest: String)? {
+        let fm = FileManager.default
+        if let target = try? fm.destinationOfSymbolicLink(atPath: url.path) {
+            return (.symlink, HydrangeaLaneKey.digest(Data(target.utf8)))
+        }
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue,
+            let data = fm.contents(atPath: url.path)
+        else { return nil }
+        return (.file, HydrangeaLaneKey.digest(data))
+    }
+
+    /// Leaves the tree's version of `path` where it is, adopts the lane's entry as the baseline, and
+    /// sets the lane's version aside under `<parkRoot>/<stamp>/<path>` through a temp file and a
+    /// rename, so an aside copy is whole or absent.
+    private func park(_ path: String, entry: LaneEntry?, data: Data?) {
+        var aside: String?
+        if let parkRoot = options.parkRoot, let entry {
+            let stamp = "\(Int(Date().timeIntervalSince1970 * 1000))-\(applyingOpSeq)"
+            if let target = Self.contained(path, in: parkRoot.appendingPathComponent(stamp)) {
+                let fm = FileManager.default
+                let directory = target.deletingLastPathComponent()
+                try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+                let temp = directory.appendingPathComponent(".lane-\(UUID().uuidString)")
+                var made = false
+                switch entry.kind {
+                case .symlink:
+                    made = (try? fm.createSymbolicLink(
+                        atPath: temp.path, withDestinationPath: entry.target ?? "")) != nil
+                case .file:
+                    if let data {
+                        made = fm.createFile(
+                            atPath: temp.path, contents: data,
+                            attributes: [.posixPermissions: entry.executable ? 0o755 : 0o644])
+                    }
+                }
+                if made, posixRename(temp.path, target.path) == 0 {
+                    aside = "\(stamp)/\(path)"
+                } else {
+                    try? fm.removeItem(at: temp)
+                }
+            }
+        }
+        state.entries[path] = entry
+        state.partialPaths.removeAll { $0 == path }
+        if let entry, entry.kind == .file, entry.chunks == nil {
+            state.partialPaths.append(path)
+            state.partialPaths.sort()
+        }
+        parked.append(LaneParked(path: path, entry: entry, opSeq: applyingOpSeq, aside: aside))
+    }
+
+    /// A rename an adopting replica cannot make as one rename(2): its source is gone or is the
+    /// tree's own version, or its destination is. It becomes the removal of `from` and the write of
+    /// `entry` at `to`, each parked on its own when it collides. The bytes come from the source
+    /// while it is still the lane's version, else from the cache; when neither has them nothing
+    /// changes and the chunks are asked for.
+    private func adoptRename(from: String, to: String, entry: LaneEntry) -> ApplyResult {
+        var data: Data?
+        if entry.kind == .file, let chunks = entry.chunks {
+            if let url = safeURL(from), let bytes = FileManager.default.contents(atPath: url.path),
+                HydrangeaLaneKey.digest(bytes) == entry.digest
+            {
+                data = bytes
+            } else {
+                let lacking = chunks.filter { !cache.contains($0) }
+                guard lacking.isEmpty else { return .missing(lacking) }
+                var joined = Data(capacity: Int(entry.size))
+                for id in chunks { joined.append(cache.get(id) ?? Data()) }
+                guard HydrangeaLaneKey.digest(joined) == entry.digest else {
+                    for id in chunks { cache.remove(id) }
+                    return .missing(chunks)
+                }
+                data = joined
+            }
+        }
+        remove(from)
+        if collides(to, with: entry) {
+            park(to, entry: entry, data: data)
+            return .applied(1)
+        }
+        switch entry.kind {
+        case .symlink:
+            return apply(.symlink(path: to, target: entry.target ?? ""))
+        case .file:
+            guard let data else { return apply(entry.op(at: to)) }
+            prepare(to)
+            guard write(data, to: to, executable: entry.executable) else { return .applied(0) }
+            state.entries[to] = entry
+            state.partialPaths.removeAll { $0 == to }
+            touched[to] = entry.digest
+            return .applied(1)
+        }
+    }
+
     private func write(_ data: Data, to path: String, executable: Bool) -> Bool {
         guard let url = safeURL(path) else { return false }
         let fm = FileManager.default
@@ -716,6 +911,10 @@ public final class LaneReplica: @unchecked Sendable {
     }
 
     private func remove(_ path: String, prepared: Bool = false) {
+        if !prepared, collides(path, with: nil) {
+            park(path, entry: nil, data: nil)
+            return
+        }
         if !prepared { prepare(path) }
         state.entries[path] = nil
         state.partialPaths.removeAll { $0 == path }

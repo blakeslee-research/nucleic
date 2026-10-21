@@ -98,6 +98,30 @@ actor ConnectionHandler {
     private let refusesV2Offers: Bool
     private var livenessTask: Task<Void, Never>?
 
+    // Outbound backpressure. `send` never blocks and the liveness watch only catches a *silent*
+    // peer, so a peer that keeps pinging but drains slower than the host writes (a phone on a
+    // lossy AWDL link) queued sends in process memory without bound: on 2026-10-19 one such link
+    // grew the canary to a 99 GiB footprint until jetsam killed it. Two guards read the channel's
+    // `outboundBacklogBytes` (channels that can't tell report nil and get neither):
+    //  - A wholesale snapshot (`sessionList`, `dashboard`: the client replaces its copy with each
+    //    one) is not queued behind earlier frames while the backlog exceeds
+    //    `snapshotDeferBacklogBytes`. It is marked owed, and one current copy, re-read from the
+    //    bridge, is sent once the backlog drains.
+    //  - Past `outboundBacklogLimit` (`SyncHost.defaultOutboundBacklogLimit`) the connection is
+    //    closed. The client reconnects and resyncs, which costs a reconnect instead of the
+    //    host's memory.
+    static let snapshotDeferBacklogBytes = 2 * 1024 * 1024
+    static let snapshotFlushInterval: Duration = .milliseconds(200)
+    private let outboundBacklogLimit: Int
+    private var shedForBacklog = false
+
+    private enum WholesaleSnapshot: CaseIterable { case sessionList, dashboard }
+    private var owedSnapshots: Set<WholesaleSnapshot> = []
+    /// Bumped by every `sendSnapshot`, so a flush whose bridge read was overtaken by a newer
+    /// snapshot (sent or owed) does not send its older copy after it.
+    private var snapshotRevisions: [WholesaleSnapshot: Int] = [:]
+    private var snapshotFlushTask: Task<Void, Never>?
+
     // A minimal single-consumer async FIFO. A detached pump task owns the (non-Sendable)
     // stream iterator and feeds frames in; `nextFrame()` is the actor-isolated consumer.
     // This keeps iteration out of the actor's isolation region (which Swift 6 forbids for a
@@ -132,7 +156,8 @@ actor ConnectionHandler {
         connection: any FrameChannel, bridge: any SyncHostBridge,
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost,
         livenessDeadline: Duration = .seconds(60),
-        refusesV2Offers: Bool = false
+        refusesV2Offers: Bool = false,
+        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit
     ) {
         self.connection = connection
         self.transport = connection.transport
@@ -142,6 +167,7 @@ actor ConnectionHandler {
         self.host = host
         self.livenessDeadline = livenessDeadline
         self.refusesV2Offers = refusesV2Offers
+        self.outboundBacklogLimit = outboundBacklogLimit
     }
 
     var peerDescription: String { connection.peerDescription }
@@ -192,6 +218,8 @@ actor ConnectionHandler {
         guard !closed else { return }
         closed = true
         livenessTask?.cancel(); livenessTask = nil
+        snapshotFlushTask?.cancel(); snapshotFlushTask = nil
+        owedSnapshots.removeAll()
         appEventTask?.cancel(); appEventTask = nil
         liveViews?.shutdown(); liveViews = nil
         withdrawIntelligenceWorker()
@@ -527,7 +555,7 @@ actor ConnectionHandler {
         case .ping:
             send(.pong)
         case .listSessions:
-            send(.sessionList(await bridge.sessionSummaries()))
+            sendSnapshot(.sessionList, .sessionList(await bridge.sessionSummaries()))
         case .subscribe(let sub):
             subscriptions[sub.sessionID] = sub.verbosity
             if let snapshot = await bridge.snapshot(
@@ -637,7 +665,7 @@ actor ConnectionHandler {
                 try await self.bridge.resolveProcessStall(id, stallID: stallID, kill: kill)
             }
         case .listDashboard:
-            send(.dashboard(await bridge.dashboardSnapshot()))
+            sendSnapshot(.dashboard, .dashboard(await bridge.dashboardSnapshot()))
         case .listPeers:
             // Read-only mesh presence (scope ≥ view). Gated client-side on
             // `WireCapabilities.canListPeers`; a client that predates the flag never sends it.
@@ -1271,9 +1299,9 @@ actor ConnectionHandler {
         case .sessionUpdated(let summary):
             send(.sessionUpdated(summary))
         case .sessionList(let list):
-            send(.sessionList(list))  // a deletion: clients replace their mirrored list
+            sendSnapshot(.sessionList, .sessionList(list))  // a deletion: clients replace their mirrored list
         case .dashboard(let snapshot):
-            send(.dashboard(snapshot))  // Home/Projects/To-Dos refresh
+            sendSnapshot(.dashboard, .dashboard(snapshot))  // Home/Projects/To-Dos refresh
         case .toolSummaries(let sid, let summaries):
             // Only viewers actually subscribed to this session care (mesh session sync); scope it
             // like `.events`. Verbosity is irrelevant — a summary line is a tiny status detail, so
@@ -1523,10 +1551,67 @@ actor ConnectionHandler {
     }
 
     private func send(_ msg: HostMsg) {
-        guard let session else { return }
+        guard let session, !shedForBacklog else { return }
         if let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect) {
             connection.send(frame)
         }
+        if let backlog = connection.outboundBacklogBytes, backlog > outboundBacklogLimit {
+            // Nothing after this frame is sealed or queued; the close drops what is queued.
+            shedForBacklog = true
+            Task { await self.close() }
+        }
+    }
+
+    /// Whether earlier frames are still queued deep enough that a wholesale snapshot should wait.
+    private var outboundIsBehind: Bool {
+        (connection.outboundBacklogBytes ?? 0) > Self.snapshotDeferBacklogBytes
+    }
+
+    /// Send a wholesale snapshot now, or, while the link is behind, owe one current copy instead
+    /// of queueing this one behind the backlog.
+    private func sendSnapshot(_ kind: WholesaleSnapshot, _ message: HostMsg) {
+        snapshotRevisions[kind, default: 0] += 1
+        guard outboundIsBehind else {
+            owedSnapshots.remove(kind)  // this copy is newer than any owed one
+            send(message)
+            return
+        }
+        owedSnapshots.insert(kind)
+        guard snapshotFlushTask == nil else { return }
+        snapshotFlushTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.snapshotFlushInterval)
+                guard let self, await self.flushOwedSnapshots() else { return }
+            }
+        }
+    }
+
+    /// Send what `sendSnapshot` owes once the backlog has drained, each re-read from the bridge so
+    /// it is at least as new as any `sessionUpdated` sent while it waited (a stale list would undo
+    /// those on the client). Returns whether the flush loop should keep waiting.
+    private func flushOwedSnapshots() async -> Bool {
+        guard !closed, !owedSnapshots.isEmpty else {
+            snapshotFlushTask = nil
+            return false
+        }
+        guard !outboundIsBehind else { return true }
+        for kind in WholesaleSnapshot.allCases where owedSnapshots.contains(kind) {
+            let revision = snapshotRevisions[kind]
+            let message: HostMsg
+            switch kind {
+            case .sessionList: message = .sessionList(await bridge.sessionSummaries())
+            case .dashboard: message = .dashboard(await bridge.dashboardSnapshot())
+            }
+            // A snapshot sent or owed during the read supersedes this copy.
+            guard !closed, snapshotRevisions[kind] == revision, owedSnapshots.remove(kind) != nil
+            else { continue }
+            send(message)
+        }
+        if owedSnapshots.isEmpty || closed {
+            snapshotFlushTask = nil
+            return false
+        }
+        return true
     }
 
     private func outboundMessage(_ message: HostMsg) -> HostMsg {

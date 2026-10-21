@@ -1,0 +1,101 @@
+{
+  "durationSeconds" : 120,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The command exits at 10 s with its write-back unable to land: after the 30 s wait the exit is delivered with writeBackPending.",
+        "outcome" : "writeBackPending",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 50
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The lane returns at 60 s and the held write lands.",
+        "outcome" : "writeBackLanded",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 100
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The relay path keeps the lease: it is held, not lost, to the end.",
+        "outcome" : "held",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 120
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A lane partition alone never loses a lease.",
+        "outcome" : "no:lost",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A lease never moves ownership."
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "Nothing the guest wrote half-lands in the owner's worktree while the lane is cut.",
+        "role" : "owner"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "lease-relay-only-write-back-pending",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "grantor"
+    ],
+    "subject" : "owner"
+  },
+  "summary" : "C5 lease drill. The direct path between owner and grantor is lost at 5 s while the relay keeps the lease channel up (lanes never ride the relay). The command exits at 10 s with its write-back held; the exit is reported writeBackPending after the 30 s wait, and the write lands when the path returns at 60 s. Played by the lease runner: see HydrangeaLeaseDrillRunner.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 5,
+      "fault" : {
+        "from" : [
+          "grantor"
+        ],
+        "kind" : "partition",
+        "role" : "owner"
+      }
+    },
+    {
+      "at" : 60,
+      "fault" : {
+        "kind" : "heal",
+        "role" : "owner"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "large",
+      "name" : "build"
+    }
+  ]
+}

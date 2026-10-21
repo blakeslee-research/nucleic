@@ -76,6 +76,13 @@ public actor HostKernelContainerEngine: ContainerWorkspaceEngine {
     private var generations: [String: UInt64] = [:]
     private var starting: [String: Task<WorkspaceStarted, Error>] = [:]
     private var progress: WorkspaceDownloadProgress?
+    /// Where the engine reports attributed execs and stops for the trace (C3 E1); a no-op without
+    /// a sink.
+    private nonisolated let observer = WorkspaceEngineObserver()
+
+    public func setObservationSink(_ sink: (any WorkspaceObservationSink)?) async {
+        observer.setSink(sink)
+    }
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -233,6 +240,7 @@ public actor HostKernelContainerEngine: ContainerWorkspaceEngine {
         configuration.cgroups.removeContainerGroup(name)
         configuration.gate?.containerStopped(name)
         await configuration.execGate?.containerStopped(name)
+        observer.containerStopped(container: name, generation: generations[name])
     }
 
     @discardableResult
@@ -296,6 +304,10 @@ public actor HostKernelContainerEngine: ContainerWorkspaceEngine {
             throw error
         }
         exec.report(.started, generation: generation)
+        // The trace (C3 E1). The host kernel's gate reports the exec itself when there is one.
+        observer.execStarted(
+            container: name, generation: generation, execID: execID, exec: exec,
+            pid: handle.processID, kernelReports: configuration.gate != nil)
         Task.detached { [self] in
             _ = await handle.wait()
             self.cleanUp(name, execID: execID, processFile: processFile, pidFile: pidFile)

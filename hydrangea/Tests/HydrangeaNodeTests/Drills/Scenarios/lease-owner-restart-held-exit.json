@@ -1,0 +1,119 @@
+{
+  "durationSeconds" : 220,
+  "expectations" : {
+    "liveness" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The owner dies at 20 s: silent past 15 s, the lease is orphaned (the command's output is buffered, nothing is killed).",
+        "outcome" : "orphaned",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "grantor",
+        "session" : "build",
+        "withinSeconds" : 45
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The relaunched process does not know the old lease: it releases it on the grantor's first heartbeat (an owner that never returns is reaped after the 120 s grace instead).",
+        "outcome" : "reaped",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "grantor",
+        "session" : "build",
+        "withinSeconds" : 175
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The relaunched owner asks again and is granted a fresh lease.",
+        "outcome" : "regranted",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 60
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The exit held for the write-back died with the process that waited for it.",
+        "outcome" : "exitNeverDelivered",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build",
+        "withinSeconds" : 220
+      },
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "The write the old lease held never lands behind the new process's back.",
+        "outcome" : "no:writeBackLanded",
+        "requires" : [
+          "workspaceLeases"
+        ],
+        "role" : "owner",
+        "session" : "build"
+      }
+    ],
+    "safety" : [
+      {
+        "kind" : "exactlyOneOwner",
+        "note" : "A lease never moves ownership."
+      },
+      {
+        "kind" : "intactOnReturn",
+        "note" : "The restarted owner's worktree holds nothing half-applied.",
+        "role" : "owner"
+      }
+    ]
+  },
+  "expirySeconds" : 600,
+  "format" : "hydrangea.drill-scenario",
+  "name" : "lease-owner-restart-held-exit",
+  "roles" : {
+    "observers" : [
+
+    ],
+    "refuges" : [
+      "grantor"
+    ],
+    "subject" : "owner"
+  },
+  "summary" : "C5 lease drill. The lane to the grantor is cut at 5 s, so the command's exit (10 s) is held for a write-back the owner has not got; the owner process dies at 20 s and relaunches at 40 s. The grantor orphans the old lease and the relaunched owner, which does not know it, releases it; it is granted a new one, and the held exit is never delivered. Played by the lease runner: see HydrangeaLeaseDrillRunner.",
+  "timeScale" : 1,
+  "timeline" : [
+    {
+      "at" : 5,
+      "fault" : {
+        "from" : [
+          "grantor"
+        ],
+        "kind" : "partition",
+        "role" : "owner"
+      }
+    },
+    {
+      "at" : 20,
+      "fault" : {
+        "kind" : "processCrash",
+        "role" : "owner"
+      }
+    },
+    {
+      "at" : 40,
+      "fault" : {
+        "kind" : "relaunch",
+        "role" : "owner"
+      }
+    }
+  ],
+  "version" : 1,
+  "workload" : [
+    {
+      "kind" : "large",
+      "name" : "build"
+    }
+  ]
+}

@@ -396,8 +396,14 @@ actor HydrangeaNodeConvergence {
         debounces = debounces.filter { live.contains($0.key) || captures[$0.key] != nil }
         guard !stopped else { return }
         if let source {
-            for path in next.keys where watches[path] == nil {
-                let stream = source.changes(under: path)
+            // Sorted, so a root subscribes before the worktrees inside it and a shared source
+            // never opens a worktree's stream only to fold it into the root's.
+            for path in next.keys.sorted() where watches[path] == nil {
+                // A nested capture target (a session worktree under the root) is its own
+                // repository, which the root's capture never reads: a shared source leaves its
+                // paths out of the root's stream instead of handing them to check-ignore.
+                let stream = source.changes(
+                    under: path, options: HydrangeaTreeWatchOptions(excludesNestedWatches: true))
                 watches[path] = Task { [weak self] in
                     for await batch in stream {
                         await self?.ingest(batch, under: path)
@@ -411,19 +417,30 @@ actor HydrangeaNodeConvergence {
         }
     }
 
-    /// A watcher batch under `root`: gitignored paths dropped, the rest one pending change.
+    /// Paths waiting for `git check-ignore`, at most one check in flight per root.
+    private var ignoreBatches = HydrangeaCheckIgnoreBatches()
+
+    /// A watcher batch under `root`: gitignored paths dropped, the rest one pending change. Paths
+    /// arriving while a check of `root` runs join the next check, so a storm costs one
+    /// `git check-ignore` per check's duration, not one per batch.
     func ingest(_ changes: [HydrangeaTreeChange], under root: String) async {
         guard let target = targets[root] else { return }
-        let rescan = changes.contains { $0.kind == .rescan }
-        if !rescan {
-            let paths = Array(Set(changes.map(\.path).filter {
-                !$0.isEmpty && !HydrangeaTreeChange.isGitInternal($0)
-            })).sorted()
-            guard !paths.isEmpty else { return }
-            let ignored = await ignoredPaths(paths, in: root)
-            guard paths.contains(where: { !ignored.contains($0) }) else { return }
+        if changes.contains(where: { $0.kind == .rescan }) {
+            record(target.stream)
+            return
         }
-        record(target.stream)
+        let paths = Array(Set(changes.map(\.path).filter {
+            !$0.isEmpty && !HydrangeaTreeChange.isGitInternal($0)
+        })).sorted()
+        guard !paths.isEmpty, var batch = ignoreBatches.begin(paths, in: root) else { return }
+        while true {
+            let ignored = await ignoredPaths(batch, in: root)
+            if batch.contains(where: { !ignored.contains($0) }), let current = targets[root] {
+                record(current.stream)
+            }
+            guard let following = ignoreBatches.next(in: root) else { return }
+            batch = following
+        }
     }
 
     /// The scan that stands in for a watcher: `git status` (untracked included, ignored excluded)
@@ -455,22 +472,17 @@ actor HydrangeaNodeConvergence {
         if let previous, previous != fingerprint { record(target.stream) }
     }
 
+    /// One `git check-ignore --stdin -z` over every path (NUL-separated both ways, so no path is
+    /// quoted or split).
     private func ignoredPaths(_ paths: [String], in root: String) async -> Set<String> {
-        var ignored = Set<String>()
-        var start = 0
-        while start < paths.count {
-            let chunk = Array(paths[start..<min(start + 256, paths.count)])
-            start += chunk.count
-            // 0: some ignored, 1: none. Anything else is no answer, so nothing is dropped.
-            guard let result = try? await git.run(
-                ["check-ignore", "--"] + chunk, in: root, timeout: 30),
-                result.status == 0
-            else { continue }
-            for line in result.stdout.split(separator: "\n") {
-                ignored.insert(String(line))
-            }
-        }
-        return ignored
+        let input = HydrangeaCheckIgnoreBatches.stdin(for: paths)
+        // 0: some ignored, 1: none. Anything else is no answer, so nothing is dropped.
+        guard let result = try? await git.runStreamingInput(
+            HydrangeaCheckIgnoreBatches.arguments, in: root, timeout: 30,
+            produce: { try await $0.write(input) }),
+            result.status == 0
+        else { return [] }
+        return HydrangeaCheckIgnoreBatches.ignored(fromOutput: result.stdout)
     }
 
     /// Something changed in `stream`'s tree now.

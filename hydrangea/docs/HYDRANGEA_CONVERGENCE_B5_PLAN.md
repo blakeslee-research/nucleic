@@ -1829,3 +1829,87 @@ producer opens with keeps the dead owner's step unknown there.
 **Tests (Linux).** `LaneTraceTailTests` (7), `HydrangeaNodeLanesTraceTailTests` (3),
 `HydrangeaTraceFollowedTailTests` (8), `HydrangeaRedoTailTests` (4), `HydrangeaTraceTailTests` (3),
 `HydrangeaDrillTakeoverRedoTailTests` (3).
+
+## 12. One watcher per root (2026-10-21, uncommitted)
+
+**Why.** Canary 0.10.1 (1019) ran 53 `hydrangea.fsevents` threads on a 12-core Mac at once (over
+1000% CPU, about 98% of samples in the FSEvents callback: `deliver`, `isGitInternal`,
+`relativePath`), and a fresh launch had 21 within two minutes. Each `changes(under:)` opened its own
+stream and queue. Convergence capture watched every project root and every live session worktree,
+and lanes watched every served subject again. Worktrees live inside the root
+(`.nucleic/worktrees/...`), so one change reached several streams. Each stream used `NoDefer`, ran a
+stat per event, delivered `.git/` before filtering it, and buffered without bound. Ingest then ran
+`git check-ignore` once per batch. A checkout, repack or burst of new worktrees therefore cost
+events × watchers, and the backlog kept the CPU busy after the burst ended. The paths also arrived
+as bridged `CFString`s (`UseCFTypes`), so every prefix and `.git` check went through the bridge.
+
+**The registry (`HydrangeaTreeWatchRegistry`, HydrangeaConvergence).** It is the
+`HydrangeaTreeChangeSource` the app hands the node (`AppStore.sharedTreeWatchRegistry`), so capture
+and lanes share it. The platform sources are now backends (`HydrangeaTreeWatchBackend`,
+HydrangeaProtocol). They only watch; the registry does the rest, the same on every platform.
+- **One stream per distinct root.** The registry watches the smallest set of roots that covers every
+  subscriber. A subscriber inside a watched root is served from that stream by path prefix. A
+  broader root adopts the narrower streams, which keep delivering for a 1 s grace while it arms;
+  duplicates coalesce. An unsubscribe re-plans after 250 ms, so a teardown re-plans once.
+  Convergence subscribes roots before worktrees (sorted), so startup never opens a worktree stream
+  only to fold it in.
+- **One delivery queue** (`hydrangea.treewatch`): every FSEvents stream is scheduled on it. Linux has
+  one inotify reader thread (`hydrangea.inot`) polling every watch's descriptor.
+- **Filter, coalesce, then stat.** Each event is routed to the subscribers it falls under. `.git`
+  components (byte-wise, the same answer as `isGitInternal`), `excludedPrefixes` and, when asked,
+  nested watches are dropped before anything is buffered. What remains goes into a per-subscriber
+  set: one entry per path, FSEvents flags ORed. After the 50 ms window each path is looked at once
+  (`access(2)`, and only for an FSEvents flags hint; inotify names the kind), and the subscriber
+  gets one batch.
+- **Bounded.** More than 4,096 pending paths in one window is a **burst**: the buffer is dropped and
+  the subscriber gets one `.rescan`, so it rescans rather than replays. Its stream holds one batch
+  (`bufferingNewest(1)`). A batch arriving while the consumer still holds one is merged into it, or
+  becomes a `.rescan` past the bound (`HydrangeaTreeChangeDelivery`).
+- **Nested trees.** `HydrangeaTreeWatchOptions.excludesNestedWatches`, which capture and lanes both
+  set, leaves another watch's tree under this one out of this stream. A nested working tree is its
+  own repository, and the root's capture never reads its files through git. Before, those events
+  reached `git check-ignore` and were dropped there (`.nucleic/` is in `info/exclude`). A worktree
+  base outside `.nucleic` was not excluded and woke the root's capture for nothing.
+- **`check-ignore`.** One `git check-ignore --stdin -z` per root at a time
+  (`HydrangeaCheckIgnoreBatches`). Paths that arrive while it runs join the next one. NUL-separated
+  both ways, so no path is quoted or split.
+
+**FSEvents flags.** Latency stays 50 ms. `NoDefer` is dropped: it only delivered a quiet spell's
+first event at once, one extra wakeup per burst that the window absorbs anyway. `UseCFTypes` is
+dropped: paths arrive as C strings and are matched on bytes. `<root>/.git` is excluded in the kernel
+(`FSEventStreamSetExclusionPaths`). `IgnoreSelf` exists (`ignoresSelf`) but is off. The trees we watch
+are written by other processes (agents, git and builds are child processes, which IgnoreSelf does
+not filter). The app's own in-process writes into watched trees are rare and their capture is wanted:
+a materialization, a resuscitation restore, a root lane applied to a checkout. The trees written
+mostly in-process, standby lane checkouts, are followed, not watched. The flag is per stream, so
+turning it on would apply to every subscriber of that stream.
+
+**Semantics kept.** Consumers see the same `HydrangeaTreeChange` values: one change per path per
+batch (the newest kind, FSEvents flags resolved against the disk as before), and `[.rescan]` when
+anything was lost. A rescan batch no longer carries paths beside it; both consumers already took a
+rescan as the whole tree. `changes(under:)` on a platform source alone is one unshared stream, for
+tests.
+
+**Diagnostics.** `HydrangeaTreeWatchRegistry.diagnostics` reports watchers (streams), retiring
+streams, subscribers, buffered paths, dropped bursts, coalesced batches, events, batches, stats, and
+the queue's busy time (total and the longest single call). The app logs it as a `TREEWATCH` line
+(`os` category `tree-watch`) after activity: at most once a minute, or 5 s after a new burst.
+`AppStore.treeWatchDiagnosticsLine()` hands the same line to a CPU-runaway report's "Watcher counts".
+
+**Measured.** Darwin, real FSEvents, a debug build, a root with 20 nested worktrees and a
+10,000-file burst (`TreeWatchRegistryDarwinTests`):
+- Before (one unshared stream per tree): 21 streams, 1,924 batches.
+- With the registry: 1 stream for 21 subscribers, 969 batches, queue busy 1.2 s in total with the
+  longest call 7.6 ms, and 0 `.git` events from 2,000 object writes.
+- Process CPU above a no-watcher baseline was 0.84 s before and 1.38 s with the registry. That run
+  already had C-string paths, but not the `memcmp` prefix checks, the byte `.git` check or `access`
+  for the stat, which came after it. Darwin has not been re-measured since. In this test the
+  consumers keep up, so the old shape's backlog never formed.
+- On Linux (debug) the same routing, 20,000 events past 21 subscribers, takes 0.15 s of queue time
+  (`routingABurstPastTwentyOneSubscribersStaysCheap`).
+
+**Tests.** Linux: `TreeWatchRegistryTests` (nested-root dedupe and adoption/split, prefix routing and
+nested exclusion, coalescing with stat-after-window, overflow burst, consumer-behind merge, rescan
+fan-out, unsubscribe leaves nothing, report pacing, check-ignore batching and `--stdin -z`, byte
+helpers), `LinuxInotifySharedReaderTests`, `HydrangeaNodeConvergenceSharedWatchTests`. Darwin:
+`TreeWatchRegistryDarwinTests`. App: `TreeWatchDiagnosticsTests` (Darwin-only target).

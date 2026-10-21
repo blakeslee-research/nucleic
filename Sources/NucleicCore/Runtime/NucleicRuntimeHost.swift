@@ -45,8 +45,10 @@ public struct NucleicRuntimeHost: HydrangeaRuntimeHost {
                 macVMManager: macVMManager, conflictCoordinator: conflictCoordinator,
                 brokers: approvalBrokers))
         self.toolEndpointAdapter = endpoint
+        // The `.vm` placement goes through the workspace host over the same VM manager (A2 P6).
         self.workspaceExecAdapter = NucleicWorkspaceExec(
-            processHost: processHost, containerManager: containerManager, endpoint: endpoint)
+            processHost: processHost, containerManager: containerManager, endpoint: endpoint,
+            macVMManager: macVMManager)
         self.supervisionAdapter = supervision
         self.policy = NucleicApprovalPolicyAdapter()
         self.credentialPort = credentials

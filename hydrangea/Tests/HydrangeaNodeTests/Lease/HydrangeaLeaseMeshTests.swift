@@ -222,7 +222,7 @@ struct HydrangeaLeaseMeshTests {
         _ = events
     }
 
-    @Test("A silent grantor is suspected after 15 s; a failed probe loses the lease")
+    @Test("A silent grantor is suspected after 15 s; the relay reporting it absent loses the lease")
     func silentGrantorIsLost() async throws {
         let mesh = try await LeaseTestMesh.make()
         defer { Task { await mesh.stop() } }
@@ -230,7 +230,7 @@ struct HydrangeaLeaseMeshTests {
         let probes = LeaseProbeLog()
         let borrower = mesh.borrower(over: client, probe: { grantor in
             await probes.record(grantor)
-            return false
+            return .hostAbsent
         })
         let grantor = try await mesh.grantor()
         let events = borrower.events()

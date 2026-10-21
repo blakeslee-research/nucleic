@@ -1,6 +1,16 @@
 import Foundation
 import HydrangeaCore
 
+// os.Logger on Darwin; HydrangeaCore's stderr stand-in elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Settled-checkpoint evidence for the next incident: every mid-turn checkpoint, every backfill
+/// and every disabled appender is logged with its size and duration (`log stream --predicate
+/// 'subsystem == "com.nucleic" && category == "transcript-settled"'`).
+private let settledLog = Logger(subsystem: "com.nucleic", category: "transcript-settled")
+
 /// A rebuildable, payload-light companion to a canonical transcript.
 ///
 /// The canonical JSONL remains the source of truth. This sidecar contains only bounded display
@@ -221,11 +231,48 @@ public enum TranscriptRenderIndex {
     public let records: [Record]
     /// Byte cursor immediately after this page in the index JSONL. Nil means EOF.
     public let nextByteOffset: Int?
+    /// Index byte offset immediately after each record of `records` (parallel array). A
+    /// settled checkpoint addresses its tail by that cursor, so priming a mid-turn checkpoint
+    /// across a relaunch needs it per record, not just for the page.
+    public let endByteOffsets: [Int]
 
-    public init(records: [Record], nextByteOffset: Int?) {
+    public init(records: [Record], nextByteOffset: Int?, endByteOffsets: [Int] = []) {
       self.records = records
       self.nextByteOffset = nextByteOffset
+      self.endByteOffsets = endByteOffsets
     }
+  }
+
+  /// When a transcript's still-open turn is checkpointed into the settled stream.
+  ///
+  /// Completed turns checkpoint at their terminal `runFinished`. A turn that never finishes —
+  /// an Orchestra supervisor can run for hours across tens of thousands of events — would
+  /// otherwise leave the settled stream empty, so every projection of it starts from event 0.
+  /// A mid-turn checkpoint is cut only at a seam the incremental projector itself would seal
+  /// (`IncrementalTranscriptProjection.stableSealCount`), so seeding it is exactly equivalent
+  /// to folding the events it covers. Age is measured on the events' own timestamps.
+  public struct SettledCheckpointPolicy: Sendable, Equatable {
+    /// An open turn shorter than this many events is never checkpointed.
+    public var minimumEvents: Int
+    /// An open turn at least this old (first to latest pending event) is checkpointed.
+    public var maximumAge: TimeInterval
+    /// An open turn this long is checkpointed regardless of age.
+    public var maximumEvents: Int
+    /// After an attempt that found no seam, wait for this many more events before rescanning, so
+    /// a turn pinned by a long-running tool costs one bounded scan per window, not per event.
+    public var retryEvents: Int
+
+    public init(
+      minimumEvents: Int = 400, maximumAge: TimeInterval = 5 * 60,
+      maximumEvents: Int = 4_000, retryEvents: Int = 500
+    ) {
+      self.minimumEvents = minimumEvents
+      self.maximumAge = maximumAge
+      self.maximumEvents = maximumEvents
+      self.retryEvents = retryEvents
+    }
+
+    public static let standard = SettledCheckpointPolicy()
   }
 
   public struct SettledHistoryHeader: Sendable, Codable, Equatable {
@@ -264,19 +311,26 @@ public enum TranscriptRenderIndex {
     /// Offset immediately after the matching terminal record in `render-index.jsonl`.
     public let renderIndexByteEndOffset: Int
     public let events: [AgentEvent]
+    /// True for a checkpoint cut inside a turn that has not finished (see
+    /// ``SettledCheckpointPolicy``). Such a chunk ends at a projector seal point, not at a
+    /// `runFinished`. Absent (never encoded) on an ordinary completed-turn chunk, so existing
+    /// sidecars decode unchanged.
+    public let midTurn: Bool?
 
     public init(
       lowerSequence: UInt64,
       upperSequence: UInt64,
       canonicalByteEndOffset: UInt64,
       renderIndexByteEndOffset: Int,
-      events: [AgentEvent]
+      events: [AgentEvent],
+      midTurn: Bool? = nil
     ) {
       self.lowerSequence = lowerSequence
       self.upperSequence = upperSequence
       self.canonicalByteEndOffset = canonicalByteEndOffset
       self.renderIndexByteEndOffset = renderIndexByteEndOffset
       self.events = events
+      self.midTurn = midTurn
     }
   }
 
@@ -512,7 +566,9 @@ public enum TranscriptRenderIndex {
       }
       let decoder = Self.decoder()
       var records: [Record] = []
+      var endByteOffsets: [Int] = []
       records.reserveCapacity(recordLimit)
+      endByteOffsets.reserveCapacity(recordLimit)
       var encodedBytes = 0
       while lower < data.endIndex, records.count < recordLimit, encodedBytes < byteLimit {
         if Task.isCancelled { throw CancellationError() }
@@ -527,11 +583,12 @@ public enum TranscriptRenderIndex {
         } catch {
           throw IndexError.corrupt("invalid forward record")
         }
+        endByteOffsets.append(data.distance(from: data.startIndex, to: lower))
         encodedBytes += line.count
       }
       let next = lower >= data.endIndex
         ? nil : data.distance(from: data.startIndex, to: lower)
-      return ForwardBatch(records: records, nextByteOffset: next)
+      return ForwardBatch(records: records, nextByteOffset: next, endByteOffsets: endByteOffsets)
     }
 
     /// Load and validate the compact settled prefix. A missing/invalid companion is an ordinary
@@ -592,7 +649,9 @@ public enum TranscriptRenderIndex {
         guard chunk.events.allSatisfy({
           $0.sessionID == header.transcriptID && $0.backend == header.backend
             && $0.seq >= chunk.lowerSequence && $0.seq <= chunk.upperSequence
-        }), chunk.events.contains(where: {
+        }), chunk.midTurn == true || chunk.events.contains(where: {
+          // A completed-turn chunk ends at its terminal record. A mid-turn chunk ends at a
+          // projector seal point instead, whose last event compaction may legitimately drop.
           guard $0.seq == chunk.upperSequence else { return false }
           if case .runFinished = $0.kind { return true }
           return false
@@ -628,6 +687,37 @@ public enum TranscriptRenderIndex {
         watermarkSequence: latest.upperSequence,
         canonicalByteOffset: latest.canonicalByteEndOffset,
         renderIndexByteOffset: latest.renderIndexByteEndOffset)
+    }
+
+    /// The settled prefix for a transcript whose controller already holds `events` in memory
+    /// (a running or recovered chat), as opposed to the cold-open preview path.
+    ///
+    /// Unlike ``validate(expectedLastSequence:)`` callers, a live chat's sidecar may legitimately
+    /// lag its in-memory history by the events the writer has not flushed yet, so the index's
+    /// last sequence only has to be covered by `events`, not equal to it. The checkpoint's last
+    /// event must itself be present in `events` so the projector can split exactly there. Tool
+    /// payloads are hydrated from `events` so the seed renders like the canonical prefix.
+    /// Returns nil when there is no usable checkpoint; any validation failure is an ordinary
+    /// cache miss for the caller.
+    public func readSettledHistory(coveredBy events: [AgentEvent]) throws -> SettledHistory? {
+      guard let lastSequence = events.last?.seq else { return nil }
+      let validation = try validate()
+      guard validation.lastSequence <= lastSequence else {
+        throw IndexError.stale("render index is ahead of the in-memory history")
+      }
+      guard let settled = try readSettledHistory(validation: validation),
+        settled.watermarkSequence > 0
+      else { return nil }
+      var lower = 0
+      var upper = events.count
+      while lower < upper {
+        let middle = lower + (upper - lower) / 2
+        if events[middle].seq < settled.watermarkSequence { lower = middle + 1 } else { upper = middle }
+      }
+      guard lower < events.count, events[lower].seq == settled.watermarkSequence else {
+        throw IndexError.stale("settled watermark is missing from the in-memory history")
+      }
+      return settled.hydratingToolPayloads(from: events)
     }
 
     /// Decode one complete canonical event by its indexed range and verify that the address
@@ -846,14 +936,18 @@ public enum TranscriptRenderIndex {
   }
 
   /// Rebuild only P5's compact settled-turn stream from an already-decoded canonical history and
-  /// a valid render index. Used when an older installation has a P1 index but no P5 companion.
+  /// a valid render index. Used when an older installation has a P1 index but no P5 companion —
+  /// the one-time backfill — and it checkpoints a turn that never finished (``SettledCheckpointPolicy``)
+  /// exactly as the live writer would, so a long single-turn history is not left uncheckpointed.
   public static func rebuildSettledHistory(
-    transcriptURL: URL, events: [AgentEvent]
+    transcriptURL: URL, events: [AgentEvent],
+    policy: SettledCheckpointPolicy = .standard
   ) throws {
     guard settledHistoryEnabled else {
       try? invalidateSettledHistory(for: transcriptURL)
       return
     }
+    let started = ContinuousClock.now
     let reader = Reader(transcriptURL: transcriptURL)
     let validation = try reader.validate(expectedLastSequence: events.last?.seq ?? 0)
     let indexData = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe)
@@ -865,7 +959,8 @@ public enum TranscriptRenderIndex {
     let appender = try TranscriptSettledHistoryAppender(
       newHistoryAt: destination,
       transcriptHeader: validation.transcriptHeader,
-      canonicalHeaderBytes: Int(validation.header.canonicalHeaderByteLength))
+      canonicalHeaderBytes: Int(validation.header.canonicalHeaderByteLength),
+      policy: policy)
     var eventIndex = 0
     var lineStart = indexData.index(after: headerLF)
     do {
@@ -898,11 +993,26 @@ public enum TranscriptRenderIndex {
       }
       try appender.sync()
       try appender.close()
+      let total = events.count
+      let watermark = appender.watermarkSequence
+      let elapsed = milliseconds(since: started)
+      settledLog.notice(
+        "settled_backfill events=\(total) watermark=\(watermark) elapsed_ms=\(elapsed)")
     } catch {
       try? appender.close()
       try? invalidateSettledHistory(for: transcriptURL)
+      let total = events.count
+      let elapsed = milliseconds(since: started)
+      let reason = String(describing: error)
+      settledLog.error(
+        "settled_backfill_failed events=\(total) elapsed_ms=\(elapsed) error=\(reason, privacy: .public)")
       throw error
     }
+  }
+
+  fileprivate static func milliseconds(since start: ContinuousClock.Instant) -> Int {
+    let parts = (ContinuousClock.now - start).components
+    return Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
   }
 
   static func makeEncoder() -> JSONEncoder {
@@ -1339,21 +1449,32 @@ extension TranscriptRenderIndex.Record {
 
 /// Append-only P5 checkpoint writer. It retains only the current unsettled turn; completed turns
 /// are immediately compacted and appended, so memory and disk growth are linear rather than a
-/// cumulative-snapshot triangle.
+/// cumulative-snapshot triangle. A turn that stays open past ``TranscriptRenderIndex/SettledCheckpointPolicy``
+/// is checkpointed up to its latest projector seal point and the remainder stays pending.
 final class TranscriptSettledHistoryAppender {
   private let url: URL
   private let handle: FileHandle
   private let encoder: JSONEncoder
   private let transcriptHeader: SessionHeader
+  private let policy: TranscriptRenderIndex.SettledCheckpointPolicy
   private var pending: [(event: AgentEvent, record: TranscriptRenderIndex.Record)] = []
+  /// Render-index byte offset immediately after each `pending` record (parallel array): a
+  /// mid-turn chunk addresses its tail by the offset after its *last covered* record, not the
+  /// newest one.
+  private var pendingIndexEnds: [Int] = []
+  /// The pending count at which the open turn is next considered for a checkpoint.
+  private var nextCheckpointAttemptAt: Int
   private var expectedSequence: UInt64
   private(set) var watermarkSequence: UInt64
 
   init(
-    newHistoryAt url: URL, transcriptHeader: SessionHeader, canonicalHeaderBytes: Int
+    newHistoryAt url: URL, transcriptHeader: SessionHeader, canonicalHeaderBytes: Int,
+    policy: TranscriptRenderIndex.SettledCheckpointPolicy = .standard
   ) throws {
     self.url = url
     self.transcriptHeader = transcriptHeader
+    self.policy = policy
+    self.nextCheckpointAttemptAt = policy.minimumEvents
     self.encoder = TranscriptRenderIndex.makeEncoder()
     self.expectedSequence = 1
     self.watermarkSequence = 0
@@ -1372,7 +1493,8 @@ final class TranscriptSettledHistoryAppender {
   init?(
     appendingTo transcriptURL: URL,
     validation: TranscriptRenderIndex.Validation,
-    initialHistory: [AgentEvent]?
+    initialHistory: [AgentEvent]?,
+    policy: TranscriptRenderIndex.SettledCheckpointPolicy = .standard
   ) {
     do {
       let historyURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
@@ -1380,6 +1502,8 @@ final class TranscriptSettledHistoryAppender {
       let settled = try reader.readSettledHistory(validation: validation)
       self.url = historyURL
       self.transcriptHeader = validation.transcriptHeader
+      self.policy = policy
+      self.nextCheckpointAttemptAt = policy.minimumEvents
       self.encoder = TranscriptRenderIndex.makeEncoder()
       self.watermarkSequence = settled?.watermarkSequence ?? 0
       self.expectedSequence = watermarkSequence + 1
@@ -1419,9 +1543,10 @@ final class TranscriptSettledHistoryAppender {
             startingOffset = indexData.distance(
               from: indexData.startIndex, to: indexData.index(after: headerLF))
           }
-          let records = try Self.records(
+          let (records, indexEnds) = try Self.records(
             for: suffix, reader: reader, startingAt: startingOffset)
           self.pending = Array(zip(suffix, records)).map { ($0.0, $0.1) }
+          self.pendingIndexEnds = indexEnds
           self.expectedSequence = (suffix.last?.seq ?? watermarkSequence) + 1
         }
       } else if watermarkSequence != validation.lastSequence {
@@ -1442,9 +1567,15 @@ final class TranscriptSettledHistoryAppender {
       throw TranscriptRenderIndex.IndexError.stale("settled-history sequence discontinuity")
     }
     pending.append((event, record))
+    pendingIndexEnds.append(renderIndexByteEndOffset)
     expectedSequence += 1
-    guard case .runFinished = event.kind else { return }
+    guard case .runFinished = event.kind else {
+      try checkpointOpenTurnIfDue()
+      return
+    }
 
+    let started = ContinuousClock.now
+    let turnEvents = pending.count
     let lower = pending.first?.event.seq ?? event.seq
     let canonicalEnd = record.canonicalByteOffset + UInt64(record.canonicalByteLength)
     let compact = TranscriptRenderIndex.compactSettledTurn(
@@ -1460,6 +1591,66 @@ final class TranscriptSettledHistoryAppender {
     try handle.write(contentsOf: line)
     watermarkSequence = event.seq
     pending.removeAll(keepingCapacity: true)
+    pendingIndexEnds.removeAll(keepingCapacity: true)
+    nextCheckpointAttemptAt = policy.minimumEvents
+    // A long turn that finally closed is the evidence a future incident needs: its size and how
+    // long compaction held the writer's executor.
+    let elapsed = TranscriptRenderIndex.milliseconds(since: started)
+    if turnEvents >= 2_000 || elapsed >= 50 {
+      settledLog.notice(
+        "settled_checkpoint kind=turn pending=\(turnEvents) covered=\(turnEvents) upper_seq=\(event.seq) bytes=\(line.count) elapsed_ms=\(elapsed)")
+    }
+  }
+
+  /// Checkpoint the still-open turn when it has run long enough (see
+  /// ``TranscriptRenderIndex/SettledCheckpointPolicy``): everything up to the latest point the
+  /// incremental projector could seal is compacted into a `midTurn` chunk, and only the
+  /// unsealable remainder (open tools, the streaming message, the hold-back at the edge) stays
+  /// pending. Both the cheap trigger and the retry spacing keep this off the per-event path.
+  private func checkpointOpenTurnIfDue() throws {
+    let count = pending.count
+    guard count >= nextCheckpointAttemptAt, let first = pending.first, let last = pending.last
+    else { return }
+    guard count >= policy.maximumEvents
+      || last.event.at.timeIntervalSince(first.event.at) >= policy.maximumAge
+    else { return }
+
+    let started = ContinuousClock.now
+    let seam = IncrementalTranscriptProjection.stableSealCount(of: pending.map(\.event))
+    guard seam > 0 else {
+      // Pinned (an unfinished tool, a streaming message): scan again after a full window.
+      let retryAt = count + policy.retryEvents
+      let elapsed = TranscriptRenderIndex.milliseconds(since: started)
+      nextCheckpointAttemptAt = retryAt
+      settledLog.notice(
+        "settled_checkpoint kind=mid_turn_deferred pending=\(count) covered=0 retry_after=\(retryAt) elapsed_ms=\(elapsed)")
+      return
+    }
+
+    let covered = Array(pending[0..<seam])
+    let tailRecord = covered[seam - 1]
+    let compact = TranscriptRenderIndex.compactSettledTurn(covered, header: transcriptHeader)
+    let chunk = TranscriptRenderIndex.SettledTurn(
+      lowerSequence: first.event.seq,
+      upperSequence: tailRecord.event.seq,
+      canonicalByteEndOffset: tailRecord.record.canonicalByteOffset
+        + UInt64(tailRecord.record.canonicalByteLength),
+      renderIndexByteEndOffset: pendingIndexEnds[seam - 1],
+      events: compact,
+      midTurn: true)
+    var line = try encoder.encode(chunk)
+    line.append(0x0A)
+    try handle.write(contentsOf: line)
+    watermarkSequence = tailRecord.event.seq
+    pending.removeFirst(seam)
+    pendingIndexEnds.removeFirst(seam)
+    nextCheckpointAttemptAt = max(policy.minimumEvents, pending.count + policy.retryEvents)
+    let upperSequence = chunk.upperSequence
+    let compactCount = compact.count
+    let bytes = line.count
+    let elapsed = TranscriptRenderIndex.milliseconds(since: started)
+    settledLog.notice(
+      "settled_checkpoint kind=mid_turn pending=\(count) covered=\(seam) upper_seq=\(upperSequence) compact_events=\(compactCount) bytes=\(bytes) elapsed_ms=\(elapsed)")
   }
 
   func sync() throws { try handle.synchronize() }
@@ -1467,18 +1658,20 @@ final class TranscriptSettledHistoryAppender {
 
   private static func records(
     for events: [AgentEvent], reader: TranscriptRenderIndex.Reader, startingAt offset: Int
-  ) throws -> [TranscriptRenderIndex.Record] {
+  ) throws -> (records: [TranscriptRenderIndex.Record], indexEnds: [Int]) {
     var cursor: Int? = offset
     var records: [TranscriptRenderIndex.Record] = []
+    var indexEnds: [Int] = []
     while let current = cursor, records.count < events.count {
       let page = try reader.readForwardBatch(
         startingAtByteOffset: current, maximumRecords: min(256, events.count - records.count),
         maximumEncodedBytes: 512 * 1024)
       records.append(contentsOf: page.records)
+      indexEnds.append(contentsOf: page.endByteOffsets)
       cursor = page.nextByteOffset
       if page.records.isEmpty { break }
     }
-    guard records.count == events.count else {
+    guard records.count == events.count, indexEnds.count == records.count else {
       throw TranscriptRenderIndex.IndexError.stale(
         "render-index suffix does not match canonical priming")
     }
@@ -1488,7 +1681,7 @@ final class TranscriptSettledHistoryAppender {
           "render-index suffix is discontinuous")
       }
     }
-    return records
+    return (records, indexEnds)
   }
 }
 
@@ -1571,6 +1764,12 @@ final class TranscriptRenderIndexAppender {
         try? settledAppender.close()
         self.settledAppender = nil
         try? TranscriptRenderIndex.invalidateSettledHistory(for: transcriptURL)
+        // Never silent: a disabled appender means no checkpoint for the rest of this process,
+        // which is exactly how a long session ends up re-projected from event 0.
+        let seq = event.seq
+        let reason = String(describing: error)
+        settledLog.error(
+          "settled_checkpoint_disabled seq=\(seq) error=\(reason, privacy: .public)")
       }
     }
     canonicalOffset += UInt64(canonicalByteLength)
@@ -1584,6 +1783,8 @@ final class TranscriptRenderIndexAppender {
       try? settledAppender?.close()
       settledAppender = nil
       try? TranscriptRenderIndex.invalidateSettledHistory(for: transcriptURL)
+      let reason = String(describing: error)
+      settledLog.error("settled_checkpoint_disabled sync error=\(reason, privacy: .public)")
     }
   }
   func close() throws {

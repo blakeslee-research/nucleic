@@ -138,7 +138,8 @@ public enum WorkspaceControlChannelOrder: Sendable, Equatable {
 }
 
 /// Engine-side observation for the trace (C3 E1). Nonisolated, non-blocking and bounded; drops are
-/// counted and reported as `.loss`.
+/// counted and reported as `.loss`. ``WorkspaceTraceSink`` is the SDK's implementation, over a
+/// ``WorkspaceTraceIngestPort``; an engine reports through a ``WorkspaceEngineObserver``.
 public protocol WorkspaceObservationSink: Sendable {
     func observe(_ observation: HydrangeaTraceObservation)
 }

@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginGrok
 
 /// Mediates Grok subscription sign-in for Nucleic — the Grok counterpart to
 /// ``ClaudeCredentialBroker`` and ``CodexCredentialBroker``. Nucleic drives the OAuth flow itself,

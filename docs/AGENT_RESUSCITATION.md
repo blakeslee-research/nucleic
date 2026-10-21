@@ -60,6 +60,32 @@
 > - **Still open:** B7's redo policy (re-run unless the trace shows network or outside-worktree
 >   writes); pre-spawned backends and the prepared workspace image; the default for decision 5.
 
+> **B6 pre-spawn note (2026-10-18, uncommitted).** The SDK warm-process contract and elected-only
+> policy cover both providers: Codex initializes and resumes its thread without `turn/start`;
+> Claude holds the first stream-json stdin message/EOF and defaults **off** pending real-CLI
+> inertness validation. Promotion authorizes same-process reuse only after the existing claim
+> and credential refresh; B7 still decides when to resume. Demotion, opt-out, loss, changed
+> workspace/native cursor and a configurable idle budget (60 s default) tear down the process.
+> Production pre-spawning remains **prerequisite-gated**: the read-only prepared-lane query
+> reports no native material staged at the final path. Slice 2 must stage it under the standby
+> lease (C5 P8 baseline adoption and continuous Codex rollout delivery). Automatic failover and
+> second-path confirmation are unchanged. See [B6 §9](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md#9-pre-spawn-contract-slice-2026-10-18-uncommitted)
+> for fake evidence, the explicit real-CLI acceptance gate and Linux/Darwin validation.
+
+> **B6 slice-2 note (2026-10-20, uncommitted): staging at the final path.** An elected standby
+> (the owner's summary names it; the "Standby Mac" fallback never stages) keeps the session's lane
+> at the session's final worktree path, `<worktree base>/<slug>`, adopting into it against the
+> lane's own last applied state: a differing local version is parked, never overwritten. The
+> native file is staged where the backend resumes it (Claude's JSONL; a host-run Codex rollout,
+> which the owner's lane now streams continuously and every step fence waits for), so
+> `preparedLaneMaterial` reports it staged with a revision and workspace generation, and the
+> slice-1 policy prewarms for real. Promotion adopts the lane in place: no rename, and a
+> byte-identical native file left alone. Demotion sets the lane down without removing it; an
+> arriving transfer of the session makes it yield first. On by default (owner decision
+> 2026-10-20; `nucleic.resuscitation.stageAtFinalPath` = false turns it off). Claude prewarm and
+> automatic failover stay opt-in; no wire change. Darwin and the real-CLI two-Mac acceptance are
+> open. See [B6 §10](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md#10-slice-2-staging-at-the-final-path-2026-10-20-uncommitted).
+
 > **B7 note (2026-10-16, uncommitted): re-run or ask after a takeover.** Record:
 > [HYDRANGEA_WARM_STANDBY_B6_PLAN.md §7](../hydrangea/docs/HYDRANGEA_WARM_STANDBY_B6_PLAN.md).
 > - **Decision** (`HydrangeaRedoPolicy`, pure, in the node): once a takeover is active, a lane
@@ -1074,3 +1100,42 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
   owner, and an observer's own outage seizes nothing. Every timer here (`T_dead`, the debounce,
   election jitter) reads the node's injected clock, so the same scenarios also run on virtual time
   in `make test`.
+
+## 13. Dying gasp (surveyed 2026-10-21, not built)
+
+A dying gasp is a last presence message that a host sends as it goes down (sleep, shutdown or power
+loss), so peers can act before normal offline detection finishes. This section records a survey.
+Nothing in the tree sends or reads a dying gasp today.
+
+**What exists today.**
+- Power facts on `RunnerPresence` (`hydrangea/Sources/HydrangeaProtocol/Sync/MeshCastChannels.swift`)
+  are debounced, so a host that is losing power reports late.
+- `departing` (R8, [AGENT_EVACUATION](AGENT_EVACUATION.md)) is advisory. It refuses inbound transfer
+  offers and lets survivors plan ahead through `strandedSessionIDs`. It is not a failover trigger: it
+  never shortens `T_dead` and never starts a resuscitation.
+- The drills' detection times differ by about 3 s (3.3 s against 0.3 s). That gap comes from how long
+  the relay keeps a dead host's socket open, not from a power signal. The drills give no evidence that
+  a host can announce its own death.
+- The second-path confirmation in `hydrangea/Sources/HydrangeaNode/Resuscitation/HydrangeaResuscitationMonitor.swift`
+  is the check a gasp would bypass (§6.1).
+
+**Proposal (not decided).**
+- An optional `dyingGasp` envelope on `RunnerPresence`, behind a capability gated as in §5, with a
+  reason field.
+- The envelope carries the sender's owner generation, an expiry, and its last known cursors, so a
+  receiver can fence without a round trip.
+- Urgent fire-and-forget fan-out with a 200 ms budget. The sender does not wait for acknowledgements,
+  and a lost gasp costs only the speed-up.
+- A standby skips the second-path confirmation for a valid gasp from the session's current owner.
+- Lease peers ([HYDRANGEA_LEASES_C5_PLAN.md](../hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md)) fence the
+  departing host's leases on receipt, so a borrower stops writing.
+- Advisory only. A gasp never confers ownership: takeover still needs the owner-generation CAS (§4)
+  and the usual election (§6.2).
+- Triggers per platform: macOS sleep and power-off notifications; on Linux, SIGTERM, or logind's
+  prepare-for-shutdown and prepare-for-sleep signals; Windows session-end and suspend messages.
+
+**Owner decisions pending.**
+1. Default-on sending, or opt-in per host.
+2. The trigger set: which events send a gasp.
+3. The battery threshold for a low-battery gasp.
+4. Linux: SIGTERM only, or logind's signals as well.

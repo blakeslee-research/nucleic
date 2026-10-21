@@ -1,0 +1,57 @@
+# hydrangead: the Hydrangea host daemon (platform plan D1 slice 7).
+#
+# This is the unit for the default, ordinary-user host: the daemon runs as the dedicated
+# `hydrangead` account, serves the shell-only rung (rung 3), and can pair, hold leases and answer
+# approvals. Nothing here is privileged.
+#
+# Rung 2 (the hydrangeaOS host-kernel gate and crun containers) needs uid 0 holding
+# CAP_MAC_ADMIN in the initial user namespace, and a service cgroup the kernel's
+# `hydrangeaos_gate.writer=` boot parameter names. That is a different identity, so it is a
+# drop-in an operator installs deliberately (nothing in the package does it for them):
+#
+#   install -D -m 0644 /usr/share/doc/hydrangead/examples/rung2.conf \
+#       /etc/systemd/system/hydrangead.service.d/rung2.conf
+#   # and set workspaces.writerCgroup in /etc/hydrangead/config.json (see config.rung2.json)
+#   systemctl daemon-reload && systemctl restart hydrangead
+#
+# `hydrangead --check` says which rung the daemon would take and exactly why not, as this user.
+#
+# The writer cgroup. systemd places this service in /system.slice/hydrangead.service, and that
+# path is what the kernel must carry as `hydrangeaos_gate.writer=` (boot parameter, sealed at
+# boot) and what `workspaces.writerCgroup` must repeat. The daemon puts the containers' cgroups
+# at `workspaces.cgroupParent` (default /hydrangea.workspaces), outside the service's own cgroup
+# and outside the writer's subtree; the probe refuses a parent inside it.
+
+[Unit]
+Description=Hydrangea host daemon
+Documentation=file:///usr/share/doc/hydrangead/README.packaging.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hydrangead
+Group=hydrangead
+ExecStart=/usr/bin/hydrangead --config /etc/hydrangead/config.json
+Restart=on-failure
+RestartSec=3
+# SIGTERM stops containers and releases leases; whatever is left after the grace is killed with
+# the rest of the cgroup.
+KillMode=mixed
+TimeoutStopSec=60
+
+# /var/lib/hydrangead (the node's identity, paired devices and store, the host id, workspace
+# state) and /run/hydrangead (tools.sock and control.sock). The control socket is 0660 and
+# group-owned by `hydrangead` when config.json allows that group, so members of it can run
+# `hydrangead control ...` and `hydrangead pair ...` without sudo.
+StateDirectory=hydrangead
+StateDirectoryMode=0700
+RuntimeDirectory=hydrangead
+RuntimeDirectoryMode=0710
+Environment=HOME=/var/lib/hydrangead
+WorkingDirectory=/var/lib/hydrangead
+
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -2,6 +2,7 @@ import Foundation
 import HydrangeaProtocol
 import HydrangeaCore
 import HydrangeaMesh
+import HydrangeaPluginClaude
 
 /// Nucleic's own Claude subscription credential store.
 ///
@@ -73,14 +74,10 @@ public enum ClaudeLoginKeychain {
         ClaudeCredentialFormat.expiresAt(json)
     }
 
-    /// The current OAuth access token, used to keep refresh-token ownership inside the broker.
+    /// The current OAuth access token, used to keep refresh-token ownership inside the broker. The
+    /// format read is the Claude plugin's (A2 P10).
     static func accessToken(_ json: String) -> String? {
-        guard let data = json.data(using: .utf8),
-            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let oauth = obj["claudeAiOauth"] as? [String: Any],
-            let token = oauth["accessToken"] as? String, !token.isEmpty
-        else { return nil }
-        return token
+        ClaudeCredentialFile().accessToken(json)
     }
 
     /// Whether `json` is a usable OAuth login: a `claudeAiOauth` object carrying a non-empty

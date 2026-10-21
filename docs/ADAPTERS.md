@@ -365,7 +365,7 @@ decision (`SessionController.environmentSystemPrompt`), not a Codex-specific gap
 #### 2.4.3 User MCP servers
 
 Bridged (host) user servers are added as `-c mcp_servers.<name>.*` TOML overrides
-(`CodexGateOwnership.mcpServerArgs`, `Sources/NucleicCore/Codex/CodexGateOwnership.swift:66-116`),
+(`CodexGateOwnership.mcpServerArgs`, `hydrangea/Plugins/HydrangeaPluginCodex/CodexGateOwnership.swift:68-75`),
 each forced to `default_tools_approval_mode="approve"` so Codex's own approval prompt is skipped and
 Nucleic's bridge (§ above) is the sole gate. Container-local user servers get the same TOML wiring
 but are left on Codex's native approval path in `CodexAppServerBackend`, since a real interactive
@@ -459,7 +459,7 @@ wired-but-unanswerable → deny).
   release and keep a fixture. Capture one real run for verbatim byte-level confirmation.
 
 > **Implementation status (v0, M3 — live-validated against codex-cli 0.141.0).** Built and
-> tested in `Sources/NucleicCore/Codex/`: `CodexJSONRPC` (transport), `CodexAppServerDecoder`
+> tested in `hydrangea/Plugins/HydrangeaPluginCodex/`: `CodexJSONRPC` (transport), `CodexAppServerDecoder`
 > (§2.5), `CodexDecisionMapping` (§2.4), `CodexAppServerBackend`, and the `CodexExecDecoder` /
 > `CodexExecBackend` unattended fallback (§3). The factory routes `.codex` → app-server and
 > `.codexExec` → exec; the model picker selects the backend (`BackendID.forModel`: `gpt-*` →
@@ -574,15 +574,15 @@ OpenClaw is the one built-in profile that is not a self-contained harness. `open
 Headless runners configure the same profile with `NUCLEIC_ACP_EXECUTABLE` and `NUCLEIC_ACP_ARGUMENTS`. Generic executables run on the host unless a compiled profile explicitly declares that the binary is included in Nucleic’s sandbox image. The stable wire identity is `BackendID.acp`, and the model selector SKU is `acp-agent`.
 
 **Where the code is.** One generic `public actor ACPBackend` serves every profile, and it still
-lives at `Sources/NucleicCore/Grok/GrokACPBackend.swift` — a legacy filename from when ACP was
-first explored as the Grok path. Grok does *not* use it (the file header says so at :13); Grok
-runs `GrokBuildBackend`. Profiles are `ACPAgent` in `Sources/NucleicCore/ACP/ACPAgent.swift`.
+lives at `hydrangea/Plugins/HydrangeaPluginACP/ACPBackend.swift` (formerly `Sources/NucleicCore/Grok/GrokACPBackend.swift`, a legacy filename from when ACP was
+first explored as the Grok path). Grok does *not* use it (the file header says so at :13); Grok
+runs `GrokBuildBackend`. Profiles are `ACPAgent` in `hydrangea/Plugins/HydrangeaPluginACP/ACPAgent.swift`.
 Every ACP run is host-only today for a single mechanical reason: `ACPAgent.supportsContainerizedRuns`
 defaults to `false` (:45) and no built-in profile overrides it (:66-103), so `SessionController`'s
 containerization check never fires for them.
 
 **User MCP servers over ACP** are advertised natively: `GrokACPBackend.mcpServers()`
-(`Sources/NucleicCore/Grok/GrokACPBackend.swift:597-648`) builds the `mcpServers` array passed on
+(`hydrangea/Plugins/HydrangeaPluginACP/ACPBackend.swift`, through the kit's `MCPClientConfig.acpServers`) builds the `mcpServers` array passed on
 `session/new`/`session/load` directly — HTTP entries as `{url, headers:[{name,value}]}`, stdio
 entries as `{command, args, env:[{name,value}]}` — rather than through the `--mcp-config` /
 TOML-override mechanisms Claude and Codex use. `GrokBuildBackend` (Grok's non-ACP, first-class path)

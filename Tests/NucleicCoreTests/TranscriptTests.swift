@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginClaude
 import Testing
 import HydrangeaCore
 

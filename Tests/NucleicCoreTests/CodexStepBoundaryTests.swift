@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginClaude
+import HydrangeaPluginCodex
 import Testing
 
 @testable import NucleicCore

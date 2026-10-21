@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginCodex
 
 /// The part of Codex's runtime contract that is specific to running *inside* a Nucleic Control
 /// container.
@@ -10,23 +11,20 @@ import Foundation
 /// drifted sandbox setting tends to diagnose Nucleic as a broken Codex installation and tries to
 /// repair `bwrap` instead of using the platform tools Nucleic gave it.
 enum CodexRuntimeEnvironment {
-    static let externalSandboxFlag = "--dangerously-bypass-approvals-and-sandbox"
+    static let externalSandboxFlag = CodexSandbox.externalSandboxFlag
 
     /// Reassert the real isolation boundary for every app-server start *and resume*. Reapplying the
     /// value on resume also repairs threads created before Nucleic disabled Codex's nested sandbox.
+    /// The rule is the Codex plugin's (`CodexSandbox`, A2 P11b), which the backends apply.
     static func sandboxMode(containerized: Bool, requested: SandboxMode?) -> SandboxMode {
-        containerized ? .fullAccess : (requested ?? .workspaceWrite)
+        CodexSandbox.sandboxMode(containerized: containerized, requested: requested)
     }
 
     /// Global CLI arguments for `codex exec`. A Control container is exactly the use case Codex's
     /// explicit externally-sandboxed flag exists for; unlike `--sandbox danger-full-access`, it
     /// cannot accidentally retain or reconstruct an inner bwrap policy when a session resumes.
     static func execIsolationArgs(containerized: Bool, requested: SandboxMode?) -> [String] {
-        if containerized { return [externalSandboxFlag] }
-        return [
-            "--sandbox", sandboxMode(containerized: false, requested: requested).rawValue,
-            "--ask-for-approval", "never",
-        ]
+        CodexSandbox.execIsolationArgs(containerized: containerized, requested: requested)
     }
 
     /// Add Codex-only grounding to the provider-neutral environment guidance. Tool names come from

@@ -415,6 +415,10 @@ public struct ControlSessionState: ControlOpenString {
     /// Its backend is not installed on this host; input and starts answer `notInstalled`.
     public static let unavailable: ControlSessionState = "unavailable"
     public static let finished: ControlSessionState = "finished"
+    /// A plugin backend session restored after a daemon restart (or kept by a daemon that went
+    /// down): no agent process runs, and the next input resumes the provider's session. Open
+    /// string, so a client that predates it reads an unknown state.
+    public static let resumable: ControlSessionState = "resumable"
 }
 
 public struct ControlSession: Codable, Sendable, Equatable {
@@ -488,6 +492,68 @@ public struct ControlSessionStop: Codable, Sendable, Equatable {
 public struct ControlSessionStopped: Codable, Sendable, Equatable {
     public var stopped: Bool
     public init(stopped: Bool) { self.stopped = stopped }
+}
+
+// The event stream of a session a plugin backend runs (D1 slice 4b), as request and reply: the
+// daemon keeps the session's most recent events under a cursor of its own (monotonic from 1, one per
+// event, independent of the events' provider-stamped `seq`), and a client reads on from the last
+// cursor it saw. A read with `waitSeconds` parks until an event past the cursor exists, the session
+// ends, or the wait runs out, so a client follows a session with one request in flight and no
+// polling interval. Requests run concurrently on a connection, so a parked read blocks nothing.
+
+public struct ControlSessionEventsRequest: Codable, Sendable, Equatable {
+    public var sessionID: SessionID
+    /// The last cursor the client has; absent (or 0) reads from the oldest event the daemon holds.
+    public var after: UInt64?
+    /// How long to wait for an event past `after` when there is none, in seconds; absent returns at
+    /// once. The daemon caps it (60 s).
+    public var waitSeconds: Double?
+    /// The most events one reply carries; absent takes the daemon's default (256).
+    public var limit: Int?
+
+    public init(
+        sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil
+    ) {
+        self.sessionID = sessionID
+        self.after = after
+        self.waitSeconds = waitSeconds
+        self.limit = limit
+    }
+}
+
+/// One event with the cursor the daemon filed it under.
+public struct ControlSessionEvent: Codable, Sendable, Equatable {
+    public var cursor: UInt64
+    public var event: AgentEvent
+
+    public init(cursor: UInt64, event: AgentEvent) {
+        self.cursor = cursor
+        self.event = event
+    }
+}
+
+public struct ControlSessionEvents: Codable, Sendable, Equatable {
+    public var sessionID: SessionID
+    /// Oldest first; empty when the wait ran out (or the session had nothing more to say).
+    public var events: [ControlSessionEvent]
+    /// The cursor to read on from: the last event's, else the request's `after`.
+    public var next: UInt64
+    /// The session has ended and `next` is its last cursor: nothing more will arrive.
+    public var finished: Bool
+    /// How many events were dropped between the request's `after` and the first one returned,
+    /// because the daemon's backlog (`sessions.eventBacklog`) moved past them; absent when none.
+    public var missed: UInt64?
+
+    public init(
+        sessionID: SessionID, events: [ControlSessionEvent], next: UInt64, finished: Bool,
+        missed: UInt64? = nil
+    ) {
+        self.sessionID = sessionID
+        self.events = events
+        self.next = next
+        self.finished = finished
+        self.missed = missed
+    }
 }
 
 // MARK: - Errors

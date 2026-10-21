@@ -191,6 +191,19 @@ public final class HydrangeadControlClient: @unchecked Sendable {
         }
     }
 
+    /// A running session's events past `after`, waiting up to `waitSeconds` for one when there is
+    /// none. Throws ``ControlError`` `unknownVerb` against a daemon that predates the verb (check
+    /// `welcome.verbs` first).
+    public func sessionEvents(
+        _ sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil
+    ) async throws -> ControlSessionEvents {
+        try await expect(
+            .sessionEvents(
+                ControlSessionEventsRequest(
+                    sessionID: sessionID, after: after, waitSeconds: waitSeconds, limit: limit))
+        ) { if case .sessionEvents(let v) = $0 { return v } else { return nil } }
+    }
+
     private func expect<T>(
         _ request: ControlRequest, _ match: (ControlReply) -> T?
     ) async throws -> T {

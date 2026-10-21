@@ -189,6 +189,11 @@ test: swift-cache-guard check-convergence
 clean:
 	swift package clean $(SCRATCH)
 
+.PHONY: clean-test-scratch
+## clean-test-scratch: remove nucleic-tests-* fixture roots under ~/.nucleic/control older than 24 hours
+clean-test-scratch:
+	python3 ./scripts/clean-test-scratch.py
+
 # --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
 # Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).
 # Deploy = `wrangler deploy` (needs Cloudflare auth; see cloud/nucleic-edge/README.md).

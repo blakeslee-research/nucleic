@@ -1,0 +1,380 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import Testing
+
+@testable import HydrangeaPluginClaude
+
+struct ClaudeTokenProxyTransportTests {
+    @Test func phase1LimitsMatchRemediationPolicy() {
+        let limits = ClaudeTokenProxy.LimitPolicy.phase1
+        #expect(limits.transport.maximumHeaderBytes == 64 * 1024)
+        #expect(limits.maximumRequestBodyBytes == 32 * 1024 * 1024)
+        #expect(limits.maximumBufferedInputBytes == 64 * 1024 * 1024)
+        #expect(limits.transport.maximumRequestBytes == (64 * 1024) + (32 * 1024 * 1024))
+        #expect(limits.upstreamHeaderDeadline == .seconds(300))
+        #expect(
+            Double(limits.upstreamHeaderDeadline.components.seconds)
+                < ClaudeTokenProxy.upstreamRequestTimeout)
+        #expect(limits.streamIdleLease == .seconds(90))
+        #expect(limits.transport.outputHighWatermark == 4 * 1024 * 1024)
+        #expect(limits.transport.outputLowWatermark == 1024 * 1024)
+        #expect(limits.transport.bodyIdleTimeout == .seconds(90))
+        #expect(limits.transport.outputIdleTimeout == .seconds(90))
+        #expect(limits.transport.pipelinedRequests == 1)
+    }
+
+    @Test func upstreamHeaderDeadlineReturns504AndCancelsUpstream() async throws {
+        let cancellation = CancellationObservation()
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.upstreamHeaderDeadline = .milliseconds(25)
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                do {
+                    try await Task.sleep(for: .seconds(60))
+                    throw TestFailure("upstream unexpectedly completed")
+                } catch {
+                    cancellation.markCancelled()
+                    throw error
+                }
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 504)
+        #expect(String(decoding: body, as: UTF8.self) == "Gateway Timeout")
+        #expect(cancellation.wasCancelled)
+    }
+
+    @Test func multiMiBRequestBodyStreamsIntoUpstreamWithoutAggregateData() async throws {
+        let received = RequestBodyObservation()
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { request in
+                received.recordAggregateDataBytes(request.body.count)
+                while let chunk = try await request.nextStreamingBodyChunk() {
+                    received.record(chunk)
+                }
+                return ClaudeTokenProxy.UpstreamResponse(
+                    status: 200, headers: [],
+                    body: AsyncThrowingStream { $0.finish() })
+            })
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        let bodySize = 4 * 1024 * 1024
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x5a, count: bodySize)
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(received.aggregateDataBytes == 0)
+        #expect(received.totalBytes == bodySize)
+        #expect(received.chunkCount > 1)
+        #expect(received.largestChunk < bodySize)
+    }
+
+    @Test func requestBeyondProcessBufferedInputBudgetReturns503() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.maximumBufferedInputBytes = 64 * 1024
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("over-budget request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x41, count: 128 * 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 503)
+        #expect(String(decoding: body, as: UTF8.self) == "Service Unavailable")
+    }
+
+    @Test func requestBeyondGatewayLimitReturnsStructured413() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        // Force the rejection in ControlSocketHTTPHandler, before the proxy handler sees a body.
+        // This was formerly a bare socket close, which Claude could misreport as auth or exit 1.
+        limits.transport.maximumRequestBytes = 512
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("oversized request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x41, count: 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 413)
+        let error = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let detail = error?["error"] as? [String: Any]
+        #expect(detail?["type"] as? String == "request_too_large")
+        #expect(detail?["message"] as? String == ClaudeTokenProxy.requestTooLargeMessage)
+    }
+
+    @Test func requestBeyondProxyBodyLimitReturnsStructured413() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        // Leave the outer transport ample headroom so this exercises the proxy's own declared-body
+        // guard. Both size boundaries must produce the same response.
+        limits.maximumRequestBodyBytes = 64
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                throw TestFailure("oversized request reached upstream")
+            },
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data(repeating: 0x42, count: 1024)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 413)
+        let error = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let detail = error?["error"] as? [String: Any]
+        #expect(detail?["type"] as? String == "request_too_large")
+        #expect(detail?["message"] as? String == ClaudeTokenProxy.requestTooLargeMessage)
+    }
+
+    // MARK: - Live upstream over a loopback fake (Darwin and Linux)
+
+    /// Regression: `URLSessionTask.suspend()` is asynchronous, so CFNetwork keeps delivering
+    /// `didReceive` callbacks it already read after the bridge suspends the task. The old bridge
+    /// treated the first such delivery as `upstreamBufferOverflow` and cancelled the task, which
+    /// truncated live SSE turns almost immediately (canary, 2026-08-06). A loopback server bursting
+    /// 8 MiB into a slow consumer crosses the suspend watermark and exercises post-suspend
+    /// deliveries; every byte must still arrive.
+    @Test func liveUpstreamSurvivesBurstDeliveryFasterThanDownstreamDrain() async throws {
+        let chunk = Data(repeating: 0x61, count: 16 * 1024)
+        let chunkCount = 512  // 8 MiB total
+        let server = try await LoopbackHTTPFake(.burst(chunk: chunk, count: chunkCount))
+        defer { server.shutdown() }
+
+        let upstream = ClaudeTokenProxy.makeLiveUpstream(base: "http://127.0.0.1:\(server.port)")
+        let request = ClaudeTokenProxy.UpstreamRequest(
+            method: "GET", path: "/v1/stream", headers: [], body: Data())
+        let response = try await upstream(request)
+        #expect(response.status == 200)
+
+        var received = 0
+        var pulls = 0
+        for try await piece in response.body {
+            received += piece.count
+            pulls += 1
+            // Stay slower than the burst so the buffer fills past the suspend watermark.
+            if pulls.isMultiple(of: 8) { try await Task.sleep(for: .milliseconds(1)) }
+        }
+        #expect(received == chunk.count * chunkCount)
+    }
+
+    /// The proxy end to end over its live upstream: a multi-MiB client upload reaches the upstream
+    /// byte for byte (through Darwin's bound-stream-pair pump; on corelibs, collected under the body
+    /// cap first), re-bearered on the way up, and the upstream's streamed response comes back to the
+    /// client whole.
+    @Test func liveUpstreamPumpsAStreamedUploadAndStreamsTheResponseBack() async throws {
+        let upload = Data((0..<(3 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let events = (0..<64).map { Data("event: e\ndata: \($0)\n\n".utf8) }
+        let server = try await LoopbackHTTPFake(.echoAfterUpload(chunks: events))
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"))
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = upload
+        request.setValue("Bearer stale", forHTTPHeaderField: "Authorization")
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        #expect(body == events.reduce(Data(), +))
+        #expect(server.observation.receivedUploads == [upload])
+        let head = try #require(server.observation.requestHeads.first).lowercased()
+        #expect(head.hasPrefix("post /v1/messages http/1.1\r\n"))
+        #expect(head.contains("authorization: bearer fresh\r\n"))
+        #expect(!head.contains("bearer stale"))
+    }
+
+    /// Regression: the upload bridge used to close its bound-pair `InputStream` when a task
+    /// completed, while CFNetwork also closes that stream from `RequestBodyStream::cleanup()`.
+    /// Concurrent streamed POST completions made the two closes race and crashed canary in
+    /// `_CFStreamClose` (2026-08-08). Exercise enough simultaneous uploads to keep cleanup overlap
+    /// high; completing every request demonstrates that only the pump's write end is torn down by
+    /// the app while CFNetwork retains sole ownership of its read end. On corelibs the same load,
+    /// from an in-process client sharing URLSession's one work queue with the proxy's upstream, is
+    /// the regression for a body stream that blocked that queue waiting on the client (A2 P8).
+    @Test func liveUpstreamLetsCFNetworkOwnUploadStreamCleanup() async throws {
+        let requestCount = 16
+        let body = Data(repeating: 0x5a, count: 1024 * 1024)
+        let server = try await LoopbackHTTPFake(.respondOnHead)
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"))
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<requestCount {
+                group.addTask {
+                    var request = URLRequest(
+                        url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+                    request.httpMethod = "POST"
+                    request.httpBody = body
+                    let (_, response) = try await URLSession.shared.data(for: request)
+                    #expect((response as? HTTPURLResponse)?.statusCode == 200)
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// A chunked upload past the proxy's body cap fails promptly over the live upstream (the client
+    /// sees an error status or a closed connection) and never reaches the upstream whole, rather
+    /// than hanging on a body nobody will finish reading.
+    @Test func liveUpstreamFailsAnUploadPastTheBodyCapWithoutHanging() async throws {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.maximumRequestBodyBytes = 256 * 1024
+        let server = try await LoopbackHTTPFake(.echoAfterUpload(chunks: [Data("ok".utf8)]))
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"),
+            limitPolicy: limits)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        // A body stream carries no length, so the client frames it chunked: the cap is only
+        // discovered while reading.
+        request.httpBodyStream = InputStream(data: Data(repeating: 0x43, count: 1024 * 1024))
+        let upload = request
+        let status: Int? = try await withThrowingTaskGroup(of: Int?.self) { group in
+            group.addTask {
+                let response = try? await URLSession.shared.data(for: upload).1
+                return (response as? HTTPURLResponse)?.statusCode ?? -1
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(30))
+                return nil
+            }
+            let first = try await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        let finished = try #require(status, "the over-cap upload hung")
+        #expect(finished != 200)
+        #expect(server.observation.receivedUploads.isEmpty)
+    }
+
+    /// Regression: the live transport builds a `StreamingRequestBody` for *every* request, so
+    /// `makeUploadPump()`'s "is there a streaming body?" test was always true and URLSession got an
+    /// `httpBodyStream` even for a request the client framed with no body at all. CFNetwork then
+    /// submits it as a chunked upload on a bodyless method, which api.anthropic.com's edge answers
+    /// by resetting the connection — surfacing as `-1005 network connection was lost` and a
+    /// self-generated 502 for Claude Code's `GET /api/hello` warmup and `GET /v1/models`
+    /// (2026-08-14). Bodyless in ⇒ bodyless out.
+    @Test func bodylessRequestForwardsUpstreamWithoutAnUpload() async throws {
+        let server = try await LoopbackHTTPFake(.respondOnHead)
+        defer { server.shutdown() }
+
+        let proxy = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: ClaudeTokenProxy.makeLiveUpstream(
+                base: "http://127.0.0.1:\(server.port)"))
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/api/hello")!)
+        request.httpMethod = "GET"
+        let (_, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 200)
+        try await server.observation.wait { !$0.requestHeads.isEmpty }
+        // A correctly bodyless request sends nothing more; give a stray upload time to show up.
+        try await Task.sleep(for: .milliseconds(300))
+        let head = try #require(server.observation.requestHeads.first).lowercased()
+        #expect(head.hasPrefix("get /api/hello http/1.1\r\n"))
+        #expect(!head.contains("transfer-encoding"))
+        // Chunked framing would still put its `0\r\n\r\n` terminator on the wire even if the
+        // header were absent, so assert on the bytes as well as the head.
+        #expect(server.observation.trailingBytes == 0)
+    }
+}
+
+private final class CancellationObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    var wasCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func markCancelled() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+}
+
+private final class RequestBodyObservation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var aggregateBytes = 0
+    private var total = 0
+    private var chunks = 0
+    private var largest = 0
+
+    var aggregateDataBytes: Int { lock.withLock { aggregateBytes } }
+    var totalBytes: Int { lock.withLock { total } }
+    var chunkCount: Int { lock.withLock { chunks } }
+    var largestChunk: Int { lock.withLock { largest } }
+
+    func recordAggregateDataBytes(_ count: Int) {
+        lock.withLock { aggregateBytes = count }
+    }
+
+    func record(_ chunk: Data) {
+        lock.withLock {
+            total += chunk.count
+            chunks += 1
+            largest = max(largest, chunk.count)
+        }
+    }
+}
+
+private struct TestFailure: Error {
+    let message: String
+    init(_ message: String) { self.message = message }
+}

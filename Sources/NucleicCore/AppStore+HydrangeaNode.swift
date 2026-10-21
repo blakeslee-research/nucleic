@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaToolServer
+import HydrangeaWorkspaceRuntime
 import HydrangeaProtocol
 import HydrangeaCore
 import HydrangeaMesh
@@ -206,6 +208,8 @@ extension AppStore {
             alwaysOnHint: hydrangeaAlwaysOnHint(for: hostConditions),
             evacuation: Self.hydrangeaEvacuationPolicy())
         configuration.standbyDeviceID = hydrangeaStandbyDeviceID
+        // The classes this Mac lends to other devices (C5 §8.20): none until Settings turns one on.
+        configuration.leaseServing = leaseServedClasses()
         // The credential/intelligence delegates the node routes every credential and intelligence
         // call to once its generation commits.
         var delegates = HydrangeaNode.Delegates(
@@ -224,6 +228,15 @@ extension AppStore {
         // Live project convergence: the checkouts this Mac holds, its file watcher, and the peer
         // sessions it could stand by for. The node runs the follow loop and capture itself.
         delegates.convergence = self
+        // A lease borrower's silent grantor (C5): the relay presence answer of the same
+        // `confirmOwnerGone` the resuscitation monitor uses, for a node without one (automatic
+        // failover is opt-in), so it need not wait out the grace to learn a grantor is gone.
+        delegates.leasePresenceProbe = { [weak self] deviceID in
+            await self?.confirmOwnerGone(deviceID) ?? .unreachable("the app is shutting down")
+        }
+        // The grantor side of cross-host leases: serves the classes above out of this Mac's own
+        // container and VM providers, under the live Settings (C5 §8.20).
+        delegates.workspaceLeases = leaseServingDelegate()
         // The trace (C3): off unless opted in; when on, the node imports `nash_event`'s session rows
         // once through this read-only source, and the table keeps its dual-writes.
         configuration.traceEnabled = Self.hydrangeaTraceEnabled()
@@ -290,8 +303,10 @@ extension AppStore {
             preconditionFailure("Hydrangea node configuration rejected: \(error)")
         }
         hydrangeaNode = node
+        configureLeasedWorkspaces(node: node)
         installHydrangeaTraceShellFeed(node.trace)
         installHydrangeaTraceAgentFeed(node.trace)
+        installHydrangeaTraceEngineSink(node.trace)
         installHydrangeaTraceHydration(node.trace)
         hydrangeaSettingsNodeStore = HydrangeaSettingsNodeStore(node: node)
         hydrangeaDurabilityPort = node.durabilityPort
@@ -532,6 +547,186 @@ extension AppStore {
     public func setAutomaticEvacuationEnabled(_ enabled: Bool) async {
         UserDefaults.standard.set(enabled, forKey: Self.automaticEvacuationDefaultsKey)
         await setAutomaticEvacuation(enabled)
+    }
+}
+
+// MARK: - Lease grantors on the summary (C5 P4)
+
+extension AppStore {
+    /// `SessionSummary.leaseGrantorIDs`: the devices lending this chat a workspace (the node's
+    /// borrower stamps), so each learns it may follow the chat's lane as `.lease`. Nil, and so
+    /// not encoded, whenever the chat borrows nothing, which is every summary today. The node
+    /// republishes the row through `standbyAssignmentsChanged` when the answer moves.
+    func publishedLeaseGrantorIDs(for session: Session) -> [String]? {
+        let grantors = hydrangeaNode?.leaseGrantorIDs(for: session.id) ?? []
+        return grantors.isEmpty ? nil : grantors
+    }
+}
+
+// MARK: - Leased workspaces, the borrower side (C5 P10)
+
+extension AppStore {
+    /// The borrower's kill switch (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §3.3): on unless the
+    /// user turned it off, read per decision. Serving other devices is a separate, grantor-side
+    /// setting that arrives with the Settings pane.
+    static let leaseBorrowingDefaultsKey = "nucleic.leases.borrow"
+
+    static func leaseBorrowingEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: leaseBorrowingDefaultsKey) == nil
+            ? true : defaults.bool(forKey: leaseBorrowingDefaultsKey)
+    }
+
+    /// Wires this Mac's borrower side to the tool endpoint: a session's `linux_container exec`
+    /// that this Mac should not run goes to another device's workspace, through the SDK's
+    /// ``MeshWorkspaceExecProvider`` over the node's lease client. The node chooses the grantor
+    /// among the peers that qualify (P7's placement over their presence cards, falling to the next
+    /// on a refusal), the session's checkout is the leased workspace's worktree (the grantor
+    /// follows its lane, and the guest's writes come back through the write-back lane), and the
+    /// lease shows on the session's summary (`leaseGrantorIDs`) and, when a write-back parks, in
+    /// Parked Edits with its provenance. Called once the node exists.
+    func configureLeasedWorkspaces(node: HydrangeaNode) {
+        runtimeHost.workspaceExecAdapter.leased.configure(.init(
+            // The node knows its own device (and so has a client) only once it has started.
+            client: { await node.workspaceLeaseClient() },
+            offer: { [weak self] spec, session, generation in
+                guard let self else { throw WorkspaceLeaseRefusalError(.servingDisabled) }
+                return try await self.leaseOffer(
+                    for: spec, session: session, ownerGeneration: generation)
+            },
+            candidates: { [weak self] offer in await self?.leaseCandidates(for: offer) ?? [] },
+            laneCursor: { session in await node.leaseExecCursor(for: session) },
+            ownerGeneration: { [weak self] session in
+                await self?.sessionWorktree(session)?.ownerGeneration
+            },
+            shouldLease: { [weak self] exec in
+                await self?.shouldLeaseContainerExec(exec) ?? false
+            },
+            shouldLeaseVM: { [weak self] exec in
+                await self?.shouldLeaseVMExec(exec) ?? false
+            }))
+    }
+
+    /// A portable request for a workspace the session wants run elsewhere: no host path crosses,
+    /// the checkout is named by session and project, and the guest mounts it at the owner's own
+    /// worktree path. Every guest class is leasable (a Linux container, a Linux or a macOS VM),
+    /// and only the ones the borrow settings allow are offered (``WorkspaceLeaseOfferBuilder``).
+    func leaseOffer(
+        for spec: WorkspaceSpec, session: SessionID, ownerGeneration: UInt64?
+    ) async throws -> WorkspaceLeaseOffer {
+        guard let worktree = await sessionWorktree(session) else {
+            throw WorkspaceLeaseRefusalError(.unsupportedClass)
+        }
+        return try WorkspaceLeaseOfferBuilder(
+            borrow: WorkspaceLeaseSettings.borrowPolicy(), architecture: Self.hostArch
+        ).offer(
+            for: spec, session: session, ownerGeneration: ownerGeneration,
+            worktree: WorkspaceLeaseWorktree(
+                sessionID: session, projectUUID: worktree.projectUUID, guestPath: worktree.path))
+    }
+
+    /// The grantors an offer may go to, best first: the node's placement over the peers' presence.
+    /// A session whose project leaves resuscitation out (the per-project opt-out the borrower's
+    /// setting shares until it has its own) borrows nothing.
+    func leaseCandidates(for offer: WorkspaceLeaseOffer) async -> [String] {
+        guard let node = hydrangeaNode,
+            let session = await standbySessions().first(where: { $0.sessionID == offer.sessionID })
+        else { return [] }
+        return await node.leaseGrantorCandidates(for: offer.spec, session: session)
+    }
+
+    /// Spill-over (§3.1): a command runs on a leased workspace when this Mac cannot run it, or is
+    /// under memory pressure. Between turns the session moves instead; this is the mid-turn answer.
+    func shouldLeaseContainerExec(_ exec: LeasedContainerExec) async -> Bool {
+        guard WorkspaceLeaseSettings.borrows(exec.spec.role), hydrangeaNode != nil else {
+            return false
+        }
+        if !runtimeHost.workspaceExecAdapter.servesContainers { return true }
+        return (HostMemoryPressure.shared.level ?? .low) >= .high
+    }
+
+    /// The same decision for a VM command (C5 §8.20): the class is borrowable, and this Mac either
+    /// has been turned away for capacity (`localRefused`: the VM cap), is under memory pressure, or
+    /// cannot run the VM at all.
+    func shouldLeaseVMExec(_ exec: LeasedVMExec) async -> Bool {
+        guard WorkspaceLeaseSettings.borrows(exec.guestOS.workspaceClass), hydrangeaNode != nil else {
+            return false
+        }
+        if exec.localRefused || !MacVMManager.isSupported { return true }
+        return (HostMemoryPressure.shared.level ?? .low) >= .high
+    }
+}
+
+// MARK: - Leased workspaces, the grantor side (C5 §8.20)
+
+extension AppStore {
+    /// The classes this Mac lends, read when the node is built (it publishes them as `leasable`
+    /// and advertises `canServeWorkspaceLeases`): the ones Settings turned on that this Mac can
+    /// actually run. Turning a class on takes effect at the next launch; turning one off refuses
+    /// the next offer at once, because the resolver reads the setting per offer.
+    func leaseServedClasses(defaults: UserDefaults = .standard) -> Set<WorkspaceClass> {
+        let wanted = WorkspaceLeaseSettings.servePolicy(in: defaults).leasable
+        return wanted.filter { leaseProvider(for: $0) != nil }
+    }
+
+    /// The exec provider that runs a leased workspace of `workspaceClass` here: the container
+    /// manager's for a Linux container, the workspace host's VM provider for a guest.
+    func leaseProvider(for workspaceClass: WorkspaceClass) -> (any WorkspaceExecProvider)? {
+        if workspaceClass.isContainer {
+            return containerManager.map { NucleicContainerExecProvider(manager: $0) }
+        }
+        guard workspaceClass.isVM, MacVMManager.isSupported else { return nil }
+        return workspaceHost.vmExecProvider()
+    }
+
+    /// The grantor's serving delegate: a ``WorkspaceLeaseServer`` over this Mac's providers and the
+    /// session checkouts the node's lane follower keeps, resolving each portable request under the
+    /// live serve policy. Nil when this Mac lends nothing, which leaves the node a plain borrower.
+    func leaseServingDelegate() -> (any WorkspaceLeaseServing)? {
+        let classes = leaseServedClasses()
+        guard !classes.isEmpty else { return nil }
+        let providers = Dictionary(uniqueKeysWithValues: classes.compactMap { kind in
+            leaseProvider(for: kind).map { (kind, $0) }
+        })
+        let resolver = HydrangeaHostedLeaseResolver(
+            base: PolicyWorkspaceLeaseSpecResolver(
+                policy: { WorkspaceLeaseSettings.servePolicy() }, hostArchitecture: Self.hostArch,
+                defaults: .init(
+                    containerImage: ProjectSandbox.defaultImage,
+                    containerIdleTimeout: TimeInterval(ProjectSandbox.defaultIdleTimeoutSeconds),
+                    vmCPUs: MacVMSettings.vmCPUs, vmMemoryGiB: MacVMSettings.vmMemoryGiB,
+                    vmGuestUser: MacVMSettings.sshUser)),
+            tap: leaseGuestTraceTap())
+        return WorkspaceLeaseServer(
+            leasableClasses: classes, resolver: resolver, provider: { providers[$0] },
+            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) })
+    }
+}
+
+extension AppStore {
+    /// The leases this Mac holds and lends, for the Mesh Viewer (C5 §8.20). Empty before the node
+    /// exists.
+    public func leaseDiagnostics() async -> HydrangeaLeaseDiagnostics {
+        await hydrangeaNode?.leaseDiagnostics() ?? HydrangeaLeaseDiagnostics()
+    }
+}
+
+/// The grantor's resolver: the policy's, plus the note of which of this Mac's guests now serves
+/// whose lease, so the gate's events for it go to the lease's owner (`LeaseGuestTraceTap`).
+struct HydrangeaHostedLeaseResolver: WorkspaceLeaseSpecResolver {
+    let base: PolicyWorkspaceLeaseSpecResolver
+    let tap: LeaseGuestTraceTap
+
+    func resolve(_ spec: WorkspaceLeaseSpec, for offer: WorkspaceLeaseOffer) async throws
+        -> WorkspaceLeaseResolution
+    {
+        let resolution = try await base.resolve(spec, for: offer)
+        if let name = resolution.spec.logicalName {
+            tap.host(container: name, as: LeaseHostedWorkspace(
+                leaseID: offer.leaseID, owner: offer.sessionID,
+                workspaceClass: resolution.spec.workspaceClass,
+                guestWorktree: resolution.guestWorktreePath))
+        }
+        return resolution
     }
 }
 
@@ -2246,5 +2441,39 @@ extension AppStore: HydrangeaResuscitationRedoDelegate {
         await controller.note(
             "Step \(step) could not be re-run here (\(why)). Send a message to carry on.",
             icon: "exclamationmark.triangle")
+    }
+}
+
+// C5 P11 borrower entry. Backend selection/UI remain the caller's policy; this method keeps the
+// current owner, transcript consumer, tool registrations and approval broker on this Mac.
+extension AppStore {
+    func startLeasedAgentRun(_ run: RunSpec, backend: BackendID, workspace: WorkspaceSpec,
+                             node: HydrangeaNode) async throws -> WorkspaceRunLease {
+        guard let client = await node.workspaceLeaseClient() else {
+            throw WorkspaceLeaseRefusalError(.servingDisabled)
+        }
+        let provider = MeshWorkspaceExecProvider(client: client,
+            offer: { [weak self] spec, session, generation in
+                guard let self else { throw WorkspaceLeaseRefusalError(.servingDisabled) }
+                return try await self.leaseOffer(for: spec, session: session, ownerGeneration: generation)
+            }, candidates: { [weak self] offer in await self?.leaseCandidates(for: offer) ?? [] },
+            laneCursor: { session in await node.leaseExecCursor(for: session) })
+        let lease = try await provider.acquire(workspace, for: run.sessionID,
+            ownerGeneration: await sessionWorktree(run.sessionID)?.ownerGeneration, kind: .run)
+        let endpoint = runtimeHost.toolEndpointAdapter
+        let owner = HydrangeaToolServer.RunLeaseToolOwner(endpoint: endpoint,
+            request: ToolEndpointRequest(sessionID: run.sessionID, backend: backend, placement: .host,
+                                         grants: PlatformToolGrants(run), extensions: run.extensions),
+            broker: runtimeHost.approvals(for: run.sessionID),
+            accept: { lease, path, body in try await endpoint.acceptRunLease(lease, path: path, body: body) })
+        do {
+            return try await provider.run(RunLeaseSpecification(run).request(backend: backend), in: lease,
+                serve: { peer, method, value in try await owner.handle(peer: peer, method: method, value: value) },
+                finished: { await owner.close() })
+        } catch {
+            await owner.close()
+            await provider.release(lease)
+            throw error
+        }
     }
 }

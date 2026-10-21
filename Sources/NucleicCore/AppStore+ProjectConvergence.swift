@@ -4,6 +4,7 @@ import HydrangeaCore
 import HydrangeaConvergence
 import HydrangeaHostSensing
 import HydrangeaNode
+import HydrangeaPluginCodex
 
 /// Live project convergence (docs/HYDRANGEA_MATERIALIZATION.md for the lanes it reads;
 /// hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md for the phases). The node runs it now: the
@@ -20,18 +21,13 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return projects.map { convergenceProject($0, bindings: bindings) }
     }
 
-    /// The FSEvents watcher on a Mac and inotify on a Linux runner. Tests that fake the node's
-    /// dependencies watch nothing, as they read no host condition either; the node then scans with
-    /// `git status`, and only while durability is producing.
+    /// The FSEvents watcher on a Mac and inotify on a Linux runner, always the one shared registry
+    /// (`sharedTreeWatchRegistry`), so capture and lanes share a stream per distinct root. Tests
+    /// that fake the node's dependencies watch nothing, as they read no host condition either; the
+    /// node then scans with `git status`, and only while durability is producing.
     public func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? {
         guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return nil }
-        #if os(macOS)
-        return DarwinFSEventsTreeChangeSource()
-        #elseif os(Linux)
-        return LinuxInotifyTreeChangeSource()
-        #else
-        return nil
-        #endif
+        return Self.sharedTreeWatchRegistry
     }
 
     /// Whether a materialized copy follows its root source's root lane (B5 §3.2): ops apply to
@@ -65,7 +61,12 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 await node.parkedEdits().map {
                     ParkedEdit(
                         projectUUID: $0.namespace, path: $0.path, since: $0.since,
-                        copies: max(1, $0.copies), holder: $0.holder, lastAsked: $0.lastAsked)
+                        copies: max(1, $0.copies), holder: $0.holder, lastAsked: $0.lastAsked,
+                        lease: $0.lease.map {
+                            ParkedEditLease(
+                                leaseID: $0.leaseID, grantorDeviceID: $0.grantorDeviceID,
+                                opSeq: $0.opSeq)
+                        })
                 }
             },
             retryProject: { namespace in await node.retryParkedEdits(namespace: namespace) },
@@ -102,6 +103,7 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// same eligibility a manual Resuscitate checks), and the standby its owner last named, which
     /// is what tells this Mac to follow its lane (B6).
     public func standbyCandidates() async -> [HydrangeaStandbyCandidate] {
+        await reconcileStandbyPrewarm()
         var result: [HydrangeaStandbyCandidate] = []
         for candidate in (resuscitationCandidates ?? [:]).values {
             let eligibility = await resuscitationEligibility(candidate)
@@ -134,9 +136,69 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     }
 
     /// The node's election moved these chats' standbys: republish their rows, so the new standby
-    /// reads its name on the summary and starts following, and the old one lets go.
+    /// reads its name on the summary and starts following, and the old one lets go. It is also
+    /// the one callback for a chat's lease grantors moving (C5 P4: a lease granted, released or
+    /// lost), whose republished row carries `leaseGrantorIDs` (`publishedLeaseGrantorIDs`).
     public func standbyAssignmentsChanged(_ sessions: [SessionID]) async {
         for id in sessions { broadcastSessionFacetChange(id) }
+        await reconcileStandbyPrewarm()
+    }
+
+    /// The follower's periodic pass drives both election changes and idle expiry. Only a lane the
+    /// node staged at the chat's final path with its native file in place (B6 slice 2,
+    /// `standbyStaging`) is a prepared backend workspace; a lane under `.lanes/` reports unstaged
+    /// and gets no warm process.
+    func reconcileStandbyPrewarm() async {
+        var observations: [AgentPrewarmObservation] = []
+        var identities: [SessionID: AgentPrewarmIdentity] = [:]
+        if let node = hydrangeaNode, let local = hydrangeaOwnerDeviceIDProvider.value() {
+            for candidate in (resuscitationCandidates ?? [:]).values {
+                guard candidate.summary.standbyDeviceID == local,
+                      (try? await database.sessionOwnership(
+                        id: candidate.sessionID, localDeviceID: local))?.ownerDeviceID != local,
+                      candidate.summary.backend != .claudeCode || ClaudePrewarmSettings.enabled,
+                      let material = await node.preparedLaneMaterial(for: candidate.sessionID),
+                      material.nativeFilesStaged, let nativePath = material.nativePath,
+                      let nativeRevision = material.nativeRevision,
+                      let nativeID = material.backendSessionID,
+                      let workspaceGeneration = material.workspaceGeneration else { continue }
+                let identity = AgentPrewarmIdentity(
+                    sessionID: candidate.sessionID, ownerGeneration: candidate.ownership.generation,
+                    workspaceGeneration: workspaceGeneration,
+                    transcriptCursor: candidate.summary.lastSeq, worktree: material.checkoutPath,
+                    nativePath: nativePath, nativeRevision: nativeRevision, backendSessionID: nativeID,
+                    laneCursor: material.laneOpSeq)
+                identities[candidate.sessionID] = identity
+                observations.append(AgentPrewarmObservation(
+                    identity: identity, elected: true,
+                    optedOut: projectOptsOutOfResuscitation(
+                        ProjectID(rawValue: candidate.summary.projectID)),
+                    standbyPresent: true, materialStagedAtFinalPath: true,
+                    lastActivity: candidate.summary.updatedAt))
+            }
+        }
+        hydrangeaPrewarmIdentities = identities
+        await hydrangeaPrewarmPolicy.reconcile(observations, now: now()) { [weak self] identity in
+            try await self?.prepareStandbyBackend(identity)
+        }
+    }
+
+    /// Activation is after the persisted claim. Merely restoring a lane never releases input.
+    func promotedStandbyBackend(for session: Session) async -> (any AgentBackend)? {
+        guard let identity = hydrangeaPrewarmIdentities.removeValue(forKey: session.id),
+              Self.samePath(identity.worktree, session.worktreePath),
+              identity.backendSessionID == session.backendSessionID,
+              identity.transcriptCursor == session.lastSeq,
+              let local = hydrangeaOwnerDeviceIDProvider.value(),
+              let owner = try? await database.sessionOwnership(id: session.id, localDeviceID: local),
+              owner.ownerDeviceID == local else {
+            await hydrangeaPrewarmPolicy.discard(session.id)
+            return nil
+        }
+        let credentials = NucleicCredentialPort(sources: .init(claude: claudeCredentialBroker))
+        return await hydrangeaPrewarmPolicy.promote(identity, claimedGeneration: owner.generation) {
+            _ = try await credentials.agentEnvironment(for: session.backend, placement: .host)
+        }
     }
 
     /// Each local project's Hydrangea namespace, to the project.
@@ -180,12 +242,117 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
             worktreeBase: local.resolvedWorktreeBase, session: session)
     }
 
+    /// B6 slice 2 (owner decision 2026-10-20: on by default, `nucleic.resuscitation.
+    /// stageAtFinalPath` = false turns it off): when a peer's owner elects this Mac standby for a
+    /// chat, the node keeps the chat's lane at its final path here, the `<worktree base>/<slug>` a
+    /// resuscitation restores it at, so a warm backend attaches where the chat will live and
+    /// promotion moves nothing. The lane's native file is staged where the backend resumes it
+    /// from there: Claude's JSONL in the CLI's project directory for that path, a Codex rollout at
+    /// its own path under `CODEX_HOME`. A sandboxed project stages no native file (its CLI home is
+    /// per chat), so its lane is never prepared material. Nil: the lane stays under `.lanes/`.
+    public func standbyStaging(
+        project: UUID, session: SessionID, branch: String?
+    ) async -> HydrangeaStandbyStaging? {
+        guard Self.convergenceFlag(Self.stageAtFinalPathDefaultsKey, default: true) else {
+            return nil
+        }
+        let bindings = (try? await database.hydrangeaNamespaceBindings()) ?? []
+        guard let local = projects.first(where: {
+            $0.archivedAt == nil
+                && convergenceProject($0, bindings: bindings).namespaces.contains(project)
+        }) else { return nil }
+        // The resuscitator's own rule for the chat's worktree name.
+        let slug = branch.flatMap {
+            $0.hasPrefix("nucleic/") ? String($0.dropFirst("nucleic/".count)) : nil
+        } ?? session.rawValue
+        guard Self.isStagingPathComponent(slug) else { return nil }
+        let worktree = URL(fileURLWithPath: local.resolvedWorktreeBase, isDirectory: true)
+            .appendingPathComponent(slug, isDirectory: true).path
+        let sandboxed = ContainerServiceSettings.serviceEnabled && local.effectiveSandbox != nil
+        let claudeProjects = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent(".claude/projects", isDirectory: true)
+            .appendingPathComponent(
+                SessionController.claudeProjectDirName(GitWorktreeManager.canonical(worktree)),
+                isDirectory: true)
+        let codexHome = Self.codexHome()
+        return HydrangeaStandbyStaging(worktreePath: worktree, nativePlacement: { relative in
+            guard !sandboxed else { return nil }
+            if let rollout = CodexAppServerBackend.stagedRolloutPlacement(
+                relativePath: relative, codexHome: codexHome)
+            {
+                return HydrangeaStagedNativePlacement(url: rollout.url, backendSessionID: rollout.threadID)
+            }
+            // Claude: `projects/<dir>/<id>.jsonl`, re-homed under this path's project directory.
+            let parts = relative.split(separator: "/")
+            guard parts.count == 3, parts[0] == "projects", parts[2].hasSuffix(".jsonl") else {
+                return nil
+            }
+            let id = String(parts[2].dropLast(".jsonl".count))
+            guard Self.isStagingPathComponent(id) else { return nil }
+            return HydrangeaStagedNativePlacement(
+                url: claudeProjects.appendingPathComponent("\(id).jsonl"), backendSessionID: id)
+        })
+    }
+
+    nonisolated static let stageAtFinalPathDefaultsKey = "nucleic.resuscitation.stageAtFinalPath"
+
+    /// One plain path component: no separator, not `.` or `..`, not empty.
+    nonisolated static func isStagingPathComponent(_ value: String) -> Bool {
+        !value.isEmpty && value != "." && value != ".." && !value.contains("/")
+            && !value.contains("\0")
+    }
+
+    /// Two spellings of one directory (symlinks and trailing slashes aside).
+    nonisolated static func samePath(_ a: String?, _ b: String?) -> Bool {
+        guard let a, let b else { return false }
+        return URL(fileURLWithPath: a).standardizedFileURL.resolvingSymlinksInPath().path
+            == URL(fileURLWithPath: b).standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    /// A Codex thread's rollout under `CODEX_HOME` (`sessions/**/rollout-…-<thread>.jsonl`), for a
+    /// chat whose backend did not report one this Mac can read. A found path is remembered, and a
+    /// miss is not looked for again for 30 s: the owner's lane asks on every pump.
+    nonisolated static func locateCodexRollout(
+        thread: String, codexHome: String = AppStore.codexHome(), now: Date = Date()
+    ) -> String? {
+        let key = "\(codexHome)|\(thread.lowercased())"
+        switch CodexRolloutLookups.shared.cached(key, now: now) {
+        case .found(let path) where FileManager.default.fileExists(atPath: path): return path
+        case .missed: return nil
+        default: break
+        }
+        let sessions = URL(fileURLWithPath: codexHome, isDirectory: true)
+            .appendingPathComponent("sessions", isDirectory: true)
+        let suffix = "-\(thread.lowercased()).jsonl"
+        var found: String?
+        if let walker = FileManager.default.enumerator(at: sessions, includingPropertiesForKeys: nil) {
+            for case let url as URL in walker {
+                let name = url.lastPathComponent.lowercased()
+                if name.hasPrefix("rollout-"), name.hasSuffix(suffix) {
+                    found = url.path
+                    break
+                }
+            }
+        }
+        CodexRolloutLookups.shared.record(key, found, now: now)
+        return found
+    }
+
     /// The native resume file of a chat this Mac owns, which its standby lane streams as
     /// `nativeAppend` (B5 §3.5): Claude Code's JSONL, found by the same rule undo and transfer
     /// use. Its relative path is the one under the CLI's home (`projects/<dir>/<id>.jsonl`), which
     /// is what a standby's promotion places it under. Nil while no file can be located.
+    /// A Codex chat's rollout streams the same way (B6 slice 2): the path its backend reported for
+    /// the thread, else the thread's rollout under `CODEX_HOME`, named by its path there
+    /// (`sessions/…/rollout-….jsonl`), which is where a standby stages it.
     public func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? {
         guard let native = await hydrangeaLaneNativeTranscript(id) else { return nil }
+        if let rollout = CodexAppServerBackend.laneRolloutRelativePath(native.url.path),
+            CodexAppServerBackend.stagedRolloutPlacement(relativePath: rollout, codexHome: "/") != nil
+        {
+            return HydrangeaNativeTranscriptLocation(
+                url: native.url, backendSessionID: native.backendSessionID, relativePath: rollout)
+        }
         let components = native.url.pathComponents
         let relative = components.count >= 3
             ? components.suffix(3).joined(separator: "/") : native.url.lastPathComponent
@@ -229,6 +396,22 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     func restoreResuscitatedLane(
         node: HydrangeaNode, request: HydrangeaLaneRestoreRequest
     ) async -> HydrangeaLaneRestore? {
+        // An adoption that moves the lane or rewrites its native file invalidates an attach. Only
+        // one made against exactly this staged material at this final path survives (B6 slice 2:
+        // the lane is adopted in place, and a byte-identical native file is left alone).
+        let material = await node.preparedLaneMaterial(for: request.sessionID)
+        let identity = hydrangeaPrewarmIdentities[request.sessionID]
+        if material?.nativeFilesStaged != true || identity == nil
+            || !Self.samePath(identity?.worktree, request.worktree.path)
+            || !Self.samePath(material?.checkoutPath, request.worktree.path)
+            || identity?.ownerGeneration != request.ownerGeneration
+            || identity?.laneCursor != material?.laneOpSeq
+            || identity?.workspaceGeneration != material?.workspaceGeneration
+            || identity?.nativeRevision != material?.nativeRevision
+        {
+            hydrangeaPrewarmIdentities[request.sessionID] = nil
+            await hydrangeaPrewarmPolicy.discard(request.sessionID)
+        }
         guard let restored = await node.promoteSessionLaneRestore(
             request.sessionID, projectRoot: request.projectRoot, worktree: request.worktree,
             branch: request.branch, ownerGeneration: request.ownerGeneration,
@@ -238,8 +421,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         let at = restored.rolledBackToStep.map { "step \($0)" } ?? "its tip"
         let native = restored.nativeTranscript == nil ? "native file from shards" : "native file from the lane"
         let redo = restored.checkpoint == nil ? "" : ", checkpoint kept for a re-run"
+        let place = restored.inPlace ? ", staged in place" : ""
         meshDiag(.transfer,
-            "resuscitate: \(request.sessionID.short) restored from its standby lane at \(at), \(native)\(redo)")
+            "resuscitate: \(request.sessionID.short) restored from its standby lane at \(at), \(native)\(redo)\(place)")
         return restored
     }
 
@@ -294,4 +478,37 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
 
     /// How long a merge holding the ref lease waits for its target to catch up with the mesh.
     static let integrationConvergenceTimeout: TimeInterval = 120
+}
+
+/// `AppStore.locateCodexRollout`'s memory (B6 slice 2): a thread's rollout path once found, and
+/// when a lookup last came up empty.
+final class CodexRolloutLookups: @unchecked Sendable {
+    static let shared = CodexRolloutLookups()
+    static let missRetry: TimeInterval = 30
+
+    enum Cached { case found(String), missed, unknown }
+
+    private let lock = NSLock()
+    private var found: [String: String] = [:]
+    private var missed: [String: Date] = [:]
+
+    func cached(_ key: String, now: Date) -> Cached {
+        lock.withLock {
+            if let path = found[key] { return .found(path) }
+            if let at = missed[key], now.timeIntervalSince(at) < Self.missRetry { return .missed }
+            return .unknown
+        }
+    }
+
+    func record(_ key: String, _ path: String?, now: Date) {
+        lock.withLock {
+            if let path {
+                found[key] = path
+                missed[key] = nil
+            } else {
+                found[key] = nil
+                missed[key] = now
+            }
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginCodex
 import HydrangeaProtocol
 
 // Manual context compaction: the composer's "Compact" button (shown once a chat's context window is
@@ -145,26 +146,81 @@ public enum ConversationCompactionPrompt {
     }
 }
 
-/// Runs the summarizing model as one unattended CLI turn and returns its text, or nil when it
-/// couldn't serve (CLI missing, signed out, deadline, empty answer).
+/// Why a summary couldn't be written, in words the composer button can show.
+public struct ConversationCompactionFailure: Error, LocalizedError, Equatable, Sendable {
+    public let reason: String
+    public init(_ reason: String) { self.reason = reason }
+    public var errorDescription: String? { reason }
+}
+
+/// Runs the summarizing model as one unattended CLI turn and returns its text, or throws a
+/// ``ConversationCompactionFailure`` saying why it couldn't serve (CLI missing, signed out,
+/// deadline, empty answer).
 ///
 /// The prompt goes in on stdin: a long session renders to hundreds of kilobytes, well past what
 /// fits in an argv slot.
 public struct ConversationCompactor: Sendable {
     public let model: ConversationCompactionModel
     public var deadlineSeconds: Double
+    /// Nucleic's mediated Claude login (`ClaudeCredentialBroker.freshAccessToken`). A host-run
+    /// `claude` otherwise reads its OWN credential store, which is not the login the user signed
+    /// into through Nucleic and is exactly what a stale external login breaks — the same reason
+    /// `ClaudeCodeBackend` injects `CLAUDE_CODE_OAUTH_TOKEN` into every host-run chat turn.
+    public var oauthTokenProvider: (@Sendable () async -> String?)?
 
-    public init(model: ConversationCompactionModel, deadlineSeconds: Double = 300) {
+    public init(
+        model: ConversationCompactionModel, deadlineSeconds: Double = 300,
+        oauthTokenProvider: (@Sendable () async -> String?)? = nil
+    ) {
         self.model = model
         self.deadlineSeconds = deadlineSeconds
+        self.oauthTokenProvider = oauthTokenProvider
     }
 
-    public func summarize(transcript: String) async -> String? {
+    /// The Claude lane's CLI arguments. The summary is pure text, so no tools and no session file
+    /// (which would otherwise land in the user's own `claude --resume` list on every compaction).
+    static let claudeArguments = [
+        "-p", "--model", CloudPurposeModel.haiku.cliModel, "--output-format", "text",
+        "--no-session-persistence", "--tools", "",
+    ]
+
+    /// Environment for the Claude lane: the mediated OAuth token unless the user runs on an API
+    /// key (which outranks the subscription, as in `ClaudeCodeBackend`). A blank
+    /// `ANTHROPIC_API_KEY` inherited from launchd is stripped, because `claude` prefers it over
+    /// the token and then fails to authenticate.
+    static func claudeEnvironment(
+        token: String?, ambient: [String: String]
+    ) -> (env: [String: String], remove: Set<String>) {
+        func present(_ value: String?) -> Bool {
+            value.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+        }
+        if present(ambient["ANTHROPIC_API_KEY"]) { return ([:], []) }
+        guard let token, present(token) else { return ([:], []) }
+        return (["CLAUDE_CODE_OAUTH_TOKEN": token], ["ANTHROPIC_API_KEY"])
+    }
+
+    /// The last few lines the CLI said, folded into one clipped fragment for the failure message.
+    static func diagnostic(from lines: [String], limit: Int = 300) -> String {
+        let joined = lines
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .suffix(3)
+            .joined(separator: " ")
+        guard joined.count > limit else { return joined }
+        return String(joined.prefix(limit)) + "…"
+    }
+
+    public func summarize(transcript: String) async throws -> String {
         let cloud = model.cloudModel
         let args: [String]
+        var env: [String: String] = [:]
+        var remove: Set<String> = []
         switch model {
         case .haiku:
-            args = ["-p", "--model", cloud.cliModel, "--output-format", "text"]
+            args = Self.claudeArguments
+            let token = await oauthTokenProvider?()
+            (env, remove) = Self.claudeEnvironment(
+                token: token, ambient: ProcessInfo.processInfo.environment)
         case .lunaMax:
             // Declawed like the classifier's Codex lane: read-only sandbox, no approvals, no MCP.
             args = ["-c", "mcp_servers={}"]
@@ -177,12 +233,21 @@ public struct ConversationCompactor: Sendable {
                 ]
         }
         let spec = ProcessSpec(
-            executable: cloud.executable, args: args, cwd: NSTemporaryDirectory(), stdinMode: .pipe)
-        guard let handle = try? await ProcessHost().launch(spec) else { return nil }
+            executable: cloud.executable, args: args, cwd: NSTemporaryDirectory(),
+            env: env, stdinMode: .pipe, removeFromEnvironment: remove)
+        let handle: any ProcessHandle
+        do {
+            handle = try await ProcessHost().launch(spec)
+        } catch {
+            throw ConversationCompactionFailure(
+                "Could not start \(cloud.executable): \(error.localizedDescription)")
+        }
         let deadline = deadlineSeconds
+        let timedOut = TimeoutFlag()
         let killer = Task {
             try? await Task.sleep(for: .seconds(deadline))
             guard !Task.isCancelled else { return }
+            timedOut.set()
             handle.sendSignal(SIGKILL)
         }
         defer { killer.cancel() }
@@ -192,6 +257,19 @@ public struct ConversationCompactor: Sendable {
         Task.detached {
             try? handle.writeLine(Data(request.utf8))
             handle.closeStdin()
+        }
+
+        // Drained concurrently so a chatty CLI can't fill the pipe, and kept so a failure can say
+        // what the CLI said.
+        let stderrTask = Task { () -> [String] in
+            var tail: [String] = []
+            do {
+                for try await line in handle.stderrLines {
+                    tail.append(String(decoding: line, as: UTF8.self))
+                    if tail.count > 20 { tail.removeFirst() }
+                }
+            } catch {}
+            return tail
         }
 
         var plain: [String] = []
@@ -210,7 +288,21 @@ public struct ConversationCompactor: Sendable {
                 }
             }
         } catch {}
-        guard await handle.wait() == 0 else { return nil }
+        let status = await handle.wait()
+        let stderr = await stderrTask.value
+
+        guard status == 0 else {
+            if timedOut.isSet {
+                throw ConversationCompactionFailure(
+                    "\(cloud.executable) did not answer within \(Int(deadline)) seconds")
+            }
+            // `claude -p` reports "Not logged in" on stdout and exits 1; Codex's stdout is JSON
+            // events, so its message is on stderr.
+            let said = Self.diagnostic(from: model == .haiku ? plain + stderr : stderr)
+            throw ConversationCompactionFailure(
+                "\(cloud.executable) exited with status \(status)"
+                    + (said.isEmpty ? "" : ": \(said)"))
+        }
         let text: String? = switch model {
         case .haiku: plain.joined(separator: "\n")
         case .lunaMax:
@@ -218,7 +310,16 @@ public struct ConversationCompactor: Sendable {
                 .first { !$0.isEmpty }
         }
         guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty
-        else { return nil }
+        else { throw ConversationCompactionFailure("\(cloud.executable) returned an empty summary") }
         return text
     }
+}
+
+/// Set by the deadline task, read after the child exits, so a SIGKILL from our own timer reads as
+/// "timed out" rather than a mystery status 137.
+private final class TimeoutFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.lock(); value = true; lock.unlock() }
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
 }

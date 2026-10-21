@@ -1,4 +1,10 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+import HydrangeaToolServer
+import HydrangeaPluginCodex
+import HydrangeaPluginGrok
 
 /// The host-owned tool endpoint behind the SDK's port (hydrangea/docs/HYDRANGEA_RUNTIME_PORT.md §3.4),
 /// over ``ApprovalServerRegistry`` and ``MCPApprovalServer``.
@@ -24,6 +30,11 @@ import Foundation
 /// session's grants, scratch containers, armed monitors and Obsidian watch subscriptions persist across
 /// turns, as they did on the Claude actor. `endSession` ends them.
 public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
+    /// Where a session's `linux_container exec` goes when another device lends the workspace (C5
+    /// P10). The platform tools consult it before running a command here; the workspace port
+    /// (``NucleicWorkspaceExec``) installs the router, the app configures it once the node runs.
+    nonisolated let leasedExec = NucleicLeasedExecRoute()
+
     /// The MCP server name every tool lives under (`mcp__nucleic__<tool>`); lease data, so a plugin
     /// never spells it.
     public static let serverName = GrokMCPConfig.serverName
@@ -81,6 +92,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
     /// host and container commands, and drop its platform and product tools. Backends call this from
     /// `shutdown` once they lease their tools.
     public func endSession(_ session: SessionID) async {
+        await leasedExec.end(session)
         sessionSettings.removeValue(forKey: session)
         if let product = productTools.removeValue(forKey: session) {
             await product.teardownObsidianWatches()
@@ -254,6 +266,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 SkippedServer(name: $0.name, reason: product.registration.reason)
             }
         }
+        await server.bindSession(request.sessionID, token: token)
         entries[token] = Entry(server: server, ownsServer: ownsServer, session: request.sessionID)
         tools = Self.withHostRisks(tools)
 
@@ -359,6 +372,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
                 emit: { _, _ in }, cancelRun: {}, shellReport: { _ in })
             platformTools[request.sessionID] = tools
         }
+        await tools.bindLeasedContainerExec(leasedExec.router)
+        await tools.bindLeasedVMExec(leasedExec.vmRouter)
         // A scratch container's hydrashell events go to the plugin's observer when it has one, else to
         // the same report route the interceptors use.
         let observed = callbacks.shellObserved
@@ -491,10 +506,132 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
 /// A lease's server travels through the port as an opaque handle (``HydrangeaToolEndpointPort/leasedServer(_:)``).
 extension MCPApprovalServer: ToolEndpointServerHandle {}
 
+// MARK: - Leased exec routing (C5 P10)
+
+/// One `linux_container exec` the session may run on another device's workspace: the container the
+/// agent named, the command's shell argv and its working directory. The command's environment is
+/// the guest's own: a leased workspace has no control socket to hook (§7).
+struct LeasedContainerExec: Sendable {
+    let session: SessionID
+    let logicalName: String
+    let spec: ContainerSpec
+    let workdir: String
+    let argv: [String]
+}
+
+/// Runs a session's container exec on a leased workspace, or answers nil to run it here.
+typealias LeasedContainerExecRouter = @Sendable (LeasedContainerExec) async throws -> (any ProcessHandle)?
+
+/// One `mac_vm_exec` / `linux_vm_exec` the session may run on another device's VM (C5, §8.20): the
+/// guest OS, the session's VM name here, the resources it would have been given, the command's
+/// argv and the guest working directory (the owner's worktree path, where the lease mounts the
+/// session's checkout). The shell-event drain, the VM console tail and the computer-use tools stay
+/// with a VM on this Mac; a leased command is a command, its output and its exit.
+struct LeasedVMExec: Sendable {
+    let session: SessionID
+    let guestOS: WorkspaceGuestOS
+    let logicalName: String
+    let cpus: Int
+    let memoryGiB: Int
+    let workdir: String
+    let argv: [String]
+    /// This Mac tried to boot the VM and was refused for capacity (the VM cap), so the command
+    /// asks a lender instead of failing.
+    let localRefused: Bool
+}
+
+/// Runs a session's VM exec on a leased guest, or answers nil to run it here.
+typealias LeasedVMExecRouter = @Sendable (LeasedVMExec) async throws -> (any ProcessHandle)?
+
+/// The endpoint's seam for leased execs. Tools registered before the app has configured leasing
+/// still consult whatever is installed when a command runs, so leasing never depends on order.
+final class NucleicLeasedExecRoute: @unchecked Sendable {
+    private let lock = NSLock()
+    private var route: LeasedContainerExecRouter?
+    private var vmRoute: LeasedVMExecRouter?
+    private var ender: (@Sendable (SessionID) async -> Void)?
+
+    /// The VM tools' router (C5 §8.20), installed beside the container one.
+    func installVM(route: LeasedVMExecRouter?) {
+        lock.withLock { self.vmRoute = route }
+    }
+
+    var vmRouter: LeasedVMExecRouter {
+        { [self] exec in
+            guard let route = lock.withLock({ self.vmRoute }) else { return nil }
+            return try await route(exec)
+        }
+    }
+
+    func install(
+        route: LeasedContainerExecRouter?, end: (@Sendable (SessionID) async -> Void)?
+    ) {
+        lock.withLock {
+            self.route = route
+            self.ender = end
+        }
+    }
+
+    var router: LeasedContainerExecRouter {
+        { [self] exec in
+            guard let route = lock.withLock({ self.route }) else { return nil }
+            return try await route(exec)
+        }
+    }
+
+    /// The session ended: its leased workspaces are released.
+    func end(_ session: SessionID) async {
+        guard let ender = lock.withLock({ self.ender }) else { return }
+        await ender(session)
+    }
+}
+
+extension NucleicToolEndpoint {
+    /// The plugin kit's adoption seam (A2 P11b, A3's broker ownership) for a backend that owns its
+    /// approval coordinator and tool limits: before the session's lease, the endpoint adopts them
+    /// (``adopt(approvals:configuration:for:)``), so the leased tools raise their cards on the
+    /// coordinator the backend's `respond` resolves. A foreign host's endpoint is left alone.
+    struct Adoption: AgentLeaseAdoption {
+        let approvals: ApprovalCoordinator
+        let configuration: NucleicPlatformToolConfiguration
+
+        func adopt(session: SessionID, on endpoint: any HydrangeaToolEndpointPort) async {
+            guard let endpoint = endpoint as? NucleicToolEndpoint else { return }
+            await endpoint.adopt(approvals: approvals, configuration: configuration, for: session)
+        }
+    }
+}
+
 private extension ToolEndpointRequest {
     /// The container the run executes in, or nil for a host run.
     var containerSpec: ContainerSpec? {
         if case .container(let spec) = placement { return spec }
         return nil
+    }
+}
+
+// C5 P11: owner-side tunnel acceptance. The grantor supplies only a path and body; this owner
+// selects the live per-run token and loopback address from its own endpoint lease.
+extension NucleicToolEndpoint {
+    public func acceptRunLease(_ lease: ToolEndpointLease, path: String, body: Data)
+        async throws -> HydrangeaToolServer.RunLeaseHTTPReply {
+        guard entries[lease.token] != nil, path.hasPrefix("/"), !path.hasPrefix("//"),
+              var target = URLComponents(string: lease.url),
+              target.host == "127.0.0.1", target.scheme == "http"
+        else { throw BackendError.notRunning }
+        target.path = path
+        target.query = nil
+        guard let url = target.url else { throw BackendError.notRunning }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12 * 60 * 60 // A card may wait; lease teardown owns cancellation.
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(lease.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw BackendError.notRunning }
+        return HydrangeaToolServer.RunLeaseHTTPReply(status: http.statusCode,
+            contentType: http.value(forHTTPHeaderField: "Content-Type"), body: data)
     }
 }

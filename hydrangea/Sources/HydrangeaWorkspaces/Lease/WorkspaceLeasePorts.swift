@@ -61,8 +61,23 @@ public protocol WorkspaceLeaseServing: Sendable {
         -> (lease: WorkspaceLease, resolution: WorkspaceLeaseResolution)
     /// Run one command in a held workspace.
     func exec(_ exec: WorkspaceExec, in lease: WorkspaceLease) async throws -> any ProcessHandle
+    /// P11 backend run. Ordinary commands never enter this port.
+    func run(_ request: LeaseRunRequest, in lease: WorkspaceLease) async throws -> any ProcessHandle
     /// Release a provider hold. Idempotent.
     func release(_ lease: WorkspaceLease) async
+    /// The prepared-checkout seam (C5 P8): the grantor's lane checkout for a worktree lease's
+    /// session has completed its first reset, so a workspace whose acquisition was deferred to the
+    /// first command can be acquired now, with the checkout mounted, before any command arrives.
+    /// Best effort and idempotent: a failure leaves the first command to acquire (and report) as
+    /// before. The default does nothing.
+    func prepare(_ lease: WorkspaceLease) async
+}
+
+public extension WorkspaceLeaseServing {
+    func prepare(_ lease: WorkspaceLease) async {}
+    func run(_ request: LeaseRunRequest, in lease: WorkspaceLease) async throws -> any ProcessHandle {
+        throw WorkspaceLeaseRefusalError(.workspaceFailed, detail: "Run leases are not served")
+    }
 }
 
 /// What the borrower's client reports about its leases.

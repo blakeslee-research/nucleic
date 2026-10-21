@@ -387,6 +387,7 @@ public actor FakeSyncBridge: SyncHostBridge {
     public func push(_ broadcast: HostBroadcast) { broadcastContinuation?.yield(broadcast) }
     public func setFailApproval(_ error: WireError?) { failApprovalWith = error }
     public func setDashboard(_ snapshot: DashboardSnapshot) { dashboard = snapshot }
+    public func setSessions(_ summaries: [WireSessionSummary]) { sessions = summaries }
 
     // Mesh dispatch instrumentation: idempotent per requestID, like the real bridge.
     private var dispatchSessions: [String: SessionID] = [:]

@@ -2,36 +2,60 @@ import Foundation
 
 @testable import NucleicCore
 
+/// Owns a GitTestRepo's scratch directory for its whole value lifetime. Explicit `cleanup()` calls
+/// remain useful at the test site; deinit also covers failures before a test can install a defer.
+private final class GitTestRepoCleanup: @unchecked Sendable {
+    private let container: String
+
+    init(container: String) { self.container = container }
+
+    func cleanup() {
+        try? FileManager.default.removeItem(atPath: container)
+    }
+
+    deinit { cleanup() }
+}
+
 /// A throwaway git repo under a temp dir, with deterministic identity, for the
 /// WorktreeManager component tests (OBSERVABILITY: "real temp git repos"). Created
-/// outside the iCloud tree (`NSTemporaryDirectory`) so it never trips the
+/// outside the iCloud tree (the system temporary directory) so it never trips the
 /// provenance-xattr codesign issue and stays fast.
 struct GitTestRepo {
     let root: String
     let git: GitRunner
     /// Parent of `root`; the default worktree base lands a sibling here.
     let container: String
+    private let cleanupToken: GitTestRepoCleanup
 
     /// When `controlled` is true the repo is created under the Nucleic Control base
     /// (`~/.nucleic/control/`) so `Project.isNucleicControlled` is true — needed by tests that
     /// exercise Control-gated features (autoship, the managed sandbox). A unique UUID subdir
-    /// keeps it isolated, and `cleanup()` removes it. Otherwise it lands under the temp dir.
+    /// keeps it isolated. Otherwise it lands under the system temp dir. The cleanup token removes
+    /// it when this fixture leaves scope, including when setup or the test body throws.
     init(defaultBranch: String = "main", controlled: Bool = false) async throws {
         git = GitRunner()
-        let parent = controlled ? ProjectCloner.controlBase : NSTemporaryDirectory()
-        container = (parent as NSString)
-            .appendingPathComponent("nucleic-tests-\(UUID().uuidString)")
+        let parent = controlled
+            ? ProjectCloner.controlBase
+            : FileManager.default.temporaryDirectory.path
+        container = (parent as NSString).appendingPathComponent("nucleic-tests-\(UUID().uuidString)")
         root = (container as NSString).appendingPathComponent("repo")
-        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        cleanupToken = GitTestRepoCleanup(container: container)
 
-        try await git.checked(["init", "-b", defaultBranch], in: root)
-        try await git.checked(["config", "user.name", "Nucleic Test"], in: root)
-        try await git.checked(["config", "user.email", "test@nucleic.invalid"], in: root)
-        try await git.checked(["config", "commit.gpgsign", "false"], in: root)
-        // Seed an initial commit so there's a base to branch from.
-        try write("README.md", "# test repo\n")
-        try await git.checked(["add", "-A"], in: root)
-        try await git.checked(["commit", "-m", "initial"], in: root)
+        do {
+            try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+
+            try await git.checked(["init", "-b", defaultBranch], in: root)
+            try await git.checked(["config", "user.name", "Nucleic Test"], in: root)
+            try await git.checked(["config", "user.email", "test@nucleic.invalid"], in: root)
+            try await git.checked(["config", "commit.gpgsign", "false"], in: root)
+            // Seed an initial commit so there's a base to branch from.
+            try write("README.md", "# test repo\n")
+            try await git.checked(["add", "-A"], in: root)
+            try await git.checked(["commit", "-m", "initial"], in: root)
+        } catch {
+            cleanupToken.cleanup()
+            throw error
+        }
     }
 
     func project(name: String = "test", defaultBranch: GitRef = "main") -> Project {
@@ -86,6 +110,6 @@ struct GitTestRepo {
     }
 
     func cleanup() {
-        try? FileManager.default.removeItem(atPath: container)
+        cleanupToken.cleanup()
     }
 }

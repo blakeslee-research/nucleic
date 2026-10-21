@@ -9,5 +9,6 @@ import HydrangeaProtocol
 /// host approval, edit-gate and workspace types the slice could not yet remove), so a host registers
 /// its own constructors under ``manifest``.
 public enum CodexPlugin {
-    public static let manifest = AgentPluginManifest(name: "codex", backends: [.codex, .codexExec])
+    public static let manifest = AgentPluginManifest(
+        name: "codex", backends: [.codex, .codexExec], loginFlow: CodexLoginFlow())
 }

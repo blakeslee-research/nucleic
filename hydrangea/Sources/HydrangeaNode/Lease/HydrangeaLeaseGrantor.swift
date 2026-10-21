@@ -47,9 +47,10 @@ actor HydrangeaLeaseGrantor {
         let borrower: String
         var handle: (any ProcessHandle)?
         var task: Task<Void, Never>?
-        /// Stdin bytes received in order, and the unterminated tail (the port writes whole lines).
+        /// Stdin bytes received in order. A byte-native handle is written them as they come; a
+        /// line-only one gets whole lines, the unterminated tail held in `stdinLines` (§8.19).
         var stdinReceived: UInt64 = 0
-        var stdinPartial = Data()
+        var stdinLines = ProcessLineStdin()
         var stdinClosed = false
         var ended = false
         var exitSent = false
@@ -72,15 +73,36 @@ actor HydrangeaLeaseGrantor {
     private var timer: Task<Void, Never>?
     private var timerDeadline: Date?
     private var stopped = false
-    /// The lane cursor the grantor's checkout of `session` has applied (C5 P5 supplies it); nil
-    /// holds a command that names a lane cursor until the barrier expires.
+    /// The lane cursor the grantor's checkout of `session` has applied (the lane service's
+    /// follower of the session lane as `.lease`); nil holds a command that names a lane cursor
+    /// until the barrier expires.
     private let laneApplied: @Sendable (SessionID) async -> UInt64?
+    /// The op seq of the lease's reverse (write-back) lane after a finished command's last write;
+    /// nil: no write-back to wait for. The lane service supplies it at node construction;
+    /// ``setWriteBackCursor(_:)`` replaces it.
+    private var writeBackCursor: @Sendable (SessionID, UUID) async -> UInt64?
+    /// What the lane service needs of each lease it granted: the owner's session, project and
+    /// generation. Read through ``laneGrants()``, which drops the ended ones.
+    private var laneInfo: [UUID: HydrangeaLeaseLaneGrant] = [:]
+    /// Worktree leases whose workspace the host was asked to prepare (`prepareCheckouts`).
+    private var prepared: Set<UUID> = []
+    /// The causal stamps of each lease's write-back lane, newest last (C5 P9): what the lane
+    /// service reported as the checkout applied the owner's lane (`noteForwardApplied`). The
+    /// borrower reads them off the lease channel's heartbeats; every heartbeat carries them all, so
+    /// a lost one is repaired by the next.
+    private var stamps: [UUID: [LeaseWriteBackCausal]] = [:]
+    private static let stampLimit = 16
+    /// Told when a lease adopted a fenced one: the lane service re-points the session's checkout
+    /// at the new owner in place (the warm guest's mount stays valid).
+    private let adoptedLease: @Sendable (SessionID, String, UInt64?) async -> Void
 
     init(
         deviceID: String, epoch: String = UUID().uuidString.lowercased(),
         serving: any WorkspaceLeaseServing, servedClasses: Set<WorkspaceClass>,
         clock: HydrangeaNodeClock, configuration: WorkspaceLeaseConfiguration = .default,
-        laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil }
+        laneApplied: @escaping @Sendable (SessionID) async -> UInt64? = { _ in nil },
+        writeBackCursor: @escaping @Sendable (SessionID, UUID) async -> UInt64? = { _, _ in nil },
+        adopted: @escaping @Sendable (SessionID, String, UInt64?) async -> Void = { _, _, _ in }
     ) {
         self.deviceID = deviceID
         self.epoch = epoch
@@ -88,6 +110,8 @@ actor HydrangeaLeaseGrantor {
         self.servedClasses = servedClasses.filter(\.isLeasable)
         self.clock = clock
         self.laneApplied = laneApplied
+        self.writeBackCursor = writeBackCursor
+        self.adoptedLease = adopted
         self.table = WorkspaceLeaseGrantorTable(
             grantorDeviceID: deviceID, grantorEpoch: epoch, configuration: configuration)
     }
@@ -123,8 +147,10 @@ actor HydrangeaLeaseGrantor {
         // Everything in flight on the old view is gone: rewind, and lead with a `replace`.
         state.pump.resync()
         state.outbox.insert(
-            Outgoing(event: .heartbeat(table.heartbeat(for: borrower)), after: nil), at: 0)
+            Outgoing(event: .heartbeat(heartbeat(for: borrower)), after: nil), at: 0)
         borrowers[borrower] = state
+        // Trace the old view had not delivered is sent again on this one (the owner deduplicates).
+        rewindTrace(for: borrower)
         kick.yield()
         reschedule()
         return id
@@ -138,10 +164,104 @@ actor HydrangeaLeaseGrantor {
         borrowers[borrower]?.channel = nil
     }
 
+    /// Install the reverse lane's cursor source: every `exit` then names the op the owner must
+    /// have applied before it reports the command done.
+    func setWriteBackCursor(_ cursor: @escaping @Sendable (SessionID) async -> UInt64?) {
+        writeBackCursor = { session, _ in await cursor(session) }
+    }
+
+    /// The same, per lease: the source is told which lease's lane to fence.
+    func setWriteBackCursor(forLease cursor: @escaping @Sendable (SessionID, UUID) async -> UInt64?) {
+        writeBackCursor = cursor
+    }
+
+    /// The live leases whose workspace is a lane checkout of the owner's session: what the lane
+    /// service follows and serves for.
+    func laneGrants() -> [HydrangeaLeaseLaneGrant] {
+        pruneLaneInfo()
+        return laneInfo.values.filter { table.entry($0.leaseID)?.isLive == true }
+            .sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
+    }
+
+    /// The fenced leases whose guest is still warm for adoption (C5 P9): their checkout and its
+    /// forward follow stay until the adopting lease re-points them or the adoption grace runs out.
+    func warmLaneGrants() -> [HydrangeaLeaseLaneGrant] {
+        pruneLaneInfo()
+        return laneInfo.values.filter { table.entry($0.leaseID).map { !$0.isLive } ?? false }
+            .sorted { $0.leaseID.uuidString < $1.leaseID.uuidString }
+    }
+
+    /// An ended lease (not merely fenced) keeps no lane bookkeeping.
+    private func pruneLaneInfo() {
+        for leaseID in laneInfo.keys where table.entry(leaseID) == nil {
+            laneInfo[leaseID] = nil
+            prepared.remove(leaseID)
+            stamps[leaseID] = nil
+        }
+    }
+
+    /// The checkout of `session` applied the owner's lane through `forward`, and each of its
+    /// write-back lanes stood at the given cursor before it did (C5 P9): the stamp that tells the
+    /// owner which of its own edits the guest has seen, whichever connection the grantor's frames
+    /// and acks take. Sent to each affected borrower at once, and repeated by every heartbeat.
+    func noteForwardApplied(
+        session: SessionID, forward: LaneCursor, writeBack: [UUID: LaneCursor]
+    ) {
+        var touched: Set<String> = []
+        for (leaseID, cursor) in writeBack {
+            guard let entry = table.entry(leaseID), entry.isLive, entry.sessionID == session else {
+                continue
+            }
+            var ring = stamps[leaseID] ?? []
+            let stamp = LeaseWriteBackCausal(leaseID: leaseID, forward: forward, writeBack: cursor)
+            if ring.last == stamp { continue }
+            ring.removeAll { $0.forward == forward }
+            ring.append(stamp)
+            if ring.count > Self.stampLimit { ring.removeFirst(ring.count - Self.stampLimit) }
+            stamps[leaseID] = ring
+            touched.insert(entry.borrowerDeviceID)
+        }
+        for borrower in touched.sorted() {
+            // A stamp event supersedes the one still queued: every heartbeat carries them all.
+            borrowers[borrower]?.outbox.removeAll {
+                if case .heartbeat(let heartbeat) = $0.event { return heartbeat.writeBackCausal != nil }
+                return false
+            }
+            send(.heartbeat(heartbeat(for: borrower)), to: borrower)
+        }
+    }
+
+    /// The borrower's heartbeat: the table's epoch and lease list, with every live lease's stamps.
+    /// The key is present, even empty, from this grantor on: the owner learns it stamps.
+    private func heartbeat(for borrower: String) -> LeaseHeartbeat {
+        let base = table.heartbeat(for: borrower)
+        let live = Set(base.leaseIDs)
+        let causal = stamps.filter { live.contains($0.key) }
+            .sorted { $0.key.uuidString < $1.key.uuidString }.flatMap(\.value)
+        return LeaseHeartbeat(
+            grantorEpoch: base.grantorEpoch, leaseIDs: base.leaseIDs, writeBackCausal: causal,
+            stdin: stdinPositions(for: borrower))
+    }
+
+    /// How much stdin this grantor has applied to each of the borrower's running commands (§8.19):
+    /// the borrower sends again what a dropped connection lost. A command not yet started holds its
+    /// input aside and says nothing, so the borrower does not send it twice.
+    private func stdinPositions(for borrower: String) -> [LeaseStdinPosition]? {
+        let positions = running.compactMap { key, process -> LeaseStdinPosition? in
+            guard process.borrower == borrower, process.handle != nil, !process.ended else { return nil }
+            return LeaseStdinPosition(
+                leaseID: key.leaseID, execID: key.execID, offset: process.stdinReceived,
+                closed: process.stdinClosed)
+        }
+        .sorted { ($0.leaseID.uuidString, $0.execID.uuidString) < ($1.leaseID.uuidString, $1.execID.uuidString) }
+        return positions.isEmpty ? nil : positions
+    }
+
     /// The mux discarded queued frames: every ring rewinds and the next output is a `replace`.
     func resync(borrower: String, channel: UUID) {
         guard borrowers[borrower]?.channel?.id == channel else { return }
         borrowers[borrower]?.pump.resync()
+        rewindTrace(for: borrower)
         kick(borrower)
     }
 
@@ -164,6 +284,7 @@ actor HydrangeaLeaseGrantor {
             await apply(revocation, notify: false)
         case .ack(let ack):
             borrowers[borrower]?.pump.acknowledge(ack)
+            acknowledgeTrace(ack.trace, from: borrower)
             for position in ack.outputs {
                 let key = ExecKey(leaseID: position.leaseID, execID: position.execID)
                 wakeReaders(key)
@@ -266,8 +387,35 @@ actor HydrangeaLeaseGrantor {
                 offer, from: borrower, local: local, architecture: resolution.architecture,
                 emulated: resolution.emulated, guestWorktreePath: resolution.guestWorktreePath,
                 now: clock.now())
+            // An adoption inherits the fenced lease's undelivered trace (C5 §8.16): taken before
+            // any suspension, while the fenced lease is still the ring's owner of record. It is
+            // held here, out of every flush's reach, until the grant is queued (below).
+            let (grant, inherited) = adoptTrace(for: offer, grant: recorded.grant)
             if let retired = recorded.retiredPrior { await serving.release(retired) }
-            send(.grant(recorded.grant), to: borrower)
+            if let worktree = offer.spec.worktree, worktree.sessionID == offer.sessionID {
+                laneInfo[offer.leaseID] = HydrangeaLeaseLaneGrant(
+                    leaseID: offer.leaseID, sessionID: offer.sessionID,
+                    projectUUID: worktree.projectUUID, borrowerDeviceID: borrower,
+                    ownerGeneration: offer.ownerGeneration)
+                if let prior = offer.adopt?.priorLeaseID {
+                    // The adopted lease's lane bookkeeping goes with it, and the session's
+                    // checkout follows the new owner in place, reset to its (promoted) lane.
+                    laneInfo[prior] = nil
+                    prepared.remove(prior)
+                    stamps[prior] = nil
+                    await adoptedLease(offer.sessionID, borrower, offer.ownerGeneration)
+                }
+            }
+            // The grant says how far the inherited trace runs; its events follow on this lease.
+            // The ring goes live in the step that queues the grant, with no suspension between:
+            // the awaits above let any input kick a flush, and a ring already live then put its
+            // events on the wire ahead of the grant, to an owner that holds no such lease yet and
+            // drops them (the ring counts them sent and sends them again only after a heartbeat
+            // interval without an ack).
+            if let inherited, table.entry(offer.leaseID)?.isLive == true {
+                traceRings[offer.leaseID] = inherited
+            }
+            send(.grant(grant), to: borrower)
         } catch let refusal as WorkspaceLeaseRefusalError {
             refuse(offer, refusal.reason, detail: refusal.detail, to: borrower)
         } catch {
@@ -301,6 +449,10 @@ actor HydrangeaLeaseGrantor {
             reserve(request, borrower: borrower)
         case .duplicate, .unknownLease:
             break
+        case .runAlreadyStarted:
+            send(.exit(LeaseExecExit(leaseID: request.leaseID, execID: request.execID,
+                exitCode: nil, signal: nil, stdoutLength: 0, stderrLength: 0,
+                failure: "A run already owns this lease")), to: borrower)
         case .ended(let reason):
             send(.revoked(WorkspaceLeaseEnd(leaseID: request.leaseID, reason: reason)), to: borrower)
         }
@@ -312,14 +464,36 @@ actor HydrangeaLeaseGrantor {
         if running[key] == nil { running[key] = Running(borrower: borrower) }
     }
 
-    /// The lane checkout applied `opSeq` for `session` (C5 P5): held commands it satisfies run.
+    /// Whether a received command is still reserved at its forward-lane barrier.
+    func isExecAwaitingLane(leaseID: UUID, execID: UUID) -> Bool {
+        guard let process = running[ExecKey(leaseID: leaseID, execID: execID)] else { return false }
+        return process.task == nil && !process.ended
+    }
+
+    /// The lane checkout applied `opSeq` for `session`: held commands it satisfies run, and the
+    /// session's worktree leases not yet prepared have their workspace acquired now (P8).
     func laneApplied(through opSeq: UInt64, session: SessionID) async {
         for request in table.laneApplied(through: opSeq, session: session, now: clock.now()) {
             if let borrower = table.entry(request.leaseID)?.borrowerDeviceID {
                 start(request, borrower: borrower)
             }
         }
+        prepareCheckouts(session)
         reschedule()
+    }
+
+    /// The prepared-checkout seam (C5 P8): the checkout a worktree lease mounts exists once the
+    /// lane reports it, so the host may acquire the guest with it before the first command
+    /// (`WorkspaceLeaseServing.prepare`) instead of at it. Once per lease, off this actor: a guest
+    /// that takes long to boot holds neither the lane service nor the grantor.
+    private func prepareCheckouts(_ session: SessionID) {
+        for (leaseID, info) in laneInfo where info.sessionID == session && !prepared.contains(leaseID) {
+            guard let entry = table.entry(leaseID), entry.isLive else { continue }
+            prepared.insert(leaseID)
+            let hold = entry.localHold
+            let serving = serving
+            Task { await serving.prepare(hold) }
+        }
     }
 
     private func start(_ request: LeaseExecRequest, borrower: String) {
@@ -343,7 +517,11 @@ actor HydrangeaLeaseGrantor {
         process.task = Task { [weak self] in
             let handle: any ProcessHandle
             do {
-                handle = try await serving.exec(exec, in: hold)
+                if let run = request.run {
+                    handle = try await serving.run(run, in: hold)
+                } else {
+                    handle = try await serving.exec(exec, in: hold)
+                }
             } catch {
                 await self?.ended(key, exitCode: nil, failure: "\(error)")
                 return
@@ -353,8 +531,8 @@ actor HydrangeaLeaseGrantor {
                 return
             }
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await self?.pumpOutput(handle.stdoutLines, .stdout, key) }
-                group.addTask { await self?.pumpOutput(handle.stderrLines, .stderr, key) }
+                group.addTask { await self?.pumpOutput(handle.stdoutBytes, .stdout, key) }
+                group.addTask { await self?.pumpOutput(handle.stderrBytes, .stderr, key) }
             }
             let code = await handle.wait()
             await self?.ended(key, exitCode: code, failure: nil)
@@ -374,21 +552,22 @@ actor HydrangeaLeaseGrantor {
         return true
     }
 
-    /// Read one of the command's line streams into its ring, only while the ring has room.
+    /// Read one of the command's byte streams into its ring, only while the ring has room. The
+    /// bytes are the command's own, chunk for chunk (§8.19): a chunk bigger than the ring's room is
+    /// fed in as room appears, and nothing is split, added or joined at a newline. (A handle with
+    /// only lines gets its newline back from `ProcessHandle`'s default byte view.)
     private nonisolated func pumpOutput(
-        _ lines: AsyncThrowingStream<Data, Error>, _ stream: LeaseExecStream, _ key: ExecKey
+        _ bytes: AsyncThrowingStream<Data, Error>, _ stream: LeaseExecStream, _ key: ExecKey
     ) async {
-        var iterator = lines.makeAsyncIterator()
+        var iterator = bytes.makeAsyncIterator()
         while true {
             guard await waitForRoom(key) else { return }
-            // `ProcessHandle` is line-oriented: each element is one line, newline stripped.
-            guard let line = try? await iterator.next() else { return }
-            var pending = line
-            pending.append(0x0A)
+            guard var pending = try? await iterator.next() else { return }
             while !pending.isEmpty {
                 let taken = await append(pending, stream, key)
                 guard taken >= 0 else { return }
-                pending.removeFirst(taken)
+                // A slice, not a copy: a multi-megabyte chunk is fed in over many wake-ups.
+                pending = pending.dropFirst(taken)
                 if !pending.isEmpty, !(await waitForRoom(key)) { return }
             }
         }
@@ -437,10 +616,16 @@ actor HydrangeaLeaseGrantor {
         if live, let ring = borrowers[process.borrower]?.pump.ring(
             leaseID: key.leaseID, execID: key.execID)
         {
+            // The reverse lane's cursor after the command's last write: the owner holds the exit
+            // until it applied that op (the write-back fence).
+            var writeBackOpSeq: UInt64?
+            if let session = table.entry(key.leaseID)?.sessionID {
+                writeBackOpSeq = await writeBackCursor(session, key.leaseID)
+            }
             let exit = LeaseExecExit(
                 leaseID: key.leaseID, execID: key.execID, exitCode: exitCode,
                 stdoutLength: ring.written(.stdout), stderrLength: ring.written(.stderr),
-                failure: failure)
+                writeBackOpSeq: writeBackOpSeq, failure: failure)
             borrowers[process.borrower]?.outbox.append(Outgoing(event: .exit(exit), after: key))
             kick(process.borrower)
         } else {
@@ -473,18 +658,19 @@ actor HydrangeaLeaseGrantor {
             let end = stdin.offset + UInt64(bytes.count)
             // Dedupe a re-sent range; a gap is dropped (the borrower re-sends from its position).
             if stdin.offset <= process.stdinReceived, end > process.stdinReceived {
-                process.stdinPartial.append(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
+                let fresh = Data(bytes.dropFirst(Int(process.stdinReceived - stdin.offset)))
                 process.stdinReceived = end
-            }
-            // The port writes whole lines; an unterminated tail waits for its newline or EOF.
-            while let newline = process.stdinPartial.firstIndex(of: 0x0A) {
-                let line = process.stdinPartial[process.stdinPartial.startIndex..<newline]
-                try? handle.writeLine(Data(line))
-                process.stdinPartial.removeSubrange(process.stdinPartial.startIndex...newline)
+                if handle.hasByteStreams {
+                    // The command's stdin gets exactly the bytes the borrower wrote (§8.19).
+                    try? handle.writeBytes(fresh)
+                } else {
+                    // A line-only handle gets whole lines; an unterminated tail waits for its
+                    // newline or EOF.
+                    try? process.stdinLines.write(fresh, to: handle)
+                }
             }
             if stdin.eof, stdin.offset + UInt64(bytes.count) >= process.stdinReceived {
-                if !process.stdinPartial.isEmpty { try? handle.writeLine(process.stdinPartial) }
-                process.stdinPartial = Data()
+                if !handle.hasByteStreams { try? process.stdinLines.finish(to: handle) }
                 process.stdinClosed = true
                 handle.closeStdin()
             }
@@ -524,6 +710,10 @@ actor HydrangeaLeaseGrantor {
         }
         // A superseded owner's undelivered output is discarded with its lease (decision 7).
         borrowers[borrower]?.pump.finish(leaseID: leaseID)
+        stamps[leaseID] = nil
+        // A fenced lease keeps its undelivered trace for the lease that adopts it; any other end
+        // takes the ring with it (nobody is left to deliver it to).
+        if revocation.reason != .fenced { dropTrace(leaseID) }
         // Computed first: reading `borrowers` inside its own optional-chained modify traps.
         let doomed = borrowers[borrower]?.execs.filter { $0.leaseID == leaseID } ?? []
         borrowers[borrower]?.execs.subtract(doomed)
@@ -579,9 +769,10 @@ actor HydrangeaLeaseGrantor {
             sent = true
         }
         if !state.outbox.isEmpty { emitEvents() }
+        if emitTrace(for: borrower, sink: sink) { sent = true }
         let owesOutput = state.execs.contains {
             state.pump.ring(leaseID: $0.leaseID, execID: $0.execID)?.hasUnsent == true
-        }
+        } || owesTrace(for: borrower)
         borrowers[borrower] = state
         if sent { table.noteSent(to: borrower, now: clock.now()) }
         for key in state.execs { retireIfDone(key) }
@@ -634,10 +825,131 @@ actor HydrangeaLeaseGrantor {
         }
         for revocation in tick.revocations { await apply(revocation, notify: true) }
         for hold in tick.reaped { await serving.release(hold) }
-        for (borrower, heartbeat) in tick.heartbeats.sorted(by: { $0.key < $1.key })
+        for (borrower, _) in tick.heartbeats.sorted(by: { $0.key < $1.key })
         where borrowers[borrower]?.channel != nil {
-            send(.heartbeat(heartbeat), to: borrower)
+            send(.heartbeat(heartbeat(for: borrower)), to: borrower)
         }
+        resendStaleTrace()
         reschedule()
+    }
+
+    // MARK: - Trace rings (C5 §8.16)
+
+    /// Each lease's undelivered trace, keyed by lease id. A ring lives until the owner acknowledged
+    /// what it held, the lease ended (a fenced lease's ring is handed to the lease that adopts
+    /// it), or the lease is gone from the table.
+    private var traceRings: [UUID: LeaseTraceRing] = [:]
+    /// When a lease's trace was last handed to its borrower's view, to resend what stays unacked.
+    private var traceSentAt: [UUID: Date] = [:]
+    private let traceLimits = LeaseTraceRing.Limits()
+
+    /// The host's trace source for a leased guest: gate events, exec records and DNS answers
+    /// attributed to the lease's owner session. They wait in the lease's ring, are sent to the
+    /// owner on the lease channel, and stay until the owner acknowledges ingesting them. Only a
+    /// live lease takes events: a fenced one's guest belongs to a superseded owner (decision 7).
+    /// False when the lease is not live here.
+    @discardableResult
+    func noteTrace(leaseID: UUID, events: [HydrangeaTraceEvent]) -> Bool {
+        guard !stopped, let entry = table.entry(leaseID), entry.isLive else { return false }
+        guard !events.isEmpty else { return true }
+        let session = entry.sessionID
+        traceRings[leaseID, default: LeaseTraceRing(limits: traceLimits)].append(events.map {
+            HydrangeaTraceEvent(
+                seq: $0.seq, generation: $0.generation, atMs: $0.atMs, sessionID: session,
+                attribution: $0.attribution, body: $0.body)
+        })
+        kick(entry.borrowerDeviceID)
+        return true
+    }
+
+    /// The lease's ring as it stands: what is held for the owner (tests, diagnostics).
+    func traceRing(_ leaseID: UUID) -> LeaseTraceRing? { traceRings[leaseID] }
+
+    /// Everything on this borrower's rings is unsent again.
+    private func rewindTrace(for borrower: String) {
+        for (leaseID, _) in traceRings where table.entry(leaseID)?.borrowerDeviceID == borrower {
+            traceRings[leaseID]?.rewind()
+        }
+    }
+
+    /// The owner ingested these positions: the rings discard what they cover. A position for a
+    /// lease of another borrower is ignored. An emptied ring stays for the lease's life, so its
+    /// numbering goes on where it was (the owner deduplicates by it).
+    private func acknowledgeTrace(_ positions: [LeaseTracePosition], from borrower: String) {
+        for position in positions where table.entry(position.leaseID)?.borrowerDeviceID == borrower {
+            traceRings[position.leaseID]?.acknowledge(through: position.through)
+        }
+    }
+
+    private func dropTrace(_ leaseID: UUID) {
+        traceRings[leaseID] = nil
+        traceSentAt[leaseID] = nil
+    }
+
+    /// One chunk per lease per pass while the view has credit; true when one went out. The
+    /// batch carries the lease's owner generation, which the owner checks against its fence.
+    private func emitTrace(for borrower: String, sink: any HydrangeaLeaseChannelSink) -> Bool {
+        var sent = false
+        for leaseID in traceRings.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            guard !sink.isCongested, let entry = table.entry(leaseID),
+                entry.borrowerDeviceID == borrower, entry.isLive,
+                let chunk = traceRings[leaseID]?.nextChunk()
+            else { continue }
+            let event = WorkspaceLeaseEvent.trace(LeaseTraceBatch(
+                leaseID: leaseID, ownerGeneration: entry.lease.local.ownerGeneration, events: chunk))
+            guard let body = try? event.body() else { continue }
+            _ = sink.emit(epoch: epoch, mode: event.frameMode, body: body, blob: nil)
+            traceSentAt[leaseID] = clock.now()
+            sent = true
+        }
+        return sent
+    }
+
+    private func owesTrace(for borrower: String) -> Bool {
+        traceRings.contains {
+            $0.value.hasUnsent && table.entry($0.key).map { $0.borrowerDeviceID == borrower && $0.isLive } == true
+        }
+    }
+
+    /// An unacknowledged ring that was sent more than a heartbeat ago is sent again from its
+    /// acknowledged position: the owner may not have been able to ingest it yet (no session
+    /// open, the trace starting), and the view may have dropped it. Rings of leases that left the
+    /// table go.
+    private func resendStaleTrace() {
+        let now = clock.now()
+        let after = table.configuration.heartbeatInterval
+        for leaseID in Array(traceRings.keys) {
+            guard let entry = table.entry(leaseID) else {
+                dropTrace(leaseID)
+                continue
+            }
+            guard entry.isLive, let ring = traceRings[leaseID], !ring.isEmpty, !ring.hasUnsent,
+                let sentAt = traceSentAt[leaseID], now.timeIntervalSince(sentAt) >= after
+            else { continue }
+            traceRings[leaseID]?.rewind()
+            kick(entry.borrowerDeviceID)
+        }
+    }
+
+    /// An adopting grant: the fenced lease's ring becomes the new lease's, renumbered from 1 and
+    /// unsent (the events and, when the ring overflowed, its loss marker), and the grant names
+    /// the position the new owner will have ingested them through. The fenced lease is retired.
+    /// The ring is returned, not installed: it goes live with the grant (see `admit`), because a
+    /// trace frame ahead of the grant reaches an owner that does not hold the lease yet.
+    private func adoptTrace(for offer: WorkspaceLeaseOffer, grant: WorkspaceLeaseGrant)
+        -> (grant: WorkspaceLeaseGrant, ring: LeaseTraceRing?)
+    {
+        guard let prior = offer.adopt?.priorLeaseID, var ring = traceRings.removeValue(forKey: prior)
+        else { return (grant, nil) }
+        traceSentAt[prior] = nil
+        guard !ring.isEmpty else { return (grant, nil) }
+        ring.renumber()
+        let adopting = WorkspaceLeaseGrant(
+            hold: grant.hold, grantorDeviceID: grant.grantorDeviceID,
+            borrowerDeviceID: grant.borrowerDeviceID, grantorEpoch: grant.grantorEpoch,
+            architecture: grant.architecture, emulated: grant.emulated,
+            guestWorktreePath: grant.guestWorktreePath, grantedAt: grant.grantedAt,
+            traceThrough: ring.tip)
+        return (adopting, ring)
     }
 }

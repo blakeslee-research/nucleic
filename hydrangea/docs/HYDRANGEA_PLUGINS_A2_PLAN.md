@@ -1,10 +1,19 @@
 # Backends become plugins (platform plan A2)
 
-Status: IN PROGRESS, 2026-10-14. P0, P1, the first half of P2 (threading the host), P3 (the platform
+Status: DONE 2026-10-20, pending the Darwin CI leg ([§5.4, P12](#54-progress) lists the exact CI
+commands). *2026-10-20:* P8's remainder moves the token proxy and the translation engine into the Claude
+plugin with a Linux streaming leg, the unused `PlatformToolEventPort` is gone, and P12's doc paths are
+updated. History: 2026-10-14, P0, P1, the first half of P2 (threading the host), P3 (the platform
 tools behind `NucleicPlatformTools`), P4 (the product tools and report routes), P5 (every backend leases)
 and its follow-ups (one resolution path, backends hold only the port), P7 (the policy split) with its
 follow-ups (approval title/detail on the policy, host-filled tool risk) and the credential half of P8 are done;
-P6's launch wiring and P8's token-proxy move wait for C1's workspace model; see
+P6's launch wiring and P8's token-proxy move wait for C1's workspace model. *2026-10-17:* P9a–d's four
+plugin targets hold the pure halves, P9e's SDK registry resolves every backend id with no fallback, and the
+four backends stay app-side. *2026-10-18:* P10 splits provider sign-in (a kit `AgentLoginFlow` on each
+manifest; storage, browser and brokers stay app-side), and the store keeps an unknown backend id instead of
+retargeting it. P11a moves the process host and approval round-trip cores into the SDK, with a defaulted
+host-factory seam. *2026-10-19:* P11b moves the five backend implementations into their plugins; each is
+built from the kit's `AgentBackendHost` plus its plugin's host data, and the app keeps thin adapters. See
 [§5.4](#54-progress) for the tracker and [§6](#6-risks-and-owner-decisions) for the owner decisions. Item A2 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-a-agent-runtime-in-the-sdk-needs-f2-staffed-first-alongside-b).
 Builds on A1 ([HYDRANGEA_RUNTIME_PORT.md](HYDRANGEA_RUNTIME_PORT.md), commit `bdc8d7269`).
@@ -533,13 +542,17 @@ In A2, **`BackendID` stays the closed `String` enum on the wire and in the store
   silently retargets a session. Change it to keep the session and surface the unavailable-backend
   state. Without that fix, a host that does not link a plugin cannot preserve a session that names
   it, and with the enum still closed the case cannot otherwise arise.
+  *2026-10-18 (P10):* done as option (b) of §5.4's P10 entry. A row whose stored id is unknown is not
+  loaded as a `Session`, is kept byte for byte, is surfaced at restore, and is deleted with its project.
 - **The `UnavailableBackend` stub is required even with a closed enum.** `hydrangead` builds may
   link a subset of plugins, so the factory stops being total.
   *Superseded by the owner, 2026-10-16:* no stub type (`AgentBackend.id` is static, so one stub cannot stand
   for nine ids). A registry miss is `notInstalled(backendID)`: `makeBackend` throws it, and the caller surfaces
   the session as unavailable. The app's `NucleicBackendRegistry` (P9a) and D1's `HydrangeadPluginRegistry`
   both answer that way; until P9e makes `AppStore.BackendFactory` able to carry it, the app's factory switches
-  log the miss and build the backend themselves (§5.4, P9a).
+  log the miss and build the backend themselves (§5.4, P9a). *2026-10-17 (P9e):* the factory is optional,
+  both switches resolve through the SDK `AgentPluginRegistry` with no fallback, and a miss surfaces the
+  session as unavailable with the `notInstalled` text.
 
 `BackendID.forModel` stays in Protocol, because iOS uses it. The registry consults descriptors
 first, so a plugin's `modelPrefixes` add routing without editing Protocol.
@@ -1146,7 +1159,8 @@ commits. P6 and P8 are M. Everything else is S.
     `RiskClassifierTests.hostFillsAdvertisedToolRisks`,
     `LeasedClaudeRunTests.leasedObsidianToolsCarryTheHostsDefaultRisk` and
     `codexReviewApprovalGoesThroughThePolicy`.
-- [~] **P8 Credentials and the token proxy: the credential half landed 2026-10-15, uncommitted.**
+- [x] **P8 Credentials and the token proxy: the credential half landed 2026-10-15; the token-proxy move
+  landed 2026-10-20 (see "P8 remainder" under P12 below).**
   - **Port.** `HydrangeaCredentialPort` gained `secret(_ kind: CredentialKind) async -> String?`, defaulted
     to nil (short-lived reads of static API keys; never a refresh token, never placed in a lease, log or
     fixture). `NucleicCredentialPort` serves `.openAIAPIKey` (`CodexControlAPIKeyStore`) and `.xaiAPIKey`
@@ -1558,9 +1572,524 @@ commits. P6 and P8 are M. Everything else is S.
     naming `ACPDecoder`, `GrokCommandLine`, `GrokHookConfig`, `GrokMCPConfig`, `ToolSearchOutput` and
     `GrokToolNames` will then need explicit imports. Retiring the `GrokMCPConfig+Nucleic` launch-spec helpers
     waits on `MCPLaunchSpec` leaving the tests.
-- [ ] P9d–P12: not started. Neither `GRDBMetadataStore`'s unknown-backend fallback (P9e) nor
-  `SessionController` needed a change for P9a–c: `SessionController` receives its backend from the
-  factory and never constructs one.
+- [~] **P9d Claude plugin target: landed 2026-10-17, committed in 315a2077b; the backend stays app-side.**
+  `hydrangea/Plugins/HydrangeaPluginClaude` depends on the kit, runtime and protocol, plus swift-crypto off Apple
+  platforms for the step boundary's transcript SHA-256 (the same condition as Codex). It has a library product
+  and `HydrangeaPluginClaudeTests`. The root `Package.swift` links it into `NucleicCore` and `NucleicCoreTests`.
+  Unlike P9a–c it was never re-exported.
+  - [x] **Moved by `git mv`** (`Sources/NucleicCore/Claude/` → the plugin). `ClaudeStreamDecoder.swift` is
+    verbatim plus `import HydrangeaProtocol`. `ClaudeDecisionMapping.swift` now returns the SDK's
+    `PermissionPromptReply` (`MCPApprovalServer.Reply` was already a typealias of it) and gains
+    `wireJSON(_:)`, Claude's encoding of that reply. `ClaudeStepBoundary.swift` is verbatim, made `public`
+    where the app reads it, with one data split: `HookAnswer.wireJSON(deferReason:)` takes the `defer`'s
+    `permissionDecisionReason` from the host. New `ClaudeCommandLine` holds `userMessageLine(for:)`,
+    `nativeLaunchArguments(blocking:)`, `isBackgroundWaitCutoff(_:)` and
+    `leasedAllowedTools(_:advertised:serverName:aliases:)`, cut from the backend's statics; the retired
+    worker spelling is now alias data. New `ClaudePlugin.manifest` is `"claude"` with `[.claudeCode]`.
+  - [x] **App adapters.** `Claude/ClaudeStepBoundary+Nucleic.swift` keeps Nucleic's defer wording
+    (`nucleicDeferReason`) and the old `HookAnswer.wireJSON()`, so the control-server route answers the same
+    bytes. `ClaudeCodeBackend`'s `userMessageLine`, `nativeLaunchArguments`, `isBackgroundWaitCutoff` and
+    `leasedAllowedTools` forward to `ClaudeCommandLine`; `leasedAllowedTools` passes
+    `qualifiedLegacyOrchestraWorkerToolName → qualifiedOrchestraWorkerToolName` as the alias. So
+    `LeasedClaudeRunTests`, `ProcessHostTests`, `ClaudeMCPLaunchTests`, `BackendLaunchGoldenTests` and
+    `RegisteredToolListGoldenTests` read unchanged. The `--mcp-config` document already comes from the lease
+    (`ToolServerWire`/`NucleicToolEndpoint`), so no MCP launch rendering was left to move.
+  - [x] **Tests.** `git mv` into `HydrangeaPluginClaudeTests`: `ClaudeStreamDecoderTests` (a private
+    `#filePath` `Fixtures` reads copies of `Fixtures/claude/01–04`; the monorepo copies stay for the app's
+    transcript tests) and `DecisionMappingTests` (a private `wireJSON()` forwards to
+    `ClaudeDecisionMapping.wireJSON`). `ClaudeStepBoundaryTests` is split like Codex's. Its pure tests (15)
+    are now a plugin file that reads the F4 evidence it needs, copied under `Fixtures/claude-midturn-resume`.
+    `RunSpec` and `ResumeSpec` gain `extensions: RunExtensions()`, and the defer test also pins the
+    host-supplied reason. The control-server route, the backend switch and resume-refusal tests (5) stay in
+    `NucleicCoreTests/ClaudeStepBoundaryTests.swift`; the route test now also pins Nucleic's defer wording.
+    New: `ClaudePluginTests` (5). Every moved expected value is unchanged.
+  - **Stayed app-side, and why** (per file):
+    - `Claude/ClaudeCodeBackend.swift`: approvals through `ApprovalCoordinator`/`adopt` (A3); the hostless
+      constructors over `ContainerManager`/`ProcessHost`/`ApprovalServerRegistry`/`MacVMManager`;
+      `ConflictCoordinator` and misroute text; product text (`nativeBackgroundToolDenial`, Obsidian and
+      knowledge allow-lists over `MCPApprovalServer` names); `Configuration.StepBoundarySetting`
+      (`NUCLEIC_STEP_BOUNDARIES`, a defaults key); `ContainerSpawnPhaseHooks`
+      (`NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID`) and `ContainerTurnActivityPublisher`; the token-proxy wiring; host
+      runs (P11); the launch region, not this slice's to cut.
+    - `Claude/ClaudeTokenProxy.swift` and `Claude/Translation/*`: they are app-type-free, but they spell the
+      queue label and `NUCLEIC_TRANSLATION_{OPENAI,XAI}_UPSTREAM`, which must become host data first. Their
+      tests also run only on Darwin today, and the Linux `URLSession` streaming leg is unproven (§6). The
+      proxy-lease half of `ApprovalServerRegistry` also waits on C1 D5/P6 (P8).
+    - `Claude/MCPApprovalServer.swift` and `Claude/ApprovalServerRegistry.swift`: owner decision 1 (P11).
+    - `Claude/ClaudeOAuth.swift`, `ClaudeCredentialBroker.swift` and `ClaudeLoginKeychain.swift`: P10.
+- [~] **P9e Registry fold, nil-safe factory, re-exports dropped: landed 2026-10-17, committed in 315a2077b.**
+  - [x] **SDK registry.** This lives in the kit (`Plugin/AgentPluginRegistry.swift`), not
+    `HydrangeaRuntime`, because it builds on the kit's `AgentPluginManifest`. `LinkedAgentPlugin` pairs a
+    manifest with its factory. `AgentPluginAvailability` is `.installed(plugin:)` or `.notInstalled(id)`.
+    `AgentPluginRegistryError.notInstalled(id)` is a `LocalizedError` whose description is
+    "<id> is not installed on this host". `protocol AgentPluginRegistry` requires `claims`, `log` and
+    `init(linking:log:)`. Its extension supplies `claims(of:)` (a second claim is a precondition failure),
+    `linked(_:log:)` (a `nil` entry is an unlinked plugin), `installed`, `availability`, `makeBackend(_:)
+    throws`, and `backend(_:)`, which logs a miss and answers `nil`. `NucleicBackendRegistry` is the app
+    conformer. Its `Error` and `Availability` are typealiases of the SDK types. It has
+    `linked(claude:codex:grok:acp:log:)` and keeps `install(_:factory:)`. `makeBackend(_:fallback:)` is
+    gone. D1's `HydrangeadPluginRegistry` is the other conformer-to-be (not touched here).
+  - [x] **`AppStore.BackendFactory` is `(Session) -> (any AgentBackend)?`.** It is optional rather than
+    throwing, so every existing test factory (non-optional closures and function values) converts unchanged.
+    `nil` means no linked plugin serves `session.backend`, and the five call sites surface it as follows:
+    - Session creation discards the worktree and transcript it just made and throws
+      `notInstalled`, so the new-chat path shows "New chat failed: <id> is not installed on this host".
+    - Reconstruction (`reconstructController` now `throws`): `installPreparedSession` keeps the row, sets
+      `lastError` to the text with `lastErrorSessionID`, and installs no controller; a transferred arrival
+      does the same.
+    - The context switch fails its offer with "The engine switch could not be completed: …".
+    - Compaction records "Could not compact this chat: …".
+    - Model selection for a new chat leaves the creation-time backend, sends nothing, and sets `lastError`
+      "New chat failed to start: …" with the session link.
+    Both factory switches are gone: `NucleicApp.swift` and `NucleicHeadless.swift` build the four factories
+    (Claude added) and return `NucleicBackendRegistry.linked(claude:codex:grok:acp:).backend(session.backend)`,
+    with no fallback. The app links every plugin, so only a host missing one behaves differently.
+  - [x] **Re-exports.** `ProtocolExports.swift` no longer re-exports `HydrangeaPluginCodex`/`ACP`/`Grok`
+    (Claude was never re-exported); the kit's re-export stays. Explicit imports were added where a file names
+    a plugin type. In `Sources/NucleicCore`: `ACP/ACPBackend`, `AppStore+Transfer`, `Claude/ClaudeCodeBackend`,
+    `Claude/MCPApprovalServer`, `Codex/CodexAppServerBackend`, `Codex/CodexExecBackend`,
+    `Codex/CodexGateOwnership+Nucleic`, `ConversationCompaction`, `DelegatedIntelligence`,
+    `Grok/GrokBuildBackend`, `Grok/GrokHookConfig+Nucleic`, `Grok/GrokMCPConfig+Nucleic`,
+    `Runtime/NucleicToolEndpoint` and `Runtime/NucleicBackendRegistry`. In `NucleicCoreTests`:
+    `BackendRegistryTests`, `ClaudeStepBoundaryTests`, `CodexAppServerBackendTests`,
+    `CodexGateOwnershipTests`, `CodexMCPArgsTests`, `CodexStepBoundaryTests`, `GrokMCPConfigTests`,
+    `RealCaptureDriftTests`, `RegisteredToolListGoldenTests` (one import line, supervisor ruling; golden
+    untouched), `Support`, `ToolSearchOutputTests` and `TranscriptTests`. `NucleicApp` names no plugin type.
+  - [x] **Tests.** New `AgentPluginRegistryTests` in the kit (4: each plugin builds its own ids; a missing
+    plugin is `notInstalled` with the sentence and logs once; an installed one resolves silently; an empty
+    registry). `BackendRegistryTests`: the fallback assertions became the `backend(_:)` path (same log text
+    prefix, `nil` instead of a fallback backend), plus `claudeResolvesToThePlugin` and
+    `aRemovedClaudePluginAnswersNotInstalled`. The new `UnavailableBackendSessionTests` suite in the same
+    file covers both paths. A new chat on an unlinked backend throws `notInstalled` and leaves no summary. A
+    restored session keeps its row, surfaces "<id> is not installed on this host" linked to the session, and
+    gets no controller.
+  - [x] **Validation (Linux scratch container `swift:6.3-noble`, `-j 2`, the shared tree).** The SDK `swift build
+    --build-tests` passes. `swift test --filter 'PluginKit|HydrangeaRuntime|WorkspaceRuntime|Codex|Grok|ACP|Claude|Registry'`
+    passes 314 tests in 50 suites: the Claude plugin plus the kit registry are 45 / 5, and the P9a–c filter
+    reads 269 / 44. `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks; it covers every edited
+    NucleicCore file (`AppStore`, `NucleicHeadless`, the registry, the backends and the adapters), with no new
+    warning in them. Purity reads 180 / 8 with zero hits under `hydrangea/Plugins` (with `--include-tests` too).
+    Convergence is 549 PASS / 0 DRIFT, the protocol-abi corpora are byte-identical (541 files), and
+    `HydrangeaProtocol` did not change. The root package's checkouts must sit on container-local disk:
+    the share is case-insensitive, so the GRDB/swift-protobuf/argument-parser clones fail with "File exists".
+    Darwin: **not run (VMs disabled)**. CI must pass these, from the repo root with `GIT_CONFIG_COUNT=0`:
+    `swift build --build-tests -j 2`; `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`; and
+    `swift test --no-parallel -j 2 --filter 'BackendRegistry|UnavailableBackendSession|ClaudeStepBoundary|ClaudeMCPLaunch|LeasedClaudeRun|FakeClaudeContract|ProcessHost|RealCaptureDrift|Transcript|StepBoundaryFlag|CodexStepBoundary|CodexMCPArgs|CodexGateOwnership|CodexAppServerBackend|GrokMCPConfig|ToolSearchOutput|BackendLaunchGolden|RegisteredToolListGolden|NucleicBackendHostThreading|OrchestraRebind|OrchestraRestartRecovery|KnowledgeExposure'`
+    (the last three exercise the optional `BackendFactory` through test factories), plus `make dev`.
+  - **Not done in P9e, and why.** `GRDBMetadataStore`'s `BackendID(rawValue:) ?? .claudeCode` (~`:2611`)
+    was not in this slice's write scope; it needs its own slice to keep an unknown id and surface it through
+    the same `notInstalled` path. *Done in P10 (2026-10-18).* `SessionController` needed no change, because it receives its backend from
+    the factory.
+- [~] **P10 Provider sign-in split, and the unknown-backend fix: landed 2026-10-18, committed in 789e4a663.** The owner
+  allowed the pure parts of provider login to move within A2.
+  - [x] **Kit protocol** (`HydrangeaPluginKit/Plugin/AgentLoginFlow.swift`, additive). `AgentLoginFlow` has:
+    - `credentialKind`;
+    - `redirect: AgentLoginRedirect` (loopback host and path, an optional fixed port, an optional
+      provider paste page);
+    - `credentialFile: any AgentCredentialFileCodec`;
+    - `makePKCE() -> AgentLoginPKCE` (verifier, challenge, state, optional OIDC nonce);
+    - `authorizationURL(pkce:redirectURI:)`;
+    - `exchangeRequest(code:pkce:redirectURI:) throws -> URLRequest`, which throws `stateMismatch` for a
+      bad pasted `code#state`, with `decodeExchange(_:now:)`;
+    - `refreshRequest(refreshToken:)` with `decodeRefresh(_:now:refreshToken:)`;
+    - `refreshRejected(status:)`.
+
+    `AgentCredentialFileCodec` has `homeRelativePath`, `isValidLogin`, `freshness`, `shouldReplace` and
+    `refreshToken`. A protocol extension drives one round-trip over a host `AgentLoginTransport`:
+    `exchange(code:pkce:redirectURI:transport:now:)` throws `AgentLoginError` (`network`, `httpStatus`,
+    `malformedResponse`, `stateMismatch`; the descriptions are the old ones, word for word), and
+    `refresh(refreshToken:transport:now:)` answers `AgentLoginRefreshOutcome`
+    (`refreshed`/`invalidGrant`/`transientFailure`). `AgentPluginManifest` gains
+    `loginFlow: (any AgentLoginFlow)?`, defaulting to nil. Its `==` is now hand-written and compares name,
+    backends and the flow's credential kind. The Claude, Codex and Grok manifests vend `ClaudeLoginFlow`,
+    `CodexLoginFlow` and `GrokLoginFlow`; ACP has none.
+  - [x] **Moved by `git mv`.** `Sources/NucleicCore/Claude/ClaudeOAuth.swift` →
+    `HydrangeaPluginClaude/ClaudeOAuth.swift`, `Codex/CodexOAuth.swift` → `HydrangeaPluginCodex/`, and
+    `Grok/GrokOAuth.swift` → `HydrangeaPluginGrok/`. Each keeps its public API, so the brokers read
+    unchanged:
+    - `OAuthError` is a typealias of `AgentLoginError`, and `Transport` of `AgentLoginTransport`.
+    - `PKCE` gains `.login` and an init from the kit form.
+    - `exchange` and `refresh` go through the flow's request builders and decoders, so the app and a
+      headless host share one code path.
+    - Claude's refresh logging takes a `HydrangeaLogSink`. The broker passes `NucleicLogSink.claudeAuth`,
+      so the "claudeauth" lines are unchanged. `claudeAuthLog` now lives in `ClaudeCredentialBroker.swift`.
+    - `CodexOAuth.base64URL`/`base64URLDecode` and `GrokOAuth.base64URL`/`base64URLDecode` are public,
+      because app tests build JWTs with them.
+    - The vendor constants (client ids, endpoints, scopes, `claude.ai`/`auth.openai.com`/`auth.x.ai`, the
+      Codex 1455 port, the Grok `referrer`) stay in the plugins: they are the provider's, and the purity
+      gate accepts them. The only Nucleic words left were in comments, which were reworded.
+  - [x] **New codecs in the plugins.** Each is over `HydrangeaProtocol`'s `*CredentialFormat`:
+    - `ClaudeCredentialFile` adds `accessToken` and `refreshMaterial`, cut from `ClaudeLoginKeychain` and
+      `ClaudeCredentialBroker`, which now forward.
+    - `CodexCredentialFile` adds `subscriptionPlanType`, cut from `CodexAuthFile`, which forwards.
+    - `GrokCredentialFile` adds `accountLabel`, cut from `GrokAuthFile`, which forwards.
+  - [x] **Package.** swift-crypto off Apple platforms is added to `HydrangeaPluginGrok` (the PKCE SHA-256)
+    and to the Claude and Grok test targets (their OAuth tests hash). Codex had it already.
+  - **Stayed app-side, and why.**
+    - `ClaudeLoginKeychain`: the Keychain/`SecretStores` item, the Linux `.credentials.json` hub,
+      `NUCLEIC_DISABLE_LOGIN_SYNC`, and export into session homes. This is storage, and it is host policy.
+    - The three brokers: the FIFO gate, the mesh refresh lease, `open(1)`/`NSWorkspace`, the paste prompt,
+      remote capture and the user-facing wording ("Nucleic could not open a local sign-in listener…").
+      This is product behaviour.
+    - `OAuthLoopback` (`Network.framework`): the listener is the host's.
+    - `CodexAuthFile` and `GrokAuthFile`: file I/O, the Grok CLI's `flock`, `SecretFile` modes, `GROK_HOME`
+      and the kill switch. They now delegate their pure reads to the plugin codecs.
+    - `AgentLoginCoordinator`: the UI and remote-login transport.
+
+    The app's construction sites (`NucleicApp.swift`, `NucleicHeadless.swift`, `AppStore`) needed no
+    change, because the broker inits' defaults carry the log sink.
+  - [x] **Tests.** `git mv` `ClaudeOAuthTests`, `CodexOAuthTests` and `GrokOAuthTests` into the plugin test
+    targets. Every expected value is unchanged; only the accessor targets moved, for example
+    `ClaudeLoginKeychain.accessToken(json)` → `ClaudeCredentialFile().accessToken(json)` and
+    `CodexAuthFile.lastRefresh` → `CodexCredentialFile().freshness`. `FoundationNetworking` imports were
+    added for Linux. Claude's two `OAuthLoopback` cases need the app listener, so they were split into
+    `NucleicCoreTests/OAuthLoopbackTests.swift`. New tests:
+    - `AgentLoginFlowTests` (kit, 5): the exchange classification, refresh dead-lineage versus transient,
+      the loopback URI, and manifest equality.
+    - `ClaudeLoginFlowTests` (7), `CodexLoginFlowTests` (5) and `GrokLoginFlowTests` (5): flow parity with
+      the OAuth types (URL, request bodies, decoders as JSON-equal) and the codecs over decoded output.
+
+    `AgentLoginCoordinatorTests`, `CodexAuthFileTests` and `GrokAuthFileTests` gain plugin imports only.
+  - [x] **Unknown stored backend id** (`Persistence/GRDBMetadataStore.swift`). The choice is (b), not (a).
+    `Session.backend` is the closed `BackendID`, so a `Session` cannot carry an id this build does not know
+    without naming some other backend. A raw string beside the enum would still hand every consumer a
+    fake backend. The `backend` column already stores the raw string, so no column or migration is
+    needed.
+    - `SessionRow.toSession()` returns nil for an unknown id instead of `.claudeCode`.
+    - `loadSession(id:)`, `loadSessions(projectID:)` and `loadAllSessions()` skip the row. Nothing loads
+      it, so nothing re-saves it, and the row survives byte for byte.
+    - New `loadUnavailableBackendSessions() -> [UnavailableBackendSession]` (id, project, title, raw id).
+    - `AppStore.loadSessions` sets `lastError` to "<title>: <raw id> is not installed on this host" for
+      the first such row in an active project. The text is the same sentence as `notInstalled`. It calls
+      through `(database as? GRDBMetadataStore)`, so `SessionMetadataStore` is untouched.
+    - `deleteProject(id:)` also deletes the project's unknown-id rows, because `AppStore.deleteProject`
+      deletes sessions one by one from `loadSessions(projectID:)`, which now skips them.
+    - Write paths checked: `saveSession` upserts only loaded sessions. The `UPDATE session SET …` owner
+      and generation passes touch columns by id and never rewrite `backend`. `writeArrivedSession` only
+      inserts an arrived session or updates a tombstoned one. No maintenance pass deletes rows it did
+      not load.
+    - New `UnknownBackendPersistenceTests` (3): a byte-for-byte row survives a full load/save cycle and is
+      reported raw; a project holding only unknown-id rows is deleted with no orphan, while another
+      project's row stays; a restore surfaces "newer: future-agent is not installed on this host",
+      shows no sidebar row, and leaves the row unchanged.
+    - **Not done:** an unknown raw id gets no sidebar row. Every summary carries a `BackendID`, so
+      showing one needs the open-ID conversion (§4.2). Until then `lastError` is the surface. P11, or
+      whichever slice next touches `SessionMetadataStore`, should lift `loadUnavailableBackendSessions` onto
+      the protocol and drop the cast.
+  - [x] **Spellings made host data** (no behaviour change):
+    - `TranslationTarget.forSKU(_:overrideKeys:environment:)` takes `UpstreamOverrideKeys`.
+    - The old `forSKU(_:environment:)` lives in the new app-side
+      `Claude/Translation/TranslationHostSpellings.swift` and passes `.nucleic`
+      (`NUCLEIC_TRANSLATION_OPENAI_UPSTREAM`/`_XAI_UPSTREAM`), so every caller and the tests read
+      unchanged.
+    - The token proxy's upload-pump queue label (`xyz.blakeslee.nucleic.claude-token-proxy.upload-pump`) is
+      `ClaudeTokenProxy.uploadPumpQueueLabel` in the same file, passed into both `BoundPairUploadPump`
+      legs.
+
+    `ClaudeTokenProxy.swift` and `Translation/*` now spell no brand word outside that file (comments
+    included).
+  - [x] **Validation** ran in a Linux scratch container (`swift:6.3-noble`, `-j 2`):
+    - SDK `swift build --build-tests` passes.
+    - `swift test --filter 'PluginKit|Codex|Grok|Claude|OAuth|Login|Registry'` passes 241 tests in 32
+      suites.
+    - `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` type-checks, with no warning in an edited file.
+    - `NucleicCoreTests` is Darwin-only in the root manifest. The new and edited test files were
+      type-checked with `swiftc -typecheck` against the built modules. They are clean apart from
+      `AgentLoginCoordinatorTests`, whose existing `URLRequest`/`#require(state(…))` lines fail only on
+      Linux.
+    - Purity is 180 / 8, with zero hits under `hydrangea/Plugins` (with `--include-tests` too).
+    - Convergence is 549 PASS / 0 DRIFT, and the protocol-abi corpora are byte-identical (541 files).
+    - Darwin: **not run (VMs disabled)**. CI must pass these, from the repo root with `GIT_CONFIG_COUNT=0`:
+      - `swift build --build-tests -j 2`
+      - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+      - `swift test --no-parallel -j 2 --filter 'OAuthLoopback|ClaudeCredentialBroker|ClaudeLoginKeychain|CodexAuthFile|GrokAuthFile|AgentLoginCoordinator|CredentialMesh|ProviderCredentialSync|CredentialPortContract|UnknownBackendPersistence|GRDBMetadataStore|UnavailableBackendSession|BackendRegistry|TranslationEngine|TranslationProxyIntegration|BackendLaunchGolden|AgentEnvironmentGolden'`
+      - in `hydrangea/`, the plugin filter above
+      - `make dev`
+      - a manual sign-in smoke for each provider
+  - **For P11** (what still spells the host, so Claude's backend and proxy cannot move yet):
+    - `ClaudeCodeBackend.Configuration.StepBoundarySetting.envKey = "NUCLEIC_STEP_BOUNDARIES"` (plus its
+      defaults key).
+    - `ContainerSpawnPhaseHooks.environmentKey = "NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID"` (`ClaudeCodeBackend.swift:258`).
+    - Moving the proxy: `ClaudeTokenProxy.uploadPumpQueueLabel` and `TranslationTarget.UpstreamOverrideKeys`
+      become init or configuration parameters of the plugin's proxy, and the app passes
+      `TranslationHostSpellings`' values. `forSKU`'s wrapper stays app-side.
+    - The proxy's credential reads (`TranslationCredentials`) move behind the credential port (P8).
+    - The proxy tests still need a Linux streaming leg. `BoundPairUploadPump`'s corelibs leg compiles,
+      but `TranslationProxyIntegrationTests` are Darwin-only.
+    - `ClaudeCredentialBroker` could drive `ClaudePlugin.manifest.loginFlow` (the kit driver) instead of
+      `ClaudeOAuth`; the same holds for Codex and Grok. That is a no-op today and is left for when D1's
+      headless refresh needs it.
+- [x] **P11a implementation built (2026-10-18, committed in 92eab9d5e0); validation below.**
+  - `git mv Sources/NucleicCore/ProcessHost.swift` →
+    `hydrangea/Sources/HydrangeaRuntime/Host/AgentProcessHost.swift`. The SDK owns spawn, cwd/env,
+    stdin, stdout/stderr framing, `LineSplitter`, `ActivityClock`, exit observation, bounded shutdown,
+    descendant-tree escalation and resource sampling. The app's small `ProcessHost` adapter supplies
+    login-shell PATH/environment policy. The existing Windows process mechanics are available under
+    `Runtime/Host/WindowsProcessSupport.swift`; the app's `Windows/{WindowsSupport,WindowsSignals,
+    ProcessTree}.swift` originals remain because other app process sites use them and their product
+    commentary is app-owned. Platforms without child processes fail explicitly on launch.
+    The Windows broker's synchronous `ChildProcess(spec:)` stays as an app convenience initializer
+    over the public SDK class, preserving environment policy without changing the broker.
+  - `withTimeout` lives in Runtime/Host; `AFMRequestQueue.swift` forwards. WorkspacesDarwin can depend
+    on Runtime without a cycle, so its W5 framing and timeout copies now forward to the SDK originals.
+  - `HydrangeaToolServer.MCPServerCore` owns token/session binding, request/response framing, MCP
+    initialize/ping/list/call dispatch and the approval round-trip. `approve` is the only built-in tool.
+    The existing D1 `ToolEndpointServer` shares the approval schema/round-trip. The app registers its
+    complete product listing and dispatch through `ApprovalServerRegistry.registerHostTools`.
+    Product descriptions, schemas and execution bodies remain byte-identical; listener lifecycle,
+    transport-pressure logging, bridging, product routes and skip behavior remain app-side. The Claude
+    hook consumes the plugin's `HookCall`/`HookAnswer` directly, with app defer wording supplied as data.
+  - `BackendHostFactory: HydrangeaRuntimeHost` adds `makeProcessHost() -> AgentProcessHost`.
+    Credentials, workspace exec and approval/tool-server supply use the inherited ports, avoiding a
+    Runtime → ToolServer cycle. All five backend constructors accept an optional factory; the existing
+    public call shapes and app defaults keep working. Explicit `host` wins for runtime ports; a supplied
+    factory supplies process launch. No spawn/prewarm/promotion regions changed in this slice.
+  - `NucleicToolEndpoint` binds the session to the SDK core without changing its lease construction.
+    The tool-endpoint lease corpus, launch goldens and tool-list expected values remain unchanged.
+    The tool-list golden has Linux-only import compatibility additions; its 104 entries and SHA prefix
+    `625b4866bb83f2f9` remain pinned. Four portable process tests were split into RuntimeTests;
+    new tests cover environment removal, cwd/stdin/stderr, timeout, token isolation/revocation and framing.
+  - Validation: Linux scratch `swift:6.3-noble`, `-j 2`, SDK scratch `hydrangea/.build/a2p11a`, root
+    scratch `.build/a2p11a-root`. The full SDK build passed; all nine new/moved process/MCP tests compiled.
+    The filtered test run stalled under shared container-host pressure before reporting results.
+    The root build initially lacked sqlite headers (installed), then saw the older Runtime module before
+    the final public `ChildProcess` compatibility initializer was added. That stale build was stopped.
+    Per the supervisor, final incremental SDK/root verification and the root golden-test type-checks
+    are deferred to the integrated wave verifier; no passing test-run count is claimed. Intended SDK
+    command: `swift test --package-path hydrangea --scratch-path hydrangea/.build/a2p11a
+    --disable-index-store --disable-xctest -j 2
+    --filter 'Runtime|ToolServer|ProcessHost|Approval|PluginKit|Claude|Codex|Grok|ACP'`.
+    Root: `GIT_CONFIG_COUNT=0 NUCLEIC_CHANNEL=dev swift build --target NucleicCore
+    --scratch-path .build/a2p11a-root --disable-index-store -j 2`.
+    The root manifest gained only the two ToolServer dependencies (applied by the supervisor);
+    SwiftPM's generated Package.resolved originHash is left for supervisor reconciliation.
+  - **Finding (wave 20 verifier, Linux):** corelibs-Foundation's `FileHandle.readabilityHandler` never
+    delivers the final chunk or EOF (a 300 KB `sh` pipeline stalled at 270,336 bytes with the child
+    exited), so the moved `ChildProcess.lineStream` hung `largeLineIsNotTruncatedAndStreamContinues` and
+    `environmentPolicyRemovalsCwdAndStdio`. Fixed: under `#if os(Linux)` the stream reads with blocking
+    `availableData` on a detached thread into the same `LineSplitter`/`ActivityClock`, flushing the
+    partial tail at EOF; the Darwin `readabilityHandler` path is unchanged. Linux RuntimeTests then pass
+    126/126 and every AgentProcessHost/ProcessHostPolicy test carries `.timeLimit(.minutes(1))`.
+    The scratch container was stopped/removed and both build scratch directories were deleted.
+    Purity is unchanged
+    at 180 hits / 8 unclassified (the strict command still exits nonzero for the existing eight);
+    moved code has zero brand hits. Convergence: 549 PASS / 0 DRIFT; 541 ABI fixture files byte-identical.
+  - Darwin (CI only; no VM used): from the root, `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`,
+    `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`, then
+    `swift test --no-parallel -j 2 --filter 'ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|RegisteredToolListGolden|BackendLaunchGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary'`;
+    in `hydrangea/`, `swift test -j 2 --filter 'Runtime|ToolServer|ProcessHost|Approval|PluginKit|Claude|Codex|Grok|ACP'`;
+    then `make dev`.
+- [x] **P11b built (2026-10-19, uncommitted); validation below.**
+  - **Moves** (`git mv`, then edited in place; the moved files have zero purity hits):
+    - Claude: `Sources/NucleicCore/Claude/ClaudeCodeBackend.swift` → `hydrangea/Plugins/HydrangeaPluginClaude/`.
+    - Codex: `Codex/CodexAppServerBackend.swift` and `Codex/CodexExecBackend.swift` → `HydrangeaPluginCodex/`.
+    - Grok: `Grok/GrokBuildBackend.swift` → `HydrangeaPluginGrok/`.
+    - ACP: `ACP/ACPBackend.swift` and `ACP/ACPAgent.swift` (the four built-in profiles, plus
+      `ACPAgent.custom(executable:arguments:)` for the user's agent) → `HydrangeaPluginACP/`.
+  - **What a plugin backend is built from.** Each backend has one designated initializer,
+    `init(configuration:backendHost:hostData:)`. The `backendHost:` label is required, so it never
+    collides with the app's legacy initializers. The pieces, all in the plugin kit unless noted:
+    - `AgentBackendHost` (`Backend/AgentBackendHost.swift`). It carries:
+      - the runtime host's ports when one is threaded (approval policy, credentials, workspace exec,
+        tool endpoint, edit gate);
+      - otherwise the embedder's own ports, each built at most once, on first use;
+      - the host-run launcher (`AgentHostRunLauncher`; `AgentProcessHost` and the app's `ProcessHost`
+        conform);
+      - the backend's own approval broker;
+      - A3's adoption seam (`AgentLeaseAdoption`);
+      - a log sink and the host's product policy.
+
+      `init(factory:approvals:adoption:log:policy:)` builds it from a `BackendHostFactory`, whose
+      process host launches host runs. `leaseRun(_:backend:placement:host:callbacks:)` lets the host
+      adopt, then leases with `PlatformToolGrants(run)` and the host's run scope. The file also adds
+      `ContainerSpec.relayedControlSocketPath` and `EditClearance.agentRefusal`.
+    - `AgentHostPolicy` (`Backend/AgentHostPolicy.swift`) holds the host's guards, wording and run scope
+      as data. Its defaults are a host with no product policy. It covers:
+      - the lease extensions, and the native roles to block without a lease;
+      - the project-scope guard (`AgentScopeProbe`) and the unlockable-write refusal;
+      - ask-time edit arbitration (`AgentEditArbitration`) and explicit-decision calls;
+      - external-MCP permission, the host-run environment and its cleanup, the debug-stderr key;
+      - the abnormal-exit and container-kill wording;
+      - the gated server name, the handshake client name, the instructions label and the ended-session
+        edit refusal;
+      - the step-boundary launch value.
+    - `AgentModelProxy` and `AgentEventPort` (`Backend/AgentModelProxy.swift`). The first is the token
+      proxy as a port: host and container spawn environments, and shutdown. The second is the ordered,
+      synchronous hand-off from leased tools into a run's event stream.
+    - `StepBoundarySwitch` (`Steps/StepBoundarySwitch.swift`), the tri-state developer switch. The app
+      keeps `NUCLEIC_STEP_BOUNDARIES` and `nucleic.runtime.stepBoundaries` as `StepBoundarySetting` and
+      hands its `launchValue` to each backend as `AgentHostPolicy.stepBoundaries`. A configuration's
+      `stepBoundarySetting` is `nil` until a caller sets it, and the backend resolves `nil` from its host.
+    - Per-plugin host data:
+      - `ClaudeHostData`: the resume mapping, context-window arguments, pre-allowed host tools and
+        aliases, the permission/host-exec/skippable tool names, the four refusals, the prewarm switch, the
+        two private-file prefixes, the model proxy, the step-hook route (`ClaudeStepHookHost`,
+        `ClaudeStepHookServer`) and the `system/init` line observer.
+      - `CodexHostData` and `CodexSandbox`: the resume mapping, context window, developer instructions,
+        the container `PreToolUse` gate, `max` effort, the hostless plan, lock-system membership and
+        host-run leasing. `CodexSandbox` is the in-container isolation contract, which the app's
+        `CodexRuntimeEnvironment` now forwards to.
+      - `GrokHostData`: the resume mapping, effort mapping, hook naming, MCP markers, hook route and
+        denial wording.
+      - `ACPHostData`: the resume mapping.
+  - **App side: adapters only.** `Claude/ClaudeCodeBackend+Nucleic.swift`, `Codex/CodexBackends+Nucleic.swift`,
+    `Grok/GrokBuildBackend+Nucleic.swift` and `ACP/ACPBackend+Nucleic.swift` each hold a public typealias, the
+    legacy initializers (every existing call shape still compiles), the Nucleic statics the app and its tests
+    use, and the `.nucleic` host data.
+    - `NucleicBackendServices` and `AgentHostPolicy.nucleic(conflictCoordinator:)`, in
+      `Runtime/NucleicBackendRegistry.swift`, turn the app's services into the backend host. The result is
+      what each backend used to resolve for itself:
+      - without a runtime host, a private `NucleicToolEndpoint` and `NucleicWorkspaceExec` over the
+        backend's services;
+      - the misroute guard and edit arbitration on the backend's own `ConflictCoordinator`.
+    - `NucleicToolEndpoint.Adoption` is the app's adoption seam, and `NucleicClaudeStepHooks` resolves the
+      lease's `MCPApprovalServer` for Claude's hook. No backend casts to an app type any more.
+    - The token proxy stays app-side as `NucleicClaudeModelProxy` in the Claude adapter, its code moved
+      unchanged out of the backend. `Claude/ContainerSpawnSupport.swift` keeps `ContainerTurnActivityPublisher`
+      and `ContainerSpawnPhaseHooks`, so `NUCLEIC_INTERNAL_SPAWN_ATTEMPT_ID` stays app-side; the plugin only
+      observes spawn phases through the workspace port.
+    - Both factory switches (`NucleicApp`, `NucleicHeadless`) pass `hostFactory: runtimeHost`. The factory's
+      process host has the same login-shell policy as `ProcessHost()`, so host runs launch as before.
+  - **Container token-proxy attribution, per lessee** (closes C3 A6's first-lessee limitation).
+    `ApprovalServerRegistry.acquireTokenProxy(…session:…)` keeps a counted lessee set per container
+    (`TokenProxyLessees`). The shared listener reports each serve to every current lessee, and release takes
+    the session.
+  - **Metadata store.** `SessionMetadataStore.loadUnavailableBackendSessions()` is a requirement with a
+    defaulted `[]`. `GRDBMetadataStore`'s existing method witnesses it, and `AppStore.loadSessions` drops its
+    `as? GRDBMetadataStore` cast.
+  - **Deliberate differences**, all behavior-neutral in production:
+    - Claude collects its harness environment through the kit's merge, which refuses a second claim as
+      before but no longer logs the collision under `mcp.harness`.
+    - The never-started `MCPApprovalServer.stop()` fallback at Claude shutdown is gone.
+    - A shared container's proxy serves are attributed to every current lessee, not only the first.
+    - Read directly, `Configuration().stepBoundaries` is `false` until set; backends resolve an unset value
+      from their host, which in the app is the same launch value as before.
+    - The app's `PlatformToolEventPort` is now unused; `AgentEventPort` replaced it.
+    - The `#if os(macOS)` and `#if canImport(Network)` regions cannot compile on Linux. They were reviewed
+      by eye, and a scan confirmed that every type the plugins' macOS-only regions name is defined in an
+      SDK or plugin module the plugin can see.
+  - **Tests added.**
+    - SDK: `AgentBackendHostTests` (13), `ClaudeBackendHostTests` (4), `CodexHostDataTests` (7),
+      `GrokHostDataTests` (4) and `ACPHostDataTests` (5). `ClaudeBackendHostTests` includes a backend built
+      from a `BackendHostFactory` running a real child process (a shell script replaying
+      `01-simple-turn`) through the lease, launch, model proxy and teardown. The four plugin test targets
+      gained the `HydrangeaTestSupport` dependency.
+    - App: `eachContainerLesseeIsAttributedToItsOwnSession` and (Network-only)
+      `theRegistryAttributesASecondLesseeToItsOwnSession` in `BrokerCredentialAttributionTests`.
+  - **Goldens and gates.** No golden file or expected value changed: `BackendLaunchGoldenTests`,
+    `AgentEnvironmentGoldenTests`, `RegisteredToolListGoldenTests` (104 entries, `625b4866bb83f2f9`),
+    `ClaudeMCPLaunchTests`, `LeasedClaudeRunTests`, the tool-endpoint lease golden, the step-boundary suites
+    and the fake-CLI and prewarm contract tests are untouched. Purity is unchanged at 180 hits / 8
+    unclassified, with zero hits under `hydrangea/Plugins` and in the plugin tests. Convergence is
+    549 PASS / 0 DRIFT, and the 541 ABI fixture files are byte-identical.
+  - **Validation (Linux, `swift:6.3-noble` scratch containers, container-local copies, `-j 2`).**
+    - SDK: `swift build --build-tests` passed, and `swift test --no-parallel --filter
+      'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry'` passed 480 tests in 77 suites.
+    - Root: `NUCLEIC_CHANNEL=dev swift build -j 2 --target NucleicCore` passed.
+    - App tests: `NucleicCoreTests` is Darwin-only, so its files were type-checked together with
+      `swiftc -typecheck` against that Linux build (264 of 266 files; `MacVMTests` imports CoreGraphics
+      unguarded, and `AgentLoginCoordinatorTests` fails on Linux for the reasons noted under P10). All
+      41 files that name a moved backend, its statics or the registry type-check. The 73 errors that
+      remain, in 17 files, are Linux-platform ones: `URLRequest` without FoundationNetworking, Glibc socket
+      and `posix_spawn` types, the macOS-only VM and container-engine types, and corelibs' `Data.split`
+      and `withLock` inference. None comes from P11b.
+  - **Darwin (CI only; no VM used).** From the root:
+    - `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`
+    - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+    - `swift test --no-parallel -j 2 --filter 'BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary|CodexStepBoundary|StepBoundaryFlag|FakeClaudeContract|FakeGrokContract|FakeACPContract|BackendPrewarmContract|PrewarmControllerReuse|BrokerCredentialAttribution|ClaudeTokenProxy|TranslationProxyIntegration|CodexAppServerBackend|CodexRuntimeEnvironment|CodexMCPArgs|GrokMCPConfig|ACPMCPServers|RunSpecCompat|KnowledgeExposure|ObsidianMCP|HostExecCwdRecording|ContainerSpawnDeadline|WorkspaceExecAdapter|NucleicBackendHostThreading|BackendRegistry|BackendRouting|UnknownBackendPersistence|SessionController|OrchestrationMode|LinuxContainerExec|ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|TranscriptActivityLine'`
+    - in `hydrangea/`, `swift test -j 2 --filter 'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry'`
+    - then `make dev`, and a host and a container turn for each provider.
+- [x] **P12 and A2 DONE (2026-10-20, uncommitted), pending the Darwin CI leg.**
+  - **P8 remainder: the token proxy is the Claude plugin's.**
+    - Moves (`git mv`, then edited in place): `Sources/NucleicCore/Claude/ClaudeTokenProxy.swift` →
+      `hydrangea/Plugins/HydrangeaPluginClaude/ClaudeTokenProxy.swift`, and every `Claude/Translation/*`
+      file except `TranslationHostSpellings.swift` (`AnthropicWire`, `OpenAIResponsesSSEBridge`,
+      `OpenAIResponsesTranslator`, `OpenAIResponsesWire`, `TranslatingUpstream`, `TranslationCredentials`,
+      `TranslationEffort`, `TranslationErrors`, `TranslationTarget`, `TranslationTokenEstimator`,
+      `XAIMessagesShim`) → `HydrangeaPluginClaude/Translation/`. Tests: `ClaudeTokenProxyTests`,
+      `ClaudeTokenProxyTransportTests` and `TranslationEngineTests` → `hydrangea/Tests/HydrangeaPluginClaudeTests/`.
+    - The model proxy: the app's former `NucleicClaudeModelProxy` is now the plugin's `ClaudeModelProxy`
+      actor (`ClaudeModelProxy.swift`, the same code), the backend's `AgentModelProxy`. It is built from a
+      `ClaudeModelProxyHost`, which carries every host-spelled piece as data: the mediated OAuth token
+      provider, the token-proxy switch, a `TranslationTarget.Resolver` over the host's override keys, the
+      credential port the translated host lanes read, the translated placeholder key, the container's
+      in-guest base URL, the upload pump's queue label, the auth log sink, the A6 credential-served observer,
+      and the container listener as a `ClaudeContainerModelProxyLeasing` port.
+    - What stays app-side: `ApprovalServerRegistry`'s proxy half, behind that leasing port. The app's
+      `NucleicContainerModelProxyLeases` forwards to `acquireTokenProxy`/`tokenProxyIsActive`/`releaseTokenProxy`,
+      so per-lessee attribution is unchanged. `TranslationHostSpellings.swift` keeps the
+      `NUCLEIC_TRANSLATION_*` keys, `TranslationTarget.nucleicResolver`, the upload-pump label and the app's
+      overloads: `ClaudeTokenProxy(tokenProvider:upstream:)` (auth log and label), `TranslationTarget.forSKU(_:environment:)`,
+      and `TranslatingUpstream.make`/`makeDispatching` without `resolveTarget:`. App call sites compile
+      unchanged; the overloads formerly in `NucleicRuntimeAdapters.swift` moved there.
+      `ClaudeModelProxyHost.nucleic(...)` in `ClaudeCodeBackend+Nucleic.swift` builds the host.
+    - Plugin API changes: the proxy's designated init gains a defaulted `uploadPumpQueueLabel:`, and
+      `TranslatingUpstream.make(…)`/`makeDispatching(…)` gain a required `resolveTarget:`, so the engine's
+      per-request re-resolution reads the host's keys. `makeDispatching`, `ActiveTranslationTargets` and
+      `liveProviderUpstream` are public. The kit gains `ContainerSpec.relayedModelProxySocketPath`
+      (additive).
+    - **The Linux streaming leg.** `LoopbackHTTPFake` (NIO) replaces the Darwin-only BSD-socket servers.
+      The live-transport tests now run on both platforms: the 8 MiB burst into a slow consumer, a 3 MiB
+      upload pumped to the upstream byte for byte with a streamed response back, 16 concurrent 1 MiB
+      uploads, a bodyless request, and (new) a chunked upload past the body cap that must fail without
+      hanging. The test target gained `NIOCore`/`NIOPosix`.
+    - **Two Linux-only proxy defects found by the leg and fixed; Darwin is unchanged.**
+      1. corelibs' `URLSessionTask.suspend()`/`resume()` makes libcurl re-deliver bytes, duplicating SSE
+         content: the 8 MiB burst arrived as 14–93 MB in about 2 of 12 runs, and one run crashed. Under
+         `FoundationNetworking` the bridge never suspends and buffers up to its 64 MiB hard cap (30/30
+         green after the fix).
+      2. corelibs runs every `URLSession` in a process on one shared work queue and reads an `httpBodyStream`
+         synchronously from libcurl's callback on it. The Linux `InputStream` upload adapter blocked that
+         queue while it waited for the client's next chunk. That deadlocked an in-process client (the
+         concurrent-upload test hung in about half its runs) and, in production, would head-of-line-block
+         all of the process's `URLSession` traffic. On Linux the live upstream now collects a declared body,
+         inside the 32 MiB body cap and the input budget the transport already reserved, and sends it as
+         `httpBody`. The adapter is deleted; Darwin keeps the bound-stream-pair pump.
+
+      Both defects are recorded as `CorelibsURLSessionProxyGotcha` in the graph.
+    - `TranslationProxyIntegrationTests` and `CredentialPortContractTests` stay app-side (they need the
+      app's port, registry and placeholder). The registry's shared-listener test moved into the new
+      `Tests/NucleicCoreTests/ClaudeTokenProxyRegistryTests.swift`. That file also checks that the app's
+      `NUCLEIC_TRANSLATION_*` keys are honored (the plugin suite uses test keys) and keeps the
+      `ClaudeTokenProxyTests.ScriptedReader`/`CollectingWriter` doubles that `BrokerCredentialAttributionTests`
+      uses. The attribution tests' expectations are unchanged; four app test files gained an import line.
+  - **`PlatformToolEventPort` removed** from `Runtime/NucleicPlatformTools.swift`. It had zero callers across
+    `Sources/`, `Tests/`, `hydrangea/` and `ios/`; the kit's `AgentEventPort` replaced it in P11b.
+  - **Comments.** Comments in the moved backends (Claude, Codex app-server and exec, Grok's decoder, ACP's
+    backend, decoder and tool names) say "the host" or name the host's tool where they said "Nucleic". No
+    code changed. The prewarm regions were not touched.
+  - **Doc paths.** `docs/ADAPTERS.md` now gives the plugin paths for `CodexGateOwnership`, the Codex
+    backends, `ACPBackend` and `ACPAgent`. `docs/BACKEND_PROTOCOL.md` names only bare file names, so it
+    needed nothing. D1 slice 4b (the daemon runs the plugin backends) is committed (`1e31334f2`).
+  - **Goldens and gates.** `BackendLaunchGoldenTests`, `AgentEnvironmentGoldenTests` (one import line,
+    no value), `RegisteredToolListGoldenTests` and every other golden are untouched. Purity is unchanged at
+    180 hits / 8 unclassified, with zero hits under `hydrangea/Plugins` with or without `--include-tests`.
+    Convergence is 549 PASS / 0 DRIFT, and the 541 ABI fixture files are byte-identical.
+  - **Validation (Linux, `swift:6.3-noble` scratch container, a container-local copy of the whole tree
+    with every wave-22 sibling's edits, `-j 2`).**
+    - SDK: `swift build --build-tests` passed. `swift test --no-parallel --filter
+      'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry|Translation|Proxy'` passed 527 tests in
+      83 suites. `ClaudeTokenProxyTransportTests` (11 tests) then passed 20 consecutive runs, with no
+      failures or hangs; an earlier clean-copy run had passed 25.
+    - Root: `NUCLEIC_CHANNEL=dev swift build --target NucleicCore` passed, as did `--target HydrangeaTestSupport`.
+    - App tests: `NucleicCoreTests` (264 files; `MacVMTests` and `AgentLoginCoordinatorTests` excluded as
+      before) type-checks against that build. It shows exactly P11b's Linux baseline, 73 errors in 17
+      files: `URLRequest`/`URLSession` without FoundationNetworking, Glibc socket and spawn types,
+      macOS-only engine members, `Data.split` and `withLock` inference. None names the proxy, the
+      translation engine, the model proxy or the registry, and every file this slice touched type-checks.
+  - **Darwin (CI only; no VM used).** This is what remains before A2 is closed. From the root:
+    - `GIT_CONFIG_COUNT=0 swift build --build-tests -j 2`
+    - `NUCLEIC_CHANNEL=dev swift build --product nucleic-local -j 2`
+    - `swift test --no-parallel -j 2 --filter 'BackendLaunchGolden|AgentEnvironmentGolden|RegisteredToolListGolden|ClaudeMCPLaunch|LeasedClaudeRun|ClaudeStepBoundary|CodexStepBoundary|StepBoundaryFlag|FakeClaudeContract|FakeGrokContract|FakeACPContract|BackendPrewarmContract|PrewarmControllerReuse|BrokerCredentialAttribution|ClaudeTokenProxyRegistry|TranslationProxyIntegration|CredentialPortContract|CodexAppServerBackend|CodexRuntimeEnvironment|CodexMCPArgs|GrokMCPConfig|ACPMCPServers|RunSpecCompat|KnowledgeExposure|ObsidianMCP|HostExecCwdRecording|ContainerSpawnDeadline|WorkspaceExecAdapter|NucleicBackendHostThreading|BackendRegistry|BackendRouting|UnknownBackendPersistence|SessionController|OrchestrationMode|LinuxContainerExec|ProcessHost|MCPApprovalServer|MCPBackendApproval|MCPBridgedToolApproval|TranscriptActivityLine'`
+    - in `hydrangea/`, `swift test --no-parallel -j 2 --filter 'PluginKit|Claude|Codex|Grok|ACP|Runtime|ToolServer|Registry|Translation|Proxy'`.
+      On Darwin this runs the live-transport suite through CFNetwork: the bound-pair pump, the
+      watermark suspension and the `#if os(macOS)`/`canImport(Network)` regions that were only read on
+      Linux.
+    - then `make dev`, and a host and a container turn for each provider, including a translated GPT SKU
+      in a container.
+  - Open beyond A2, none of which gates it: the open `BackendID` (§4.2). The translation lane's
+    missing-credential message still points at the app's settings ("Settings ▸ Control"), which is
+    product wording in plugin data rather than a purity stem; it could move to host data.
 
 ## 6. Risks and owner decisions
 
@@ -1586,7 +2115,9 @@ commits. P6 and P8 are M. Everything else is S.
   leasing must survive its move into the plugin (P8).
 - **Linux claims.** `ClaudeTokenProxy` and `Translation/` use `URLSession` streaming, whose
   corelibs leg is unproven. P9d's Linux leg may need `#if canImport(FoundationNetworking)` gaps or
-  an `AsyncHTTPClient` transport. That is an owner call if it grows a dependency.
+  an `AsyncHTTPClient` transport. That is an owner call if it grows a dependency. *Resolved 2026-10-20
+  without a new dependency:* the Linux leg is NIO-faked, and the two corelibs defects it found are fixed
+  under `FoundationNetworking` (no watermark suspension, and a collected upload body); see P12.
 - **The `mcp__nucleic__*` spelling** is persisted in transcripts and in remembered allow rules
   (`toolNameWithPattern` scopes). It must stay byte-identical. That is why `serverName` is lease
   data and is not renamed.
@@ -1607,9 +2138,9 @@ block records what was chosen.
 | # | Decision | Chosen |
 |---|---|---|
 | 1 | Tool endpoint ownership | The MCP approval server stays app-side behind `NucleicToolEndpoint` for all of A2; its generic core moves into the SDK in D1, after C1. The endpoint **lease** contract is designed so an SDK-owned server can implement it later with no plugin change. Today (A1) a plugin hands `HydrangeaToolEndpointPort.lease` a `ToolEndpointRequest` (session, backend, placement, `PlatformToolGrants`, the typed `RunExtensions` bag) plus `ToolEndpointCallbacks` (permission prompt, pre-tool-use, shell-observed, all closures over SDK DTOs) and gets back a `ToolEndpointLease` of plain values (`token`, `url`, `mcpConfigJSON`, `tools: [AdvertisedTool]`, `hookEnv`); `release` and `skipToolCall` complete the port. Every input and output is a `Sendable` value or an SDK DTO; no plugin-visible type names `MCPApprovalServer`, `ApprovalServerRegistry`, a route path or a socket, and which server a lease lands on (a shared control-container server multiplexed by token, or a server of its own that the lease owns and stops) is decided inside `lease`. An SDK server therefore needs only to register the same three callbacks under a fresh token and fill the same struct. The §2.3 additions (`NativeToolRole`, `serverName`, `servers`, `skipped`, `tokenEnvVar`, `emit`/`cancelRun`, `resolveProcessStall`/`interruptTools`/`stopMonitors`) are additive data and port methods in the same style. One app-side seam to carry over: `NucleicWorkspaceExec.prepare` reaches the lease's concrete server (`NucleicToolEndpoint.server(forToken:)`) to bind a container's relayed control socket; an SDK endpoint pairs with an SDK workspace adapter the same way. **Approvals are the only SDK-provided tool; every other tool is host-registered** and arrives as data in `lease.tools`. |
-| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. *2026-10-16:* no stub type; a miss is `notInstalled(backendID)` with that text (§4.1). The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. The open-ID conversion stays deferred (§4.2). |
+| 2 | `BackendID` openness | A registry keyed by the closed `BackendID` enum, no wire change. An id with no linked plugin resolves to the `UnavailableBackend` stub, which reports `"<id> is not installed on this host"`. *2026-10-16:* no stub type; a miss is `notInstalled(backendID)` with that text (§4.1). The `GRDBMetadataStore` unknown-id fallback (`BackendID(rawValue:) ?? .claudeCode`, ~`:2611`) is fixed when the registry slice (P9e) reaches it, so a session naming an unlinked backend is kept and surfaced as unavailable instead of silently retargeted. *2026-10-18:* fixed in P10 (§5.4); an unknown raw id has no sidebar row until the open-ID conversion. The open-ID conversion stays deferred (§4.2). |
 | 3 | Brand-word purity | `nucleic` is a gated stem for `hydrangea/Plugins` only (not for `hydrangea/Sources`, which legitimately reads `NUCLEIC_CHANNEL`). Landed in P0. |
-| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. |
+| 4 | Provider login split (P10) | Moves with D1; optional for A2. "A2 done" does not require P10. Its pure parts may move within A2. *2026-10-18:* landed as P10 (§5.4). |
 | 6 | `ContainerSpec` renames | `claudeHome*` → `agentHome*` in P6 (typealias accessors in the app). |
 | 7 | ACP target identity | One `HydrangeaPluginACP` serves its five `BackendID`s; the `GrokACP*` files are renamed `ACP*`. |
 

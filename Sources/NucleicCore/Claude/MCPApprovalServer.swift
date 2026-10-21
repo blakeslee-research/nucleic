@@ -1,18 +1,20 @@
 import Foundation
 import NIOCore
 import HydrangeaContinuity
+import HydrangeaPluginClaude
 import HydrangeaRuntime
+import HydrangeaToolServer
 
-/// Localhost HTTP MCP server hosted inside the app (ADAPTERS §1.2). Claude Code
-/// is pointed at it via `--mcp-config` + `--permission-prompt-tool`; it exposes a
-/// single tool `approve` whose call SUSPENDS until a human resolves the approval.
+/// App adapter over the SDK's MCP core and control transport (ADAPTERS §1.2). The SDK owns
+/// JSON-RPC framing and the suspending approval round-trip; product tools, hook routing,
+/// listener lifecycle and the app's transport-pressure logging stay here.
 ///
 /// One server can serve all sessions: requests are authenticated by a per-session
 /// bearer token, which keys the registered handler.
 public actor MCPApprovalServer {
     /// The permission-prompt call and its reply are the SDK's DTOs
-    /// (`hydrangea/Sources/HydrangeaRuntime/Host/Approvals.swift`); `Reply.wireJSON()`, the MCP
-    /// encoding, stays app-side in `Runtime/NucleicApprovalWire.swift`.
+    /// (`hydrangea/Sources/HydrangeaRuntime/Host/Approvals.swift`); the SDK's ToolServerWire
+    /// supplies their MCP encoding.
     public typealias ApprovalCall = HydrangeaRuntime.PermissionPromptCall
     public typealias Reply = HydrangeaRuntime.PermissionPromptReply
 
@@ -1264,7 +1266,10 @@ public actor MCPApprovalServer {
     /// cached one (a loopback bind can't serve a containerized child over the VM gateway) and rebind
     /// instead of returning a port the child can never reach. Internal (not private) for tests.
     private(set) var boundTCPHost: String?
-    private var handlers: [String: Handler] = [:]
+    private var core = MCPServerCore(identity: ToolServerIdentity(
+        serverName: NucleicToolEndpoint.serverName, tokenEnvVar: NucleicToolEndpoint.tokenEnvVar,
+        implementationName: "nucleic-approval",
+        approvalToolDescription: "Ask the Nucleic user to approve or deny a gated tool call."))
     private var hostExecHandlers: [String: HostExecHandler] = [:]
     private var copyArtifactHandlers: [String: CopyArtifactHandler] = [:]
     private var macVMExecHandlers: [String: MacVMExecHandler] = [:]
@@ -1428,7 +1433,7 @@ public actor MCPApprovalServer {
         port = 0
         boundTCPHost = nil
         boundUnixSocketPath = nil
-        handlers.removeAll()
+        core.removeAll()
         planReviewHandlers.removeAll()
         preToolUseHandlers.removeAll()
         claudePreToolUseHandlers.removeAll()
@@ -1461,7 +1466,7 @@ public actor MCPApprovalServer {
     }
 
     public func register(token: String, handler: @escaping Handler) {
-        handlers[token] = handler
+        core.registerApproval(token: token, handler: handler)
     }
 
     /// Expose host-side MCP servers as independently named virtual Streamable HTTP servers under
@@ -1894,7 +1899,7 @@ public actor MCPApprovalServer {
         // sessions' traffic — so token unregistration, not connection close, is this signal.
         controlTransport?.cancel(token: token)
         await unregisterBridgedServers(token: token)
-        handlers.removeValue(forKey: token)
+        core.unregister(token: token)
         preToolUseHandlers.removeValue(forKey: token)
         claudePreToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
@@ -1988,12 +1993,7 @@ public actor MCPApprovalServer {
         let body: Data
     }
 
-    private struct HTTPResponse: Sendable {
-        let status: Int
-        let statusText: String
-        let contentType: String?
-        let body: Data
-    }
+    private typealias HTTPResponse = MCPServerCore.Response
 
     static let maxRequestBytes = 4 * 1024 * 1024
 
@@ -2020,8 +2020,23 @@ public actor MCPApprovalServer {
     }
 
     private static func bearerToken(of request: HTTPRequest) -> String {
-        let authorization = request.headers["authorization"] ?? ""
-        return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+        MCPServerCore.bearerToken(headers: request.headers)
+    }
+
+    public func bindSession(_ session: SessionID, token: String) {
+        core.bindSession(session, token: token)
+    }
+
+    private func registerHostSurface(token: String) {
+        ApprovalServerRegistry.registerHostTools(
+            on: &core, token: token,
+            tools: { [weak self] in await self?.hostToolSchemas(token: token) ?? [] },
+            call: { [weak self] id, name, arguments in
+                guard let self else {
+                    return HTTPResponse(status: 503, statusText: "Unavailable", contentType: nil, body: Data())
+                }
+                return await self.callHostTool(id: id, toolName: name, arguments: arguments, token: token)
+            })
     }
 
     private func sendResponse(
@@ -2093,7 +2108,7 @@ public actor MCPApprovalServer {
     /// command report routes, which aren't tools). Each tool is individually gated on its own
     /// handler in `tools/list` + `tools/call`, so a token only sees what it registered.
     private func hasRegisteredMCPTool(_ token: String) -> Bool {
-        handlers[token] != nil || hostExecHandlers[token] != nil
+        core.hasApproval(token: token) || hostExecHandlers[token] != nil
             || copyArtifactHandlers[token] != nil
             || macVMExecHandlers[token] != nil || macVMComputerHandlers[token] != nil
             || macVMClearNotificationsHandlers[token] != nil
@@ -2452,57 +2467,12 @@ public actor MCPApprovalServer {
             return await handleBridgedMCP(request, token: token, serverName: serverName)
         }
 
-        guard let message = try? JSONValue(parsing: request.body) else {
-            return rpcError(id: .null, code: -32700, message: "Parse error")
-        }
+        registerHostSurface(token: token)
+        return await core.respond(body: request.body, token: token)
+    }
 
-        let id = message["id"] ?? .null
-        let method = message["method"]?.stringValue ?? ""
-
-        // Notifications (no id) are acknowledged with 202 and no body.
-        if message["id"] == nil {
-            return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
-        }
-
-        switch method {
-        case "initialize":
-            let requested = message["params"]?["protocolVersion"]?.stringValue ?? "2025-06-18"
-            return rpcResult(
-                id: id,
-                result: .object([
-                    "protocolVersion": .string(requested),
-                    "capabilities": .object(["tools": .object(["listChanged": .bool(false)])]),
-                    "serverInfo": .object([
-                        "name": .string("nucleic-approval"), "version": .string("0.1.0"),
-                    ]),
-                ]))
-
-        case "ping":
-            return rpcResult(id: id, result: .object([:]))
-
-        case "tools/list":
-            var tools: [JSONValue] = []
-            // `approve` — only for tokens whose backend drives approvals through us (Claude). Codex
-            // and Grok use their own native approvals and never register this handler, so it stays
-            // hidden from them rather than advertising a tool they can't use.
-            if handlers[token] != nil {
-                tools.append(
-                    .object([
-                        "name": .string(Self.toolName),
-                        "description": .string(
-                            "Ask the Nucleic user to approve or deny a gated tool call."),
-                        "inputSchema": .object([
-                            "type": .string("object"),
-                            "properties": .object([
-                                "tool_name": .object(["type": .string("string")]),
-                                "input": .object(["type": .string("object")]),
-                                "tool_use_id": .object(["type": .string("string")]),
-                            ]),
-                            "required": .array([.string("tool_name"), .string("input")]),
-                        ]),
-                    ]))
-            }
-            // Only advertise host_exec when this session opted into host build/run.
+    private func hostToolSchemas(token: String) -> [JSONValue] {
+        var tools: [JSONValue] = []
             if hostExecHandlers[token] != nil {
                 tools.append(
                     .object([
@@ -4481,31 +4451,13 @@ public actor MCPApprovalServer {
                         "value": .object(["description": .string("Setting value for settingsSet.")]),
                     ]))
             }
-            return rpcResult(id: id, result: .object(["tools": .array(tools)]))
+        return tools
+    }
 
-        case "tools/call":
-            let params = message["params"]
-            let toolName = params?["name"]?.stringValue
-            let arguments = params?["arguments"]
-            switch toolName {
-            case Self.toolName:
-                // Only reachable for tokens that registered the approve handler (Claude); a backend
-                // with native approvals never advertises this tool, but fail safe if one calls it.
-                guard let handler = handlers[token] else {
-                    return toolResult(
-                        id: id,
-                        text: Reply.deny(message: "Approvals are handled natively for this agent.")
-                            .wireJSON())
-                }
-                let call = ApprovalCall(
-                    toolName: arguments?["tool_name"]?.stringValue ?? "unknown",
-                    input: arguments?["input"] ?? .object([:]),
-                    toolUseID: arguments?["tool_use_id"]?.stringValue)
-                // This await is the bridge: it suspends the HTTP response until the
-                // human answers (ApprovalCoordinator), then returns the mapped reply.
-                let reply = await handler(call)
-                return toolResult(id: id, text: reply.wireJSON())
-
+    private func callHostTool(
+        id: JSONValue, toolName: String?, arguments: JSONValue?, token: String
+    ) async -> HTTPResponse {
+        switch toolName {
             case Self.hostExecToolName:
                 let call = HostExecCall(
                     command: arguments?["command"]?.stringValue ?? "",
@@ -5079,10 +5031,6 @@ public actor MCPApprovalServer {
             default:
                 return rpcError(id: id, code: -32602, message: "Unknown tool")
             }
-
-        default:
-            return rpcError(id: id, code: -32601, message: "Method not found: \(method)")
-        }
     }
 
     /// Handle a `POST /git-event` from the in-container `git` interceptor shim: bearer-token
@@ -5324,7 +5272,7 @@ public actor MCPApprovalServer {
         func reply(_ answer: ClaudeStepBoundary.HookAnswer) -> HTTPResponse {
             HTTPResponse(
                 status: 200, statusText: "OK", contentType: "application/json",
-                body: Data(answer.wireJSON().utf8))
+                body: Data(answer.wireJSON(deferReason: ClaudeStepBoundary.nucleicDeferReason).utf8))
         }
         guard let handler = claudePreToolUseHandlers[Self.bearerToken(of: request)],
             let message = try? JSONValue(parsing: request.body),

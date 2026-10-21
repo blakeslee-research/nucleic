@@ -1,4 +1,18 @@
 import Foundation
+import HydrangeaPluginClaude
+import HydrangeaCore
+
+// os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Claude subscription auth tracing (category "claudeauth"), shared by ``ClaudeCredentialBroker``,
+/// the token proxy and, through ``NucleicLogSink/claudeAuth``, the plugin's ``ClaudeOAuth``. The
+/// refresh path is otherwise silent, so a stale/revoked refresh token or a transient endpoint
+/// failure is invisible in production — exactly the "refresh isn't working" case. Everything logged
+/// here is token-free (statuses and OAuth error codes only).
+let claudeAuthLog = Logger(subsystem: "com.nucleic", category: "claudeauth")
 
 /// Mediates Claude subscription authentication for every Nucleic session — Nucleic drives the OAuth
 /// flow itself, so no external terminal or `claude` CLI login is ever required.
@@ -30,11 +44,7 @@ public actor ClaudeCredentialBroker {
         case failed(String)
     }
 
-    struct RefreshMaterial: Sendable, Equatable {
-        let refreshToken: String
-        let scopes: [String]
-        let expiresAt: Double
-    }
+    typealias RefreshMaterial = ClaudeCredentialFile.RefreshMaterial
 
     /// Opens a URL in the user's browser. Injected by the app (`NSWorkspace`); defaults to `open(1)`
     /// so the broker works headlessly and in tests.
@@ -68,7 +78,7 @@ public actor ClaudeCredentialBroker {
 
     public init(
         containerManager: ContainerManager?,
-        oauth: ClaudeOAuth = ClaudeOAuth(),
+        oauth: ClaudeOAuth = ClaudeOAuth(log: NucleicLogSink.claudeAuth),
         processHost: ProcessHost = ProcessHost(),
         openURL: URLOpener? = nil,
         promptForCode: CodePrompt? = nil,
@@ -381,26 +391,9 @@ public actor ClaudeCredentialBroker {
 
     // MARK: - Pure parsing (shared with tests)
 
+    /// The plugin's credential-file read (A2 P10).
     static func refreshMaterial(from json: String) -> RefreshMaterial? {
-        guard let data = json.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let oauth = root["claudeAiOauth"] as? [String: Any],
-              let refreshToken = oauth["refreshToken"] as? String,
-              !refreshToken.isEmpty,
-              let expiresAt = ClaudeLoginKeychain.expiresAt(json)
-        else { return nil }
-
-        let scopes: [String]
-        if let values = oauth["scopes"] as? [String] {
-            scopes = values.filter { !$0.isEmpty }
-        } else if let value = oauth["scopes"] as? String {
-            scopes = value.split(whereSeparator: \.isWhitespace).map(String.init)
-        } else {
-            scopes = []
-        }
-        guard !scopes.isEmpty else { return nil }
-        return RefreshMaterial(
-            refreshToken: refreshToken, scopes: scopes, expiresAt: expiresAt)
+        ClaudeCredentialFile().refreshMaterial(json)
     }
 
     static func needsRefresh(
