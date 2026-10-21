@@ -1054,6 +1054,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// lossy, bounded derived cache through `watermarkSequence`; `openTranscript` remains the
     /// canonical source for replay, actions, advanced detail, export, search, and sync.
     public private(set) var openTranscriptSettledHistory: TranscriptRenderIndex.SettledHistory?
+    /// In-flight re-read of the settled prefix for a *running* open chat (see
+    /// `refreshOpenSettledHistoryIfNeeded`) and when the last one started.
+    @ObservationIgnored private var openSettledRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var openSettledRefreshStartedAt: Date = .distantPast
+    /// The live tail past the settled watermark is projected on every update; once it is this
+    /// many events long, the checkpoint the writer has since appended is worth re-reading.
+    private static let openSettledRefreshTailEvents: UInt64 = 2_000
+    private static let openSettledRefreshMinInterval: TimeInterval = 30
     /// The selected session whose authoritative initial history has been installed in
     /// `openTranscript`. Reset synchronously on every real selection change, then set by the
     /// local reload (or remote catch-up) only after it has pulled the transcript through the
@@ -19113,6 +19121,23 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let snapshot = await controller.snapshot
         let events = await controller.transcriptSoFar()
         guard !Task.isCancelled, sessionID == openSessionID else { return }
+        // P5 for a chat whose controller already exists (a running or recovered session): the
+        // cold-open preview is the only other place a settled prefix is read, and it never runs
+        // when a controller is live — so without this a running chat projects from event 0 every
+        // time (`settled_events=0`). A miss is an ordinary cache miss, never an error.
+        if openTranscriptSettledHistory == nil, TranscriptRenderIndex.settledHistoryEnabled {
+            let transcriptURL = URL(fileURLWithPath: snapshot.session.transcriptPath)
+            let liveSettled = await Task.detached(priority: .userInitiated) {
+                try? TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+                    .readSettledHistory(coveredBy: events)
+            }.value
+            guard !Task.isCancelled, sessionID == openSessionID else { return }
+            // Installed in the same main-actor turn as the transcript below, so the projection
+            // never sees one without the other.
+            if openTranscriptSettledHistory == nil, let liveSettled {
+                openTranscriptSettledHistory = liveSettled
+            }
+        }
         if openTranscriptPreviewSessionID == sessionID {
             // The preview is a chronological tail, not a prefix, so the append-only writer cannot
             // merge it by count. Replace it atomically with the authoritative complete history.
@@ -19139,7 +19164,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // and install the scroll surface before doing whole-history summary bookkeeping or
         // unrelated sidebar/Hydrashell restoration on the main actor.
         await Task.yield()
-        if let settled = openTranscriptSettledHistory {
+        if let settled = openTranscriptSettledHistory, !settled.canonicalToolPayloadsHydrated {
             let hydrated = await Task.detached(priority: .utility) {
                 settled.hydratingToolPayloads(from: events)
             }.value
@@ -21401,7 +21426,48 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }) {
             openStalls = visibleStalls(Self.liveStalls(in: events))
         }
+        scheduleOpenSettledRefreshIfNeeded(for: sessionID)
         return toolStructureMaybeChanged
+    }
+
+    /// Keep a *running* open chat's settled prefix close to its live tail.
+    ///
+    /// The prefix installed at open is frozen at that moment's watermark, while the writer keeps
+    /// appending checkpoints (a turn boundary, or a mid-turn seam once a turn runs long). Without
+    /// this a chat open for hours projects an ever-longer tail on every update. Once the tail is
+    /// `openSettledRefreshTailEvents` long, re-read the sidecar off the main actor (at most once per
+    /// `openSettledRefreshMinInterval`) and swap in the newer prefix — the same disposable
+    /// derived seed as at open; `openTranscript` stays the canonical source.
+    private func scheduleOpenSettledRefreshIfNeeded(for sessionID: SessionID) {
+        guard openHostID == nil, openTranscriptReadySessionID == sessionID,
+              openSettledRefreshTask == nil, TranscriptRenderIndex.settledHistoryEnabled,
+              let lastSeq = openTranscript.last?.seq,
+              let session = openSession, session.id == sessionID
+        else { return }
+        let watermark = openTranscriptSettledHistory?.watermarkSequence ?? 0
+        guard lastSeq > watermark, lastSeq - watermark >= Self.openSettledRefreshTailEvents,
+              now().timeIntervalSince(openSettledRefreshStartedAt) >= Self.openSettledRefreshMinInterval
+        else { return }
+        openSettledRefreshStartedAt = now()
+        let events = openTranscript
+        let transcriptURL = URL(fileURLWithPath: session.transcriptPath)
+        openSettledRefreshTask = Task { [weak self] in
+            let refreshed = await Task.detached(priority: .utility) {
+                try? TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+                    .readSettledHistory(coveredBy: events)
+            }.value
+            guard let self else { return }
+            self.openSettledRefreshTask = nil
+            // A revert or reselection while the read was in flight rewrites what `events` named.
+            guard !Task.isCancelled, self.openSessionID == sessionID, let refreshed,
+                  self.openTranscript.count >= events.count,
+                  self.openTranscript[events.count - 1].seq == events[events.count - 1].seq,
+                  refreshed.watermarkSequence
+                    > (self.openTranscriptSettledHistory?.watermarkSequence ?? 0)
+            else { return }
+            self.openTranscriptSettledHistory = refreshed
+            self.openTranscriptVersion &+= 1
+        }
     }
 
     /// Whether an event can alter the summarizable tool-group structure. `false` for the pure display

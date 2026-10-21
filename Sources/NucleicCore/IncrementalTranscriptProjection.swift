@@ -1,4 +1,15 @@
 import Foundation
+import HydrangeaCore
+
+// os.Logger on Darwin; HydrangeaCore's stderr stand-in elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Evidence for the next "this chat re-projects from scratch" incident: a projection that took
+/// long enough to matter logs how many events it saw, how many were sealed vs re-folded, how
+/// much came from the settled seed, and whether it had to refold from scratch.
+private let projectionLog = Logger(subsystem: "com.nucleic", category: "transcript-performance")
 
 /// Stable-prefix incremental transcript projector for the macOS app — plan item 4 of
 /// docs/MAIN_THREAD_PERFORMANCE_PLAN.md, porting the iOS implementation
@@ -200,6 +211,18 @@ public final class IncrementalTranscriptProjection {
     /// Test hook: how far the watermark has advanced (the equivalence suite also asserts sealing
     /// actually happens, so a regression to "never seal" can't pass silently).
     var sealedEventCountForTesting: Int { sealedEventCount }
+
+    /// How many leading events of `events` a settled-history checkpoint may cover: the projector's
+    /// own seal point for a stream it has never seen. By the seam rules above, folding that prefix
+    /// and then the remainder is byte-identical to folding the whole stream, so a checkpoint cut
+    /// there — even in the middle of a turn that has not finished — seeds the projection exactly.
+    /// Zero when nothing can seal yet (an unfinished tool or streaming message pins the seam at
+    /// the stream's start). One O(events) scan; no display or units fold runs.
+    static func stableSealCount(of events: [AgentEvent]) -> Int {
+        let probe = IncrementalTranscriptProjection()
+        probe.advance(events)
+        return probe.sealedEventCount
+    }
     /// Test hook: how many times the full O(tail) watermark scan ran — asserts the pinned fast
     /// path actually short-circuits it during a long subagent run.
     var fullWatermarkScansForTesting = 0
@@ -219,6 +242,8 @@ public final class IncrementalTranscriptProjection {
         let key = MemoKey(count: events.count, firstSeq: events.first?.seq ?? 0,
                           lastSeq: events.last?.seq ?? 0, worktreeRoot: worktreeRoot)
         if memoKey == key { return (memoItems, memoLockLines) }
+        let started = ContinuousClock.now
+        let resetsBefore = resetCount
 
         if hasWorktreeRoot, worktreeRoot != self.worktreeRoot {
             // The root is a display-fold input only (lock-path normalization bakes it into the
@@ -242,7 +267,34 @@ public final class IncrementalTranscriptProjection {
         memoKey = key
         memoItems = result.items
         memoLockLines = result.lockLines
+        noteUpdate(eventCount: events.count, started: started, resetsBefore: resetsBefore)
         return result
+    }
+
+    /// Reset (full refold) counter and the slow-update log throttle, for diagnostics only.
+    private var resetCount = 0
+    private var lastSlowLogAt: ContinuousClock.Instant?
+    /// A projection at least this slow is worth a log line; so is any from-scratch refold of a
+    /// history at least `largeRefoldEvents` long, however fast it happened to be.
+    private static let slowUpdateMilliseconds = 50
+    private static let largeRefoldEvents = 5_000
+
+    private func noteUpdate(eventCount: Int, started: ContinuousClock.Instant, resetsBefore: Int) {
+        let now = ContinuousClock.now
+        let parts = (now - started).components
+        let elapsed = Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+        let refolds = resetCount - resetsBefore
+        let largeRefold = refolds > 0 && eventCount >= Self.largeRefoldEvents
+        guard elapsed >= Self.slowUpdateMilliseconds || largeRefold else { return }
+        // Throttle: a streaming chat updates ~12×/s, so only the first slow update per window logs
+        // (a from-scratch refold of a large history always does).
+        if !largeRefold, let last = lastSlowLogAt, now - last < .seconds(5) { return }
+        lastSlowLogAt = now
+        let sealed = sealedEventCount
+        let settledEvents = settledPrefix?.events.count ?? 0
+        let settledWatermark = settledPrefix?.watermarkSequence ?? 0
+        projectionLog.notice(
+            "projection_update events=\(eventCount) sealed=\(sealed) tail=\(eventCount - sealed) settled_events=\(settledEvents) settled_watermark=\(settledWatermark) refolds=\(refolds) elapsed_ms=\(elapsed)")
     }
 
     /// The summarizable units of `events`'s main conversation — byte-identical to
@@ -317,6 +369,7 @@ public final class IncrementalTranscriptProjection {
     }
 
     private func reset() {
+        resetCount += 1
         sealedEventCount = 0
         sealedLastSeq = 0
         streamFirstSeq = nil
