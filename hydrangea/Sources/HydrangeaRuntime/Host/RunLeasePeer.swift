@@ -23,14 +23,28 @@ public actor RunLeasePeer {
         let id = UUID()
         return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                pending[id] = continuation
-                Task {
-                    do { try await self.emit(.init(id: id, method: method, value: value)) }
-                    catch { self.fail(id, error) }
-                }
-            }
+            return try await self.awaitReply(id: id, method: method, value: value)
         } onCancel: { Task { await self.fail(id, CancellationError()) } }
+    }
+    // The continuation body only calls non-generic methods: the 2026-07-14 Swift 6.4 snapshot
+    // crashes IRGen at -O on an async closure returning through withCheckedThrowingContinuation
+    // whose body creates an unstructured Task capturing several values.
+    private func awaitReply(id: UUID, method: String, value: JSONValue) async throws -> JSONValue {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<JSONValue, Error>) in
+            // Stored before the emit task starts, so a reply can never beat its waiter.
+            register(id, continuation)
+            startEmit(id: id, method: method, value: value)
+        }
+    }
+    private func register(_ id: UUID, _ continuation: CheckedContinuation<JSONValue, Error>) {
+        pending[id] = continuation
+    }
+    private func startEmit(id: UUID, method: String, value: JSONValue) {
+        Task { await self.emitOrFail(id: id, method: method, value: value) }
+    }
+    private func emitOrFail(id: UUID, method: String, value: JSONValue) async {
+        do { try await emit(.init(id: id, method: method, value: value)) }
+        catch { fail(id, error) }
     }
     public func notify(_ method: String, _ value: JSONValue) async throws {
         try await emit(.init(method: method, value: value))
