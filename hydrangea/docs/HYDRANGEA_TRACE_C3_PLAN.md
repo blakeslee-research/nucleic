@@ -1599,6 +1599,52 @@ observable at any moment.
     feed) to `records`, adds the binding table and sets `capture`, after the `-nucleic7` publish.
     Tests: `WorkspaceHostRoutingTests` (fake-fed record order through the host, defaults) and the
     Darwin dialer's record mapping in `LinuxContainerGateDialerTests`.
+- **Pre-publish half, as built 2026-10-21 (uncommitted; Linux-validated, Darwin not run).** The part
+  of A5 that needs no kernel publish:
+  - **Subscription.** `HydrangeaGateCoordinator` now reads `transport.records(onRecords:)` instead of
+    `events(onBatch:)`. A transport without resolver/binding records takes the defaulted
+    events-only path, so every existing transport and test is unchanged. `.events` records are
+    delivered as before; `.resolver` and `.binding` records go to the container's table, and a record
+    of a replaced VM generation is dropped.
+  - **The table.** `HydrangeaGateBindingTable` (`Gate/HydrangeaGateBindingTable.swift`), one per
+    attached container generation, held in the coordinator's `Attached` state
+    (`bindingTable(container:)` reads it). It keeps: address → answers (name, `afterSeq`, answered
+    time, ttl); cgroup → (execID, subject) from binding records; pid → the named connects of the pid's
+    current process. Bounds: 4,096 addresses (least recently answered goes first), 1,024 cgroups, 512
+    pids × 16 contacts. Only rcode 0 A/AAAA answers with addresses are taken (the rest count in
+    `ignoredAnswers`); names lowercase, trailing dot dropped.
+  - **Time bound and order.** An answer names its address for `max(ttl, 600 s)`: within the TTL it is
+    `exactAnswer` (one name) or `ambiguous` (several, newest first); past it, `stale`; past the
+    retention the address is forgotten. Joining is by stream order (an answer names a connect only if
+    its `afterSeq` is below the connect's `seq`), the same rule as the node's `HydrangeaTraceResolverJoin`.
+    Records carry no pid (patch #22's resolver record has no requesting pid, and a binding is
+    cgroup → exec/subject), so the pid view is built from the events: an `exec` of a pid, or a pid
+    seen under a different cgroup, ends its previous process (pid reuse) and clears its contacts.
+  - **Enrichment.** `HydrangeaGateEvent.resolution` (`HydrangeaGateNameResolution`: hostname, basis,
+    candidates), nil unless the connect's `tcp4`/`tcp6` address was answered earlier on the stream.
+    The coordinator names a connect as it delivers it; nothing else about the event changes, so the
+    gate golden is unchanged. The node's join over `resolver` observations stays the chain's
+    authority for `hostname`/`hostnameBasis`; the event field is the gate-side view (viewer/log), and
+    the app's feed (`hydrangeaTraceKernelObservations`) does not read it (no edit to
+    `AppStore+HydrangeaGate.swift` was needed or made).
+  - **Not done, by design.** `capture` is not set on the engine's DNS and the resolver shim is not
+    activated, so no resolver record ever arrives and the table stays empty in practice; the
+    coverage table does not claim DNS attribution. The trace ingests nothing new (no `.resolver` /
+    `.binding` observation is produced from the records yet).
+  - **Tests.** `HydrangeaGateBindingTableTests` (Linux, HydrangeaWorkspacesTests): answer-before-connect
+    naming; stream order beats arrival order; interleaved answers, bindings and events; ambiguity,
+    newest first; TTL → stale → forgotten and a long TTL outliving the minimum retention; failed and
+    non-address answers ignored; pid reuse by exec and by cgroup change; non-IP connects unnamed;
+    bounds; and the coordinator fed a fake record stream (enriched event, no names without records).
+    The Darwin dialer mapping test gained nil-exec binding, failed IPv6 answer and event-order cases
+    (`LinuxContainerGateDialerTests`; Darwin, not run here). Trace fixtures, protocol-abi and
+    `GateGoldenTests` untouched; `Gate|Record|Binding` (173 tests) and all of `HydrangeaNodeTests`
+    (868) pass on Linux.
+  - **What the `-nucleic7` publish unlocks.** Setting `capture` on the container's DNS (the
+    `ContainerEngine` one-liner) so the shim relays answers; the app/node feed turning the records into
+    `.resolver` and `.binding` observations (the node half exists); the real-container acceptance
+    (`curl https://example.com` → `hostname: example.com`, `exactAnswer`); and flipping the coverage
+    table's DNS facet.
 
 **A6. Broker credential reads.**
 - Depends on A1.

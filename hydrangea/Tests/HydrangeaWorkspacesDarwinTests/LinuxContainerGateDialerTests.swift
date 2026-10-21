@@ -56,5 +56,34 @@ struct LinuxContainerGateDialerTests {
             == .binding(HydrangeaGateBindingRecord(
                 containerID: "box", execID: "e1", cgroupID: 9, subjectID: 7)))
     }
+
+    @Test("record mapping keeps an init binding's nil exec, a failed answer's rcode, IPv6 and event order (C3 A5)")
+    func recordsEdgeShapes() {
+        #expect(LinuxContainerGateDialer.record(.binding(GateBindingRecord(
+            containerID: "box", execID: nil, cgroupID: 1, subjectID: 0)))
+            == .binding(HydrangeaGateBindingRecord(
+                containerID: "box", execID: nil, cgroupID: 1, subjectID: 0)))
+        #expect(LinuxContainerGateDialer.record(.resolver(GateResolverRecord(
+            afterSeq: 0, qname: "nx.example", qtype: 28, cnameChain: [],
+            addresses: [], ttlSeconds: 0, rcode: 2)))
+            == .resolver(HydrangeaGateResolverRecord(
+                afterSeq: 0, qname: "nx.example", qtype: 28, cnameChain: [],
+                addresses: [], ttlSeconds: 0, rcode: 2)))
+        #expect(LinuxContainerGateDialer.record(.resolver(GateResolverRecord(
+            afterSeq: 8, qname: "v6.example", qtype: 28, cnameChain: [],
+            addresses: ["2606:4700::1", "2606:4700::2"], ttlSeconds: 300, rcode: 0)))
+            == .resolver(HydrangeaGateResolverRecord(
+                afterSeq: 8, qname: "v6.example", qtype: 28, cnameChain: [],
+                addresses: ["2606:4700::1", "2606:4700::2"], ttlSeconds: 300, rcode: 0)))
+        let first = GateEvent(
+            seq: 1, subjectID: 1, cgroupID: 2, dropped: 0, pid: 3, kind: .connect,
+            action: .observed, aux: 443, comm: "a", path: "tcp4 1.2.3.4:443")
+        let second = GateEvent(
+            seq: 2, subjectID: 1, cgroupID: 2, dropped: 0, pid: 3, kind: .exec,
+            action: .observed, aux: 0, comm: "a", path: "/bin/a")
+        #expect(LinuxContainerGateDialer.record(.events([first, second])) == .events([
+            LinuxContainerGateDialer.raw(first), LinuxContainerGateDialer.raw(second),
+        ]))
+    }
 }
 #endif

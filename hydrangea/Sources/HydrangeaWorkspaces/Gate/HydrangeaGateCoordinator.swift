@@ -137,6 +137,9 @@ public actor HydrangeaGateCoordinator {
         var eventsTask: Task<Void, Never>?
         /// Highest kernel ring-drop counter seen on this generation's stream.
         var guestDropped: UInt64 = 0
+        /// A5: what the generation's resolver and cgroup-binding records said (empty until the
+        /// guest sends any).
+        var bindings = HydrangeaGateBindingTable()
     }
 
     /// Keyed by the guest container id (the engine's name).
@@ -431,8 +434,16 @@ public actor HydrangeaGateCoordinator {
         // ends with its VM (or on `detach`'s cancel).
         containers[name]?.eventsTask = Task {
             do {
-                try await transport.events { raw in
-                    await self.deliver(raw, container: name, logical: logical, generation: generation, sink: sink)
+                try await transport.records { records in
+                    for record in records {
+                        if case .events(let raw) = record {
+                            await self.deliver(
+                                raw, container: name, logical: logical, generation: generation,
+                                sink: sink)
+                        } else {
+                            await self.ingest(record, container: name, generation: generation)
+                        }
+                    }
                 }
                 log.info("GATETRACE \(logical): event stream ended")
             } catch {
@@ -449,6 +460,18 @@ public actor HydrangeaGateCoordinator {
         containers[name]?.eventsTask = nil
     }
 
+    /// A resolver answer or cgroup binding from `name`'s stream, into its table (A5). A record of
+    /// a replaced generation is dropped.
+    private func ingest(_ record: HydrangeaGateStreamRecord, container name: String, generation: String) {
+        guard containers[name]?.transport.generationID == generation else { return }
+        containers[name]?.bindings.ingest(record, at: Date())
+    }
+
+    /// The binding table of `name`'s current generation (tests, diagnostics).
+    public func bindingTable(container name: String) -> HydrangeaGateBindingTable? {
+        containers[name]?.bindings
+    }
+
     private func deliver(
         _ raw: [HydrangeaGateRawEvent], container name: String, logical: String,
         generation: String, sink: HydrangeaGateEventSink
@@ -460,10 +483,16 @@ public actor HydrangeaGateCoordinator {
         {
             containers[name]?.guestDropped = maxDropped
         }
+        let attached = containers[name]?.transport.generationID == generation
         sink.yield(raw.map {
-            HydrangeaGateEvent(
+            let event = HydrangeaGateEvent(
                 raw: $0, containerID: logical, session: subjects[$0.subjectID], at: now,
                 generationID: generation)
+            // A5: name a connect from the answers that preceded it on this stream.
+            guard attached, let named = containers[name]?.bindings.observe(event, at: now) else {
+                return event
+            }
+            return event.resolved(named)
         })
     }
 

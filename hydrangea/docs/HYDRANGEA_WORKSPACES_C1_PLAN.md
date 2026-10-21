@@ -1998,7 +1998,7 @@ lifecycle acts only once rung 2 adopts its engine.
 - **What remains for C1 to be done:** the moves D4 (VM engine and manager into
   `HydrangeaWorkspacesDarwin`/the SDK) and M3 (the base pipeline, then the `NucleicMDM` shim and
   X1's process-handle twins), with M2's remaining pipeline files; E1 (engines feed the trace);
-  C3 A5's ingest on the new seam; W2b, K1 and the N1–N3 Windows slices (see their rows); the owner steps (KVM boot, Windows hardware, `hydrangeaos-kernel`
+  C3 A5's ingest on the new seam (the pre-publish half is built 2026-10-21: the coordinator subscribes to `records(onRecords:)` and keeps the binding table, see the C3 plan's A5; the trace-side ingest and `capture` wait on the publish); W2b, K1 and the N1–N3 Windows slices (see their rows); the owner steps (KVM boot, Windows hardware, `hydrangeaos-kernel`
   publish, a macOS base build with UAMDM, real-container e2e on a physical Mac); and the owed Darwin
   root test runs for D6 and this wave.
 
