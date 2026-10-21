@@ -612,7 +612,7 @@ The fix is additive:
 | `systemd/hydrangead.service` | the default host: `User=hydrangead`, `ExecStart=/usr/bin/hydrangead --config /etc/hydrangead/config.json`, `StateDirectory=hydrangead` (0700), `RuntimeDirectory=hydrangead` (0710), `KillMode=mixed`, `NoNewPrivileges=yes`; shell-only rung, nothing privileged |
 | `systemd/hydrangead-rung2.conf` | the opt-in drop-in for rung 2: `User=root`, `Group=hydrangead`, `Delegate=yes`, `TasksMax=infinity`; sets nothing the gate probe or crun needs removed (no `CapabilityBoundingSet`, `PrivateUsers`, `RestrictNamespaces`, `ProtectControlGroups`, `SystemCallFilter`) |
 | `config/config.json`, `config/config.rung2.json` | the packaged configuration (LAN transport, the `hydrangead` group may use the control socket) and its rung-2 variant (`workspaces.writerCgroup` `/system.slice/hydrangead.service`) |
-| `launchd/org.hydrangea.hydrangead.plist`, `launchd/config.json`, `launchd/README.md` | a LaunchDaemon as `_hydrangead` with `/var/db/hydrangead` for state and runtime; the `admin` group may use the control socket |
+| `launchd/xyz.blakeslee.hydrangea.hydrangead.plist`, `launchd/config.json`, `launchd/README.md` | a LaunchDaemon as `_hydrangead` with `/var/db/hydrangead` for state and runtime; the `admin` group may use the control socket |
 
 *The writer cgroup.* systemd places the service in `/system.slice/hydrangead.service`. That path
 must be the kernel's `hydrangeaos_gate.writer=` (boot parameter) and `workspaces.writerCgroup`. The

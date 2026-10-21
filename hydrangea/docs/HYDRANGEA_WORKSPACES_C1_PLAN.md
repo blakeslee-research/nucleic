@@ -1077,6 +1077,28 @@ and `mdm-spike` build; purity 180 / 8 or lower with zero hits under the workspac
 byte-identical; convergence 549/0. A base build with UAMDM and a `mac_vm_computer` screenshot of a
 clone remain owner steps.
 
+**Guest-agent rename (decided 2026-10-21; part of this move, not a separate slice).** The macOS VM
+guest agent moves from `NucleicVMAgent` and `xyz.blakeslee.nucleic.vmagent` to
+`xyz.blakeslee.hydrangea.vmagent`. Its Endpoint Security system extension becomes
+`xyz.blakeslee.hydrangea.vmagent.<segment>` (suggested `.es`; see the platform plan's decisions). The
+rename rides this move because the agent's branding values are routed through `VMGuestBranding` here,
+and every base image is rebuilt, with its TCC grants re-keyed, at the same point. Files in this move:
+- `VMGuestBranding` values for the Nucleic host (`NucleicVMHostData.swift`) and for `hydrangead`: the
+  agent app name, bundle identifier, launch-agent plist name and install path.
+- `guest/NucleicVMAgent` package and its `Info.plist` (bundle identifier and the extension's identifier).
+- The launch-agent plist (label, file name, and its `/Library/LaunchAgents/` path).
+- `scripts/build-vm-agent.sh`, `scripts/provision-macos-guest.sh` and `scripts/macvm-policy-grants.sh`
+  (the PPPC grants are keyed by bundle identifier).
+- `MacOSBaseImageGoldenTests`, regenerated deliberately in the same change as the rename: the corpus
+  files that carry the identifiers (`mdm-policy-vmagent-pppc.json` and `minimal-agent-launch-agent.plist`,
+  §2.3.2) are re-captured from the renamed sources and the diff is reviewed as the rename. This is the
+  only corpus change the move makes; the byte-identical check above holds for everything else.
+
+**Base-image rebuild and TCC.** A base image built before the rename keeps the old identifiers, so none
+is patched in place. Each base is rebuilt once after the rename, and its TCC grants (PPPC and the
+consent and Full Disk Access approvals) are re-keyed to the new identifiers in that rebuild. The UAMDM
+base build follows the rename and stays an owner step, because the approvals need the owner present.
+
 ### 2.4 `AppStore` entanglements, by symbol
 
 | `AppStore` site | Today | After C1 |

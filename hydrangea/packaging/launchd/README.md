@@ -24,10 +24,10 @@ sudo install -d -o _hydrangead -g _hydrangead -m 0700 /var/db/hydrangead /var/db
 sudo install -d -m 0755 /usr/local/etc/hydrangead
 sudo install -m 0644 config.json /usr/local/etc/hydrangead/config.json
 sudo install -m 0755 hydrangead /usr/local/bin/hydrangead
-sudo install -o root -g wheel -m 0644 org.hydrangea.hydrangead.plist \
-    /Library/LaunchDaemons/org.hydrangea.hydrangead.plist
+sudo install -o root -g wheel -m 0644 xyz.blakeslee.hydrangea.hydrangead.plist \
+    /Library/LaunchDaemons/xyz.blakeslee.hydrangea.hydrangead.plist
 
-sudo launchctl bootstrap system /Library/LaunchDaemons/org.hydrangea.hydrangead.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/xyz.blakeslee.hydrangea.hydrangead.plist
 ```
 
 `config.json` lets the `admin` group use the control socket, so an administrator can run
@@ -41,6 +41,6 @@ keychain: a daemon account has none.
 hydrangead --check --config /usr/local/etc/hydrangead/config.json
 hydrangead pair --config /usr/local/etc/hydrangead/config.json --open
 sudo -u _hydrangead hydrangead login --config /usr/local/etc/hydrangead/config.json codex   # a provider subscription
-sudo launchctl kickstart -k system/org.hydrangea.hydrangead   # restart
-sudo launchctl bootout system /Library/LaunchDaemons/org.hydrangea.hydrangead.plist   # stop
+sudo launchctl kickstart -k system/xyz.blakeslee.hydrangea.hydrangead   # restart
+sudo launchctl bootout system /Library/LaunchDaemons/xyz.blakeslee.hydrangea.hydrangead.plist   # stop
 ```

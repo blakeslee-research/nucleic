@@ -937,6 +937,11 @@ that none did. So `shellOnly` never yields `notObserved` for writes or network.
 | Cloud runner (Firecracker) | shellOnly (a permanent gap) | Same | Same |
 | Windows (`wslc`) | shellOnly or none | Same | full (the Hyper-V utility VM) |
 
+**macOS VM ES client bundle ID.** The Endpoint Security client in macOS VM guests is the guest agent's
+system extension, `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; decided 2026-10-21, see the
+platform plan's decisions). It is not a host-app client, and the rename lands with C1's D4+M3 move.
+The `macOS VM` row's C4 column refers to this extension.
+
 Coverage changes are recorded as `environment` events when they happen, for example when a
 container's gate becomes `unavailable` mid-session. A query can therefore always say what was
 observable at any moment.

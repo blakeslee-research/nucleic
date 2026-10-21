@@ -1100,3 +1100,42 @@ Everything the four-lane reconnaissance surfaced, so the next agent starts from 
   owner, and an observer's own outage seizes nothing. Every timer here (`T_dead`, the debounce,
   election jitter) reads the node's injected clock, so the same scenarios also run on virtual time
   in `make test`.
+
+## 13. Dying gasp (surveyed 2026-10-21, not built)
+
+A dying gasp is a last presence message that a host sends as it goes down (sleep, shutdown or power
+loss), so peers can act before normal offline detection finishes. This section records a survey.
+Nothing in the tree sends or reads a dying gasp today.
+
+**What exists today.**
+- Power facts on `RunnerPresence` (`hydrangea/Sources/HydrangeaProtocol/Sync/MeshCastChannels.swift`)
+  are debounced, so a host that is losing power reports late.
+- `departing` (R8, [AGENT_EVACUATION](AGENT_EVACUATION.md)) is advisory. It refuses inbound transfer
+  offers and lets survivors plan ahead through `strandedSessionIDs`. It is not a failover trigger: it
+  never shortens `T_dead` and never starts a resuscitation.
+- The drills' detection times differ by about 3 s (3.3 s against 0.3 s). That gap comes from how long
+  the relay keeps a dead host's socket open, not from a power signal. The drills give no evidence that
+  a host can announce its own death.
+- The second-path confirmation in `hydrangea/Sources/HydrangeaNode/Resuscitation/HydrangeaResuscitationMonitor.swift`
+  is the check a gasp would bypass (§6.1).
+
+**Proposal (not decided).**
+- An optional `dyingGasp` envelope on `RunnerPresence`, behind a capability gated as in §5, with a
+  reason field.
+- The envelope carries the sender's owner generation, an expiry, and its last known cursors, so a
+  receiver can fence without a round trip.
+- Urgent fire-and-forget fan-out with a 200 ms budget. The sender does not wait for acknowledgements,
+  and a lost gasp costs only the speed-up.
+- A standby skips the second-path confirmation for a valid gasp from the session's current owner.
+- Lease peers ([HYDRANGEA_LEASES_C5_PLAN.md](../hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md)) fence the
+  departing host's leases on receipt, so a borrower stops writing.
+- Advisory only. A gasp never confers ownership: takeover still needs the owner-generation CAS (§4)
+  and the usual election (§6.2).
+- Triggers per platform: macOS sleep and power-off notifications; on Linux, SIGTERM, or logind's
+  prepare-for-shutdown and prepare-for-sleep signals; Windows session-end and suspend messages.
+
+**Owner decisions pending.**
+1. Default-on sending, or opt-in per host.
+2. The trigger set: which events send a gasp.
+3. The battery threshold for a low-battery gasp.
+4. Linux: SIGTERM only, or logind's signals as well.

@@ -90,10 +90,10 @@ import Glibc
     @Test("the launchd plist parses and agrees with its configuration")
     func launchd() throws {
         let data = try Data(contentsOf: Self.packaging.appendingPathComponent(
-            "launchd/org.hydrangea.hydrangead.plist"))
+            "launchd/xyz.blakeslee.hydrangea.hydrangead.plist"))
         let plist = try #require(
             try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
-        #expect(plist["Label"] as? String == "org.hydrangea.hydrangead")
+        #expect(plist["Label"] as? String == "xyz.blakeslee.hydrangea.hydrangead")
         let arguments = try #require(plist["ProgramArguments"] as? [String])
         #expect(arguments.first == "/usr/local/bin/hydrangead")
         #expect(arguments.dropFirst().first == "--config")

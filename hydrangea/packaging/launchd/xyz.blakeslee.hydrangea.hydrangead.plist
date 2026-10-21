@@ -2,14 +2,14 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   hydrangead as a launchd daemon on a Darwin host (platform plan D1 slice 7). Install as
-  /Library/LaunchDaemons/org.hydrangea.hydrangead.plist, root:wheel 0644. See README.md for the
+  /Library/LaunchDaemons/xyz.blakeslee.hydrangea.hydrangead.plist, root:wheel 0644. See README.md for the
   account, the directories and the load commands. Not exercised on macOS in slice 7: the plist
   parses and the paths agree with config.json beside it; the Darwin run belongs to D2's host work.
 -->
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>org.hydrangea.hydrangead</string>
+    <string>xyz.blakeslee.hydrangea.hydrangead</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/local/bin/hydrangead</string>
