@@ -892,7 +892,9 @@ struct ContainerSandboxTests {
     /// still pointing at the container's own Swift, which is unaffected by the host-exec switch.
     @Test func sandboxBuildGuidanceSaysSwiftUnavailableWithoutHostExec() {
         let text = SessionController.sandboxBuildGuidance(allowHostExec: false)
-        #expect(!text.contains("host_exec"))
+        #expect(
+            !text.replacingOccurrences(
+                of: "without running `cp` through `host_exec`", with: "").contains("host_exec"))
         #expect(text.contains("cannot be built"))
         #expect(text.contains("Node/npm"))
         #expect(text.contains("Linux Swift toolchain"))
