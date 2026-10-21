@@ -106,9 +106,10 @@ struct LeaseLaneMesh {
         presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil,
         grantorIsStandby: Bool = false, holdWriteBack: LeaseBox<Bool>? = nil,
         stampsOff: LeaseBox<Bool>? = nil,
-        borrowerProbe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe
+        borrowerProbe: @escaping HydrangeaLeaseBorrower.Probe = HydrangeaLeaseBorrower.noProbe,
+        runServing: (any WorkspaceLeaseServing)? = nil
     ) async throws -> LeaseLaneMesh {
-        let lease = try await LeaseTestMesh.make(presenceProbe: presenceProbe)
+        let lease = try await LeaseTestMesh.make(presenceProbe: presenceProbe, runServing: runServing)
         let clock = lease.clock
         let container = (NSTemporaryDirectory() as NSString)
             .appendingPathComponent("lease-lane-mesh-\(UUID().uuidString)")

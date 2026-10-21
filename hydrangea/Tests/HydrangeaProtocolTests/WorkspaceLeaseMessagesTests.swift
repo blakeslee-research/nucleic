@@ -27,6 +27,7 @@ import Testing
     static let leaseID = UUID(uuidString: "1EA5E000-0000-4000-8000-0000000000C5")!
     static let priorLeaseID = UUID(uuidString: "1EA5E000-0000-4000-8000-0000000000C4")!
     static let execID = UUID(uuidString: "E8EC0000-0000-4000-8000-0000000000C5")!
+    static let priorExecID = UUID(uuidString: "E8EC0000-0000-4000-8000-0000000000C4")!
     static let projectUUID = UUID(uuidString: "9A0C0000-0000-4000-8000-0000000000C5")!
     static let session = SessionID(rawValue: "5E55-0000-4000-8000-00000000C5C5")
     static let date = Date(timeIntervalSinceReferenceDate: 813_000_000)
@@ -66,6 +67,11 @@ import Testing
         ("input-ack", .ack(LeaseChannelAck(outputs: [
             LeaseOutputPosition(leaseID: leaseID, execID: execID, stdout: 70_000, stderr: 512),
         ]))),
+        // C5 §8.18: the owner's trace-ring acknowledgement (the additive optional `trace` key).
+        ("input-ack-trace", .ack(LeaseChannelAck(
+            outputs: [LeaseOutputPosition(leaseID: leaseID, execID: execID, stdout: 70_000, stderr: 512)],
+            trace: [LeaseTracePosition(leaseID: leaseID, through: 41),
+                    LeaseTracePosition(leaseID: priorLeaseID, through: 7)]))),
     ]
 
     static let events: [(name: String, event: WorkspaceLeaseEvent)] = [
@@ -94,6 +100,19 @@ import Testing
                     leaseID: leaseID, forward: LaneCursor(epoch: 3, opSeq: 44),
                     writeBack: LaneCursor(epoch: 1, opSeq: 12)),
             ]))),
+        // C5 §8.19: the grantor's stdin positions for the borrower's running commands (additive).
+        ("event-heartbeat-stdin", .heartbeat(LeaseHeartbeat(
+            grantorEpoch: "boot-7", leaseIDs: [leaseID],
+            stdin: [
+                LeaseStdinPosition(leaseID: leaseID, execID: execID, offset: 4_096, closed: true),
+                LeaseStdinPosition(leaseID: leaseID, execID: priorExecID, offset: 0),
+            ]))),
+        // C5 §8.18: an adopting grant promises the fenced lease's trace through a ring position.
+        ("event-grant-trace-through", .grant(WorkspaceLeaseGrant(
+            hold: hold, grantorDeviceID: "grantor", borrowerDeviceID: "borrower",
+            grantorEpoch: "boot-7", architecture: "arm64",
+            guestWorktreePath: "/Users/dev/proj/.worktrees/c5", grantedAt: date,
+            traceThrough: 41))),
         ("event-trace", .trace(LeaseTraceBatch(
             leaseID: leaseID, ownerGeneration: 2, events: [traceEvent]))),
         ("event-revoke", .revoked(WorkspaceLeaseEnd(
@@ -106,6 +125,8 @@ import Testing
         var all: [(String, Data)] = [("channel-params", try ProtocolJSON.encode(params))]
         for (name, input) in inputs { all.append((name, try ProtocolJSON.encode(input))) }
         for (name, event) in events { all.append((name, try ProtocolJSON.encode(event))) }
+        all.append(("input-run", try ProtocolJSON.encode(Self.runInput)))
+        all.append(("input-run-resume", try ProtocolJSON.encode(Self.runResumeInput)))
         return all
     }
 
@@ -142,20 +163,55 @@ import Testing
         var expected = Set(try Self.vectors().map { "\($0.name).json" })
         expected.insert("README.md")
         #expect(names == expected)
-        #expect(names.count == 16)
+        #expect(names.count == 21)
     }
 
     /// Every message type has a vector, and the type tags are spelled as pinned.
     @Test func everyMessageTypeIsCovered() {
         #expect(Self.inputs.map(\.input.type)
-            == ["offer", "exec", "stdin", "signal", "release", "ack"])
+            == ["offer", "exec", "stdin", "signal", "release", "ack", "ack"])
         #expect(Self.events.map(\.event.type)
-            == ["grant", "refuse", "output", "exit", "heartbeat", "heartbeat", "trace", "revoke"])
-        #expect(Self.inputs.filter { $0.input.leaseID == nil }.map(\.input.type) == ["ack"])
+            == ["grant", "refuse", "output", "exit", "heartbeat", "heartbeat", "heartbeat", "grant",
+                "trace", "revoke"])
+        #expect(Self.inputs.filter { $0.input.leaseID == nil }.map(\.input.type) == ["ack", "ack"])
         #expect(Self.inputs.filter { $0.input.leaseID != nil }
             .allSatisfy { $0.input.leaseID == Self.leaseID })
         #expect(Self.events.filter { $0.event.leaseID == nil }.map(\.event.type)
-            == ["heartbeat", "heartbeat"])
+            == ["heartbeat", "heartbeat", "heartbeat"])
+    }
+
+    /// The three additive keys the corpus pinned late (waves 22-23): each new vector carries its
+    /// key, and the same payload without it is one of the earlier vectors' form, so the keys cost
+    /// nothing when unset.
+    @Test func lateAdditiveKeysArePinned() throws {
+        func text(_ name: String) throws -> String {
+            String(decoding: try Data(contentsOf: Self.corpus.appendingPathComponent("\(name).json")),
+                   as: UTF8.self)
+        }
+        let ack = try text("input-ack-trace")
+        #expect(ack.contains(#""trace":[{"leaseID":"1EA5E000-0000-4000-8000-0000000000C5","through":41}"#))
+        #expect(!(try text("input-ack")).contains("trace"))
+        let stdin = try text("event-heartbeat-stdin")
+        #expect(stdin.contains(#""stdin":[{"closed":true,"execID":"E8EC0000-0000-4000-8000-0000000000C5""#))
+        #expect(stdin.contains(#""offset":4096"#))
+        #expect(!(try text("event-heartbeat")).contains("stdin"))
+        let grant = try text("event-grant-trace-through")
+        #expect(grant.contains(#""traceThrough":41"#))
+        #expect(!(try text("event-grant")).contains("traceThrough"))
+
+        guard case .ack(let decodedAck) = try ProtocolJSON.decode(
+            WorkspaceLeaseInput.self, fromString: ack)
+        else { Issue.record("not an ack"); return }
+        #expect(decodedAck.trace.map(\.through) == [41, 7])
+        guard case .heartbeat(let beat) = try ProtocolJSON.decode(
+            WorkspaceLeaseEvent.self, fromString: stdin)
+        else { Issue.record("not a heartbeat"); return }
+        #expect(beat.stdin?.count == 2 && beat.stdin?.first?.closed == true)
+        #expect(beat.writeBackCausal == nil)
+        guard case .grant(let granted) = try ProtocolJSON.decode(
+            WorkspaceLeaseEvent.self, fromString: grant)
+        else { Issue.record("not a grant"); return }
+        #expect(granted.traceThrough == 41)
     }
 
     /// The live-view form: each payload survives the trip through a `JSONValue` body, which is what
@@ -323,5 +379,34 @@ import Testing
         let profile = EnvironmentProfile(classes: [lent])
         #expect(try ProtocolJSON.decode(EnvironmentProfile.self, from: ProtocolJSON.encode(profile))
             .capacity(for: .linuxVM)?.leasable == true)
+    }
+}
+
+extension WorkspaceLeaseMessagesTests {
+    static let runResumeInput = WorkspaceLeaseInput.exec(LeaseExecRequest(
+        leaseID: leaseID, execID: execID, argv: [], workdir: "/owner/work", laneOpSeq: 42,
+        run: LeaseRunRequest(backend: "codex", specification: .object([
+            "prompt": .object(["parts": .array([.object(["type": .string("text"), "text": .string("Continue")])])]),
+            "backendSessionID": .string("native-session"), "model": .string("model"), "effort": .string("high"),
+            "autoApprove": .bool(false), "approvalPolicy": .array([
+                .object(["toolName": .string("Bash"), "pattern": .string("make"), "allow": .bool(false)])]),
+            "extraEnv": .object(["CI": .string("1")]), "extraArgs": .array([]), "fork": .bool(true),
+        ]))))
+    static let runInput = WorkspaceLeaseInput.exec(LeaseExecRequest(
+        leaseID: leaseID, execID: execID, argv: [], workdir: "/owner/work", laneOpSeq: 41,
+        run: LeaseRunRequest(backend: "claudeCode", specification: .object([
+            "prompt": .object(["parts": .array([.object(["type": .string("text"), "text": .string("Build it")])])]),
+            "autoApprove": .bool(false), "approvalPolicy": .string("interactive"),
+            "extraEnv": .object([:]), "extraArgs": .array([]), "fork": .bool(false),
+        ]))))
+
+    @Test func runPayloadIsOptionalAndRoundTrips() throws {
+        let encoded = try ProtocolJSON.encode(Self.runInput)
+        #expect(try ProtocolJSON.decode(WorkspaceLeaseInput.self, from: encoded) == Self.runInput)
+        #expect(try ProtocolJSON.decode(WorkspaceLeaseInput.self,
+            from: ProtocolJSON.encode(Self.runResumeInput)) == Self.runResumeInput)
+        let exec = LeaseExecRequest(leaseID: Self.leaseID, execID: Self.execID, argv: ["true"], workdir: "/")
+        let ordinary = try ProtocolJSON.decode(JSONValue.self, from: ProtocolJSON.encode(exec))
+        #expect(ordinary["run"] == nil)
     }
 }

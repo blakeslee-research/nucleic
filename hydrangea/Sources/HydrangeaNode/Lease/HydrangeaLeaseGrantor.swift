@@ -449,6 +449,10 @@ actor HydrangeaLeaseGrantor {
             reserve(request, borrower: borrower)
         case .duplicate, .unknownLease:
             break
+        case .runAlreadyStarted:
+            send(.exit(LeaseExecExit(leaseID: request.leaseID, execID: request.execID,
+                exitCode: nil, signal: nil, stdoutLength: 0, stderrLength: 0,
+                failure: "A run already owns this lease")), to: borrower)
         case .ended(let reason):
             send(.revoked(WorkspaceLeaseEnd(leaseID: request.leaseID, reason: reason)), to: borrower)
         }
@@ -513,7 +517,11 @@ actor HydrangeaLeaseGrantor {
         process.task = Task { [weak self] in
             let handle: any ProcessHandle
             do {
-                handle = try await serving.exec(exec, in: hold)
+                if let run = request.run {
+                    handle = try await serving.run(run, in: hold)
+                } else {
+                    handle = try await serving.exec(exec, in: hold)
+                }
             } catch {
                 await self?.ended(key, exitCode: nil, failure: "\(error)")
                 return

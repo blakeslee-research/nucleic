@@ -259,6 +259,67 @@ actor NucleicPlatformTools {
     func bindLeasedContainerExec(_ router: LeasedContainerExecRouter?) {
         leasedContainerExec = router
     }
+
+    /// Where `mac_vm_exec` / `linux_vm_exec` go when another device lends the guest (C5 §8.20); nil,
+    /// or a router that answers nil, runs the command in this Mac's own VM as before.
+    private var leasedVMExec: LeasedVMExecRouter?
+
+    func bindLeasedVMExec(_ router: LeasedVMExecRouter?) {
+        leasedVMExec = router
+    }
+
+    /// A `mac_vm_exec` / `linux_vm_exec` on a leased guest, or nil to run it in this Mac's VM: no
+    /// router, a long-running command (a detached process outlives the call and stays with the VM
+    /// that started it), or no lender to ask. `refused` says this Mac already tried to boot the VM and
+    /// was turned away for capacity, so the lender is the way out.
+    private func leasedVMExecReply(
+        _ call: MCPApprovalServer.MacVMExecCall, guestOS: WorkspaceGuestOS, vmName: String,
+        workdir: String, refused: Bool
+    ) async -> MCPApprovalServer.MacVMExecReply? {
+        guard !call.longRunning, let route = leasedVMExec, let sid = sessionID else { return nil }
+        let argv = guestOS == .macOS
+            ? ["/bin/zsh", "-c", call.command] : ["/bin/sh", "-c", call.command]
+        do {
+            guard let handle = try await route(LeasedVMExec(
+                session: sid, guestOS: guestOS, logicalName: vmName, cpus: MacVMSettings.vmCPUs,
+                memoryGiB: MacVMSettings.vmMemoryGiB, workdir: workdir, argv: argv,
+                localRefused: refused))
+            else { return nil }
+            return await runLeasedVMExec(
+                handle, label: guestOS == .macOS ? "macOS VM" : "Linux VM",
+                timeoutNanos: configuration.hostCommandTimeoutNanos)
+        } catch {
+            return .denied(message: "Leased workspace error: \(String(describing: error))")
+        }
+    }
+
+    /// Wait for a leased VM command like a local one: tracked for Stop/shutdown, capped like
+    /// `host_exec`, bounded by the per-call deadline, and carrying the lease's completion note (a
+    /// pending or parked write-back) after its output.
+    private func runLeasedVMExec(
+        _ handle: any ProcessHandle, label: String, timeoutNanos: UInt64
+    ) async -> MCPApprovalServer.MacVMExecReply {
+        containerCommandSeq += 1
+        let commandID = containerCommandSeq
+        inFlightContainerHandles[commandID] = handle
+        defer { inFlightContainerHandles[commandID] = nil }
+        async let out = Self.collect(handle.stdoutLines)
+        async let err = Self.collect(handle.stderrLines)
+        guard await handle.waitForExit(within: max(1, timeoutNanos)) else {
+            await handle.terminate()
+            let (stdout, stderr) = await (out, err)
+            let seconds = max(1, timeoutNanos / 1_000_000_000)
+            let note = "… leased \(label) command exceeded its \(seconds)s execution timeout and was "
+                + "terminated. Re-run with a narrower scope if it legitimately needs longer."
+            return .ran(exitCode: -1, stdout: stdout, stderr: stderr.isEmpty ? note : stderr + "\n" + note)
+        }
+        let completion = await WorkspaceCommandCompletion.wait(for: handle)
+        let (stdout, childStderr) = await (out, err)
+        let note = NucleicWorkspaceExec.completionNote(completion.note)
+        return .ran(
+            exitCode: completion.exitCode, stdout: stdout,
+            stderr: note.map { childStderr.isEmpty ? $0 : childStderr + "\n" + $0 } ?? childStderr)
+    }
     // MARK: - Monitor state (nucleic_monitor)
 
     /// The maximum number of `nucleic_monitor` watches a session may run at once — a backstop so a
@@ -1654,6 +1715,13 @@ actor NucleicPlatformTools {
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: macVMComputerAllowed)
+        // Another device lends the guest (C5 §8.20) when this Mac should not boot one: the command
+        // runs there on the session's checkout, and nothing below happens on this Mac.
+        if let leased = await leasedVMExecReply(
+            call, guestOS: .macOS, vmName: vmName, workdir: guestWorkdir, refused: false)
+        {
+            return leased
+        }
         // The in-flight activity lines, so the catch below can end whichever one the failure cut off.
         var bootLine: ActivityLine?
         var runLine: ActivityLine?
@@ -1705,6 +1773,13 @@ actor NucleicPlatformTools {
             finishVMRun(
                 runLine, label: "macOS", command: call.command, longRunning: call.longRunning,
                 exitCode: nil)
+            // The VM cap turned this Mac away: a lender with a free slot can still run it.
+            if case MacVMError.concurrencyLimit = error,
+                let leased = await leasedVMExecReply(
+                    call, guestOS: .macOS, vmName: vmName, workdir: guestWorkdir, refused: true)
+            {
+                return leased
+            }
             return .denied(message: Self.vmBootErrorMessage(error, kind: "macOS"))
         }
     }
@@ -2064,6 +2139,14 @@ actor NucleicPlatformTools {
             workdir: guestWorkdir,
             sshUser: MacVMSettings.sshUser,
             computerUse: linuxVMComputerAllowed)
+        // Another device lends the guest (C5 §8.20) when this Mac should not boot one: the command
+        // runs there on the session's checkout (mounted at the owner's worktree path, so the
+        // share-mount preparation below is a local-VM concern and is skipped).
+        if let leased = await leasedVMExecReply(
+            call, guestOS: .linux, vmName: vmName, workdir: guestWorkdir, refused: false)
+        {
+            return leased
+        }
         // The in-flight activity lines, so the catch below can end whichever one the failure cut off.
         var bootLine: ActivityLine?
         var runLine: ActivityLine?
@@ -2111,6 +2194,13 @@ actor NucleicPlatformTools {
             finishVMRun(
                 runLine, label: "Linux", command: call.command, longRunning: call.longRunning,
                 exitCode: nil)
+            // The VM cap turned this Mac away: a lender with a free slot can still run it.
+            if case MacVMError.concurrencyLimit = error,
+                let leased = await leasedVMExecReply(
+                    call, guestOS: .linux, vmName: vmName, workdir: guestWorkdir, refused: true)
+            {
+                return leased
+            }
             return .denied(message: Self.vmBootErrorMessage(error, kind: "Linux"))
         }
     }

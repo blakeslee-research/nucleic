@@ -477,6 +477,7 @@ let hydrangeaNodeTestsTarget: Target = .testTarget(
         "HydrangeaNode", "HydrangeaProtocol", "HydrangeaCore", "HydrangeaTransfer",
         "HydrangeaMirror",
         "HydrangeaTrace",
+        "HydrangeaWorkspaceRuntime", "HydrangeaRuntime", "HydrangeaToolServer", "HydrangeaPluginKit",
     ],
     exclude: ["Fixtures", "Drills/Scenarios"])
 

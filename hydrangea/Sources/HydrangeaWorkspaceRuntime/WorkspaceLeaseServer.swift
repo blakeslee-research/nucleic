@@ -28,6 +28,22 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
         var acquiring: Task<WorkspaceLease, Error>?
     }
     private var entries: [UUID: Entry] = [:]
+    private var runFactory: (any WorkspaceRunBackendFactory)?
+
+    /// Install the host's plugin backend factory before serving run leases.
+    public func configureRuns(_ factory: any WorkspaceRunBackendFactory) { runFactory = factory }
+
+    public func run(_ request: LeaseRunRequest, in lease: WorkspaceLease) async throws -> any ProcessHandle {
+        guard let entry = entries[lease.id], let factory = runFactory else {
+            throw WorkspaceLeaseRefusalError(.workspaceFailed, detail: "Run leases are not configured")
+        }
+        let local = try await acquired(lease)
+        guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
+        let workdir = entry.offer.spec.worktree?.guestPath ?? entry.offer.spec.workdir ?? "/"
+        let workspaces = WorkspaceRunLeaseExec(provider: entry.provider, lease: local, workdir: workdir)
+        return try WorkspaceRunLeaseProcess(request: request, lease: local,
+            specification: entry.resolution.spec, workspaces: workspaces, workdir: workdir, factory: factory)
+    }
 
     public init(
         leasableClasses: Set<WorkspaceClass>, resolver: any WorkspaceLeaseSpecResolver,

@@ -492,3 +492,15 @@ extension ToolEndpointServer.Response {
         Self(status: 200, reason: "OK", contentType: "application/json", body: Data(text.utf8))
     }
 }
+
+extension ToolEndpointServer {
+    /// Owner-side P11 tunnel acceptance, using exactly the token's ordinary dispatch path.
+    public func acceptRunLease(_ lease: ToolEndpointLease, path: String, body: Data)
+        async -> RunLeaseHTTPReply {
+        let binding = binding(forToken: lease.token)
+        let reply = await respond(method: "POST", path: path, body: body,
+                                  message: try? ProtocolJSON.decode(JSONValue.self, from: body),
+                                  binding: binding)
+        return RunLeaseHTTPReply(status: reply.status, contentType: reply.contentType, body: reply.body)
+    }
+}

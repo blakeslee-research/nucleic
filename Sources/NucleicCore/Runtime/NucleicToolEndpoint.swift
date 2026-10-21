@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaToolServer
 import HydrangeaPluginCodex
 import HydrangeaPluginGrok
 
@@ -369,6 +370,7 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             platformTools[request.sessionID] = tools
         }
         await tools.bindLeasedContainerExec(leasedExec.router)
+        await tools.bindLeasedVMExec(leasedExec.vmRouter)
         // A scratch container's hydrashell events go to the plugin's observer when it has one, else to
         // the same report route the interceptors use.
         let observed = callbacks.shellObserved
@@ -517,12 +519,46 @@ struct LeasedContainerExec: Sendable {
 /// Runs a session's container exec on a leased workspace, or answers nil to run it here.
 typealias LeasedContainerExecRouter = @Sendable (LeasedContainerExec) async throws -> (any ProcessHandle)?
 
+/// One `mac_vm_exec` / `linux_vm_exec` the session may run on another device's VM (C5, §8.20): the
+/// guest OS, the session's VM name here, the resources it would have been given, the command's
+/// argv and the guest working directory (the owner's worktree path, where the lease mounts the
+/// session's checkout). The shell-event drain, the VM console tail and the computer-use tools stay
+/// with a VM on this Mac; a leased command is a command, its output and its exit.
+struct LeasedVMExec: Sendable {
+    let session: SessionID
+    let guestOS: WorkspaceGuestOS
+    let logicalName: String
+    let cpus: Int
+    let memoryGiB: Int
+    let workdir: String
+    let argv: [String]
+    /// This Mac tried to boot the VM and was refused for capacity (the VM cap), so the command
+    /// asks a lender instead of failing.
+    let localRefused: Bool
+}
+
+/// Runs a session's VM exec on a leased guest, or answers nil to run it here.
+typealias LeasedVMExecRouter = @Sendable (LeasedVMExec) async throws -> (any ProcessHandle)?
+
 /// The endpoint's seam for leased execs. Tools registered before the app has configured leasing
 /// still consult whatever is installed when a command runs, so leasing never depends on order.
 final class NucleicLeasedExecRoute: @unchecked Sendable {
     private let lock = NSLock()
     private var route: LeasedContainerExecRouter?
+    private var vmRoute: LeasedVMExecRouter?
     private var ender: (@Sendable (SessionID) async -> Void)?
+
+    /// The VM tools' router (C5 §8.20), installed beside the container one.
+    func installVM(route: LeasedVMExecRouter?) {
+        lock.withLock { self.vmRoute = route }
+    }
+
+    var vmRouter: LeasedVMExecRouter {
+        { [self] exec in
+            guard let route = lock.withLock({ self.vmRoute }) else { return nil }
+            return try await route(exec)
+        }
+    }
 
     func install(
         route: LeasedContainerExecRouter?, end: (@Sendable (SessionID) async -> Void)?
@@ -568,5 +604,31 @@ private extension ToolEndpointRequest {
     var containerSpec: ContainerSpec? {
         if case .container(let spec) = placement { return spec }
         return nil
+    }
+}
+
+// C5 P11: owner-side tunnel acceptance. The grantor supplies only a path and body; this owner
+// selects the live per-run token and loopback address from its own endpoint lease.
+extension NucleicToolEndpoint {
+    public func acceptRunLease(_ lease: ToolEndpointLease, path: String, body: Data)
+        async throws -> HydrangeaToolServer.RunLeaseHTTPReply {
+        guard entries[lease.token] != nil, path.hasPrefix("/"), !path.hasPrefix("//"),
+              var target = URLComponents(string: lease.url),
+              target.host == "127.0.0.1", target.scheme == "http"
+        else { throw BackendError.notRunning }
+        target.path = path
+        target.query = nil
+        guard let url = target.url else { throw BackendError.notRunning }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12 * 60 * 60 // A card may wait; lease teardown owns cancellation.
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(lease.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw BackendError.notRunning }
+        return HydrangeaToolServer.RunLeaseHTTPReply(status: http.statusCode,
+            contentType: http.value(forHTTPHeaderField: "Content-Type"), body: data)
     }
 }

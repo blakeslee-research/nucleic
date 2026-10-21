@@ -185,6 +185,8 @@ public struct WorkspaceLeaseOffer: Sendable, Codable, Hashable {
 
 /// Run one command in a granted workspace.
 public struct LeaseExecRequest: Sendable, Codable, Hashable {
+    /// P11 backend run; nil leaves the ordinary exec byte streams untouched.
+    public let run: LeaseRunRequest?
     public let leaseID: UUID
     /// The borrower's choice, unique within the lease; a re-sent request with a known id is a no-op.
     public let execID: UUID
@@ -205,8 +207,9 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
     public init(
         leaseID: UUID, execID: UUID, argv: [String], env: [String: String] = [:], workdir: String,
         user: WorkspaceLeaseUser? = nil, memoryLimitBytes: UInt64? = nil, stdinClosed: Bool = false,
-        laneOpSeq: UInt64? = nil
+        laneOpSeq: UInt64? = nil, run: LeaseRunRequest? = nil
     ) {
+        self.run = run
         self.leaseID = leaseID
         self.execID = execID
         self.argv = argv
@@ -219,13 +222,14 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case leaseID, execID, argv, env, workdir, user, memoryLimitBytes, stdinClosed, laneOpSeq
+        case leaseID, execID, argv, env, workdir, user, memoryLimitBytes, stdinClosed, laneOpSeq, run
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         leaseID = try c.decode(UUID.self, forKey: .leaseID)
         execID = try c.decode(UUID.self, forKey: .execID)
+        run = try c.decodeIfPresent(LeaseRunRequest.self, forKey: .run)
         argv = try c.decode([String].self, forKey: .argv)
         env = try c.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
         workdir = try c.decode(String.self, forKey: .workdir)
@@ -239,6 +243,7 @@ public struct LeaseExecRequest: Sendable, Codable, Hashable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(leaseID, forKey: .leaseID)
         try c.encode(execID, forKey: .execID)
+        try c.encodeIfPresent(run, forKey: .run)
         try c.encode(argv, forKey: .argv)
         if !env.isEmpty { try c.encode(env, forKey: .env) }
         try c.encode(workdir, forKey: .workdir)
@@ -971,5 +976,15 @@ public enum WorkspaceLeaseEvent: Sendable, Codable, Hashable {
 enum WorkspaceLeaseBody {
     static func encode<T: Encodable>(_ value: T) throws -> JSONValue {
         try JSONValue(parsing: ProtocolJSON.encode(value))
+    }
+}
+
+/// Portable backend data. Owner identity and generation come only from the admitted lease.
+public struct LeaseRunRequest: Sendable, Codable, Hashable {
+    public let backend: String
+    public let specification: JSONValue
+    public init(backend: String, specification: JSONValue) {
+        self.backend = backend
+        self.specification = specification
     }
 }

@@ -96,7 +96,8 @@ extension AppStore {
             }
         }
         surfaceHydrangeaGateEventsInFeed(events)
-        feedHydrangeaTrace(gateEvents: events)
+        // A leased guest's events belong to the lease's owner, not to this Mac's trace (C5 §8.20).
+        feedHydrangeaTrace(gateEvents: HydrangeaLeaseGuestTaps.shared.tap?.ingest(gateEvents: events) ?? events)
     }
 
     /// Hand a gate batch to the node's trace ingest (C3 §3.7) as `kernel` observations, one per
@@ -231,6 +232,20 @@ extension AppStore {
     /// The container's gate status or roots changed: one `environment` observation per member
     /// session. Remembered per (container, session), so the CLI's exec start can add its pid.
     func feedHydrangeaTrace(environmentChange change: HydrangeaGateEnvironmentChange) {
+        // A leased guest reports its coverage to the lease's owner, whose trace asks for it
+        // (C5 §8.20): the gate's view of the guest, with its roots classified for the lease's
+        // owner and the checkout's guest path as the worktree.
+        if let tap = HydrangeaLeaseGuestTaps.shared.tap,
+            let hosted = tap.hostedWorkspace(container: change.logicalName)
+        {
+            let member = HydrangeaGateSessionInfo(
+                sessionID: hosted.owner, lockIdentity: hosted.owner,
+                worktree: hosted.guestWorktree, gitDir: nil, domain: nil)
+            tap.ingest(
+                environment: Self.hydrangeaTraceEnvironment(change, member: member, agentPid: nil),
+                forContainer: change.logicalName)
+            return
+        }
         guard let trace = hydrangeaNode?.trace, trace.configuration.enabled else { return }
         let atMs = Self.hydrangeaTraceMs(now())
         var observations: [HydrangeaTraceObservation] = []
@@ -396,5 +411,38 @@ extension AppStore {
     /// name carries (`ContainerManager.agentContainerPrefix(for:)`).
     func hydrangeaGateScratchOwner(short: String) -> SessionID? {
         summaries.first { $0.id.short.lowercased() == short }?.id
+    }
+}
+
+// MARK: - Leased guests' evidence (C5 §8.20)
+
+/// The process's one ``LeaseGuestTraceTap``: the grantor's resolver names the guest each lease runs
+/// in, and the gate tap above hands that guest's events and its `environment` to the lease's owner.
+final class HydrangeaLeaseGuestTaps: @unchecked Sendable {
+    static let shared = HydrangeaLeaseGuestTaps()
+    private let lock = NSLock()
+    private var current: LeaseGuestTraceTap?
+
+    var tap: LeaseGuestTraceTap? { lock.withLock { current } }
+
+    func install(_ tap: LeaseGuestTraceTap?) { lock.withLock { current = tap } }
+}
+
+@MainActor
+extension AppStore {
+    /// Makes the tap that carries a leased guest's gate events to `HydrangeaNode.noteLeaseTrace`
+    /// (the lease's ring, then the owner's trace, B7's redo after a takeover) and installs it for
+    /// the gate tap. The node is read when a batch is delivered: it does not exist yet when the
+    /// serving delegate is built, and a re-created node is the one that holds the lease.
+    func leaseGuestTraceTap() -> LeaseGuestTraceTap {
+        let owner = hydrangeaOwnerDeviceIDProvider
+        let tap = LeaseGuestTraceTap(
+            host: { owner.value() ?? "" },
+            sink: { [weak self] leaseID, events in
+                guard let node = await self?.hydrangeaNode else { return false }
+                return await node.noteLeaseTrace(leaseID: leaseID, events: events)
+            })
+        HydrangeaLeaseGuestTaps.shared.install(tap)
+        return tap
     }
 }

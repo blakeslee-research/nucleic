@@ -3840,8 +3840,56 @@ private struct HydrangeaDevicesSettingsTab: View {
             // locks with their parked-edit list (B5 phase 4).
             StandbyMacPickerSection()
             ParkedEditsSettingsSection()
+            WorkspaceLeaseSettingsSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// **Shared workspaces** (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §3.3, §8.20): per workspace
+/// class, whether this Mac lends it to your other devices and whether this Mac's chats may borrow
+/// one from them. Both are off until turned on.
+private struct WorkspaceLeaseSettingsSection: View {
+    @AppStorage(WorkspaceLeaseSettings.borrowMasterKey) private var borrowingAllowed = true
+
+    var body: some View {
+        Section("Shared workspaces") {
+            Toggle("Allow chats on this Mac to borrow workspaces", isOn: $borrowingAllowed)
+            ForEach(WorkspaceLeaseSettings.entries) { entry in
+                WorkspaceLeaseClassRow(entry: entry, borrowingAllowed: borrowingAllowed)
+            }
+            Text("Lend: this Mac runs commands for your other devices' chats in a workspace of "
+                + "that kind, on a copy of the chat's files that is written back to the chat "
+                + "when the command finishes. Borrow: when this Mac can't run a command itself "
+                + "(no room for another VM, or memory is tight), it asks a device that lends "
+                + "that kind. Turning Lend on applies after Nucleic restarts; turning it off "
+                + "refuses new requests at once and lets the ones already running finish.")
+                .settingsCaption()
+        }
+    }
+}
+
+private struct WorkspaceLeaseClassRow: View {
+    let entry: WorkspaceLeaseSettings.Entry
+    let borrowingAllowed: Bool
+    @AppStorage private var lend: Bool
+    @AppStorage private var borrow: Bool
+
+    init(entry: WorkspaceLeaseSettings.Entry, borrowingAllowed: Bool) {
+        self.entry = entry
+        self.borrowingAllowed = borrowingAllowed
+        _lend = AppStorage(wrappedValue: false, entry.serveKey)
+        _borrow = AppStorage(wrappedValue: false, entry.borrowKey)
+    }
+
+    var body: some View {
+        HStack {
+            Text(entry.title)
+            Spacer()
+            Toggle("Lend", isOn: $lend)
+            Toggle("Borrow", isOn: $borrow).disabled(!borrowingAllowed)
+        }
+        .toggleStyle(.checkbox)
     }
 }
 

@@ -61,6 +61,8 @@ public final class NucleicWorkspaceExec: HydrangeaWorkspaceExecPort, @unchecked 
         self.leased = leased
         endpoint?.leasedExec.install(
             route: { try await leased.route($0) }, end: { await leased.end($0) })
+        // And so may the session's VM execs (`mac_vm_exec` / `linux_vm_exec`, C5 §8.20).
+        endpoint?.leasedExec.installVM(route: { try await leased.routeVM($0) })
     }
 
     /// The borrower side of cross-host workspace leases (C5 P10); the app configures it once the
@@ -223,6 +225,9 @@ public final class NucleicLeasedWorkspaces: @unchecked Sendable {
         var ownerGeneration: @Sendable (SessionID) async -> UInt64?
         /// Whether this command should run on a leased workspace rather than here.
         var shouldLease: @Sendable (LeasedContainerExec) async -> Bool
+        /// The same decision for a VM exec (C5 §8.20): the class is borrowable, and this Mac cannot
+        /// or should not run the VM itself.
+        var shouldLeaseVM: @Sendable (LeasedVMExec) async -> Bool = { _ in false }
     }
 
     private struct Key: Hashable {
@@ -268,13 +273,40 @@ public final class NucleicLeasedWorkspaces: @unchecked Sendable {
         guard let (provider, wiring) = await resolvedProvider(), await wiring.shouldLease(exec) else {
             return nil
         }
-        let key = Key(session: exec.session, name: exec.logicalName)
+        return try await run(
+            .container(exec.spec), key: Key(session: exec.session, name: exec.logicalName),
+            session: exec.session, argv: exec.argv, workdir: exec.workdir, provider: provider,
+            wiring: wiring)
+    }
+
+    /// As ``route(_:)`` for a VM exec (C5 §8.20): the same router, the same lease table, the VM's
+    /// own portable spec. The lease is kept per session and VM name, so the next `mac_vm_exec` or
+    /// `linux_vm_exec` lands in the same warm guest on the same lender.
+    func routeVM(_ exec: LeasedVMExec) async throws -> (any ProcessHandle)? {
+        guard let (provider, wiring) = await resolvedProvider(), await wiring.shouldLeaseVM(exec) else {
+            return nil
+        }
+        let spec = WorkspaceSpec.vm(VMSpec(
+            name: exec.logicalName, guestOS: exec.guestOS, cpus: exec.cpus, memoryGiB: exec.memoryGiB,
+            workdir: exec.workdir, idleTimeout: 600, guestUser: ""))
+        return try await run(
+            spec, key: Key(session: exec.session, name: "vm:" + exec.logicalName),
+            session: exec.session, argv: exec.argv, workdir: exec.workdir, provider: provider,
+            wiring: wiring)
+    }
+
+    /// The shared tail of both routes: the session's lease for `key` (asked for once, then reused),
+    /// and one command on it.
+    private func run(
+        _ spec: WorkspaceSpec, key: Key, session: SessionID, argv: [String], workdir: String,
+        provider: MeshWorkspaceExecProvider, wiring: Wiring
+    ) async throws -> (any ProcessHandle)? {
         var lease = lock.withLock { leases[key] }
         if lease == nil {
             do {
                 lease = try await provider.acquire(
-                    .container(exec.spec), for: exec.session,
-                    ownerGeneration: await wiring.ownerGeneration(exec.session), kind: .run)
+                    spec, for: session, ownerGeneration: await wiring.ownerGeneration(session),
+                    kind: .run)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -286,8 +318,8 @@ public final class NucleicLeasedWorkspaces: @unchecked Sendable {
         do {
             return try await provider.exec(
                 WorkspaceExec(
-                    argv: exec.argv, workdir: exec.workdir, stdin: .closed,
-                    attribution: WorkspaceExecAttribution(sessionID: exec.session)),
+                    argv: argv, workdir: workdir, stdin: .closed,
+                    attribution: WorkspaceExecAttribution(sessionID: session)),
                 in: lease)
         } catch {
             // A lease that is gone (lost, released) is dropped, and the next command asks again.

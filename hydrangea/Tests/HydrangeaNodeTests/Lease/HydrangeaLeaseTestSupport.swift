@@ -274,6 +274,7 @@ final class LeaseClientBox: @unchecked Sendable {
     init(_ client: SyncClient) { current = client }
 
     func set(_ client: SyncClient) { lock.withLock { current = client } }
+    var client: SyncClient { lock.withLock { current } }
     /// Every open so far: nil for the first, the resume point for each re-open.
     var resumes: [LiveViewResume?] { lock.withLock { resumeLog } }
 
@@ -357,7 +358,8 @@ struct LeaseTestMesh {
         leaseServing: Set<WorkspaceClass> = [.linuxVM, .sessionContainer],
         serving: FakeLeaseServing? = FakeLeaseServing(), hostServesLiveViews: Bool = true,
         convergence: (any HydrangeaConvergenceHostDelegate)? = nil,
-        presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil
+        presenceProbe: (@Sendable (String) async -> HydrangeaRelayPresenceProbeResult)? = nil,
+        runServing: (any WorkspaceLeaseServing)? = nil
     ) async throws -> LeaseTestMesh {
         let clock = HydrangeaDrillVirtualClock(start: LeaseNodeFixtures.t0)
         let host = NodeTestHostDelegate()
@@ -370,7 +372,7 @@ struct LeaseTestMesh {
         dependencies.ownerDeviceIDProvider = owner
         var delegates = HydrangeaNode.Delegates(
             hostObservation: host, durability: NodeTestEmptyDurabilityDataSource(), dispatch: nil)
-        delegates.workspaceLeases = serving
+        delegates.workspaceLeases = runServing ?? serving
         delegates.convergence = convergence
         delegates.leasePresenceProbe = presenceProbe
         var config = HydrangeaNode.Configuration(

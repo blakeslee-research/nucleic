@@ -16,6 +16,7 @@ public actor MeshWorkspaceExecProvider: WorkspaceRunSupervisingProvider {
     private let laneCursor: LaneCursor
     private var held: [UUID: MeshWorkspaceLease] = [:]
     private var worktreeLeases: Set<UUID> = []
+    private var runningLeases: Set<UUID> = []
     private var attachments: [String: (UUID, @Sendable (WorkspaceRunLoss) async -> Void)] = [:]
     private var eventTask: Task<Void, Never>?
 
@@ -88,9 +89,30 @@ public actor MeshWorkspaceExecProvider: WorkspaceRunSupervisingProvider {
             laneOpSeq: cursor))
     }
 
+    /// Run the agent on the grantor. The handler serves only this owner's endpoint and broker;
+    /// finishing includes the existing write-back fence, then releases the .run hold.
+    public func run(_ request: LeaseRunRequest, in lease: WorkspaceLease,
+                    serve: @escaping WorkspaceRunLease.OwnerHandler,
+                    finished: @escaping @Sendable () async -> Void = {}) async throws -> WorkspaceRunLease {
+        guard held[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
+        guard runningLeases.insert(lease.id).inserted else { throw LeaseStreamError.busy }
+        let cursor = try await laneCursor(lease.owner)
+        guard held[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
+        if worktreeLeases.contains(lease.id), cursor == nil {
+            throw WorkspaceLeaseRuntimeError.checkoutUnavailable(lease.owner)
+        }
+        let process = try await client.exec(LeaseExecRequest(
+            leaseID: lease.id, execID: UUID(), argv: [], workdir: "/", laneOpSeq: cursor, run: request))
+        return await WorkspaceRunLease(process: process, owner: lease.owner, serve: serve) {
+            await finished()
+            await self.release(lease)
+        }
+    }
+
     public func release(_ lease: WorkspaceLease) async {
         guard held.removeValue(forKey: lease.id) != nil else { return }
         worktreeLeases.remove(lease.id)
+        runningLeases.remove(lease.id)
         attachments = attachments.filter { $0.value.0 != lease.id }
         await client.release(lease.id)
     }

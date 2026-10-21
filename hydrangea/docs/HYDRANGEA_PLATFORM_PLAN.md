@@ -908,7 +908,7 @@ last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcode
 | C2 Kernel gate G3 | M | in progress |
 | C3 Trace model | L | in progress (T1–T3, N1–N6, A1, A2 landed 2026-10-14, N2–N4 committed; A4 viewer built 2026-10-14, awaiting acceptance on a seeded session; G1 vminitd patch #22 built 2026-10-15, unpublished; trace tail on the lane (B5 × C3) and the remote shell view on the tail built 2026-10-16; A6 session-scoped broker reads built 2026-10-19 (committed in 92eab9d5e0; Darwin tests left to CI); A3 gate roots/credential rules built and tested 2026-10-20 (real-container acceptance and the engine's agent-pid call open); open: A5 DNS wiring (waits on the `-nucleic7` publish); recording stays off by default, now gated on the viewer's acceptance) |
 | C4 Coverage of every host type | L | todo |
-| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; a guest write replaced by a forward op before the owner follows the write-back lane is kept and parked (plan §8.17, 2026-10-20, uncommitted, Linux green); trace rings (the grantor's bounded ring with an explicit loss marker, the owner's fenced ingest, the undelivered trace returned to B7's redo on adoption; plan §8.18, 2026-10-20, uncommitted, Linux green); the byte-stream port (`ProcessHandle` stdout/stderr as raw chunks and a byte-exact stdin writer with the line API kept as an adapter, the grantor's and borrower's pumps byte-exact, stdin lost to a dropped connection sent again from the grantor's reported position; plan §8.19, 2026-10-20, uncommitted, Linux green); remaining: P11 run leases, the app's Settings and grantor resolver and trace feed, Darwin CI) |
+| C5 Cross-host workspace leases | L, then XL | in progress (plan [HYDRANGEA_LEASES_C5_PLAN.md](HYDRANGEA_LEASES_C5_PLAN.md), carriage and phase-2 scope decided 2026-10-16; P1 wire vocabulary, P2 lease model and P3 grantor service with the node client built 2026-10-16, uncommitted, Linux green, Darwin not run; P4 borrower wiring (relay presence probe, summary re-stamp, `.lease` lane role, ack batching, reconnect and restart on the wire) built 2026-10-17, committed in 05992e114, Linux green, Darwin not run; P5 lanes both ways (the grantor follows the session lane and serves the write-back lane, the exit held for the owner's applied cursor, the host's presence probe source) built 2026-10-18, committed in d58292093, Linux green, Darwin not run; P6 runtime bridges, checkout mounts, completion notes and P7 placement built 2026-10-18, committed in 92eab9d5e0, Linux SDK build and 336 tests green, root type-check deferred to the integrated verifier; P8 first half (adopt-as-baseline `LaneReplica` option, write-back conflict parking with lease provenance on B5 §10's surface, prepared checkout acquired before the first command) built 2026-10-19, uncommitted, Linux green, Darwin not run; P9 (the causal stamp closing the cross-connection reorder race, fenced-lease adoption, the completion note for parked write-back, four lease drills) and P10's borrower composition (node placement over the peers, the platform tools' leased-exec router, parked-edit provenance rows) built 2026-10-20, uncommitted, Linux green, Darwin not run; a guest write replaced by a forward op before the owner follows the write-back lane is kept and parked (plan §8.17, 2026-10-20, uncommitted, Linux green); trace rings (the grantor's bounded ring with an explicit loss marker, the owner's fenced ingest, the undelivered trace returned to B7's redo on adoption; plan §8.18, 2026-10-20, uncommitted, Linux green); the byte-stream port (`ProcessHandle` stdout/stderr as raw chunks and a byte-exact stdin writer with the line API kept as an adapter, the grantor's and borrower's pumps byte-exact, stdin lost to a dropped connection sent again from the grantor's reported position; plan §8.19, 2026-10-20, uncommitted, Linux green); P11 run-lease core and endpoint/approval/event tunnel built 2026-10-21 (plan §8.21, Linux build and focused tests green); the app's lease items (per-class Lend and Borrow settings, off by default, the grantor's spec resolver and `Delegates.workspaceLeases`, `mac_vm_exec`/`linux_vm_exec` through the leased router, the grantor's gate tap feeding the lease trace ring, the Mesh Viewer's lease rows, and corpus vectors for the three late additive keys; plan §8.20, 2026-10-21, uncommitted, Linux green, Darwin not run); remaining: run-capable host provisioning and backend-selection UI, the borrower's per-project setting, the VM Monitor rows and spill note, VM-guest trace evidence, Darwin CI and root NucleicCore type-check) |
 | C6 Research: bespoke process checkpoints | research | todo |
 
 **C1 Workspace engines into the SDK.**
@@ -1511,6 +1511,42 @@ SDK, the node's lease fake mesh, the Linux handles over real pipes and the runti
 mutation-checked; 653 lease, process, engine, drill and fixture tests pass. Open: Darwin CI (the container
 handle and its engine call sites are untested here), a byte-native `MacVMExecChannel` and
 `WslcProcessHandle`.
+
+*2026-10-21 (C5 P11 run leases built, uncommitted; plan §8.21).* A `.run` hold can now start the
+session backend on the grantor through `WorkspaceLeaseServer` and an `AgentBackendHost` factory.
+The sole optional wire key is `LeaseExecRequest.run`; length-prefixed `LeaseStreamControl` frames
+inside the existing byte streams inherit replay, deduplication, backpressure, epoch loss and the
+write-back fence. The grantor's tool listener leases from the owner's endpoint: registered tools,
+knowledge, approvals and the authoritative transcript remain on the owner. Terminal agent events
+wait for write-back. Grantor restart remains `lost(grantorRestarted)` and B7 reads the trace ring;
+transport does not rerun. The daemon factory and the app's explicit borrower entry are additive;
+automatic backend selection/UI and run-capable guest provisioning remain host composition. The
+new `input-run` and `input-run-resume` vectors were deliberately generated with
+`HYDRANGEA_UPDATE_WORKSPACE_LEASE_FIXTURES=1`; old vectors and protocol-abi are unchanged. Full Linux
+package build and 32 focused tests pass. The broad 549-test run had four issues in three existing
+tests; all three passed their targeted rerun (§8.21). Convergence 549/0, purity 180/8, ABI 541/541.
+Darwin and NucleicCore type-check
+remain unrun under this Linux-only task's constraints.
+
+*2026-10-21 (C5's app items built, uncommitted; plan §8.20).* Per workspace class (a scratch
+container, a Linux VM, a macOS VM) the app has two switches, **off by default**: *Lend* (this Mac
+serves the class) and *Borrow* (its chats may use another device's); the earlier borrow kill switch
+stays the master. The SDK owns their meaning (`WorkspaceLeaseServePolicy`, `WorkspaceLeaseBorrowPolicy`,
+`WorkspaceLeaseOfferBuilder`, `PolicyWorkspaceLeaseSpecResolver`); lending applies at the next launch
+and turning a class off refuses the next offer at once. The grantor's `Delegates.workspaceLeases` is a
+`WorkspaceLeaseServer` over the Mac's container and VM providers; `mac_vm_exec` and `linux_vm_exec`
+run on a lender's guest through the same leased router as `linux_container exec` when this Mac was
+turned away for the VM cap, cannot run VMs, or is under memory pressure (never a long-running
+command). The grantor's gate tap hands a leased container's events, with the guest's `environment`
+and coverage first, to `HydrangeaNode.noteLeaseTrace` under the lease owner's session, so B7 reads the
+guest's evidence end to end; a leased VM has no gate there yet and reads as unobserved. The Mesh Viewer
+lists held and lent leases with grantor, borrower, class, kind, state and the parked-edit count (a
+lent lease without a session checkout is not yet listed). `workspace-lease/v1` gained
+`input-ack-trace`, `event-heartbeat-stdin` and `event-grant-trace-through` for the keys §8.18–§8.19
+added without a vector; every earlier vector and `protocol-abi` (541/541) are byte-identical,
+convergence 549/0, purity 180 / 8. Linux: 20 new SDK and mesh tests pass; the app code is parse-checked
+and its settings and viewer model type-check against the SDK; Darwin and the root NucleicCore
+type-check are unrun.
 
 **C6 Research: bespoke process checkpoints.** A design doc (`HYDRANGEA_CHECKPOINT.md`), then a
 prototype. Since every workspace already runs in its own VM, checkpointing works at the VM level:
