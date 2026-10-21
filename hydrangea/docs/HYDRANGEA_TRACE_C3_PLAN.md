@@ -937,6 +937,16 @@ that none did. So `shellOnly` never yields `notObserved` for writes or network.
 | Cloud runner (Firecracker) | shellOnly (a permanent gap) | Same | Same |
 | Windows (`wslc`) | shellOnly or none | Same | full (the Hyper-V utility VM) |
 
+**macOS guest coverage without ES.** Until the ES system extension is installed and entitled (the
+owner-gated grant in the platform plan's C4 section, not blocking), a macOS VM guest reports `shellOnly`:
+`shellCommands` from `hydrashell-darwin`, with redirect writes as weak, positive-only `fileWrites`
+evidence. The table's `processExec` and `fileWrites` facets are absent, and `network` stays absent. B7
+treats those missing facets as unknown evidence, so a step that can act asks with `traceUnavailable`.
+When the extension is installed and entitled, the runtime capability check turns the ES facets on
+(`processExec` and `fileWrites` from the kernel), and the change is recorded as an `environment` event
+the same way a gate change is (see Coverage changes below). It does not turn on `network`, which is
+absent on macOS guests with or without ES.
+
 **macOS VM ES client bundle ID.** The Endpoint Security client in macOS VM guests is the guest agent's
 system extension, `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; decided 2026-10-21, see the
 platform plan's decisions). It is not a host-app client, and the rename lands with C1's D4+M3 move.

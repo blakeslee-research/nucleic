@@ -1099,6 +1099,14 @@ is patched in place. Each base is rebuilt once after the rename, and its TCC gra
 consent and Full Disk Access approvals) are re-keyed to the new identifiers in that rebuild. The UAMDM
 base build follows the rename and stays an owner step, because the approvals need the owner present.
 
+**SystemExtensions pre-approval (2026-10-21).** The UAMDM base image also carries a SystemExtensions
+pre-approval payload (an MDM system-extension policy entry) for the guest's Endpoint Security extension,
+so the extension is allowed on first boot without a prompt. The entry names team `L7UDTQ6F5W` and the
+extension's bundle ID, `xyz.blakeslee.hydrangea.vmagent.<segment>` (suggested `.es`). Approval is often
+development-only first, so the development-approved stage serves the real-guest acceptance and Developer ID
+distribution is re-applied for separately. Until the grant, macOS guests keep shell coverage (platform
+plan C4). The payload goes into the same owner-present base build as the UAMDM approval.
+
 ### 2.4 `AppStore` entanglements, by symbol
 
 | `AppStore` site | Today | After C1 |
