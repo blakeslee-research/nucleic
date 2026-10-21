@@ -49,6 +49,9 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     public let hostKernel: HydrangeadHostKernel
     #endif
     public let runtimeHost: HydrangeadRuntimeHost
+    /// The stored provider logins and their refresh (D1 slice 5b): what the credential port serves
+    /// the OAuth kinds from.
+    public let oauthCredentials: HydrangeadOAuthCredentials
     /// What a plugin backend is built from: the runtime host, the host-run launcher, a log sink and
     /// the host policy.
     public let backendHostFactory: HydrangeadBackendHostFactory
@@ -131,9 +134,12 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             launcher: hostLauncher, providers: providers, binder: binder,
             hostWorkdir: { workdir })
         self.workspaces = workspaces
+        let oauth = configuration.makeOAuthCredentials()
+        self.oauthCredentials = oauth
         let runtimeHost = HydrangeadRuntimeHost(
             brokers: brokers, approvalPolicy: policy,
-            credentials: HydrangeadCredentialPort(directory: configuration.secretsDirectory),
+            credentials: HydrangeadCredentialPort(
+                directory: configuration.secretsDirectory, oauth: oauth),
             workspaces: workspaces, toolEndpoint: server,
             supervision: HydrangeadProcessSupervision())
         self.runtimeHost = runtimeHost
@@ -219,6 +225,12 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         // Sessions an earlier run stored come back before anything can ask about them.
         await sessionController.rehydrate()
 
+        // Provider logins are refreshed once now (a daemon that was down past a token's life) and
+        // then on the configured interval; a run also refreshes the login it is about to use.
+        let oauth = oauthCredentials
+        Task { await oauth.refreshAll() }
+        await oauth.startTimer(interval: configuration.credentials.refreshCheckSeconds)
+
         let hostID = try resolveHostID()
         let node = try HydrangeadNodeFactory.make(
             configuration, hostID: hostID, control: nodeControl, sessions: sessionController)
@@ -272,6 +284,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         if containerProvider != nil { await hostKernel.engine.stopAllForRelocation() }
         #endif
         lock.withLock { gateEvents }?.cancel()
+        await oauthCredentials.stopTimer()
         await toolServer.stop()
         await node?.stop()
         lock.withLock {
@@ -301,6 +314,9 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                     "persistence \(gate.source.rawValue): \(gate.state.rawValue): "
                         + String(describing: gate.failure!))
             }
+        }
+        for login in report.credentials.logins where login.needsLogin {
+            problems.append("credentials \(login.name): \(login.summary)")
         }
         return ControlStatus(
             daemon: Self.version, hostID: hostIdentifier ?? "", hostName: configuration.hostName,

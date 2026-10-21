@@ -40,6 +40,7 @@ keychain: a daemon account has none.
 ```sh
 hydrangead --check --config /usr/local/etc/hydrangead/config.json
 hydrangead pair --config /usr/local/etc/hydrangead/config.json --open
+sudo -u _hydrangead hydrangead login --config /usr/local/etc/hydrangead/config.json codex   # a provider subscription
 sudo launchctl kickstart -k system/org.hydrangea.hydrangead   # restart
 sudo launchctl bootout system /Library/LaunchDaemons/org.hydrangea.hydrangead.plist   # stop
 ```

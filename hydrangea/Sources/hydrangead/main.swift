@@ -12,17 +12,21 @@ import Darwin
 //   hydrangead --check [--config <path>]  print the host ladder, profile and plugins, then exit
 //   hydrangead control <verb> ...         talk to a running daemon over its control socket (v1)
 //   hydrangead pair --open | --code <c>   headless pairing over the same socket
+//   hydrangead login <provider>           sign a provider in with no browser on this host
 //   hydrangead --version
 
 let usage = """
     usage: hydrangead [--config <path>] [--check] [--version]
            hydrangead control [--config <path> | --socket <path>] <verb> [arguments]
            hydrangead pair [--config <path> | --socket <path>] (--open | --code <code>)
+           hydrangead login [--config <path>] [<provider>]
       --config <path>  the configuration file (default /etc/hydrangead/config.json; absent = defaults)
       --check          print the host ladder, host profile, tool endpoint and plugins, then exit
       --version        print the version and exit
       control          a control-socket client; `hydrangead control` alone lists its verbs
       pair             --open prints a pairing code and waits for a device; --code joins another host
+      login            sign a provider's subscription in: prints a consent address to open on any
+                       machine, then reads the code or address the browser ends with
     """
 
 let version = HydrangeadDaemon.version
@@ -47,6 +51,14 @@ if CommandLine.arguments.dropFirst().first == "pair" {
     let pairArguments = Array(CommandLine.arguments.dropFirst(2))
     Task {
         exit(await PairCommand.run(pairArguments))
+    }
+    dispatchMain()
+}
+
+if CommandLine.arguments.dropFirst().first == "login" {
+    let loginArguments = Array(CommandLine.arguments.dropFirst(2))
+    Task {
+        exit(await LoginCommand.run(loginArguments))
     }
     dispatchMain()
 }

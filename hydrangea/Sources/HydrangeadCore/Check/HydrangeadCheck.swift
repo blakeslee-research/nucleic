@@ -37,6 +37,8 @@ public struct HydrangeadCheckReport: Sendable {
     public let plugins: [(BackendID, HydrangeadPluginRegistry.Availability)]
     /// The plugin targets this build links, with the ids each serves.
     public let linkedPlugins: [HydrangeadPluginRegistry.Plugin]
+    /// The provider logins and keys the daemon holds, and the state of each login.
+    public let credentials: HydrangeadCredentialReport
 
     /// The ladder's rung 2 is the one in use.
     public var onHostKernelRung: Bool { ladder.chosen == "hostKernel" }
@@ -56,7 +58,8 @@ public struct HydrangeadCheckReport: Sendable {
         let (ladder, profile) = await probeHost(configuration: configuration, hostInUse: hostInUse)
         return HydrangeadCheckReport(
             configurationPath: path, configuration: configuration, ladder: ladder,
-            profile: profile, plugins: plugins.report, linkedPlugins: plugins.plugins)
+            profile: profile, plugins: plugins.report, linkedPlugins: plugins.plugins,
+            credentials: HydrangeadCredentialReport.read(configuration: configuration))
     }
 
     #if os(Linux)
@@ -214,6 +217,9 @@ public struct HydrangeadCheckReport: Sendable {
             case .notInstalled(let reason): lines.append("  \(id.rawValue): \(reason)")
             }
         }
+        lines.append("")
+        lines.append("credentials")
+        lines += credentials.rendered
         lines.append("")
         lines.append("node")
         lines.append(

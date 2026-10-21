@@ -4,7 +4,7 @@
 
 | Path | What |
 |---|---|
-| `/usr/bin/hydrangead` | the daemon and its clients (`hydrangead control`, `hydrangead pair`) |
+| `/usr/bin/hydrangead` | the daemon and its clients (`hydrangead control`, `hydrangead pair`, `hydrangead login`) |
 | `/usr/lib/systemd/system/hydrangead.service` | the unit: user `hydrangead`, state `/var/lib/hydrangead`, sockets in `/run/hydrangead` |
 | `/etc/hydrangead/config.json` | the configuration (a conffile; LAN transport on, `hydrangead` group may use the control socket) |
 | `/usr/share/doc/hydrangead/examples/rung2.conf` | the systemd drop-in for rung 2 (uid 0, `Delegate=yes`); not installed |
@@ -32,6 +32,39 @@ key to the daemon instead: a file `credential.<kind>` (one line, the key) in
 The kinds are `anthropic-api-key`, `openai-api-key` and `xai-api-key`; the daemon puts the key in
 the provider's own variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `XAI_API_KEY`) for every agent
 process it starts, whether on the host or in a session container, on a first turn or a resumed one.
+
+## Subscription logins (Claude, Codex, Grok)
+
+A provider subscription (not an API key) is signed in with `hydrangead login`, as the service
+account, because the login is stored with the daemon's secrets:
+
+```sh
+sudo -u hydrangead hydrangead login            # lists the providers and the state of each login
+sudo -u hydrangead hydrangead login codex      # prints an address; paste back what the browser ends with
+hydrangead --check                             # the "credentials" section: signed in, or NEEDS LOGIN
+```
+
+The host needs no browser and no listener. `login` prints the provider's consent address; open it
+on any machine, sign in, and paste into the prompt what you get: the code the provider's page shows
+(Claude) or the whole address the browser was sent to (Codex, Grok; that address will not load,
+copy it from the address bar). The result is the provider's own credential file, kept as
+`credential.claude-oauth`, `credential.codex-auth` or `credential.grok-auth` beside the keys
+(0600), with a `.status` file the daemon keeps next to it. A running daemon needs no restart.
+
+The daemon refreshes each login through its provider's plugin: before a run when the login is
+older than `credentials.refreshAfterSeconds` (default 3600), and every
+`credentials.refreshCheckSeconds` (default 600) with no run asking. A refresh the provider rejects
+(the refresh token was revoked, or rotated by a login somewhere else) marks the kind **NEEDS LOGIN**:
+the daemon stops handing it to runs, `hydrangead --check` and `hydrangead control status` say so,
+and `hydrangead login <provider>` is the cure. A refresh that fails for another reason (network,
+a 5xx) keeps the login in use and is tried again after a minute.
+
+A stored API key for the same provider outranks its subscription login, as in the provider's CLI.
+Claude's access token reaches every run in `CLAUDE_CODE_OAUTH_TOKEN`, host or container. Codex and
+Grok read their login from a home directory, so a host run is pointed at one the daemon keeps
+(`CODEX_HOME`, `GROK_HOME`, under `.../secrets/home/<kind>/`, which also holds that CLI's
+session files); a run in a session container gets no Codex or Grok login yet. The login commands
+here use no control-socket verb: the secret does not cross the socket.
 
 Sessions survive a restart (`systemctl restart hydrangead`, a crash, a reboot). Their table and each
 session's complete event transcript live in `/var/lib/hydrangead/node/hydrangea/sessions/`

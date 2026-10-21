@@ -249,6 +249,39 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         }
     }
 
+    /// How the daemon keeps provider logins fresh (D1 slice 5b). A login is refreshed through its
+    /// plugin before a run when it is older than `refreshAfterSeconds`, and every
+    /// `refreshCheckSeconds` for a daemon with no runs. Every field is optional.
+    public struct Credentials: Codable, Sendable, Equatable {
+        public static let defaultRefreshAfterSeconds: TimeInterval = 3600
+        public static let defaultRefreshCheckSeconds: TimeInterval = 600
+
+        public var refreshAfterSeconds: TimeInterval = Credentials.defaultRefreshAfterSeconds
+        public var refreshCheckSeconds: TimeInterval = Credentials.defaultRefreshCheckSeconds
+        /// A test knob: `scheme://host[:port]` that replaces the origin of every login and refresh
+        /// request, so the daemon talks to a stand-in token server. Absent in production.
+        public var endpointOverride: String?
+
+        public init(
+            refreshAfterSeconds: TimeInterval = Credentials.defaultRefreshAfterSeconds,
+            refreshCheckSeconds: TimeInterval = Credentials.defaultRefreshCheckSeconds,
+            endpointOverride: String? = nil
+        ) {
+            self.refreshAfterSeconds = refreshAfterSeconds
+            self.refreshCheckSeconds = refreshCheckSeconds
+            self.endpointOverride = endpointOverride
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            refreshAfterSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .refreshAfterSeconds)
+                ?? Credentials.defaultRefreshAfterSeconds
+            refreshCheckSeconds = try c.decodeIfPresent(TimeInterval.self, forKey: .refreshCheckSeconds)
+                ?? Credentials.defaultRefreshCheckSeconds
+            endpointOverride = try c.decodeIfPresent(String.self, forKey: .endpointOverride)
+        }
+    }
+
     /// The host-kernel rung's knobs (D1 slice 3, C1 plan §4.3.1). All of them are inert on a host
     /// that stays on the shell-only rung; rung 2 needs uid 0 with `CAP_MAC_ADMIN`, so a daemon
     /// running as an ordinary user never acts on them.
@@ -329,6 +362,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var sessions: Sessions
     public var workspaces: Workspaces
     public var plugins: Plugins
+    public var credentials: Credentials
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
@@ -337,7 +371,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         naming: Naming = Naming(), policy: Policy = Policy(),
         toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
         control: Control = Control(), sessions: Sessions = Sessions(),
-        workspaces: Workspaces = Workspaces(), plugins: Plugins = Plugins()
+        workspaces: Workspaces = Workspaces(), plugins: Plugins = Plugins(),
+        credentials: Credentials = Credentials()
     ) {
         self.version = Self.currentVersion
         self.hostName = hostName
@@ -353,6 +388,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         self.sessions = sessions
         self.workspaces = workspaces
         self.plugins = plugins
+        self.credentials = credentials
     }
 
     public init(from decoder: any Decoder) throws {
@@ -380,7 +416,9 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             sessions: try c.decodeIfPresent(Sessions.self, forKey: .sessions) ?? Sessions(),
             workspaces: try c.decodeIfPresent(Workspaces.self, forKey: .workspaces)
                 ?? Workspaces(),
-            plugins: try c.decodeIfPresent(Plugins.self, forKey: .plugins) ?? Plugins())
+            plugins: try c.decodeIfPresent(Plugins.self, forKey: .plugins) ?? Plugins(),
+            credentials: try c.decodeIfPresent(Credentials.self, forKey: .credentials)
+                ?? Credentials())
         try validate()
     }
 
@@ -424,6 +462,19 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         guard sessions.eventBacklog >= 1 else {
             throw HydrangeadConfigurationError.invalid(
                 "sessions.eventBacklog", String(sessions.eventBacklog))
+        }
+        guard credentials.refreshAfterSeconds > 0 else {
+            throw HydrangeadConfigurationError.invalid(
+                "credentials.refreshAfterSeconds", String(credentials.refreshAfterSeconds))
+        }
+        guard credentials.refreshCheckSeconds >= 1 else {
+            throw HydrangeadConfigurationError.invalid(
+                "credentials.refreshCheckSeconds", String(credentials.refreshCheckSeconds))
+        }
+        if let origin = credentials.endpointOverride,
+            URLComponents(string: origin)?.host == nil
+        {
+            throw HydrangeadConfigurationError.invalid("credentials.endpointOverride", origin)
         }
         for (backend, executable) in plugins.executables
         where BackendID(rawValue: backend) == nil || executable.isEmpty {

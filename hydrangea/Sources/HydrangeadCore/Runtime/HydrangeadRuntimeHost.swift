@@ -1,4 +1,6 @@
 import Foundation
+import HydrangeaPluginClaude
+import HydrangeaPluginCodex
 import HydrangeaProtocol
 import HydrangeaRuntime
 import HydrangeaToolServer
@@ -73,52 +75,100 @@ public final class HydrangeadApprovalBrokers: @unchecked Sendable {
     }
 }
 
-/// Credentials a headless host holds: static provider keys in the node's rooted secrets directory
+/// Credentials a headless host holds, in the node's rooted secrets directory
 /// (`HydrangeadConfiguration.secretsDirectory`, 0600 files in a 0700 directory), one file per kind
-/// named `credential.<kind>` and holding the key as UTF-8 text. With no directory, or no file, the
-/// port holds nothing and every backend reads its own ambient environment and CLI login, which is
-/// what a daemon without provider login (A2 P10, slice 5) does. Refresh tokens are never read: OAuth
-/// kinds answer nil until the SDK's login and refresh land.
+/// named `credential.<kind>` (see ``HydrangeadCredentialStore``):
+///
+/// - **Static provider keys** hold the key as UTF-8 text. A key outranks the subscription login of
+///   its provider, as it does in the providers' own CLIs.
+/// - **OAuth kinds** (the logins the linked plugins sign in: `hydrangead login <provider>`, D1
+///   slice 5b) hold the provider's credential file, refreshed through the plugin's login flow by
+///   ``HydrangeadOAuthCredentials`` before a run and on a timer. They are served as the provider's
+///   CLI wants them: Claude's access token in `CLAUDE_CODE_OAUTH_TOKEN` (any placement), and for
+///   a provider that keeps its login in a home directory (Codex, Grok) a daemon-kept home the
+///   variable points at (host placement; a container would need the home mounted, which is not
+///   done). A kind that needs a new sign-in is served as nothing, so the CLI says so itself.
+///
+/// With no directory, or no file, the port holds nothing and every backend reads its own ambient
+/// environment and CLI login. A refresh token is never handed out: ``secret(_:)`` answers nil for an
+/// OAuth kind, and the homes are files the daemon owns.
 public struct HydrangeadCredentialPort: HydrangeaCredentialPort {
     /// The rooted secrets directory, or nil for a port that holds nothing.
     public let directory: URL?
+    /// The OAuth logins, or nil for a port that serves static keys only.
+    public let oauth: HydrangeadOAuthCredentials?
 
-    public init(directory: URL? = nil) {
+    public init(directory: URL? = nil, oauth: HydrangeadOAuthCredentials? = nil) {
         self.directory = directory
+        self.oauth = oauth
     }
 
     /// The file a kind's key lives in.
     public func url(for kind: CredentialKind) -> URL? {
-        directory?.appendingPathComponent("credential.\(kind.rawValue.replacingOccurrences(of: "/", with: "_"))")
+        directory.map { HydrangeadCredentialStore(directory: $0).credentialURL(kind) }
     }
 
-    public func freshAccessToken(_ kind: CredentialKind) async -> String? { nil }
+    /// The kinds whose files hold a login rather than a key.
+    static let oauthKinds: Set<String> = Set(HydrangeadLoginProvider.linked.map(\.kind.rawValue))
+
+    /// The subscription logins' bearers: Claude's access token while it has not expired, and the
+    /// access token of Grok's login. Codex keeps its login in a file its CLI reads.
+    public func freshAccessToken(_ kind: CredentialKind) async -> String? {
+        switch kind {
+        case .claudeOAuth:
+            guard let json = await oauth?.credential(for: kind) else { return nil }
+            let file = ClaudeCredentialFile()
+            guard let expiry = file.freshness(json), expiry > Date().timeIntervalSince1970 * 1000
+            else { return nil }
+            return file.accessToken(json)
+        case .grokAuth:
+            guard let json = await oauth?.credential(for: kind),
+                let key = GrokCredentialFormat.reconciledEntry(json)?["key"] as? String,
+                !key.isEmpty
+            else { return nil }
+            return key
+        default:
+            return nil
+        }
+    }
 
     public func secret(_ kind: CredentialKind) async -> String? {
-        guard let url = url(for: kind), let data = try? Data(contentsOf: url),
-            let text = String(data: data, encoding: .utf8)
+        guard !Self.oauthKinds.contains(kind.rawValue), let url = url(for: kind),
+            let text = HydrangeadCredentialStore.text(at: url)
         else { return nil }
-        let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return key.isEmpty ? nil : key
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// The provider's own API-key variable for the backend, when a key is stored for it. The
-    /// variable names are the providers' (their CLIs read them), not the host's.
+    /// The provider's own variables for the backend: its API key when one is stored, else its
+    /// subscription login. The variable names are the providers' (their CLIs read them), not the
+    /// host's.
     public func agentEnvironment(for backend: BackendID, placement: WorkspacePlacement) async throws
         -> [String: String]
     {
-        let variable: (CredentialKind, String)?
+        let variable: (key: CredentialKind, name: String, login: CredentialKind?, home: String?)?
         switch backend {
-        case .claudeCode: variable = (.anthropicAPIKey, "ANTHROPIC_API_KEY")
-        case .codex, .codexExec: variable = (.openAIAPIKey, "OPENAI_API_KEY")
-        case .grok: variable = (.xaiAPIKey, "XAI_API_KEY")
+        case .claudeCode: variable = (.anthropicAPIKey, "ANTHROPIC_API_KEY", .claudeOAuth, nil)
+        case .codex, .codexExec: variable = (.openAIAPIKey, "OPENAI_API_KEY", .codexAuth, "CODEX_HOME")
+        case .grok: variable = (.xaiAPIKey, "XAI_API_KEY", .grokAuth, "GROK_HOME")
         case .opencode, .hermes, .cursorAgent, .openclaw, .acp: variable = nil
         }
-        guard let (kind, name) = variable, let key = await secret(kind) else { return [:] }
-        return [name: key]
+        guard let variable else { return [:] }
+        if let key = await secret(variable.key) { return [variable.name: key] }
+        guard let login = variable.login else { return [:] }
+        if variable.home == nil {
+            guard let token = await freshAccessToken(login) else { return [:] }
+            return ["CLAUDE_CODE_OAUTH_TOKEN": token]
+        }
+        // The CLI reads its login from a home directory on this machine: a host run only.
+        guard case .host = placement, let name = variable.home, let home = await oauth?.home(for: login)
+        else { return [:] }
+        return [name: home.path]
     }
 
-    public func subscriptionPlan(_ kind: CredentialKind) async -> String? { nil }
+    public func subscriptionPlan(_ kind: CredentialKind) async -> String? {
+        guard kind == .codexAuth, let json = await oauth?.credential(for: kind) else { return nil }
+        return CodexCredentialFile().subscriptionPlanType(json)
+    }
 }
 
 /// Where the daemon's runtime host writes backend diagnostics: its standard error, one line each,

@@ -6,7 +6,9 @@ host-kernel rung; the old "plugins run" slice is now 4). Slice 7 (packaging) was
 2026-10-17, committed in d1095f98f, Linux only. Slice 4a (plugins linked) was built on 2026-10-18
 (fdb386d96) and slice 4b (plugins run) on 2026-10-20 (committed in 1e31334f2), Linux only. Slice 5
 (a stored key into every run, durable sessions, session observation, rung-2 placement; §3.14) was built
-the same day, uncommitted, Linux only; provider login and OAuth refresh (A2 P10) remain. Item D1 of
+the same day, uncommitted, Linux only. Slice 5b (provider login and OAuth refresh: the daemon's
+credential store for the OAuth kinds, refresh before a run and on a timer, `hydrangead login`, the
+`--check` credentials report; §3.17) was built on 2026-10-21, uncommitted, Linux only. Item D1 of
 [HYDRANGEA_PLATFORM_PLAN.md](HYDRANGEA_PLATFORM_PLAN.md#track-d-daemon-and-platform-third-priority).
 
 Inputs, all owner decisions already taken:
@@ -54,7 +56,8 @@ D2 (retire the old daemon, migrate its stores, switch the runner image) and D3 (
 | **3** | The host-kernel rung (K2's engine in the daemon): rung-2 `--check`, the container exec provider over `HostKernelContainerEngine`, a daemon-owned gate coordinator, relayed sockets bound before start, the cap on unavailable sessions, a `posix_spawn` host launcher | built 2026-10-16, uncommitted, Linux green (§3.7) |
 | **4a** | Plugins linked: `HydrangeadPluginRegistry` on the SDK's `AgentPluginRegistry` with the four plugin manifests (no backend constructors), the `--check` plugin report, the control start path's `notInstalled` text, the LAN port rooted with the node (finding 22) | built 2026-10-18, committed in fdb386d96, Linux green; Darwin not run (§3.11) |
 | **4b** | Plugins run (host side): the daemon's `BackendHostFactory`, the four plugins linked with per-session constructors, the session controller's installed arm (start, queued follow-ups by resume, interrupt, stop) streaming `AgentEvent`s over control v1 (one additive verb, `sessionEvents`), approvals on the existing verbs | built 2026-10-20, committed in 1e31334f2, Linux green; Darwin not run (§3.12, §3.13). The container placement on rung 2 and sessions on the node's observation surface, left from the original 4b, are in slice 5 |
-| **5** | Credentials and what 4b left: a stored provider key into every run (host or container, first turn or resumed) through the kit's credential port; sessions persisted under the node's rooted persistence and resumable after a restart; the node's session summaries, snapshot and transcript; rung-2 container placement for sessions. **Not yet:** A2 P10 provider login and OAuth refresh, the node's credential delegate on a daemon store | built 2026-10-20 (the stored-key half), uncommitted, Linux green incl. a real-crun session exec; Darwin not run (§3.14, §3.15); login and refresh todo |
+| **5** | Credentials and what 4b left: a stored provider key into every run (host or container, first turn or resumed) through the kit's credential port; sessions persisted under the node's rooted persistence and resumable after a restart; the node's session summaries, snapshot and transcript; rung-2 container placement for sessions. **Not yet:** the node's credential delegate on a daemon store | built 2026-10-20 (the stored-key half), uncommitted, Linux green incl. a real-crun session exec; Darwin not run (§3.14, §3.15); the login half is slice 5b |
+| **5b** | Provider login and OAuth refresh (A2 P10 on the daemon): OAuth kinds stored as the provider's own credential file in the rooted secrets, served by the credential port (Claude's token in `CLAUDE_CODE_OAUTH_TOKEN`, a daemon-kept `CODEX_HOME`/`GROK_HOME`), refreshed through each plugin's `AgentLoginFlow.refresh` before a run and on a timer, a rejected refresh token marked `needsLogin`, `hydrangead login <provider>` (paste flow, no browser on the host), the `--check` credentials section. **Not yet:** a Codex or Grok login inside a session container; the node's credential delegate on this store | built 2026-10-21, uncommitted, Linux green incl. a real-binary login and refresh against a fake token server; Darwin not run (§3.17) |
 | 6 | Host tools: the platform tools (`host_exec`, monitors, scratch containers) as SDK host tools registered on the server, once A2 P11 moves the process host | todo, waits for A2 P11 |
 | **7** | Packaging: the node's persistence rooted at `stateDirectory`, a systemd unit and rung-2 drop-in, a launchd plist, `hydrangead pair --open/--code`, the `.deb` | built 2026-10-17, committed in d1095f98f, Linux green; Darwin and a running systemd not run (§3.9) |
 
@@ -1090,6 +1093,118 @@ the file shrinks, later appends and reads are whole), `removalDeletesTranscript`
 pages of 2, no `missed`, cursors 1…n, the node transcript from disk, stop then restart still reads
 finished, a new start under the id begins at cursor 1).
 
+### 3.17 Slice 5b as built (2026-10-21): provider login and OAuth refresh
+
+The credential half of D2 (A2 P10 on the daemon). Every provider fact is the plugin's: the daemon
+drives each linked manifest's `AgentLoginFlow` (`HydrangeadLoginProvider.linked`) and names no
+endpoint, client id or credential-file field. The purity test still reads zero brand or product stems
+in `HydrangeadCore` and `hydrangead`; the only provider spellings are the variable names the port
+already carried (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_HOME`, `GROK_HOME`).
+
+**Control protocol: CLI only.** §5 named no login verb, so none was added. `hydrangead login` is a
+local command, not a control-v1 verb: the secret it handles must not cross a socket that a group may
+reach. `hydrangead-control/v1` is byte-identical (no tag, no body field; `welcome.verbs` unchanged);
+the one visible effect on the wire is a string in the existing `status.node.problems` list
+(`credentials <provider>: NEEDS LOGIN: …`).
+
+**The store** (`Credentials/HydrangeadCredentialStore.swift`). The rooted secrets directory
+(`<stateDirectory>/node/hydrangea/secrets`, 0700, files 0600), one file per kind, `credential.<kind>`:
+a static key stays UTF-8 text; an OAuth kind (`claude-oauth`, `codex-auth`, `grok-auth`) is the
+provider's own credential file as its plugin codec writes it, so it is a login the provider's CLI
+would use. Beside it: `credential.<kind>.status` (JSON: `state` signedIn|needsLogin, `refreshedAt`,
+`attemptedAt`, `detail`; never a token), and for Codex and Grok `home/<kind>/auth.json`, the home the
+CLI is pointed at. Every write is a 0600 temporary file in the same directory, `fsync`ed and renamed
+over the target.
+
+**The port** (`HydrangeadCredentialPort`, now `init(directory:oauth:)`). A stored API key still
+outranks the subscription login (as in the CLIs), then:
+
+| Backend | Subscription login | Placement |
+|---|---|---|
+| Claude | `CLAUDE_CODE_OAUTH_TOKEN` = the access token, only while unexpired | host and container |
+| Codex (`codex`, `codexExec`) | `CODEX_HOME` = the daemon-kept home holding `auth.json` | host only |
+| Grok | `GROK_HOME` likewise | host only |
+
+`freshAccessToken(.claudeOAuth/.grokAuth)` and `subscriptionPlan(.codexAuth)` answer from the same
+store; `secret()` answers nil for an OAuth kind, so a refresh token is never handed out. A kind that
+needs a new sign-in is served as nothing (the CLI then emits its own authentication diagnostic). The
+existing launch wrappers (`HydrangeadCredentialHostRuns`, `HydrangeadCredentialWorkspaces`) merge the
+port's environment unchanged, so a host run, a resumed turn and a container run all get it; no plugin
+changed and the wrapper still forwards every requirement.
+
+**Refresh** (`HydrangeadOAuthCredentials`, an actor). `ensureFresh(kind)` runs before a run (the
+port calls it) and `startTimer(interval:)` runs `refreshAll()` on `credentials.refreshCheckSeconds`
+(default 600), plus once at `start()`. A login is due when `credentials.refreshAfterSeconds` (default
+3600) have passed since its last sign-in or refresh. The call goes through the plugin's
+`AgentLoginFlow.refresh`; a success is validated with the codec, written, and the CLI's home copy
+rewritten if one exists.
+
+- Concurrent callers for one kind share one in-flight refresh (a rotating refresh token is spent once).
+- `invalidGrant` (the plugin's `refreshRejected`: 400/401 for all three) marks the kind `needsLogin`:
+  the port serves nothing for it, no further request is made for it, `--check` and `control status`
+  say so. A credential file written after the rejection (a copied or migrated login) clears the mark.
+- A transient failure (network, 5xx, an unusable body) keeps the login in use, records the attempt and
+  retries after 60 s.
+- A copy the CLI refreshed in its home that the plugin codec judges newer (`shouldReplace`) is adopted
+  before anything is refreshed, so the daemon does not spend a token the CLI already rotated away.
+
+**Login** (`HydrangeadLogin`, `hydrangead login [--config p] [--port n] [--paste v] [<provider>]`).
+`begin` makes the plugin's PKCE material and consent URL; the command prints it, the person opens it
+on any machine, and pastes back what the browser got: the code the provider's hosted page shows
+(Claude, whose flow has `pasteRedirectURI`; `code#state` is checked by the plugin), or the whole
+address the browser was sent to (Codex's pinned `localhost:1455` redirect, Grok's loopback with any
+port; the address will not load, which is the point). A bare code is accepted too, a state that came
+back must be the attempt's, an `error=` redirect is reported, the exchange goes through
+`AgentLoginFlow.exchange`, the result must be a login the codec accepts, and only then is it stored
+(status signedIn; the CLI's stale home copy removed). No flow here has a device-authorization grant,
+so there is no device-code mode. Nothing listens: no browser and no listener on the host. The
+command checks the secrets directory is writable before printing the address, because it must run as
+the daemon's account (`sudo -u hydrangead hydrangead login codex`). With no provider it lists the
+providers and the state of each login.
+
+**`--check`** gains a `credentials` section (`HydrangeadCredentialReport`): per login `signed in,
+refreshed 12m ago` / `NEEDS LOGIN: … ; run \`hydrangead login codex\`` / `not signed in; run …`,
+and per static key `stored` / `not stored`. It reads files only (no request, no secret printed).
+
+**Configuration** (`credentials`, all optional): `refreshAfterSeconds` (3600), `refreshCheckSeconds`
+(600), and the test knob `endpointOverride` (`scheme://host[:port]`) that replaces the origin of every
+login and refresh request, so the real binary can be run against a stand-in token server. Package.swift
+did not change: `HydrangeadCore` already linked the three plugin products.
+
+**Tests** (34 in 8 suites, `HydrangeadCoreTests`): the store (0600/0700, atomic replace, status,
+`prepare`); codec round-trips for Claude, Codex and Grok through each plugin's own decoder (valid,
+refresh token, freshness, newest-wins, byte-for-byte storage); refresh success, a response without a
+refresh token (lineage kept), rejection (state, port serves nothing, one request only, a newer file
+re-arms it), transient failure with back-off, single-flight, adoption of the CLI's copy, the timer,
+and a never-signed-in kind; the port (Claude's token in host and container, expiry, API key outranks,
+Codex and Grok homes, nothing in a container, `secret()` nil for OAuth kinds, plan, daemon wiring);
+login (begin per provider, address/query/bare-code paste, Claude `code#state`, wrong state, denied,
+empty paste, exchange refused, unusable body, clears `needsLogin`, the parser); the real `URLSession`
+transport over a loopback fake token server for all three providers (sign-in, refresh, rejection,
+unreachable); the `--check` report and `status` problem; the configuration.
+
+**Validation** (Linux, scratch container, a `git archive HEAD` tree plus this slice's files, `-j 2`,
+`--no-parallel`). `swift build --product hydrangead`; `swift test --filter
+'Hydrangead|HydrangeaToolServer|ControlFixture|ControlEnvelope|LoginFlow|AgentLoginFlow'`: 176 tests in
+37 suites green (the 34 new ones three consecutive clean runs). A real-binary run (`/tmp` Python fake
+token server, `credentials.endpointOverride`): `hydrangead login codex|claude|grok` each signed in
+by pasting (the Codex and Grok redirect addresses, Claude's `code#state`), a wrong state refused with
+the stored login untouched, files 0600 in a 0700 directory, `--check` showing the logins and no secret;
+then the daemon refreshed all three on its timer, the server was switched to answer 400, `--check`
+and `control status` reported NEEDS LOGIN for all three, no further requests were made, and a new
+`login codex` brought it back (25 checks, 7 clean runs). Purity 180 / 8, convergence 549 / 0,
+protocol-abi 541 / 541, `fixtures/hydrangead-control/v1` untouched. Darwin not run. The Darwin
+commands, from `hydrangea/` on a Mac (the code is portable: `FoundationNetworking` and `Glibc` are
+conditional, the loopback server in the tests uses plain BSD sockets):
+
+```sh
+swift build --product hydrangead
+swift test --no-parallel --filter 'HydrangeadCredential|HydrangeadOAuth|HydrangeadLogin|HydrangeadCoreTests|HydrangeadControl|ControlFixture|ControlEnvelope|LoginFlow|AgentLoginFlow'
+# and the real-binary pass: a config with credentials.endpointOverride at a local stand-in token
+# server, then `.build/debug/hydrangead login --config <cfg> codex`, paste the redirect address
+python3 -B ../tools/hydrangea-purity/check.py && python3 -B ../tools/hydrangea-convergence/check.py
+```
+
 ## 4. Findings
 
 1. **No `UnavailableBackend` stub is possible as A2 §4.1 sketches it**: `AgentBackend.id` is a
@@ -1332,16 +1447,57 @@ finished, a new start under the id begins at cursor 1).
     links comes back `unavailable`, like a start for an absent backend, and `stop` forgets it and its
     files.
 
-## 5. What remains after slice 5
+33. **A daemon-kept `CODEX_HOME` also relocates Codex's session files (slice 5b).** Codex reads its
+    login from `$CODEX_HOME/auth.json` and writes its rollouts under the same directory, so a host
+    run pointed at the daemon's home (`.../secrets/home/codex-auth/`) keeps `sessions/…` there, one
+    home shared by every session. Resume works (every run gets the same home). The Codex plugin's
+    step-boundary reader finds a rollout under the container's `CODEX_HOME`, else *this process's*
+    `CODEX_HOME`, else `~/.codex`; it does not read the spec's env, so a checkpoint on a daemon-login
+    host looks in the wrong place. Step boundaries are off by default and unexercised on the daemon;
+    when they are wanted, either the daemon sets `CODEX_HOME` in its own environment to the same
+    directory or the plugin reads the run's env.
+34. **Two writers can rotate one refresh lineage (slice 5b).** The daemon's refresh and a CLI that
+    refreshes inside its home both spend the same refresh token. The daemon adopts a newer copy from
+    the home before it refreshes (the plugin codec's `shouldReplace`) and rewrites the home after it
+    refreshes, which closes the sequential case. A CLI that is mid-turn while the daemon rotates the
+    token keeps the old one in memory until it re-reads the file; a provider that rejects the stale
+    token on the CLI's next refresh is the residual window. The default refresh interval (an hour,
+    far below the providers' token lifetimes) keeps the daemon's rotations rare.
+35. **A Codex or Grok login does not reach a session container (slice 5b).** The home variable names
+    a directory on the host, which means nothing inside a container, so the port answers nothing for
+    those backends in a container placement (Claude's token is an env var and works anywhere). Serving
+    it needs the home mounted into the session container (read-write, so a CLI refresh lands in the
+    daemon's copy) from `HydrangeadSessionPlacement`, per backend so a Claude session does not see
+    Codex's login. Not built: rung 2 sessions on those two backends run without a subscription login
+    until then, and with a stored API key as before.
+36. **`credentials.endpointOverride` is a test knob, not a product feature (slice 5b).** The plugins
+    hard-code their token endpoints (correctly: they are the provider's), so the only way to run the
+    real binary against a stand-in server is to rewrite the origin in the daemon's transport. It
+    rewrites scheme, host and port and keeps the path, and is absent in the packaged configuration.
+    The consent URL is not rewritten (nothing fetches it).
+37. **`hydrangead login` has to run as the daemon's account (slice 5b).** The secrets directory is
+    0700 and owned by the service account, so the command probes it for a write before printing the
+    consent address, rather than after the person has signed in, and says to use `sudo -u hydrangead`.
+    The daemon needs no restart: it reads the files at use and on its timer.
+38. **The immediate refresh at `start()` runs before the control socket is bound (slice 5b).** It is
+    a background task, so a `hydrangead control status` issued in the first moments of a start can
+    find no socket yet, as it could before; the refresh does not delay readiness.
+
+## 5. What remains after slice 5b
 
 Slice 4b built the host side of "plugins run" (§3.12); slice 5 built the rest of the original
-slice-4 list (the container placement, session observation) and the first half of the credential
-slice (§3.14). What is left:
+slice-4 list (the container placement, session observation) and the stored-key half of the credential
+slice (§3.14); slice 5b built provider login and OAuth refresh (§3.17). What is left:
 
-- **Provider login and OAuth refresh** (A2 P10). A stored static key reaches every run (finding 25),
-  but the OAuth kinds still answer nil from the credential port, and a headless host has no browser
-  to log in with. Until the SDK's login and refresh land, a subscription login on the service
-  account needs the provider's `*_HOME`-style variables in the unit.
+- **Subscription logins in session containers, and the node's credential delegate** (finding 35).
+  Codex and Grok logins reach host runs only; mounting the daemon's home into the session container
+  on rung 2 is the missing piece. The mesh side (`HydrangeaCredentialDelegate`, which lands sealed
+  credentials by kind) is not backed by this store yet: a credential a peer pushes does not reach
+  `credential.<kind>`. Neither is needed to run D2's host-placed sessions; both are needed before a
+  rung 2 runner drops its app-managed logins.
+- **A real provider login.** Every test and the real-binary run used a stand-in token server; no
+  production sign-in was performed from `hydrangead login`, so the consent URLs, the Codex pinned
+  redirect and Claude's paste page are exercised only through the plugins' parity tests (A2 P10).
 - **Transcript policy.** The store keeps each session's complete transcript until the session is
   removed (§3.16). That is the supervisor's default pending the owner's call (platform plan open
   decision 6: retain until removal, or a per-session cap with a truncation marker); a cap would be a
@@ -1376,7 +1532,8 @@ slice (§3.14). What is left:
   sessions across a restart, sessions on the node's surface, the package). What is left to run D2 is
   not code in this daemon: publish the `.deb` to the apt repository and build `amd64`, run the unit
   under a real systemd and the launchd plist on a Mac, move the runner control plane's client to the
-  v1 verbs, the store migration, and A2 P10's login and refresh. D2 needs:
+  v1 verbs, the store migration, and the rest of the credential half (slice 5b built login and
+  refresh; the container mount and the node's credential delegate are below). D2 needs:
   - slice 2's control v1, now built: the runner control plane's client links `HydrangeadControl`;
   - slice 3 (built): the runner's containers run on rung 2 under crun, gated by the host kernel;
   - slice 4 (built in 4b and slice 5): a dispatched chat runs on a plugin backend, in the session's
@@ -1388,9 +1545,17 @@ slice (§3.14). What is left:
     - the old runner control plane's client moved from v0 to the v1 `sessionStart`, `sessionInput`,
       `sessionEvents`, `approvals`, `approvalResolve` and `sessionStop` verbs (`sessions` now also
       reports `resumable`);
-  - slice 5, whose first half (a stored key into every run, finding 25) is built; the runner
-    credential vault on the SDK credential port, provider login and OAuth refresh (A2 P10) are the
-    second half;
+  - slice 5 and 5b (built): a stored key into every run (finding 25) and provider login and OAuth
+    refresh on the SDK credential port (§3.17): `hydrangead login <provider>` on a headless host, a
+    refresh before every run and on a timer, a rejected token reported by `--check` and `control
+    status`. What D2's credential half still needs from the daemon:
+    - Codex and Grok logins inside a rung 2 session container (finding 35: mount the daemon's home
+      per backend), so the runner's subscription sessions run in their own gated containers;
+    - the node's credential delegate on this store, so a credential a peer seals and pushes lands in
+      `credential.<kind>` (the files already are the providers' own formats, so a migrated login is
+      a file copy: the store treats a credential file written after a rejection as a new login);
+    - one real provider sign-in with `hydrangead login` (every run so far used a stand-in server);
+    - Darwin: the commands in §3.17, run once;
   - slice 7 (built): the image switches to the `.deb`. What remains for D2 on the package side:
     - publish it to the hydrangeaOS apt repository (signing and the repository layout are not part
       of the build script) and build `amd64` as well as the `arm64` that was built;
