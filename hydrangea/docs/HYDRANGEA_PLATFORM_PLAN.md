@@ -1835,10 +1835,7 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 3. **The app's node.** Proposal: the app keeps its in-process node; attaching to a local
    `hydrangead` waits until after D2.
 4. **Licensing.** Needed before the consolidated child repo is made visible to anyone.
-5. **C5 P11 run leases.** Keep and build run leases (the agent CLI in a remote workspace, with its
-   endpoint tunnel and credentials proxy) after D1, or defer them because a session move already
-   covers the need? C5 decision 2 (2026-10-16) builds them only if a session move does not already cover the need.
-6. **D1 transcript retention.** Retain full history until the session is removed (the default in
-   the Mac's transcript mirror, [SDK_DESIGN §5.5](HYDRANGEA_SDK_DESIGN.md)), or cap each daemon
-   session at a per-session limit with a truncation marker? Today the daemon's store keeps only the
-   latest `sessions.eventBacklog` (2048) events per session; the full transcript is D2's store work.
+5. **C5 P11 run leases — DECIDED 2026-10-21:** Build them after D1 (the agent CLI in a remote
+   workspace, with its endpoint tunnel and credentials proxy).
+6. **D1 transcript retention — DECIDED 2026-10-21:** Keep the full history until the session is
+   removed; the 82c7e1101 default stands.

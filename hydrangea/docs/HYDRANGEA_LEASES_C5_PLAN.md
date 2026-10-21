@@ -546,6 +546,7 @@ protocol-abi byte, and decision 8's field is P1's additive-optional `leaseGranto
 | 11 | **Namespace prefix** | Reserve `org.hydrangea.` for SDK live views; the app's delegate never sees them |
 | 12 | **Capacity revocation** | Local demand may revoke **idle** leases with notice; never one with an exec running |
 | 13 | **Timers** | heartbeat 5 s; orphan after 15 s; grace 120 s; borrower loss after 15 s confirmed by the relay probe; exec barrier 5 s; write-back wait 30 s |
+| 14 | **P11 run leases** | **DECIDED 2026-10-21: build after D1** — run the agent CLI in a remote workspace through the endpoint tunnel, with agent home and credentials proxy |
 
 ## 7. Risks and open points
 

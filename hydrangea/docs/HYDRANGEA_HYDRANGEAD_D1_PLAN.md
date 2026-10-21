@@ -1042,8 +1042,8 @@ unrelated test targets dropped as in §3.13.
 
 ### 3.16 The durable transcript (built 2026-10-20, after slice 5)
 
-Policy (supervisor's default; the owner may still choose a cap): the complete transcript is retained
-until the session is removed; `sessions.eventBacklog` bounds only the in-memory ring.
+**DECIDED 2026-10-21:** Retain the complete transcript until the session is removed (the 82c7e1101
+default stands); `sessions.eventBacklog` bounds only the in-memory ring.
 
 **Storage.** `<id>.events.jsonl` is append-only and untrimmed. Per transcript the store keeps, in
 memory, a sparse index of (cursor, byte offset) every 64 events plus the file's whole-line size, first
