@@ -1293,7 +1293,10 @@ actor HydrangeaNodeLanes {
 
     private func startWatch(_ subject: LaneSubject, path: String) {
         guard let source else { return }
-        let stream = source.changes(under: path)
+        // A lane lists its tree through git, which never reads a nested working tree's files: a
+        // shared source leaves another watch's tree under this one out of this stream.
+        let stream = source.changes(
+            under: path, options: HydrangeaTreeWatchOptions(excludesNestedWatches: true))
         served[subject]?.watch = Task { [weak self] in
             for await batch in stream {
                 await self?.noteChanges(subject, batch)

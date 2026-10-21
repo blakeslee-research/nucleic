@@ -508,7 +508,7 @@ the flags on after a real-CLI Darwin end-to-end.
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
 | B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); iOS, doc todo |
+| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); one shared watcher per root (B5 §12, 2026-10-21, uncommitted: Linux green, Darwin SDK green, root app test blocked by an unrelated NucleicApp break); iOS, doc todo |
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
@@ -793,6 +793,31 @@ Discard re-seats the file to the lane's version, or changes nothing when that ve
 rebuilt. The app's provider reads the node, so Retry and Discard are on (Discard asks first). No
 new wire kind; both corpora are unchanged. The Lock-files switch stays off by default. Darwin: not
 run (VMs disabled); CI runs the app suites.
+
+*2026-10-21 (one watcher per root, uncommitted;
+[HYDRANGEA_CONVERGENCE_B5_PLAN.md §12](HYDRANGEA_CONVERGENCE_B5_PLAN.md)).* This fixes Canary 0.10.1
+(1019)'s 53 FSEvents threads. Every project root, worktree and lane watch now goes through one
+`HydrangeaTreeWatchRegistry`:
+- One stream per distinct root, with nested roots served by prefix and adopted by a broader root.
+- One delivery queue, and one inotify reader thread on Linux.
+- `.git` and nested watches filtered before buffering; coalesced per subscriber, with the stat
+  after the 50 ms window.
+- A bounded buffer: an overflow is one `.rescan` burst.
+- One `git check-ignore --stdin -z` per root at a time.
+- FSEvents without `NoDefer` or `UseCFTypes`, with the root's `.git` excluded in the kernel and
+  `IgnoreSelf` off.
+
+The app logs a `TREEWATCH` line with watcher, subscriber, buffered-path and burst counts. Consumers
+see the same `HydrangeaTreeChange` semantics. No wire change: convergence 549/0, purity 180/8.
+
+Results:
+- Linux: 292 tests green in the convergence, host-sensing and node convergence/lane/standby/drill
+  filters; `NucleicCore` builds.
+- Darwin: the SDK and 34 focused tests are green, including a real-FSEvents test (1 stream for 21
+  subscribers, a 10,000-file burst, longest queue call 7.6 ms, 0 `.git` events).
+- Not run: the root `TreeWatchDiagnosticsTests`, blocked by an unrelated NucleicApp compile error
+  (`HydrangeaLeaseDiagnostics` in `HydrangeaLeasesSection.swift`), and a Darwin re-measure after
+  the last hot-path change.
 
 **B6 Warm standby.** A standby is chosen per session by the scorer: an always-on or AC host that
 holds the project, preferring a different failure domain and lower RTT. It holds the worktree lane,

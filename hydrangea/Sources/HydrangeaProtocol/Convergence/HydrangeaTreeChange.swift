@@ -34,12 +34,15 @@ public struct HydrangeaTreeChange: Sendable, Hashable {
             || relativePath.contains("/.git/") || relativePath.hasSuffix("/.git")
     }
 
-    /// `absolutePath` relative to `root`, or nil when it is not under it.
+    /// `absolutePath` relative to `root`, or nil when it is not under it. Compares UTF-8 bytes
+    /// and allocates only the result (`HydrangeaTreeWatchPath.strip`).
     public static func relativePath(_ absolutePath: String, under root: String) -> String? {
         let base = root.hasSuffix("/") ? String(root.dropLast()) : root
-        if absolutePath == base { return "" }
-        guard absolutePath.hasPrefix(base + "/") else { return nil }
-        return String(absolutePath.dropFirst(base.count + 1))
+        if base.isEmpty {
+            if absolutePath.isEmpty { return "" }
+            return absolutePath.hasPrefix("/") ? String(absolutePath.dropFirst()) : nil
+        }
+        return HydrangeaTreeWatchPath.strip(base, from: absolutePath)
     }
 }
 
@@ -51,6 +54,32 @@ public protocol HydrangeaTreeChangeSource: Sendable {
     /// Each call starts an independent watch; cancelling its stream stops that watch only. A
     /// batch is whatever the platform delivered together, never empty.
     func changes(under root: String) -> AsyncStream<[HydrangeaTreeChange]>
+
+    /// The same, filtered as `options` asks. The default applies `excludedPrefixes` to
+    /// `changes(under:)` and ignores `excludesNestedWatches`, which only a source with a shared
+    /// view of its watches (`HydrangeaTreeWatchRegistry`) can apply.
+    func changes(
+        under root: String, options: HydrangeaTreeWatchOptions
+    ) -> AsyncStream<[HydrangeaTreeChange]>
+}
+
+extension HydrangeaTreeChangeSource {
+    public func changes(
+        under root: String, options: HydrangeaTreeWatchOptions
+    ) -> AsyncStream<[HydrangeaTreeChange]> {
+        let upstream = changes(under: root)
+        guard !options.excludedPrefixes.isEmpty else { return upstream }
+        return AsyncStream { continuation in
+            let task = Task {
+                for await batch in upstream {
+                    let kept = batch.filter { $0.kind == .rescan || !options.excludes($0.path) }
+                    if !kept.isEmpty { continuation.yield(kept) }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
 }
 
 /// A source fed through `push(_:under:)`, for tests and for a host that learns of changes some

@@ -21,18 +21,13 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return projects.map { convergenceProject($0, bindings: bindings) }
     }
 
-    /// The FSEvents watcher on a Mac and inotify on a Linux runner. Tests that fake the node's
-    /// dependencies watch nothing, as they read no host condition either; the node then scans with
-    /// `git status`, and only while durability is producing.
+    /// The FSEvents watcher on a Mac and inotify on a Linux runner, always the one shared registry
+    /// (`sharedTreeWatchRegistry`), so capture and lanes share a stream per distinct root. Tests
+    /// that fake the node's dependencies watch nothing, as they read no host condition either; the
+    /// node then scans with `git status`, and only while durability is producing.
     public func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? {
         guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return nil }
-        #if os(macOS)
-        return DarwinFSEventsTreeChangeSource()
-        #elseif os(Linux)
-        return LinuxInotifyTreeChangeSource()
-        #else
-        return nil
-        #endif
+        return Self.sharedTreeWatchRegistry
     }
 
     /// Whether a materialized copy follows its root source's root lane (B5 §3.2): ops apply to
