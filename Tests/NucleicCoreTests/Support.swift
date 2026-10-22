@@ -58,7 +58,20 @@ enum TestProcessGuards {
     /// Idempotent (backed by a once-initialized static).
     static func install() { _ = installed }
 
+    /// Where `KnowledgeStoreManager` keeps every project's `knowledge.sqlite` for this test
+    /// process: `<tmp>/nucleic-tests-knowledge-<uuid>/projects/<project id>/`. Without it, every
+    /// test AppStore wrote its graphs under the owner's real
+    /// `~/Library/Application Support/Nucleic/projects/` and held three descriptors per project
+    /// for the life of the process (`DarwinTestEMFILECascade`).
+    static let knowledgeRoot = URL(
+        fileURLWithPath: NSTemporaryDirectory(), isDirectory: true
+    ).appendingPathComponent("nucleic-tests-knowledge-\(UUID().uuidString)", isDirectory: true)
+
     private static let installed: Void = {
+        KnowledgeStoreManager.setProcessRootDirectory(knowledgeRoot)
+        // Sweep the per-process scratch graphs when the test process exits, so runs do not
+        // accumulate them in the temp directory.
+        atexit { try? FileManager.default.removeItem(at: TestProcessGuards.knowledgeRoot) }
         // No unit test may ever reach the user's real Claude login-Keychain item: headless the
         // ACL prompt can't be shown and `SecItemCopyMatching` blocks forever while holding
         // `ClaudeLoginKeychain.lock`, hanging the whole suite. The trait's

@@ -16,6 +16,31 @@ public actor KnowledgeStoreManager {
     private var root: URL?
     private var stores: [ProjectID: KnowledgeStore] = [:]
 
+    /// A process-wide default root, consulted when an instance has no root of its own and before
+    /// the real Application Support tree. **Test-only**: the shipped app never sets it, so its
+    /// default (``NucleicPaths``) is unchanged. A test bundle sets it once at process start so the
+    /// `shared` instance — which AppStore, the misroute check and the Obsidian sync all reach for —
+    /// cannot create `knowledge.sqlite` files under the owner's `~/Library/Application Support`
+    /// (308 of them, never closed, were most of the descriptors in the 2026-10-21 EMFILE cascade).
+    ///
+    /// A lock-guarded static rather than actor state so a synchronous process guard can install
+    /// it before the first test body runs, and so ``setRootDirectory(_:)`` with `nil` falls back
+    /// to it instead of to the real tree.
+    private static let processRootLock = NSLock()
+    private nonisolated(unsafe) static var processRoot: URL?
+
+    public static func setProcessRootDirectory(_ directory: URL?) {
+        processRootLock.lock()
+        defer { processRootLock.unlock() }
+        processRoot = directory?.standardizedFileURL
+    }
+
+    public static var processRootDirectory: URL? {
+        processRootLock.lock()
+        defer { processRootLock.unlock() }
+        return processRoot
+    }
+
     public init() {}
 
     /// Redirects every project directory under `directory`, for tests that must not touch the real
@@ -44,6 +69,27 @@ public actor KnowledgeStoreManager {
         return try await store(for: projectID).anchorPaths()
     }
 
+    /// Closes and forgets the given projects' open stores without touching their files. For test
+    /// teardown: the process-wide `shared` instance caches every store for the life of the
+    /// process, and each holds three descriptors (`knowledge.sqlite`, `-wal`, `-shm`). A later
+    /// `store(for:)` simply reopens the file.
+    public func evictStores(for projectIDs: [ProjectID]) async {
+        for projectID in projectIDs {
+            if let store = stores.removeValue(forKey: projectID) {
+                try? await store.close()
+            }
+        }
+    }
+
+    /// Closes every open store and clears the cache, leaving the files in place. Idempotent.
+    public func closeAll() async {
+        let open = stores
+        stores.removeAll()
+        for store in open.values {
+            try? await store.close()
+        }
+    }
+
     /// Forgets the project's store and deletes its data directory. Best-effort by design: this
     /// runs as part of deleting a project, and a knowledge file that refuses to unlink must not
     /// abort that.
@@ -62,7 +108,7 @@ public actor KnowledgeStoreManager {
     }
 
     private func directory(for projectID: ProjectID) -> URL {
-        if let root {
+        if let root = root ?? Self.processRootDirectory {
             return root
                 .appendingPathComponent("projects", isDirectory: true)
                 .appendingPathComponent(projectID.rawValue, isDirectory: true)

@@ -194,6 +194,11 @@ clean:
 clean-test-scratch:
 	python3 ./scripts/clean-test-scratch.py
 
+.PHONY: list-stray-knowledge-stores
+## list-stray-knowledge-stores: LIST (never delete) test-created knowledge.sqlite dirs under ~/Library/Application Support/Nucleic/projects
+list-stray-knowledge-stores:
+	python3 ./scripts/clean-test-scratch.py --list-stray-knowledge-stores
+
 # --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
 # Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).
 # Deploy = `wrangler deploy` (needs Cloudflare auth; see cloud/nucleic-edge/README.md).
