@@ -60,6 +60,10 @@ public struct GitRunner: Sendable {
     public var executable: String
     /// See ``CredentialPolicy``. Defaults to `.managed` so a new call site is correct by default.
     public var credentialPolicy: CredentialPolicy = .managed
+    /// How every stdio pipe this runner hands a child is created. Always ``PipeFactory/system``
+    /// outside tests; the seam exists so a test can prove that a failed `pipe(2)` fails the call
+    /// before anything is launched, which the real descriptor-exhaustion path can't do safely.
+    var pipeFactory: PipeFactory = .system
 
     /// The dedicated serial queue every fork/exec runs on. Two jobs in one:
     /// (1) `process.run()` blocks in `posix_spawn` for real milliseconds. Executed inline it ran on
@@ -282,7 +286,7 @@ public struct GitRunner: Sendable {
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
-            (outPipe, errPipe, child) = try await Self.spawn(process)
+            (outPipe, errPipe, child) = try await Self.spawn(process, pipes: pipeFactory)
         } catch {
             // Report what we actually tried to launch, not just the requested name: on Windows
             // `executable` is a bare `git` while `executableURL` is the PATH × PATHEXT match, and
@@ -425,8 +429,15 @@ public struct GitRunner: Sendable {
                 let h = try FileHandle(forWritingTo: stdoutFile)
                 outHandle = h
                 process.standardOutput = h
+            } else {
+                // The documented contract is "`result.stdout` is empty when `stdoutFile` is set" and
+                // this caller asked for no file, so the output is discarded *by request*. Leaving
+                // `standardOutput` unset would mean "inherit the runner's stdout", which this API
+                // never promises. That is the caller's choice, not a failure fallback: a failed
+                // pipe creation always throws (see ``PipeFactory``) and never reaches here.
+                process.standardOutput = FileHandle.nullDevice
             }
-            (errPipe, child) = try await Self.spawnRedirected(process)
+            (errPipe, child) = try await Self.spawnRedirected(process, pipes: pipeFactory)
         } catch {
             try? inHandle?.close()
             try? outHandle?.close()
@@ -479,13 +490,19 @@ public struct GitRunner: Sendable {
 
     /// `spawn(_:)`'s sibling for file-redirected IO: only stderr gets a pipe, created on the same
     /// serial spawn queue so no concurrent spawn inherits its write end.
-    private static func spawnRedirected(
-        _ process: Process
+    static func spawnRedirected(
+        _ process: Process, pipes: PipeFactory = .system
     ) async throws -> (err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         return try await withCheckedThrowingContinuation { continuation in
             spawnQueue.async {
-                let errPipe = Pipe()
+                let errPipe: Pipe
+                do {
+                    errPipe = try pipes.makeAll(1)[0]
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
                 box.process.standardError = errPipe
                 do {
                     let child = try GitSpawnedProcess.launch(box.process)
@@ -570,38 +587,16 @@ public struct GitRunner: Sendable {
         // the child exits. See `runStreamingInput`'s doc for why the bound is idle, not total.
         let idle = StreamingIdleDeadline(window: timeout)
 
-        // Three pipes, created and inherited on the serial spawn queue for the fd-inheritance
-        // reason `run` documents. `spawn(_:)` itself can't be reused: it nails stdin to
-        // /dev/null, which is precisely the descriptor this call has to keep.
+        // Three pipes, created and inherited on the serial spawn queue — see `spawnStreaming`.
         let inPipe: Pipe
         let outPipe: Pipe
         let errPipe: Pipe
         let child: GitSpawnedProcess
         do {
-            let box = ProcessBox(process)
-            (inPipe, outPipe, errPipe, child) = try await withCheckedThrowingContinuation {
-                (continuation: CheckedContinuation<
-                    (Pipe, Pipe, Pipe, GitSpawnedProcess), Error
-                >) in
-                Self.spawnQueue.async {
-                    let stdinPipe = Pipe()
-                    let stdoutPipe = Pipe()
-                    let stderrPipe = Pipe()
-                    box.process.standardInput = stdinPipe
-                    box.process.standardOutput = stdoutPipe
-                    box.process.standardError = stderrPipe
-                    do {
-                        let child = try GitSpawnedProcess.launch(box.process) {
-                            idle.noteChildExited()
-                        }
-                        GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
-                            stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
-                        continuation.resume(
-                            returning: (stdinPipe, stdoutPipe, stderrPipe, child))
-                    } catch {
-                        continuation.resume(throwing: error)
-                    }
-                }
+            (inPipe, outPipe, errPipe, child) = try await Self.spawnStreaming(
+                process, pipes: pipeFactory
+            ) {
+                idle.noteChildExited()
             }
         } catch {
             throw GitError.spawnFailed(
@@ -1257,17 +1252,111 @@ public struct GitRunner: Sendable {
         return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// A stdio pipe that could not be created. Carries the `errno` of the failed `pipe(2)` so the
+    /// `GitError.spawnFailed` message a caller sees says *why* (`EMFILE` under descriptor
+    /// exhaustion) rather than that git "ran" and produced nothing.
+    struct StdioPipeFailure: Error, LocalizedError, Equatable, Sendable {
+        /// The failed call's `errno`, or 0 when the platform gave no pipe and left none behind.
+        let code: Int32
+
+        var errorDescription: String? {
+            code == 0
+                ? "could not create a stdio pipe (pipe(2) reported no errno)"
+                : "could not create a stdio pipe: errno \(code) (\(String(cString: strerror(code))))"
+        }
+    }
+
+    /// Creates the pipes a spawn wires to the child's stdio. A failure **throws**
+    /// ``StdioPipeFailure`` and never degrades: a pipe the child doesn't get must not turn into
+    /// "inherit the runner's stdout" or "/dev/null", because the caller would then read empty
+    /// output as if git had produced it (the 2026-10-21 descriptor-exhaustion cascade, where
+    /// `rev-parse` SHAs landed in the test log while `blobSha` returned "").
+    struct PipeFactory: Sendable {
+        let make: @Sendable () throws -> Pipe
+
+        init(_ make: @escaping @Sendable () throws -> Pipe) { self.make = make }
+
+        static let system = PipeFactory { try makeSystemPipe() }
+
+        /// `count` pipes, all or none: a failure closes the ones already made, so a half-built
+        /// set never holds descriptors nobody can see.
+        func makeAll(_ count: Int) throws -> [Pipe] {
+            var pipes: [Pipe] = []
+            pipes.reserveCapacity(count)
+            for _ in 0..<count {
+                do {
+                    pipes.append(try make())
+                } catch {
+                    for made in pipes {
+                        try? made.fileHandleForReading.close()
+                        try? made.fileHandleForWriting.close()
+                    }
+                    throw error
+                }
+            }
+            return pipes
+        }
+
+        /// Foundation's `Pipe()` is not failable, so exhaustion has to be detected from what it
+        /// returns. Darwin's `NSPipe` hands back a **nil object** when `pipe(2)` fails (assigning it
+        /// to `Process.standardOutput` then silently means "inherit"); other platforms can return a
+        /// pipe whose handles wrap fd -1. Both are refused here.
+        private static func makeSystemPipe() throws -> Pipe {
+            #if os(Windows)
+            return Pipe()
+            #else
+            errno = 0
+            let created = Pipe()
+            var code = errno
+            // The nil check must not be spelled `created == nil`: the reference is declared
+            // non-null, so the compiler is entitled to fold that away. Compare its bits instead.
+            let missing = unsafeBitCast(created, to: Int.self) == 0
+            if !missing,
+               created.fileHandleForReading.fileDescriptor >= 0,
+               created.fileHandleForWriting.fileDescriptor >= 0 {
+                return created
+            }
+            if !missing {
+                try? created.fileHandleForReading.close()
+                try? created.fileHandleForWriting.close()
+            }
+            if code == 0 {
+                // Foundation didn't leave an errno behind: ask the kernel directly. If this probe
+                // succeeds the pressure has already cleared, but the failure is still reported.
+                var fds: [Int32] = [-1, -1]
+                if pipe(&fds) != 0 {
+                    code = errno
+                } else {
+                    close(fds[0])
+                    close(fds[1])
+                }
+            }
+            throw StdioPipeFailure(code: code)
+            #endif
+        }
+    }
+
     /// Create the stdio pipes and fork/exec `process` on `spawnQueue` — serialized process-wide so
     /// no concurrent spawn can inherit this invocation's pipe write-ends during the exec window,
     /// and off the cooperative pool so the caller suspends instead of blocking in `posix_spawn`.
-    private static func spawn(
-        _ process: Process
+    ///
+    /// Pipe creation failure throws ``StdioPipeFailure`` *before* anything is launched: the child
+    /// is never started without a stdio stream it was meant to have.
+    static func spawn(
+        _ process: Process, pipes: PipeFactory = .system
     ) async throws -> (out: Pipe, err: Pipe, child: GitSpawnedProcess) {
         let box = ProcessBox(process)
         return try await withCheckedThrowingContinuation { continuation in
             spawnQueue.async {
-                let outPipe = Pipe()
-                let errPipe = Pipe()
+                let made: [Pipe]
+                do {
+                    made = try pipes.makeAll(2)
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let outPipe = made[0]
+                let errPipe = made[1]
                 box.process.standardOutput = outPipe
                 box.process.standardError = errPipe
                 box.process.standardInput = FileHandle.nullDevice
@@ -1276,6 +1365,42 @@ public struct GitRunner: Sendable {
                     GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
                         stdin: nil, stdout: outPipe, stderr: errPipe)
                     continuation.resume(returning: (outPipe, errPipe, child))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    /// `runStreamingInput`'s spawn: three pipes (stdin, stdout, stderr) created and inherited on
+    /// the serial spawn queue for the fd-inheritance reason `run` documents. `spawn(_:)` itself
+    /// can't be reused: it nails stdin to /dev/null, which is precisely the descriptor this call
+    /// has to keep. Pipe creation failure throws ``StdioPipeFailure`` before anything is launched.
+    static func spawnStreaming(
+        _ process: Process, pipes: PipeFactory = .system,
+        onExit: @escaping @Sendable () -> Void
+    ) async throws -> (stdin: Pipe, out: Pipe, err: Pipe, child: GitSpawnedProcess) {
+        let box = ProcessBox(process)
+        return try await withCheckedThrowingContinuation { continuation in
+            spawnQueue.async {
+                let made: [Pipe]
+                do {
+                    made = try pipes.makeAll(3)
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                let stdinPipe = made[0]
+                let stdoutPipe = made[1]
+                let stderrPipe = made[2]
+                box.process.standardInput = stdinPipe
+                box.process.standardOutput = stdoutPipe
+                box.process.standardError = stderrPipe
+                do {
+                    let child = try GitSpawnedProcess.launch(box.process, onExit: onExit)
+                    GitSpawnedProcess.closeParentPipeEndsAfterSpawn(
+                        stdin: stdinPipe, stdout: stdoutPipe, stderr: stderrPipe)
+                    continuation.resume(returning: (stdinPipe, stdoutPipe, stderrPipe, child))
                 } catch {
                     continuation.resume(throwing: error)
                 }
@@ -1348,7 +1473,7 @@ private struct HandleBox: @unchecked Sendable {
 
 /// One direct child launched by GitRunner. POSIX children are born into a new process group before
 /// exec and reaped exactly once on a dedicated thread; Windows retains Foundation.Process.
-private final class GitSpawnedProcess: @unchecked Sendable {
+final class GitSpawnedProcess: @unchecked Sendable {
     let termination: TerminationSignal
     private let onExit: @Sendable () -> Void
 
@@ -1568,7 +1693,13 @@ private final class GitSpawnedProcess: @unchecked Sendable {
         }
 
         func addStdio(_ stream: Any?, target: Int32, input: Bool) throws {
-            guard let stream else { return }
+            // Every launch wires all three streams explicitly (a pipe, an open file, or
+            // `FileHandle.nullDevice`), so a missing one means a requested redirect never got its
+            // stream. Skipping it would let the child inherit our stdio while the caller reads
+            // empty output as if it were valid — fail the launch instead.
+            guard let stream else {
+                throw POSIXSpawnFailure("stdio for fd \(target) was requested but has no stream")
+            }
             let descriptor: Int32
             if let pipe = stream as? Pipe {
                 for fd in [pipe.fileHandleForReading.fileDescriptor,
@@ -1686,7 +1817,7 @@ private final class KilledFlag: @unchecked Sendable {
 /// One-shot await of a `Process` termination handler: `fire()` from the handler, `wait()` from the
 /// caller. Lets `run` install the handler before spawning (no exit-before-handler race) yet await
 /// exit *outside* the spawn lock. Idempotent; if termination beat the waiter, `wait()` returns at once.
-private final class TerminationSignal: @unchecked Sendable {
+final class TerminationSignal: @unchecked Sendable {
     private let lock = NSLock()
     private var fired = false
     private var continuation: CheckedContinuation<Void, Never>?
