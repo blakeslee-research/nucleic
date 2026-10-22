@@ -47,6 +47,13 @@
 
 set -uo pipefail
 
+# Raise the soft descriptor limit for the test process. A combined root `swift test` is ONE
+# long-lived process, and it legitimately holds thousands of descriptors (per-project knowledge
+# SQLite files, three handles per transcript); a host_exec shell's 4864 soft limit was hit on
+# 2026-10-21 and 123 later tests failed as EMFILE collateral (DarwinTestEMFILECascade). Prefer a
+# generous fixed value, fall back to the hard limit, and never fail the run over it.
+ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
+
 timeout_s="${NUCLEIC_TEST_TIMEOUT:-5400}"
 heartbeat_s="${NUCLEIC_TEST_HEARTBEAT:-60}"
 report_dir="${TMPDIR:-/tmp}"

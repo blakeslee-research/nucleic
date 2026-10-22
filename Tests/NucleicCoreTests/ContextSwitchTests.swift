@@ -170,11 +170,11 @@ struct ContextSwitchTests {
         #expect(offer.fromPurpose == .backendImpl)
         #expect(offer.toPurpose == .frontendImpl)
         #expect(offer.level == .deep)
-        #expect(offer.resolution.model == "claude-opus-5-5")
-        #expect(offer.resolution.effort == "high")
+        #expect(offer.resolution.model == "claude-sonnet-5-5")
+        #expect(offer.resolution.effort == "xhigh")
         #expect(offer.targetBackend == .claudeCode)
         #expect(offer.phase == .offered)
-        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-opus-5-5"))
+        #expect(offer.identity == .init(toPurpose: .frontendImpl, model: "claude-sonnet-5-5"))
         #expect(offer.verdict.reason == "test signal")
         #expect(offer.trigger == .draft("Build the settings screen and SwiftUI toolbar"))
     }
@@ -276,7 +276,7 @@ struct ContextSwitchTests {
             routing: routing(connected: [.claudeCode]))
         let initialTarget = try initial.get()
         #expect(initialTarget.backend == .claudeCode)
-        #expect(initialTarget.resolution.model == "claude-opus-5-5")
+        #expect(initialTarget.resolution.model == "claude-sonnet-5-5")
 
         let movedQuota = ContextSwitchTargetResolver.resolve(
             session: chat, detectedPurpose: .frontendImpl,

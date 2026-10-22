@@ -1847,6 +1847,37 @@ purity 180/8, convergence 549/0, protocol-abi 541/541; Darwin not run. Left for 
 logins inside rung 2 session containers (the daemon's home mounted per backend), the node's
 credential delegate on this store, one real provider sign-in.
 
+*2026-10-22 (Canary-readiness wave, committed on dev; dev HEAD 139513437).* The Canary cut is no longer
+blocked by the test gate.
+- **225afcb38d:** `make release-canary` crashed swift-frontend (6.4 2026-07-14 snapshot, `-O` IRGen "Cannot
+  dereference a null Type!") on `RunLeasePeer.call`. Restructured; release builds verified for
+  HydrangeaRuntime and the whole SDK. Gotcha `ReleaseIRGenContinuationTaskCrash`.
+- **The full Darwin root test run** (4,029 tests, 159 issues): 123 of 130 failing tests were collateral from
+  one EMFILE cascade. The test process reached about 4,870 descriptors against a 4,864 soft limit: 308
+  knowledge stores opened under the owner's real `~/Library/Application Support/Nucleic/projects`, 3
+  transcript handles per never-stopped session (the third added by the settled-snapshot fix fc7bd1eb6a), and
+  two CredentialMeshTests purge stores retrying all run. No code under test regressed; all 22 cascade suites
+  had 0 issues when not starved.
+- **961402fc07:** seven test-side fixes (ContextSwitch expectations move to Sonnet 5.5 xhigh per fea2f6de3b;
+  vertical-slice `fallbackCloneURL` expects nil; a purpose-prompts fixture row relabelled `quickFix`; the
+  PurposeMLClassifier gate skips without its gitignored data; the retention test waits for
+  `disposition == .completed`; `beginSessionStorageCompression` logs a failed compress instead of `try?`).
+- **1dbc440882:** HydrangeaProtocol `FileDescriptorLimit` raises the soft `RLIMIT_NOFILE` at Nucleic app and
+  `hydrangead` startup (launchd gives GUI apps 256, systemd 1024; nothing raised it before).
+- **34c34aba7:** `GitRunner` throws `GitError.spawnFailed` when a stdio pipe cannot be created instead of
+  letting git inherit stdout and return empty output (`NvrsionTrunk.blobSha` returned "" 734 times in the
+  cascade); `blobSha` now returns nil when git could not run.
+- **139513437:** `run-tests.sh` raises `ulimit -n 65536`; the `KnowledgeStoreManager` process root lets tests use a
+  temp root; `AppStore.stopForTesting()`; CredentialMeshTests `PurgeStoreReaper`; `KnowledgeStoreIsolationTests`;
+  `make list-stray-knowledge-stores` (list-only; owner-gated, see Open questions 7).
+- **Result:** full Darwin `make test` 428 s (was 1,265 s), zero errno 24; 15 remaining failures, all
+  load-sensitive flakes that pass in isolation (recorded in the knowledge graph). The
+  HydrangeaMaterializationMacVerticalSliceTests local-only timeout passed 3/3 in isolation.
+- **Follow-ups:** `LimitNOFILE=65536` in `hydrangead.service`; `SoftResourceLimits`/`NumberOfFiles` in the
+  launchd plist; open the settled and render-index appenders per write so an idle session holds 1
+  descriptor instead of 3; `obsidianSyncService` still uses `NucleicPaths.projectDataDirectory` directly (not
+  yet on the temp root); 132 `AppStore(...)` test call sites still hold their sessions until exit.
+
 **D2 Retire `nucleicd`.** Migrate existing `nucleicd` stores in place (the frozen `carbon/` rules
 apply). The runner image switches to `hydrangead`. The Nucleic app keeps its in-process node;
 attaching it to a local `hydrangead` is a later option.
@@ -1949,3 +1980,6 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
    workspace, with its endpoint tunnel and credentials proxy).
 6. **D1 transcript retention — DECIDED 2026-10-21:** Keep the full history until the session is
    removed; the 82c7e1101 default stands.
+7. **Stray knowledge stores — OWNER-GATED (2026-10-22):** run `make list-stray-knowledge-stores`
+   (list-only; it found 18,187 stray UUID directories under the real
+   `~/Library/Application Support/Nucleic/projects`) and decide on deletion. Nothing deletes them.

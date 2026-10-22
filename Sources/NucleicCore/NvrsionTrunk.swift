@@ -302,7 +302,12 @@ public actor NvrsionTrunk {
         return await withGate {
             var moved: [String] = []
             for f in specs {
-                let cur = await blobSha(trunkPath: trunkPath, path: f)
+                // Can't read the trunk's sha: can't prove the file unchanged, so tell the agent to
+                // re-read, and leave the recorded observation alone rather than overwrite it with a guess.
+                guard let cur = await blobSha(trunkPath: trunkPath, path: f) else {
+                    moved.append(f)
+                    continue
+                }
                 if let last = observed[session]?[f], last != cur { moved.append(f) }
                 observed[session, default: [:]][f] = cur  // now the session has seen the current content
             }
@@ -1055,13 +1060,27 @@ public actor NvrsionTrunk {
     // MARK: Helpers
 
     private func recordObserved(session: SessionID, trunkPath: String, paths: [String]) async {
-        for p in paths { observed[session, default: [:]][p] = await blobSha(trunkPath: trunkPath, path: p) }
+        for p in paths {
+            // A lookup that couldn't run records nothing: the stale entry then reads as "moved" at
+            // the next grant (the agent re-reads), whereas recording "" would assert the file is
+            // absent from the trunk and hide a real change.
+            guard let sha = await blobSha(trunkPath: trunkPath, path: p) else { continue }
+            observed[session, default: [:]][p] = sha
+        }
     }
 
-    /// The trunk's current blob sha for `path` (`""` if absent — deleted/untracked).
-    private func blobSha(trunkPath: String, path: String) async -> String {
-        let res = try? await git.run(["rev-parse", "--verify", "--quiet", "HEAD:\(path)"], in: trunkPath)
-        guard let res, res.ok else { return "" }
+    /// The trunk's current blob sha for `path` (`""` if absent — deleted/untracked), or `nil` when
+    /// git could not be run at all (a spawn failure such as descriptor exhaustion). Those are
+    /// different answers: absence is a fact about the trunk, a failed lookup is not.
+    private func blobSha(trunkPath: String, path: String) async -> String? {
+        let res: GitCommandResult
+        do {
+            res = try await git.run(["rev-parse", "--verify", "--quiet", "HEAD:\(path)"], in: trunkPath)
+        } catch {
+            nvrsionLog.error("nvrsion blob sha lookup failed path=\(path, privacy: .public) error=\(String(describing: error), privacy: .public)")
+            return nil
+        }
+        guard res.ok else { return "" }
         return res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

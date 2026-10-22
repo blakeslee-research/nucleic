@@ -939,6 +939,30 @@ private func makePurgeIsolatedPersistence(
         defaults: defaults, suiteName: suiteName, root: root)
 }
 
+/// Stops the AppStores the purge fixtures build, so their credential-sync retry ends with the
+/// test. A store left running keeps rescheduling `recovered project-key custody purge failed …
+/// errno: 2` against a custody directory the fixture has already deleted, for the whole run
+/// (two such stores logged it 104 times in the 2026-10-21 full run). `cleanup()` is synchronous
+/// and called from sixty `defer`s, so the stop is queued on the main actor instead of awaited:
+/// it runs right after cleanup returns, long before the retry's first (>= 2 s) back-off elapses.
+@MainActor
+private enum PurgeStoreReaper {
+    private static var restartedByOwner: [ObjectIdentifier: [AppStore]] = [:]
+
+    /// A store built over the same database as `owner` (a simulated restart); it is stopped
+    /// together with `owner`.
+    static func track(_ restarted: AppStore, owner: AppStore) {
+        restartedByOwner[ObjectIdentifier(owner), default: []].append(restarted)
+    }
+
+    static func stop(_ store: AppStore) {
+        let all = [store] + (restartedByOwner.removeValue(forKey: ObjectIdentifier(store)) ?? [])
+        Task { @MainActor in
+            for store in all { await store.stopForTesting() }
+        }
+    }
+}
+
 /// The purge suite needs to inject a relocated Hydrangea root while retaining the lifecycle
 /// helpers of `AppStoreHydrangeaFixture`. Keeping its small AppStore fixture local avoids changing
 /// the shared node-lifecycle fixture used concurrently by other suites.
@@ -996,7 +1020,10 @@ private struct ProjectKeyPurgeAppFixture {
         return !casts.isEmpty
     }
 
-    func cleanup() { repo.cleanup() }
+    func cleanup() {
+        PurgeStoreReaper.stop(store)
+        repo.cleanup()
+    }
 }
 
 /// A relocated-root topology that behaves like an external mount for the probe: launch preflight
@@ -1321,6 +1348,7 @@ private struct ProjectKeyRunnerFixture {
         restarted.syncHostID = store.syncHostID
         restarted.meshSelfKind = store.meshSelfKind
         restarted.pairedDevices = store.pairedDevices
+        PurgeStoreReaper.track(restarted, owner: store)
         restarted.hydrangeaOwnerDeviceIDProvider.install(purgeRunnerDeviceID)
         restarted.hydrangeaNode = node
         restarted.hydrangeaDurabilityPort = node.durabilityPort
@@ -3310,6 +3338,7 @@ struct HydrangeaProjectKeyPurgeTests {
                 events.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
+        PurgeStoreReaper.track(restartedStore, owner: runner.store)
         restartedStore.runnerCredentialVault = RunnerCredentialVault(
             home: runner.home, sealingKeyBytes: runner.sealingKeyBytes)
         restartedStore.hydrangeaNode = runner.node

@@ -300,7 +300,8 @@ struct HydrangeaMaterializationMacVerticalSliceTests {
         let create = try #require(await fixture.aEndpoint.commandLog.createRequests().first)
         let materialize = try #require(create.materialize)
         #expect(create.gitURL.isEmpty)
-        #expect(materialize.fallbackCloneURL == originURL)
+        // The exact-key materializer is preferred; no clone fallback is advertised.
+        #expect(materialize.fallbackCloneURL == nil)
         #expect(materialize.pin.projectUUID == prepared.projectUUID)
 
         let registered = try #require(fixture.b.store.project(prepared.project.id))

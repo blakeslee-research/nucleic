@@ -5487,6 +5487,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             KnowledgeWiring.digestProvider(resolveStore: resolveStore))
     }
 
+    /// **Test-only.** Releases what a test's AppStore keeps alive for the life of the process:
+    /// every live session controller (so each transcript's three handles close), the observer
+    /// tasks that feed them, the credential-sync tasks that retry against directories the test has
+    /// already deleted, and the knowledge stores the shared manager cached for this store's
+    /// projects. A test process is one long-lived process, so descriptors a test leaves open
+    /// accumulate across thousands of tests (see `DarwinTestEMFILECascade`).
+    ///
+    /// Idempotent, and safe on a store that never started anything. Only this store's own
+    /// projects are evicted from ``KnowledgeStoreManager/shared``: it is a process-wide cache that
+    /// concurrently running tests also use.
+    func stopForTesting() async {
+        let live = Array(controllers.values)
+        controllers.removeAll()
+        for task in observers.values { task.cancel() }
+        observers.removeAll()
+        projectors.removeAll()
+        managedCredentialSyncRetryTask?.cancel()
+        managedCredentialSyncRetryTask = nil
+        providerCredentialPushTask?.cancel()
+        providerCredentialPushTask = nil
+        providerCredentialSweepTask?.cancel()
+        providerCredentialSweepTask = nil
+        for controller in live { await controller.shutdown() }
+        await KnowledgeStoreManager.shared.evictStores(for: projects.map(\.id))
+    }
+
     /// The `nucleic_pull_request_review` bridge for a chat in `project`.
     ///
     /// Always built — the gate is downstream, in `SessionController`, which only puts this on a
@@ -18006,7 +18032,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // pass retries. Detached so neither the archive I/O nor gzip runs a single
             // cycle on the main actor.
             await Task.detached(priority: .background) {
-                try? SessionStorageArchiver.compress(sessionDir: dir)
+                do {
+                    try SessionStorageArchiver.compress(sessionDir: dir)
+                } catch {
+                    NSLog("%@", "Session storage compression failed for \(id.rawValue): \(error)")
+                }
             }.value
             self?.sessionStorageMaintenanceTasks[id] = nil
         }
