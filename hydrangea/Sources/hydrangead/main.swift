@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProtocol
 import HydrangeadCore
 #if canImport(Glibc)
 import Glibc
@@ -104,6 +105,11 @@ if checkOnly {
     }
     dispatchMain()
 }
+
+// systemd hands a service 1024 soft descriptors and launchd 256; a host with many leases, mesh
+// peers and watched trees needs far more, so raise the soft limit (never the hard one) before
+// anything opens.
+FileDescriptorLimit.raiseSoftLimit { FileHandle.standardError.write(Data("hydrangead: \($0)\n".utf8)) }
 
 signal(SIGTERM, SIG_IGN)
 signal(SIGINT, SIG_IGN)

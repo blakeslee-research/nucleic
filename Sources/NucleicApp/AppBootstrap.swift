@@ -17,6 +17,8 @@ enum AppBootstrap {
         guard !started else { return }
         started = true
         installAppLifetimeHooks(store: store)
+        // launchd gives a GUI app 256 soft descriptors; open sessions, knowledge stores and watchers hold thousands.
+        FileDescriptorLimit.raiseSoftLimit(log: { NSLog("%@", $0) })
         CPURunawayReporter.shared.start(watcherCounts: { AppStore.treeWatchDiagnosticsLine() })
         Task { await hydrate(store: store) }
     }
