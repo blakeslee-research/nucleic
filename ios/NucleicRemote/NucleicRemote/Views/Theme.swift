@@ -317,6 +317,18 @@ extension SessionStatus {
     }
 }
 
+extension WireSessionSummary {
+    /// A machine-spawned Orchestra worker. The supervising chat owns it: it never gets a row of its
+    /// own, and anything it needs from the user is answered in the supervisor's composer.
+    var isOrchestraWorker: Bool { workerParentSessionID != nil }
+
+    /// Whether this chat needs the user: its own turn state, or — for a supervisor — a worker
+    /// blocked on an approval or question (`RemoteStore.blockedWorkerCounts`).
+    func needsYou(blockedWorkers: [SessionID: Int]) -> Bool {
+        status.needsYou(disposition) || (blockedWorkers[sessionID] ?? 0) > 0
+    }
+}
+
 extension Risk {
     // `isHigh` now lives on `Risk` in NucleicProtocol so the host and phone share one definition.
     var label: String { self == .hostExec ? "host machine" : rawValue }
@@ -408,6 +420,71 @@ struct CardBackground: ViewModifier {
             .overlay(
                 RoundedRectangle(cornerRadius: 14)
                     .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1))
+    }
+}
+
+/// The geometry every composer bar shares (the open session's and the new-chat one), and the one
+/// place the corner-radius math for anything *inside* it lives.
+///
+/// A rounded surface nested in another only looks right when its corners are concentric with the
+/// outer ones: inner radius = outer radius − the gap between them. A hard-coded inner radius
+/// (the original read-only notice used 10 inside a 26 bar) reads tighter than the box around it.
+/// So never pick a radius for something that sits in the bar — use `composerPopup` (a notice that
+/// stands in for the bar) or `composerNested` (a row/pill inside the bar's padding), which derive
+/// it from `cornerRadius` here, so retuning the bar retunes everything in it.
+enum ComposerBar {
+    static let cornerRadius: CGFloat = 26
+    static let horizontalPadding: CGFloat = 14
+    static let verticalPadding: CGFloat = 12
+    /// The gap between a popup's edge and the bar's edge.
+    static let popupInset: CGFloat = 8
+
+    /// The radius that keeps a surface `inset` points inside the bar concentric with it.
+    static func innerRadius(inset: CGFloat) -> CGFloat { max(0, cornerRadius - inset) }
+}
+
+/// A notice/popup that takes the composer bar's place — a tinted card on the bar's glass, inset
+/// by `ComposerBar.popupInset` with concentric corners. See `View.composerPopup`.
+struct ComposerPopup: ViewModifier {
+    let tint: Color
+
+    func body(content: Content) -> some View {
+        let radius = ComposerBar.innerRadius(inset: ComposerBar.popupInset)
+        content
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tint.opacity(0.16), in: .rect(cornerRadius: radius))
+            .overlay(
+                RoundedRectangle(cornerRadius: radius)
+                    .strokeBorder(tint.opacity(0.5), lineWidth: 1))
+            .accessibilityElement(children: .combine)
+            .padding(ComposerBar.popupInset)
+            .glassSurface(cornerRadius: ComposerBar.cornerRadius)
+    }
+}
+
+extension View {
+    /// The Liquid Glass composer bar: standard padding, glass surface, and (while `orchestra`) the
+    /// gold ring — shared by the in-chat and new-chat composers so they stay identical.
+    func composerBar(orchestra: Bool = false) -> some View {
+        padding(.horizontal, ComposerBar.horizontalPadding)
+            .padding(.vertical, ComposerBar.verticalPadding)
+            .glassSurface(cornerRadius: ComposerBar.cornerRadius)
+            .orchestraGlow(active: orchestra, cornerRadius: ComposerBar.cornerRadius)
+    }
+
+    /// Show a notice in place of the composer: a `tint`-washed card inside the bar's glass with
+    /// corners concentric to the bar's. Use this for any popup/notice that replaces the composer,
+    /// rather than building the card and picking a radius by hand.
+    func composerPopup(tint: Color) -> some View { modifier(ComposerPopup(tint: tint)) }
+
+    /// Back a row or pill that sits *inside* the composer bar (a queued message, a status chip)
+    /// with `fill`, its corners concentric to the bar's. `inset` is how far the backing sits from
+    /// the bar's nearest edge — the bar's own padding unless the row is nested deeper.
+    func composerNested<S: ShapeStyle>(
+        _ fill: S, inset: CGFloat = min(ComposerBar.horizontalPadding, ComposerBar.verticalPadding)
+    ) -> some View {
+        background(fill, in: .rect(cornerRadius: ComposerBar.innerRadius(inset: inset)))
     }
 }
 

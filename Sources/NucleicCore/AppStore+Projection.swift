@@ -859,8 +859,27 @@ extension AppStore {
             // generation instead of reviving the old socket's authority.
             guard peer.connected else {
                 if let current {
-                    await projectionStore.disconnect(hostID: hostID, connection: current)
-                    await projectionContentStore.disconnect(hostID: hostID, connection: current)
+                    // A Mac that just dropped keeps its last-known rows for the sidebar's
+                    // reconnect grace, marked stale (`.connecting` — never update-required, whose
+                    // capabilities it keeps), so a transport blip is a spinner and not a wipe. The
+                    // socket's authority still dies now; a redial mints a fresh generation over
+                    // the held rows. Once the grace lapses it drops as before. A host that left the
+                    // roster is not here at all: the loop below forgets it immediately.
+                    let graceLeft = SidebarMeshStatus.graceRemaining(
+                        missingSince: meshPeerMissingSince[hostID], now: Date())
+                    if case .ready? = existing?.availability, let graceLeft {
+                        if case .connected? = existing?.connectivity {
+                            await projectionContentStore.disconnect(
+                                hostID: hostID, connection: current)
+                            await projectionStore.setConnectivity(
+                                .connecting, for: hostID, connection: current)
+                            projectionScheduleStalePeerExpiry(after: graceLeft)
+                        }
+                    } else {
+                        await projectionStore.disconnect(hostID: hostID, connection: current)
+                        await projectionContentStore.disconnect(
+                            hostID: hostID, connection: current)
+                    }
                 }
                 projectionConnections[hostID] = nil
                 if let transportGeneration {
@@ -875,6 +894,13 @@ extension AppStore {
             let wasConnected: Bool
             if case .connected? = existing?.connectivity { wasConnected = true } else {
                 wasConnected = false
+            }
+            // Rows held through the grace (see the disconnect branch above) are the previous
+            // generation's last-known state; the new generation takes them over until the fresh
+            // snapshot below replaces them, so a quick redial never blanks the sidebar.
+            let heldThroughGrace: Bool
+            if case .connecting? = existing?.connectivity { heldThroughGrace = true } else {
+                heldThroughGrace = false
             }
 
             // `connect()` clears payload and mints the stale-write fence. Reuse is valid only
@@ -893,7 +919,8 @@ extension AppStore {
                 }
                 connection = await projectionStore.connect(
                     hostID: hostID, hostLabel: label,
-                    capabilities: capabilities, connectivity: connectivity)
+                    capabilities: capabilities, connectivity: connectivity,
+                    retainingPayload: heldThroughGrace)
             }
             projectionConnections[hostID] = connection
             if let transportGeneration {
@@ -920,6 +947,42 @@ extension AppStore {
             projectionPeerTransportGenerations[host.id] = nil
             await projectionAppRequestCorrelator.disconnect(hostID: host.id)
         }
+    }
+
+    /// Arm the one-shot that ends a dropped peer's reconnect grace even if no other roster change
+    /// folds in the meantime. Idempotent by construction: it re-checks every condition when it
+    /// fires, so a peer that came back — or dropped again with a fresh window — is left alone.
+    func projectionScheduleStalePeerExpiry(after grace: TimeInterval) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, grace) + 0.05))
+            await self?.projectionExpireStalePeers()
+        }
+    }
+
+    /// Drop the rows of every peer whose reconnect grace has lapsed without it coming back — what
+    /// `projectionFoldPeers` would do for a disconnected peer past its window, runnable without a
+    /// roster change to trigger it.
+    func projectionExpireStalePeers() async {
+        let now = Date()
+        let connected = Set(meshPeers.lazy.filter(\.connected).map(\.deviceID))
+        var cameBack = false
+        for host in await projectionStore.snapshot().hosts {
+            guard case .connecting = host.connectivity else { continue }
+            guard !connected.contains(host.id) else { continue }
+            guard
+                SidebarMeshStatus.graceRemaining(
+                    missingSince: meshPeerMissingSince[host.id], now: now) == nil,
+                let connection = await projectionStore.currentConnection(for: host.id)
+            else { continue }
+            await projectionStore.disconnect(hostID: host.id, connection: connection)
+            await projectionContentStore.disconnect(hostID: host.id, connection: connection)
+            if meshPeers.contains(where: { $0.deviceID == host.id && $0.connected }) {
+                cameBack = true
+            }
+        }
+        // A redial that folded in between the snapshot and the disconnect would have its fresh
+        // generation retired along with the stale one; re-fold the roster to restore it.
+        if cameBack { await projectionFoldPeers(meshPeers) }
     }
 
     /// Rebuild a peer's `WireCapabilities` from the presence card. Everything the memberwise init

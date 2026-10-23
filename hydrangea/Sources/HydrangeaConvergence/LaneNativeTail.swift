@@ -34,31 +34,48 @@ public struct LaneNativeTail: Sendable, Equatable {
 
     /// The ops for `location`'s file as it is now. Nil location (the session has no native file
     /// yet) streams nothing.
-    public mutating func poll(_ location: HydrangeaNativeTranscriptLocation?) -> [LaneOp] {
-        guard let location, let data = FileManager.default.contents(atPath: location.url.path)
+    ///
+    /// `maxBytes` bounds the appended bytes one poll returns (at least one byte goes out), so a
+    /// caller pacing a slow link sends a long file in slices: the next poll goes on from where
+    /// this one stopped. Only the prefix and the slice are read, never the whole file. Unbounded
+    /// by default: everything up to the file's end, as one poll always returned.
+    public mutating func poll(
+        _ location: HydrangeaNativeTranscriptLocation?, maxBytes: Int = .max
+    ) -> [LaneOp] {
+        guard let location, let handle = try? FileHandle(forReadingFrom: location.url)
         else { return [] }
+        defer { try? handle.close() }
+        guard let size = try? handle.seekToEnd(), (try? handle.seek(toOffset: 0)) != nil
+        else { return [] }
+        let head = (try? handle.read(upToCount: Self.prefixBytes)) ?? Data()
         var ops: [LaneOp] = []
-        let prefix = HydrangeaLaneKey.digest(data.prefix(min(Self.prefixBytes, Int(offset))))
+        let prefix = HydrangeaLaneKey.digest(head.prefix(min(Self.prefixBytes, Int(offset))))
         if let previous = self.location,
             previous.backendSessionID != location.backendSessionID
                 || previous.relativePath != location.relativePath
-                || UInt64(data.count) < offset || (offset > 0 && prefix != prefixDigest)
+                || size < offset || (offset > 0 && prefix != prefixDigest)
         {
             ops.append(.nativeReset(
                 backendSessionID: previous.backendSessionID, relativePath: previous.relativePath))
             offset = 0
         }
         self.location = location
-        var start = Int(offset)
+        let budget = UInt64(max(1, maxBytes))
+        let stop = size - offset > budget ? offset + budget : size
+        var data = Data()
+        if stop > offset, (try? handle.seek(toOffset: offset)) != nil {
+            data = (try? handle.read(upToCount: Int(stop - offset))) ?? Data()
+        }
+        var start = 0
         while start < data.count {
             let end = min(start + Self.maxAppendBytes, data.count)
             ops.append(.nativeAppend(
                 backendSessionID: location.backendSessionID, relativePath: location.relativePath,
-                offset: UInt64(start), bytes: data.subdata(in: start..<end)))
+                offset: offset + UInt64(start), bytes: data.subdata(in: start..<end)))
             start = end
         }
-        offset = UInt64(data.count)
-        prefixDigest = HydrangeaLaneKey.digest(data.prefix(min(Self.prefixBytes, data.count)))
+        offset += UInt64(data.count)
+        prefixDigest = HydrangeaLaneKey.digest(head.prefix(min(Self.prefixBytes, Int(offset))))
         return ops
     }
 }

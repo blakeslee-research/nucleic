@@ -1098,22 +1098,50 @@ actor HydrangeaNodeLanes {
         deliver(subject, frames)
     }
 
+    // Back-pressure pacing (the 2026-10-22 backlog-shed loop). A follower's connection holds its
+    // lane frames while that connection's backlog is above its high-water mark (the sink waits),
+    // so a deep outbox means a slow link. A pump produces native bytes and transcript events
+    // only for followers whose outbox holds at most `outboxWindow` unsent frames (the shard
+    // fetch's 4-frame window), and at most about a window's worth per pump; what it leaves goes
+    // out on the next pump, from the native tail's offset and the follower's transcript cursor.
+    // The next pump comes as soon as a paced follower's outbox drains (`resumePacedPump`), so a
+    // fast link is not held to the 1 s tick. File ops, fences and keepalives are never held back.
+    static let outboxWindow = 4
+    static let nativeBytesPerPump = outboxWindow * LaneNativeTail.maxAppendBytes
+    static let transcriptEventsPerPump = outboxWindow * LanePublisher.maxEventsPerFrame
+    /// Sessions whose last pump left native bytes or transcript events for later.
+    private var pacedSessions: Set<SessionID> = []
+    private var resumingPumps: Set<SessionID> = []
+    /// Pumps that held output back, and pumps run because a paced outbox drained. Read by tests.
+    private(set) var pacedPumps = 0
+    private(set) var resumedPumps = 0
+
     /// The native file's new bytes and the transcript's new events for a served session's
-    /// followers. Returns the highest transcript seq any standby has been sent.
+    /// followers, paced to their outboxes. Returns the highest transcript seq any standby has
+    /// been sent.
     @discardableResult
     private func pumpSession(_ sessionID: SessionID) async -> UInt64? {
         let subject = LaneSubject.session(sessionID: sessionID)
         guard served[subject] != nil else { return nil }
+        var paced = false
         let location = await environment.delegate.nativeTranscript(sessionID)
         if location != nil, var native = served[subject]?.native {
-            let ops = native.poll(location)
-            served[subject]?.native = native
-            let frames = served[subject]?.publisher.publish(ops: ops, now: environment.clock.now())
-                ?? [:]
-            deliver(subject, frames)
+            // The native ops go to every follower alike, so the slowest outbox paces them.
+            let peers = served[subject]?.publisher.followers.keys.map { $0 } ?? []
+            if peers.contains(where: { outboxDepth(subject, peer: $0) > Self.outboxWindow }) {
+                paced = true
+            } else {
+                let ops = native.poll(location, maxBytes: Self.nativeBytesPerPump)
+                served[subject]?.native = native
+                if Self.appendedBytes(ops) >= Self.nativeBytesPerPump { paced = true }
+                let frames = served[subject]?.publisher.publish(
+                    ops: ops, now: environment.clock.now()) ?? [:]
+                deliver(subject, frames)
+            }
         }
         guard let cursors = served[subject]?.publisher.transcriptCursors, !cursors.isEmpty
         else {
+            notePaced(sessionID, paced)
             await pumpTraceTail(sessionID)
             return nil
         }
@@ -1121,6 +1149,11 @@ actor HydrangeaNodeLanes {
         var highest: UInt64?
         var steps: [(seq: UInt64, step: StepCompleted)] = []
         for (peer, cursor) in cursors.sorted(by: { $0.key < $1.key }) {
+            if outboxDepth(subject, peer: peer) > Self.outboxWindow {
+                paced = true
+                highest = max(highest ?? 0, cursor.afterSeq)
+                continue
+            }
             guard let current = await fetchTranscript(sessionID, after: cursor.afterSeq, &fetched)
             else { continue }
             var events = current.events
@@ -1129,6 +1162,14 @@ actor HydrangeaNodeLanes {
                 // A revert this follower missed: start its copy over at the owner's epoch.
                 revert = LaneTranscriptRevert(throughSeq: 0, revertEpoch: now)
                 events = (await fetchTranscript(sessionID, after: 0, &fetched))?.events ?? []
+            }
+            // Oldest first, as the follower appends them: the rest goes on the next pump, from
+            // the cursor these move.
+            let held = revert == nil ? cursor.afterSeq : 0
+            let pending = events.filter { $0.seq > held }.sorted { $0.seq < $1.seq }
+            if pending.count > Self.transcriptEventsPerPump {
+                events = Array(pending.prefix(Self.transcriptEventsPerPump))
+                paced = true
             }
             guard served[subject] != nil else { return highest }
             let frames = served[subject]?.publisher.transcriptFrames(
@@ -1143,9 +1184,26 @@ actor HydrangeaNodeLanes {
                 }
             }
         }
+        notePaced(sessionID, paced)
         await pumpTraceTail(sessionID)
         await fenceCompletedSteps(sessionID, steps)
         return highest
+    }
+
+    private func notePaced(_ sessionID: SessionID, _ paced: Bool) {
+        if paced {
+            pacedPumps += 1
+            pacedSessions.insert(sessionID)
+        } else {
+            pacedSessions.remove(sessionID)
+        }
+    }
+
+    private static func appendedBytes(_ ops: [LaneOp]) -> Int {
+        ops.reduce(0) { total, op in
+            if case .nativeAppend(_, _, _, let bytes) = op { return total + bytes.count }
+            return total
+        }
     }
 
     /// The session's open trace tail for its standbys (B5 lane tail), after the files, native
@@ -1225,7 +1283,8 @@ actor HydrangeaNodeLanes {
     }
 
     /// A follower was reset: the native file goes out again from its start, since the ring that
-    /// carried its earlier bytes may be gone.
+    /// carried its earlier bytes may be gone. It goes a pump's budget at a time, paced to the
+    /// followers' outboxes (`pumpSession`), not as one burst of the whole file.
     private func noteResets(_ subject: LaneSubject) {
         guard let stream = served[subject], stream.publisher.stats.resets != stream.resetsSeen
         else { return }
@@ -1571,6 +1630,28 @@ actor HydrangeaNodeLanes {
         for frame in frames { outbox.continuation.yield(frame) }
     }
 
+    /// Frames queued for `peer`'s outbox on `subject` and not yet taken by its sink.
+    private func outboxDepth(_ subject: LaneSubject, peer: String) -> Int {
+        outboxes[OutboxKey(subject: subject, peer: peer)].map { $0.queued - $0.sent } ?? 0
+    }
+
+    /// A paced session's outbox drained to half its window: pump it again now rather than at the
+    /// next tick, so a link that keeps up streams at its own pace.
+    private func resumePacedPump(_ key: OutboxKey) {
+        guard case .session(let sessionID) = key.subject, pacedSessions.contains(sessionID),
+            !resumingPumps.contains(sessionID), !stopped,
+            outboxDepth(key.subject, peer: key.peer) <= Self.outboxWindow / 2
+        else { return }
+        resumingPumps.insert(sessionID)
+        Task { [weak self] in await self?.runResumedPump(sessionID) }
+    }
+
+    private func runResumedPump(_ sessionID: SessionID) async {
+        resumedPumps += 1
+        await pumpSession(sessionID)
+        resumingPumps.remove(sessionID)
+    }
+
     private func openOutbox(
         _ subject: LaneSubject, peer: String, sink: @escaping @Sendable (LaneFrame) async -> Bool
     ) {
@@ -1597,6 +1678,7 @@ actor HydrangeaNodeLanes {
             return
         }
         outboxes[key]?.sent = sent
+        resumePacedPump(key)
         guard var waiters = outboxWaiters[token] else { return }
         for waiter in waiters where waiter.count <= sent { waiter.continuation.resume() }
         waiters.removeAll { $0.count <= sent }

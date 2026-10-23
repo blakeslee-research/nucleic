@@ -30,12 +30,17 @@ extension SessionEntity {
     /// Project a wire summary into the entity (falling back to the project name for an untitled
     /// session, exactly as the session list does).
     init(_ s: WireSessionSummary) {
+        self.init(s, blockedWorkers: [:])
+    }
+
+    /// As above, also flagging a supervisor whose Orchestra workers are blocked on the user.
+    init(_ s: WireSessionSummary, blockedWorkers: [SessionID: Int]) {
         self.init(
             id: s.sessionID.rawValue,
             title: s.title.isEmpty ? s.projectName : s.title,
             projectName: s.projectName,
             statusLabel: StatusStyle.label(s.status, disposition: s.disposition),
-            needsAttention: s.status.needsYou(s.disposition))
+            needsAttention: s.needsYou(blockedWorkers: blockedWorkers))
     }
 }
 

@@ -782,7 +782,7 @@ final class RemoteStore: ObservableObject {
     func setScenePhaseActive(_ active: Bool) { isActive = active }
 
     /// Route to a session from a notification tap (deep link).
-    func route(to sessionID: SessionID) { pendingRoute = sessionID }
+    func route(to sessionID: SessionID) { pendingRoute = supervisor(of: sessionID) }
 
     /// Ask the shell to show the sessions list (no specific session opened).
     func showSessionsList() { pendingSessionsList = true }
@@ -1021,13 +1021,65 @@ final class RemoteStore: ObservableObject {
         return summary.updatedAt > opened
     }
 
-    /// Non-archived sessions (archived chats are hidden, matching the Mac sidebar).
-    var liveSessions: [WireSessionSummary] { sessions.filter { !$0.archived } }
+    /// Non-archived, top-level sessions (archived chats are hidden, matching the Mac sidebar).
+    /// Orchestra workers are excluded: the supervising chat owns them, so — exactly as on the Mac,
+    /// where `isWorker` hides them from the sidebar — they are reachable only through their
+    /// supervisor's Subagents panel, and anything they need surfaces on the supervisor's row.
+    var liveSessions: [WireSessionSummary] {
+        sessions.filter { !$0.archived && !$0.isOrchestraWorker }
+    }
 
     /// Sessions needing a human (drives the app-icon badge + NEEDS YOU section). Uses turn
-    /// disposition so a finished-the-work session doesn't count, and excludes archived.
+    /// disposition so a finished-the-work session doesn't count, excludes archived, and counts a
+    /// supervisor whose workers are blocked on the user.
     var needsYouCount: Int {
-        liveSessions.filter { $0.status.needsYou($0.disposition) }.count
+        let blocked = blockedWorkerCounts
+        return liveSessions.filter { $0.needsYou(blockedWorkers: blocked) }.count
+    }
+
+    /// For each supervising chat, how many requests its Orchestra workers have raised for the user
+    /// (a pending approval or question). A blocked worker has no row of its own to light up, so this
+    /// is what lets the supervisor's row — the only one the user can see — read as "needs you". The
+    /// Mac's `SessionSummary.workerApprovalCount`, derived here because the wire carries each
+    /// worker's own summary rather than a rolled-up count. A worker credits both its direct spawner
+    /// and its lineage root, matching which chats present its requests (`treePendingApprovals`).
+    var blockedWorkerCounts: [SessionID: Int] {
+        var counts: [SessionID: Int] = [:]
+        for worker in sessions where worker.isOrchestraWorker && !worker.archived {
+            guard worker.pendingApprovalCount > 0 || worker.status == .awaitingApproval else { continue }
+            let requests = max(worker.pendingApprovalCount, 1)
+            for supervisor in Set([worker.workerParentSessionID, worker.workerRootSessionID].compactMap { $0 })
+            where supervisor != worker.sessionID {
+                counts[supervisor, default: 0] += requests
+            }
+        }
+        return counts
+    }
+
+    /// The top-level chat that presents `sessionID`'s requests and holds its transcript: the
+    /// session itself for an ordinary chat, its lineage root for a worker. Notification taps and
+    /// deep links for a worker land here, since a worker's own transcript is read-only and carries
+    /// no approval card.
+    func supervisor(of sessionID: SessionID) -> SessionID {
+        guard let summary = sessions.first(where: { $0.sessionID == sessionID }),
+              summary.isOrchestraWorker
+        else { return sessionID }
+        if let root = summary.workerRootSessionID, root != sessionID { return root }
+        return summary.workerParentSessionID ?? sessionID
+    }
+
+    /// Whether `sessionID` is `ancestor` itself or one of its workers, directly or through nested
+    /// workers — i.e. whether `ancestor`'s composer presents requests raised by `sessionID`.
+    func session(_ sessionID: SessionID, isWithin ancestor: SessionID) -> Bool {
+        var cursor: SessionID? = sessionID
+        var visited: Set<SessionID> = []
+        while let current = cursor, visited.insert(current).inserted {
+            if current == ancestor { return true }
+            guard let row = sessions.first(where: { $0.sessionID == current }) else { return false }
+            if row.workerRootSessionID == ancestor { return true }
+            cursor = row.workerParentSessionID
+        }
+        return false
     }
 
     var canControl: Bool { grantedScope >= .control }
@@ -1476,7 +1528,8 @@ final class RemoteStore: ObservableObject {
         // switcher. `demoHandle` then mutates this aggregate directly for the interactive demo.
         sessions = host1Sessions + host2Sessions
         dashboard = DashboardSnapshot.merged([host1Dashboard, host2Dashboard])
-        LiveActivityManager.shared.sync(hostName: hostName, sessions: liveSessions)
+        LiveActivityManager.shared.sync(
+            hostName: hostName, sessions: liveSessions, blockedWorkers: blockedWorkerCounts)
         NotificationRouter.shared.updateBadge(needsYouCount)
     }
 
@@ -1578,7 +1631,10 @@ final class RemoteStore: ObservableObject {
             // also carries would otherwise be re-appended as a duplicate after the merge).
             self.drainPendingOpenEvents()
             self.openEvents = Self.mergedEvents(self.openEvents, snap.recentEvents)
-            self.openApprovals = snap.pendingApprovals
+            // The tree-scoped queue when the host sent one: a supervisor presents its workers'
+            // requests in its own composer, so a blocked subagent's card lands here rather than
+            // in a read-only worker transcript.
+            self.openApprovals = snap.treePendingApprovals ?? snap.pendingApprovals
             self.persistOpenTranscript()
         }
         cb.openEvents = { [weak self] batch in
@@ -1641,7 +1697,8 @@ final class RemoteStore: ObservableObject {
         }
         cb.approvalRequested = { [weak self] req, title in
             guard let self else { return }
-            if hostID == self.openSessionHostID, req.sessionID == self.openSessionID,
+            if hostID == self.openSessionHostID, let open = self.openSessionID,
+               self.session(req.sessionID, isWithin: open),
                !self.openApprovals.contains(where: { $0.id == req.id }) {
                 self.openApprovals.append(req)
             }
@@ -1652,7 +1709,13 @@ final class RemoteStore: ObservableObject {
             // at all (Live Activities off) the banner is the only surface, so keep it as the fallback.
             // willPresent still suppresses the banner when the user is already on this session.
             if self.isForeground || !LiveActivityManager.shared.hasLiveActivity {
-                NotificationRouter.shared.postApproval(req, sessionTitle: title)
+                // A worker's request is answered in its supervisor's composer, so the banner names
+                // (and a tap opens) the supervising chat rather than a read-only worker transcript.
+                let supervisorID = self.supervisor(of: req.sessionID)
+                let bannerTitle = supervisorID == req.sessionID
+                    ? title
+                    : self.sessions.first { $0.sessionID == supervisorID }?.title ?? title
+                NotificationRouter.shared.postApproval(req, sessionTitle: bannerTitle)
             }
         }
         cb.approvalResolved = { [weak self] resolved in
@@ -2133,13 +2196,14 @@ final class RemoteStore: ObservableObject {
         // clear (which covers phones that were away): this catches the phone that saw the tickle and
         // then connected, so the resolution arrives as a broadcast rather than a push. Idempotent —
         // a no-op when the tickle isn't there. Per-approval locals are withdrawn as each resolves.
-        let approvalsPending = liveSessions.contains {
-            $0.pendingApprovalCount > 0 || $0.status == .awaitingApproval
+        let approvalsPending = sessions.contains {
+            !$0.archived && ($0.pendingApprovalCount > 0 || $0.status == .awaitingApproval)
         }
         if !approvalsPending {
             NotificationRouter.shared.withdrawApprovalAttention()
         }
-        LiveActivityManager.shared.sync(hostName: hostName, sessions: liveSessions)
+        LiveActivityManager.shared.sync(
+            hostName: hostName, sessions: liveSessions, blockedWorkers: blockedWorkerCounts)
     }
 
     /// Tear down every live connection (leaving the paired registry intact) — for entering demo.

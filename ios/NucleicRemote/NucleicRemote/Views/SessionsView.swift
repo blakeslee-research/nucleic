@@ -16,9 +16,10 @@ struct SessionsView: View {
             .sorted(by: StatusStyle.attentionThenRecency)
         // One pass, first bucket wins — the old `done = pool.filter { !needs.contains($0) … }`
         // ran O(rows²) full-summary equality scans on every body evaluation.
+        let blockedWorkers = store.blockedWorkerCounts
         var needs: [WireSessionSummary] = [], running: [WireSessionSummary] = [], done: [WireSessionSummary] = []
         for summary in pool {
-            if summary.status.needsYou(summary.disposition) { needs.append(summary) }
+            if summary.needsYou(blockedWorkers: blockedWorkers) { needs.append(summary) }
             else if summary.status == .running || summary.status == .provisioning || summary.status == .idle {
                 running.append(summary)
             } else { done.append(summary) }
@@ -29,7 +30,7 @@ struct SessionsView: View {
     /// Archived chats, shown in their own collapsible section below "Done". These are excluded
     /// from `liveSessions` (and therefore from `grouped`), so they can only appear here.
     private var archivedSessions: [WireSessionSummary] {
-        store.sessions.filter { $0.archived }
+        store.sessions.filter { $0.archived && !$0.isOrchestraWorker }
             .sorted(by: StatusStyle.attentionThenRecency)
     }
 
@@ -242,8 +243,11 @@ struct SessionRow: View {
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
-                if summary.pendingApprovalCount > 0 {
-                    Text("\(summary.pendingApprovalCount)")
+                // Own requests plus those raised by this chat's blocked workers — the supervisor's
+                // composer is where the user answers both, and a worker has no row to count them on.
+                let requests = summary.pendingApprovalCount + (store.blockedWorkerCounts[summary.sessionID] ?? 0)
+                if requests > 0 {
+                    Text("\(requests)")
                         .font(.caption2.bold())
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Palette.attention, in: Capsule())
@@ -272,7 +276,7 @@ struct SessionRowWash: View {
     var body: some View {
         ZStack {
             Color(.secondarySystemGroupedBackground)  // the list row's normal surface
-            if summary.status.needsYou(summary.disposition) {
+            if summary.needsYou(blockedWorkers: store.blockedWorkerCounts) {
                 // Breathing amber (0.10 → 0.30 on a 1.3s ease, matching the Mac); a steady
                 // mid-tint under Reduce Motion.
                 Palette.attention.opacity(reduceMotion ? 0.18 : (pulsing ? 0.30 : 0.10))

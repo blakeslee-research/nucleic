@@ -1,6 +1,7 @@
 import AppKit
 import NucleicCore
 import Observation
+import os
 
 /// Launch hydration and the app-lifetime hooks around it, run once per process.
 ///
@@ -18,8 +19,12 @@ enum AppBootstrap {
         started = true
         installAppLifetimeHooks(store: store)
         // launchd gives a GUI app 256 soft descriptors; open sessions, knowledge stores and watchers hold thousands.
-        FileDescriptorLimit.raiseSoftLimit(log: { NSLog("%@", $0) })
+        // Logger with `.public`: NSLog("%@", …) is redacted to `<private>` in the unified log.
+        FileDescriptorLimit.raiseSoftLimit(log: { line in
+            Logger(subsystem: "com.nucleic", category: "fd-limit").notice("\(line, privacy: .public)")
+        })
         CPURunawayReporter.shared.start(watcherCounts: { AppStore.treeWatchDiagnosticsLine() })
+        MainThreadSaturationReporter.shared.start()
         Task { await hydrate(store: store) }
     }
 

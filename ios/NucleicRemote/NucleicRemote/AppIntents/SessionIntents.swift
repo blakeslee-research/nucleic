@@ -85,10 +85,11 @@ struct SessionsNeedingMeIntent: AppIntent {
         // Give a cold process a brief moment to bring a channel up so the answer is current; fall
         // back to the persisted list if the Mac stays unreachable.
         _ = await store.awaitLiveConnection(timeout: 4)
+        let blockedWorkers = store.blockedWorkerCounts
         let needy = store.liveSessions
-            .filter { $0.status.needsYou($0.disposition) }
+            .filter { $0.needsYou(blockedWorkers: blockedWorkers) }
             .sorted(by: StatusStyle.attentionThenRecency)
-            .map(SessionEntity.init)
+            .map { SessionEntity($0, blockedWorkers: blockedWorkers) }
 
         let dialog: IntentDialog
         switch needy.count {

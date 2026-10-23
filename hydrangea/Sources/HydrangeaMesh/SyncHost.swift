@@ -39,11 +39,34 @@ public actor SyncHost {
     /// link is never falsely dropped; slightly above the client's own 55s deadline so the client
     /// reconnects first and this is the backstop. Tests shrink it.
     private let connectionLivenessDeadline: Duration
-    /// How many unwritten outbound bytes a connection may queue before it is closed as a slow
+    /// How many unwritten outbound bytes a connection may queue before it may be closed as a slow
     /// consumer (see `ConnectionHandler`'s outbound backpressure). Well above a healthy Mac
     /// peer's shard-serving window (4 frames of up to 16 MiB). Tests shrink it.
+    ///
+    /// A last resort since 2026-10-22: past it the connection is closed only once nothing of its
+    /// backlog has been written for `defaultOutboundBacklogStallWindow`. Closing on the limit
+    /// alone turned a slow but draining AWDL link into a reconnect loop (every 5 s to 6.5 min),
+    /// because each reconnect restarted the bulk stream that had filled the queue.
     public static let defaultOutboundBacklogLimit = 128 * 1024 * 1024
+    /// How long a connection past the limit may go without the transport writing any of its
+    /// backlog before it is closed. Long enough that a link which is merely slow (the 2026-10-22
+    /// AWDL link drained at ~2.6 MB/s) is never mistaken for a stuck one; short enough that a
+    /// stuck one gives its memory back well before the next reconnect would.
+    public static let defaultOutboundBacklogStallWindow: Duration = .seconds(30)
+    /// The hard ceiling, as a multiple of the limit: past it a connection is closed whether or not
+    /// it is draining. The memory backstop for the 2026-10-19 jetsam (a phone that kept draining
+    /// slowly while the host queued without bound, to a 99 GiB footprint); paced bulk streams and
+    /// deferred snapshots keep a healthy connection far below it.
+    public static let outboundBacklogHardLimitMultiplier = 4
+    /// The backlog above which bulk streams (lane frames, transcript fetches) pause, resuming at
+    /// half of it. 8 MiB is about 3 s of queue on the 2.6 MB/s AWDL link and many times the
+    /// bandwidth-delay product of any LAN path, so pausing never starves the pipe; it bounds how
+    /// long an interactive frame (a chat list, live events) waits behind bulk bytes; and it is
+    /// 16x under the limit, so paced bulk traffic alone can never reach the cutoff.
+    public static let defaultBulkBacklogHighWater = 8 * 1024 * 1024
     private let outboundBacklogLimit: Int
+    private let outboundBacklogStallWindow: Duration
+    private let bulkBacklogHighWater: Int
     /// An owning node supplies an explicit policy. Legacy callers omit it and retain the ambient
     /// `DirectPathSetting` behavior byte-for-byte.
     private let directPathEnabled: Bool?
@@ -137,7 +160,9 @@ public actor SyncHost {
         connectionLivenessDeadline: Duration = .seconds(60),
         directPathEnabled: Bool? = nil,
         refusesV2Offers: Bool? = nil,
-        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit
+        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit,
+        outboundBacklogStallWindow: Duration = SyncHost.defaultOutboundBacklogStallWindow,
+        bulkBacklogHighWater: Int = SyncHost.defaultBulkBacklogHighWater
     ) {
         self.identity = identity
         self.bridge = bridge
@@ -148,6 +173,8 @@ public actor SyncHost {
         self.reconnectNudgeGrace = reconnectNudgeGrace
         self.connectionLivenessDeadline = connectionLivenessDeadline
         self.outboundBacklogLimit = outboundBacklogLimit
+        self.outboundBacklogStallWindow = outboundBacklogStallWindow
+        self.bulkBacklogHighWater = bulkBacklogHighWater
         self.directPathEnabled = directPathEnabled
         self.refusesV2Offers = refusesV2Offers ?? HydrangeaCutoverActivation.v2Refused
     }
@@ -218,7 +245,9 @@ public actor SyncHost {
             identity: identity, store: store, host: self,
             livenessDeadline: connectionLivenessDeadline,
             refusesV2Offers: refusesV2Offers,
-            outboundBacklogLimit: outboundBacklogLimit)
+            outboundBacklogLimit: outboundBacklogLimit,
+            outboundStallWindow: outboundBacklogStallWindow,
+            bulkHighWater: bulkBacklogHighWater)
         Task { await handler.run() }
     }
 

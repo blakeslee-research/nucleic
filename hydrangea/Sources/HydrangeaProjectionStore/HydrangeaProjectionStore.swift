@@ -73,12 +73,20 @@ public actor HydrangeaProjectionStore {
     /// The returned token is required on every subsequent mutation. A plain host id cannot tell a
     /// late frame from the socket that just died apart from a fresh one, which is exactly how
     /// cleared rows come back from the dead after a rapid reconnect.
+    ///
+    /// `retainingPayload` keeps the previous generation's projects, sessions, dashboard and facets
+    /// on screen until the new generation's first replace overwrites them — for a viewer that held
+    /// a dropped host's last-known rows through a reconnect grace and must not blank them in the
+    /// instant between minting the new generation and delivering its snapshot. The fence is
+    /// unchanged (the new token still retires the old one); only subscription-bound state, the
+    /// approvals and diagnostics, always starts empty.
     @discardableResult
     public func connect(
         hostID: HydrangeaProjectionHostID,
         hostLabel: String,
         capabilities: WireCapabilities,
-        connectivity: HydrangeaProjectionConnectivity
+        connectivity: HydrangeaProjectionConnectivity,
+        retainingPayload: Bool = false
     ) -> HydrangeaProjectionConnectionID {
         let connection = HydrangeaProjectionConnectionID()
         var state =
@@ -93,7 +101,12 @@ public actor HydrangeaProjectionStore {
         state.capabilities = capabilities
         state.connection = connection
         state.connectivity = connectivity
-        state.clearPayload()
+        if retainingPayload {
+            state.approvalsBySubscription = [:]
+            state.diagnostics = []
+        } else {
+            state.clearPayload()
+        }
         state.availability =
             capabilities.canServeUnifiedProjection ? .ready : .requiresUpdate(hostLabel: hostLabel)
         states[hostID] = state
