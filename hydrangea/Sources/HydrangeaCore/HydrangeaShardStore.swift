@@ -4224,7 +4224,12 @@ public struct HydrangeaRetentionStreamLedger: Codable, Sendable, Equatable {
     /// What the head gossips, in the order it gossips it. A subset of `ledger`: this member can
     /// pin more than it advertises (a displaced head, a legacy tip), never less.
     public var advertisedRoots: [String]
-    public var ledger: [HydrangeaRetainedRootRecord]
+    public var ledger: [HydrangeaRetainedRootRecord] {
+        // Any outside mutation (append, in-place edit, sort) may move or rename records, so the
+        // lookup cache is dropped rather than patched. `record` is the one mutator that knows how
+        // to keep it, and re-installs it after its own write.
+        didSet { manifestIndexCache = nil }
+    }
     /// Sticky, and deliberately one-way in Stage 2a: a writer that cannot speak retention has
     /// advanced this stream, so this member can no longer establish what that writer keeps.
     /// Blocks `.full` retirement for this stream's roots until a later design clears it.
@@ -4232,8 +4237,34 @@ public struct HydrangeaRetentionStreamLedger: Codable, Sendable, Equatable {
     /// Writer lane for project-scoped content. Omitted for legacy pages and every singular stream.
     public var writerDeviceID: String?
 
+    /// manifestID -> position of the *first* record carrying it in `ledger` (the one a linear
+    /// `first(where:)` would find). Derived, never encoded and never compared; nil means "not
+    /// built yet or invalidated". See `ledger.didSet`.
+    private var manifestIndexCache: [String: Int]?
+
     public var storedHeadKey: HydrangeaStoredHeadKey {
         HydrangeaStoredHeadKey(streamKey: key, writerDeviceID: writerDeviceID)
+    }
+
+    /// Equality is over the persisted fields only; the lookup cache is derived from `ledger`.
+    public static func == (
+        lhs: HydrangeaRetentionStreamLedger, rhs: HydrangeaRetentionStreamLedger
+    ) -> Bool {
+        lhs.key == rhs.key && lhs.head == rhs.head && lhs.advertisedRoots == rhs.advertisedRoots
+            && lhs.ledger == rhs.ledger && lhs.legacyWriterGap == rhs.legacyWriterGap
+            && lhs.writerDeviceID == rhs.writerDeviceID
+    }
+
+    private static func firstIndexByManifestID(
+        _ records: [HydrangeaRetainedRootRecord]
+    ) -> [String: Int] {
+        var index: [String: Int] = [:]
+        index.reserveCapacity(records.count)
+        for (position, record) in records.enumerated()
+        where index[record.root.manifestID] == nil {
+            index[record.root.manifestID] = position
+        }
+        return index
     }
 
     public init(
@@ -4264,9 +4295,15 @@ public struct HydrangeaRetentionStreamLedger: Codable, Sendable, Equatable {
     public mutating func record(
         _ root: HydrangeaRetainedRestoreRoot, as state: HydrangeaRetainedRootState
     ) {
-        guard let index = ledger.firstIndex(where: { $0.root.manifestID == root.manifestID })
-        else {
+        // Take the cache out so the writes below (whose `didSet` clears it) do not force a copy,
+        // then put it back: an append adds one entry and a replace keeps the manifest ID, so the
+        // index stays exact and a run of `record` calls costs O(1) each after the first.
+        var manifestIndex = manifestIndexCache ?? Self.firstIndexByManifestID(ledger)
+        manifestIndexCache = nil
+        defer { manifestIndexCache = manifestIndex }
+        guard let index = manifestIndex[root.manifestID] else {
             ledger.append(HydrangeaRetainedRootRecord(root: root, state: state))
+            manifestIndex[root.manifestID] = ledger.count - 1
             return
         }
         if ledger[index].state == .legacyPreserved { return }
@@ -4278,12 +4315,14 @@ public struct HydrangeaRetentionStreamLedger: Codable, Sendable, Equatable {
     /// restore positive evidence only, never collapse unknown into an explicit known-empty claim.
     public func rehydratedRetention() -> HydrangeaHeadRetention? {
         guard !advertisedRoots.isEmpty else { return nil }
+        // One pass over the ledger instead of one scan per advertised id: a page can hold tens of
+        // thousands of records, and this runs on every root capture.
+        let manifestIndex = manifestIndexCache ?? Self.firstIndexByManifestID(ledger)
         var roots: [HydrangeaRetainedRestoreRoot] = []
+        roots.reserveCapacity(advertisedRoots.count)
         for id in advertisedRoots {
-            guard let record = ledger.first(where: { $0.root.manifestID == id }) else {
-                return nil
-            }
-            roots.append(record.root)
+            guard let position = manifestIndex[id] else { return nil }
+            roots.append(ledger[position].root)
         }
         return HydrangeaHeadRetention(retainedRestoreRoots: roots)
     }
