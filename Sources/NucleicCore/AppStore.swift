@@ -13544,11 +13544,44 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
 
     /// Origin-aware variant for the unified sidebar — see `summaries(for project:)`.
+    ///
+    /// Called from the sidebar's view body once per project section, and the filter+sort over a
+    /// project's whole pool (archived rows included, so thousands on a long-lived store) dominated
+    /// the main thread. Memoised per project on the same epoch the bridged projection reads use:
+    /// the pool is a pure function of the published projection plus this Mac's own records and the
+    /// mesh naming state, so an unchanged epoch means an unchanged answer, and archiving,
+    /// unarchiving, adding a chat or moving a project all move one of those counters.
     public func archivedSummaries(for project: ProjectSummary) -> [SessionSummary] {
-        sessionPool(of: project)
+        // A cache hit never reaches the observed stores, which would leave the calling view
+        // subscribed to nothing; register what the miss path reads so the sidebar still re-renders.
+        access(keyPath: \.summaries)
+        access(keyPath: \.projection)
+        access(keyPath: \.meshPeers)
+        access(keyPath: \.hydrangeaMirrors)
+        access(keyPath: \.projects)
+        let epoch = ProjectionBridgeEpoch(
+            foldCount: projectionFoldCount, summariesGeneration: summariesGeneration,
+            meshNamingGeneration: meshNamingGeneration, localHostID: projectionLocalHostID)
+        let answering = projectionAnswers
+        if archivedSummariesCacheEpoch != epoch || archivedSummariesCacheAnswering != answering {
+            archivedSummariesCache.removeAll(keepingCapacity: true)
+            archivedSummariesCacheEpoch = epoch
+            archivedSummariesCacheAnswering = answering
+        }
+        let key = ProjectionBridgeProjectKey(projectID: project.id, hostID: project.hostID)
+        if let cached = archivedSummariesCache[key] { return cached }
+        let archived = sessionPool(of: project)
             .filter { $0.archived && !$0.isWorker }
             .sorted { $0.updatedAt > $1.updatedAt }
+        archivedSummariesCache[key] = archived
+        return archived
     }
+    /// `archivedSummaries(for: ProjectSummary)` memo, dropped wholesale when its epoch (or whether
+    /// the projection is answering yet) moves.
+    @ObservationIgnored private var archivedSummariesCache:
+        [ProjectionBridgeProjectKey: [SessionSummary]] = [:]
+    @ObservationIgnored private var archivedSummariesCacheEpoch: ProjectionBridgeEpoch?
+    @ObservationIgnored private var archivedSummariesCacheAnswering = false
 
     /// The most-recently-active non-archived chats across every project — this Mac's and
     /// every connected peer's (mesh session sync), so Recents reads as one coherent surface
