@@ -107,10 +107,7 @@ struct StartChatComposer: View {
         }
         // The same Liquid Glass bar the open session carries, so the new-chat entry box is visually
         // identical to the in-chat composer.
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .glassSurface(cornerRadius: 26)
-        .orchestraGlow(active: orchestraActive, cornerRadius: 26)
+        .composerBar(orchestra: orchestraActive)
         // Prefill the base branch with the project's default so it actually appears (mirroring the
         // Mac composer's `effectiveBranch`), rather than sitting as an empty placeholder.
         .onAppear(perform: syncToProject)

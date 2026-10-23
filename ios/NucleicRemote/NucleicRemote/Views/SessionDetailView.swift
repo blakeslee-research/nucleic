@@ -839,11 +839,8 @@ struct SessionDetailView: View {
                             if let summary { intelligenceRow(summary) }
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .glassSurface(cornerRadius: 26)
                     // Orchestra's signature gold ring, as on the Mac's composer.
-                    .orchestraGlow(active: sessionOrchestra && controlled, cornerRadius: 26)
+                    .composerBar(orchestra: sessionOrchestra && controlled)
                 }
             }
         }
@@ -863,15 +860,7 @@ struct SessionDetailView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.orchestra.opacity(0.16), in: .rect(cornerRadius: 10))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(Palette.orchestra.opacity(0.5), lineWidth: 1))
-        .accessibilityElement(children: .combine)
-        .padding(8)
-        .glassSurface(cornerRadius: 26)
+        .composerPopup(tint: Palette.orchestra)
     }
 
     /// The placeholder shown while an approval's details are still loading — mirrors the approval
@@ -936,7 +925,7 @@ struct SessionDetailView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 10))
+        .composerNested(.quaternary.opacity(0.4))
     }
 
     /// The one-line label for a queued pill: the message text, or — for an attachment-only
