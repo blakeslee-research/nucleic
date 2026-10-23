@@ -1,5 +1,15 @@
 import Foundation
 import HydrangeaProtocol
+// The portable `Logger` stand-in on platforms without `os`.
+import HydrangeaCore
+
+#if canImport(os)
+import os
+#endif
+
+/// Outbound backpressure decisions: one line when a connection's bulk streams pause or resume,
+/// and one when it is closed as a slow consumer (sizes and message kinds, never payloads).
+private let backlogLog = Logger(subsystem: "com.nucleic", category: "mesh-backpressure")
 
 /// Drives one client connection: routes + runs the Noise handshake, authenticates the
 /// device, exchanges hello/welcome, then services `ClientMsg`s and pushes filtered
@@ -101,19 +111,54 @@ actor ConnectionHandler {
     // Outbound backpressure. `send` never blocks and the liveness watch only catches a *silent*
     // peer, so a peer that keeps pinging but drains slower than the host writes (a phone on a
     // lossy AWDL link) queued sends in process memory without bound: on 2026-10-19 one such link
-    // grew the canary to a 99 GiB footprint until jetsam killed it. Two guards read the channel's
-    // `outboundBacklogBytes` (channels that can't tell report nil and get neither):
-    //  - A wholesale snapshot (`sessionList`, `dashboard`: the client replaces its copy with each
-    //    one) is not queued behind earlier frames while the backlog exceeds
-    //    `snapshotDeferBacklogBytes`. It is marked owed, and one current copy, re-read from the
-    //    bridge, is sent once the backlog drains.
+    // grew the canary to a 99 GiB footprint until jetsam killed it. These guards read the
+    // channel's `outboundBacklogBytes` (channels that can't tell report nil and get none):
+    //  - A wholesale snapshot the host pushes (`sessionList` fan-out, `dashboard`: the client
+    //    replaces its copy with each one) is not queued behind earlier frames while the backlog
+    //    exceeds `snapshotDeferBacklogBytes`. It is marked owed, and one current copy, re-read
+    //    from the bridge, is sent once the backlog drains. An explicit `listSessions` is answered
+    //    at once: it is the viewer's chat list, one per request, and deferring it showed a
+    //    connected peer with no chats for as long as a bulk stream kept the link behind.
+    //  - Bulk streams (lane frames, transcript fetches) pause while the backlog is above
+    //    `bulkHighWater` (`SyncHost.defaultBulkBacklogHighWater`) and resume, where they left
+    //    off, once it is back at `bulkLowWater` (`waitForOutboundCapacity`). Without this a bulk
+    //    stream refilled the queue on every reconnect (the 2026-10-22 backlog-shed loop).
     //  - Past `outboundBacklogLimit` (`SyncHost.defaultOutboundBacklogLimit`) the connection is
-    //    closed. The client reconnects and resyncs, which costs a reconnect instead of the
-    //    host's memory.
+    //    closed only once the transport has written none of the backlog for
+    //    `outboundStallWindow`: a slow link that is draining keeps its connection. Past
+    //    `outboundBacklogHardLimit` it is closed regardless, the memory backstop. The client
+    //    reconnects and resyncs, which costs a reconnect instead of the host's memory.
     static let snapshotDeferBacklogBytes = 2 * 1024 * 1024
     static let snapshotFlushInterval: Duration = .milliseconds(200)
+    /// How often the backlog watch samples the channel while the backlog is up.
+    static let backlogWatchInterval: Duration = .milliseconds(100)
     private let outboundBacklogLimit: Int
+    private let outboundBacklogHardLimit: Int
+    private let outboundStallWindow: Duration
+    private let bulkHighWater: Int
+    /// Where paused bulk streams resume: half the high-water mark, so a link hovering at the mark
+    /// does not wake and park its streams (and log) once per frame.
+    private var bulkLowWater: Int { bulkHighWater / 2 }
     private var shedForBacklog = false
+    /// Bulk streams parked by `waitForOutboundCapacity`, resumed with true on release, with false
+    /// when the connection closes.
+    private var capacityWaiters: [CheckedContinuation<Bool, Never>] = []
+    private var bulkPaused = false
+    private var bulkPausedAt: ContinuousClock.Instant?
+    private var backlogWatchTask: Task<Void, Never>?
+    // Progress, from the backlog the channel reports and the bytes this handler handed it: what
+    // the last sample saw plus what was sent since, less what it reports now, is what the
+    // transport wrote meanwhile. Framing bytes are not counted here, so the estimate errs low:
+    // it never reports progress that did not happen.
+    private var lastBacklogSample = 0
+    private var bytesSentSinceSample = 0
+    /// When the backlog, above `outboundBacklogLimit`, last made progress (or first went over).
+    private var backlogStallSince: ContinuousClock.Instant?
+    /// Bytes sent per message kind since the backlog last stood at `backlogWatchFloor` or below:
+    /// the shed log line's account of what filled the queue (kinds and sizes, never payloads).
+    private var queuedBytesByKind: [String: Int] = [:]
+    /// The backlog above which the watch runs: the low-water mark, or a limit set below it.
+    private var backlogWatchFloor: Int { min(bulkLowWater, outboundBacklogLimit) }
 
     private enum WholesaleSnapshot: CaseIterable { case sessionList, dashboard }
     private var owedSnapshots: Set<WholesaleSnapshot> = []
@@ -157,7 +202,9 @@ actor ConnectionHandler {
         identity: DeviceIdentity, store: any PairedDeviceStore, host: SyncHost,
         livenessDeadline: Duration = .seconds(60),
         refusesV2Offers: Bool = false,
-        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit
+        outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit,
+        outboundStallWindow: Duration = SyncHost.defaultOutboundBacklogStallWindow,
+        bulkHighWater: Int = SyncHost.defaultBulkBacklogHighWater
     ) {
         self.connection = connection
         self.transport = connection.transport
@@ -168,6 +215,10 @@ actor ConnectionHandler {
         self.livenessDeadline = livenessDeadline
         self.refusesV2Offers = refusesV2Offers
         self.outboundBacklogLimit = outboundBacklogLimit
+        self.outboundBacklogHardLimit =
+            outboundBacklogLimit * SyncHost.outboundBacklogHardLimitMultiplier
+        self.outboundStallWindow = outboundStallWindow
+        self.bulkHighWater = bulkHighWater
     }
 
     var peerDescription: String { connection.peerDescription }
@@ -220,6 +271,10 @@ actor ConnectionHandler {
         livenessTask?.cancel(); livenessTask = nil
         snapshotFlushTask?.cancel(); snapshotFlushTask = nil
         owedSnapshots.removeAll()
+        backlogWatchTask?.cancel(); backlogWatchTask = nil
+        transcriptFetchTask?.cancel(); transcriptFetchTask = nil
+        deferredTranscripts.removeAll()
+        resumeCapacityWaiters(false)
         appEventTask?.cancel(); appEventTask = nil
         liveViews?.shutdown(); liveViews = nil
         withdrawIntelligenceWorker()
@@ -555,7 +610,10 @@ actor ConnectionHandler {
         case .ping:
             send(.pong)
         case .listSessions:
-            sendSnapshot(.sessionList, .sessionList(await bridge.sessionSummaries()))
+            // The viewer's chat list: answered at once whatever the backlog (see the outbound
+            // backpressure notes); only the host's own fan-out copies wait for it to drain.
+            sendSnapshot(
+                .sessionList, .sessionList(await bridge.sessionSummaries()), immediate: true)
         case .subscribe(let sub):
             subscriptions[sub.sessionID] = sub.verbosity
             if let snapshot = await bridge.snapshot(
@@ -649,6 +707,11 @@ actor ConnectionHandler {
             let peer = SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope)
             await bridge.laneFollow(request, from: peer) { [weak self] frame in
                 guard let self, !(await self.closed) else { return false }
+                // Back-pressure: the lane's outbox calls this sink one frame at a time, so a
+                // frame held here holds every later one, and the lane resumes where it paused.
+                // An end frame never waits: it is tiny, and a refusal is sent from the message
+                // loop.
+                if frame.end == nil, !(await self.waitForOutboundCapacity()) { return false }
                 await self.sendIfLive(.laneFrame(frame))
                 return true
             }
@@ -730,7 +793,12 @@ actor ConnectionHandler {
             // transfer gate). Gated client-side on `WireCapabilities.canSyncTranscripts`. Served
             // from a live controller OR any on-disk transcript we hold (owned or mirrored), so a
             // non-host peer can answer too. Streamed as ordered batches then a terminal marker.
-            await serveTranscriptFetch(req)
+            // Behind a fetch that back-pressure moved off the message loop, it waits its turn.
+            if transcriptFetchTask != nil {
+                deferTranscript(.request(req))
+            } else {
+                await serveTranscriptFetch(req)
+            }
         case .fetchHydrangeaHeads(let req):
             // Hydrangea replication (HYDRANGEA_SHARDING §8.1-8.2). Read-only, scope ≥ view like
             // `fetchTranscript`: heads are IDs/seqs, blobs below are ciphertext — nothing a
@@ -1203,7 +1271,13 @@ actor ConnectionHandler {
     /// batches, then a terminal `transcriptFetchComplete` (or `transcriptUnavailable` when we
     /// hold nothing / can't handle the format). `throughSeq` is the tip shipped — equal to the
     /// request's `afterSeq` when we're already current, so the requester learns there's no gap.
-    private func serveTranscriptFetch(_ req: TranscriptFetch) async {
+    ///
+    /// Back-pressure (no ack window on this verb, unlike shards): batches stream inline while the
+    /// link keeps up, exactly as before. The first batch back-pressure would hold moves the rest
+    /// of the stream off the message loop (`deferTranscript`), where each batch waits for the
+    /// backlog to drain, so pings, acks and `listSessions` are still answered meanwhile. Later
+    /// fetches queue behind it, so fetches still finish in the order they arrived.
+    private func serveTranscriptFetch(_ req: TranscriptFetch, waits: Bool = false) async {
         guard req.formatVersion <= TranscriptSyncFormat.version else {
             send(.transcriptUnavailable(TranscriptUnavailable(
                 requestID: req.requestID, sessionID: req.sessionID, reason: .unsupportedFormat)))
@@ -1216,25 +1290,83 @@ actor ConnectionHandler {
                 requestID: req.requestID, sessionID: req.sessionID, reason: .notHeld)))
             return
         }
+        var stream = TranscriptStream(
+            req: req, header: header, revertEpoch: revertEpoch, events: events,
+            start: events.startIndex)
+        if !(await streamTranscript(&stream, waits: waits)) { deferTranscript(.stream(stream)) }
+    }
+
+    /// One transcript fetch being served: what it sends, and how far it has got.
+    private struct TranscriptStream: Sendable {
+        let req: TranscriptFetch
+        let header: SessionHeader?
+        let revertEpoch: UInt64?
+        let events: [AgentEvent]
         var batchIndex = 0
-        var start = events.startIndex
-        while start < events.endIndex {
+        var start: Int
+    }
+
+    private enum DeferredTranscript: Sendable {
+        case request(TranscriptFetch)
+        case stream(TranscriptStream)
+    }
+
+    /// Transcript fetches back-pressure moved off the message loop, oldest first, and the task
+    /// serving them (nil when none is deferred).
+    private var deferredTranscripts: [DeferredTranscript] = []
+    private var transcriptFetchTask: Task<Void, Never>?
+
+    private func deferTranscript(_ item: DeferredTranscript) {
+        guard !closed else { return }
+        deferredTranscripts.append(item)
+        guard transcriptFetchTask == nil else { return }
+        transcriptFetchTask = Task { [weak self] in await self?.serveDeferredTranscripts() }
+    }
+
+    private func serveDeferredTranscripts() async {
+        while !closed, !Task.isCancelled, !deferredTranscripts.isEmpty {
+            switch deferredTranscripts.removeFirst() {
+            case .request(let req):
+                await serveTranscriptFetch(req, waits: true)
+            case .stream(var stream):
+                _ = await streamTranscript(&stream, waits: true)
+            }
+        }
+        transcriptFetchTask = nil
+    }
+
+    /// Sends `stream`'s remaining batches, then its terminal `transcriptFetchComplete`. With
+    /// `waits`, each batch first waits out back-pressure; without, it stops at the first batch
+    /// back-pressure would hold and returns false, `stream` positioned at that batch. Returns
+    /// true once the stream is done, or the connection closed under it.
+    private func streamTranscript(_ stream: inout TranscriptStream, waits: Bool) async -> Bool {
+        let req = stream.req
+        let events = stream.events
+        while stream.start < events.endIndex {
+            if waits {
+                guard await waitForOutboundCapacity() else { return true }
+            } else if outboundBulkIsPaused() {
+                return false
+            }
             let end = events.index(
-                start, offsetBy: TranscriptChunk.maxEventsPerBatch, limitedBy: events.endIndex)
-                ?? events.endIndex
+                stream.start, offsetBy: TranscriptChunk.maxEventsPerBatch,
+                limitedBy: events.endIndex) ?? events.endIndex
             send(.transcriptChunk(TranscriptChunk(
                 requestID: req.requestID, sessionID: req.sessionID,
-                batchIndex: batchIndex, events: Array(events[start..<end]))))
-            batchIndex += 1
-            start = end
+                batchIndex: stream.batchIndex, events: Array(events[stream.start..<end]))))
+            stream.batchIndex += 1
+            stream.start = end
             await Task.yield()  // don't starve other connections on a long transcript
         }
         var headerJSON: Data?
-        if req.afterSeq == 0, let header { headerJSON = try? header.encodedForWire() }
+        if req.afterSeq == 0, let header = stream.header {
+            headerJSON = try? header.encodedForWire()
+        }
         send(.transcriptFetchComplete(TranscriptFetchComplete(
             requestID: req.requestID, sessionID: req.sessionID,
             throughSeq: events.last?.seq ?? req.afterSeq, headerJSON: headerJSON,
-            revertEpoch: revertEpoch)))
+            revertEpoch: stream.revertEpoch)))
+        return true
     }
 
     /// Answer a `castSubscribe` (mesh casting): record the subscription (live casts flow from
@@ -1552,15 +1684,151 @@ actor ConnectionHandler {
 
     private func send(_ msg: HostMsg) {
         guard let session, !shedForBacklog else { return }
-        if let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect) {
-            connection.send(frame)
+        guard let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect)
+        else { return }
+        connection.send(frame)
+        guard let backlog = connection.outboundBacklogBytes else { return }
+        bytesSentSinceSample += frame.count
+        if backlog > backlogWatchFloor {
+            queuedBytesByKind[Self.kindName(msg), default: 0] += frame.count
         }
-        if let backlog = connection.outboundBacklogBytes, backlog > outboundBacklogLimit {
-            // Nothing after this frame is sealed or queued; the close drops what is queued.
-            shedForBacklog = true
-            Task { await self.close() }
+        noteBacklog(backlog)
+    }
+
+    // MARK: - Outbound backpressure
+
+    /// Bytes handed to this connection's transport and not yet written, or nil when the channel
+    /// cannot tell (it then gets no backpressure at all).
+    nonisolated var outboundBacklogBytes: Int? { connection.outboundBacklogBytes }
+
+    /// The bulk streams' gate (lane frames, transcript fetches): returns at once while the
+    /// backlog is under the high-water mark, else parks until it is back at the low-water mark.
+    /// False once the connection is closing, and the caller stops streaming. The shard fetch's
+    /// ack window plays this part for shards, so they do not come through here.
+    func waitForOutboundCapacity() async -> Bool {
+        guard !outboundBulkIsPaused() else {
+            return await withCheckedContinuation { capacityWaiters.append($0) }
+        }
+        return !(closed || shedForBacklog)
+    }
+
+    /// Takes a fresh sample and answers whether bulk streams are held (or the connection is
+    /// going, which holds them for good).
+    private func outboundBulkIsPaused() -> Bool {
+        if closed || shedForBacklog { return false }
+        if let backlog = connection.outboundBacklogBytes { noteBacklog(backlog) }
+        return bulkPaused && !shedForBacklog
+    }
+
+    /// One backlog sample, after a send or on the watch's tick: tracks progress, engages or
+    /// releases the bulk streams' pause, and closes a connection that is past the limit and
+    /// stuck, or past the hard ceiling.
+    private func noteBacklog(_ backlog: Int) {
+        guard !closed, !shedForBacklog else { return }
+        let written = lastBacklogSample + bytesSentSinceSample - backlog
+        lastBacklogSample = backlog
+        bytesSentSinceSample = 0
+        let now = ContinuousClock.now
+        if backlog > outboundBacklogHardLimit {
+            shed(backlog: backlog, reason: "past the hard ceiling of \(outboundBacklogHardLimit) bytes")
+            return
+        }
+        if backlog > outboundBacklogLimit {
+            if backlogStallSince == nil || written > 0 { backlogStallSince = now }
+            if let since = backlogStallSince, since.duration(to: now) >= outboundStallWindow {
+                shed(backlog: backlog, reason: "past the limit of \(outboundBacklogLimit) bytes "
+                    + "with nothing written for \(outboundStallWindow)")
+                return
+            }
+        } else {
+            backlogStallSince = nil
+        }
+        if !bulkPaused, backlog > bulkHighWater {
+            bulkPaused = true
+            bulkPausedAt = now
+            let line = "back-pressure engaged for \(logPeer): backlog \(backlog) bytes, "
+                + "high water \(bulkHighWater)"
+            backlogLog.info("\(line, privacy: .public)")
+        } else if bulkPaused, backlog <= bulkLowWater {
+            bulkPaused = false
+            let held = bulkPausedAt.map { $0.duration(to: now) } ?? .zero
+            bulkPausedAt = nil
+            let line = "back-pressure released for \(logPeer): backlog \(backlog) bytes, "
+                + "held \(held)"
+            backlogLog.info("\(line, privacy: .public)")
+            resumeCapacityWaiters(true)
+        }
+        if backlog <= backlogWatchFloor {
+            queuedBytesByKind.removeAll()
+        } else {
+            startBacklogWatch()
         }
     }
+
+    /// Samples the channel while the backlog is up: nothing else wakes a paused stream when the
+    /// transport drains, or notices a stuck link once nothing more is sent.
+    private func startBacklogWatch() {
+        guard backlogWatchTask == nil else { return }
+        backlogWatchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.backlogWatchInterval)
+                guard !Task.isCancelled, let self, await self.backlogWatchTick() else { return }
+            }
+        }
+    }
+
+    /// Returns whether the watch should keep running.
+    private func backlogWatchTick() -> Bool {
+        guard !closed, !shedForBacklog, let backlog = connection.outboundBacklogBytes else {
+            backlogWatchTask = nil
+            return false
+        }
+        noteBacklog(backlog)
+        guard !closed, !shedForBacklog, backlog > backlogWatchFloor || bulkPaused else {
+            backlogWatchTask = nil
+            return false
+        }
+        return true
+    }
+
+    private func resumeCapacityWaiters(_ value: Bool) {
+        let waiters = capacityWaiters
+        capacityWaiters.removeAll()
+        for waiter in waiters { waiter.resume(returning: value) }
+    }
+
+    /// The last resort: nothing after this is sealed or queued, and the close drops what is
+    /// queued. Logs one line with the reason and what filled the queue.
+    private func shed(backlog: Int, reason: String) {
+        shedForBacklog = true
+        let line = "closing \(logPeer) as a slow consumer, \(reason): backlog \(backlog) bytes; "
+            + "sent since it was last at \(backlogWatchFloor) bytes: \(Self.tally(queuedBytesByKind))"
+        lastShedLine = line
+        backlogLog.notice("\(line, privacy: .public)")
+        resumeCapacityWaiters(false)
+        Task { await self.close() }
+    }
+
+    /// Who this connection is, for the backpressure log lines: the device ID's short
+    /// fingerprint (16 hex characters of a public-key hash) and the transport's description.
+    private var logPeer: String {
+        "\(deviceID.prefix(16)) (\(connection.peerDescription))"
+    }
+
+    /// A message's case name, for the per-kind byte tally.
+    static func kindName(_ msg: HostMsg) -> String {
+        Mirror(reflecting: msg).children.first?.label ?? String(describing: msg)
+    }
+
+    /// `kind=bytes` pairs, largest first (ties by name, so the line is stable).
+    static func tally(_ bytesByKind: [String: Int]) -> String {
+        guard !bytesByKind.isEmpty else { return "nothing" }
+        return bytesByKind.sorted { ($1.value, $0.key) < ($0.value, $1.key) }
+            .map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+    }
+
+    /// The shed line this connection logged, if it was shed. Read by tests.
+    private(set) var lastShedLine: String?
 
     /// Whether earlier frames are still queued deep enough that a wholesale snapshot should wait.
     private var outboundIsBehind: Bool {
@@ -1568,10 +1836,11 @@ actor ConnectionHandler {
     }
 
     /// Send a wholesale snapshot now, or, while the link is behind, owe one current copy instead
-    /// of queueing this one behind the backlog.
-    private func sendSnapshot(_ kind: WholesaleSnapshot, _ message: HostMsg) {
+    /// of queueing this one behind the backlog. `immediate` (an explicit `listSessions`) sends
+    /// this copy now whatever the backlog, and settles anything owed of its kind.
+    private func sendSnapshot(_ kind: WholesaleSnapshot, _ message: HostMsg, immediate: Bool = false) {
         snapshotRevisions[kind, default: 0] += 1
-        guard outboundIsBehind else {
+        guard !immediate, outboundIsBehind else {
             owedSnapshots.remove(kind)  // this copy is newer than any owed one
             send(message)
             return
