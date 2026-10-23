@@ -317,6 +317,18 @@ extension SessionStatus {
     }
 }
 
+extension WireSessionSummary {
+    /// A machine-spawned Orchestra worker. The supervising chat owns it: it never gets a row of its
+    /// own, and anything it needs from the user is answered in the supervisor's composer.
+    var isOrchestraWorker: Bool { workerParentSessionID != nil }
+
+    /// Whether this chat needs the user: its own turn state, or — for a supervisor — a worker
+    /// blocked on an approval or question (`RemoteStore.blockedWorkerCounts`).
+    func needsYou(blockedWorkers: [SessionID: Int]) -> Bool {
+        status.needsYou(disposition) || (blockedWorkers[sessionID] ?? 0) > 0
+    }
+}
+
 extension Risk {
     // `isHigh` now lives on `Risk` in NucleicProtocol so the host and phone share one definition.
     var label: String { self == .hostExec ? "host machine" : rawValue }

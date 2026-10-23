@@ -88,11 +88,15 @@ final class LiveActivityManager {
     private var activityAdoptionObservation: Task<Void, Never>?
 
     /// Reconcile the Activity with the current session set.
-    func sync(hostName: String, sessions: [WireSessionSummary]) {
+    /// `sessions` are top-level chats (workers are folded into their supervisor); `blockedWorkers`
+    /// is each supervisor's count of requests its Orchestra workers have raised for the user.
+    func sync(
+        hostName: String, sessions: [WireSessionSummary], blockedWorkers: [SessionID: Int] = [:]
+    ) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let live = sessions.filter { !$0.archived }
         let running = live.filter { $0.status == .running || $0.status == .provisioning }
-        let needsYou = live.filter { $0.status.needsYou($0.disposition) }
+        let needsYou = live.filter { $0.needsYou(blockedWorkers: blockedWorkers) }
 
         guard !running.isEmpty || !needsYou.isEmpty else {
             finishWithDoneGlance(hostName: hostName, live: live)
@@ -108,15 +112,19 @@ final class LiveActivityManager {
         let active = live
             .filter {
                 $0.status == .running || $0.status == .provisioning
-                    || $0.status.needsYou($0.disposition)
+                    || $0.needsYou(blockedWorkers: blockedWorkers)
             }
             .sorted(by: StatusStyle.attentionThenRecency)
 
-        let approvals = active.reduce(0) { $0 + $1.pendingApprovalCount }
+        let approvals = active.reduce(0) {
+            $0 + $1.pendingApprovalCount + (blockedWorkers[$1.sessionID] ?? 0)
+        }
         let files = active.reduce(0) { $0 + ($1.diffStat?.filesChanged ?? 0) }
         let added = active.reduce(0) { $0 + ($1.diffStat?.added ?? 0) }
         let removed = active.reduce(0) { $0 + ($1.diffStat?.removed ?? 0) }
-        let lines = active.prefix(Self.maxLines).map(Self.line(for:))
+        let lines = active.prefix(Self.maxLines).map {
+            Self.line(for: $0, blockedWorkers: blockedWorkers[$0.sessionID] ?? 0)
+        }
 
         let state = NucleicSessionAttributes.ContentState(
             runningCount: running.count,
@@ -155,7 +163,7 @@ final class LiveActivityManager {
             }
             .sorted(by: StatusStyle.attentionThenRecency)
             .prefix(Self.maxLines)
-            .map(Self.line(for:))
+            .map { Self.line(for: $0) }
         // Nothing to show (e.g. the work was discarded/deleted) → just dismiss.
         guard !done.isEmpty else { end(); return }
 
@@ -363,7 +371,9 @@ final class LiveActivityManager {
     // MARK: - Projection
 
     /// Project a wire summary into the widget's self-contained row model.
-    private static func line(for s: WireSessionSummary) -> NucleicSessionAttributes.SessionLine {
+    private static func line(
+        for s: WireSessionSummary, blockedWorkers: Int = 0
+    ) -> NucleicSessionAttributes.SessionLine {
         // Carry the approval id/risk only for a session awaiting a *tool approval* — the row the
         // glance renders inline Allow/Deny on (`ApproveFromActivityIntent`). An `AskUserQuestion`
         // block (pendingQuestionCount set) is excluded: it needs an answer selection the glance can't
@@ -376,8 +386,10 @@ final class LiveActivityManager {
             title: s.title.isEmpty ? s.projectName : s.title,
             project: s.projectName,
             backend: backend(s.backend),
-            kind: kind(for: s),
-            detail: detail(for: s),
+            // A supervisor whose Orchestra worker is blocked on the user reads as waiting on them, not "Working…".
+            kind: blockedWorkers > 0 && s.status != .awaitingApproval ? .needsInput : kind(for: s),
+            detail: blockedWorkers > 0 && s.pendingApprovalCount == 0
+                ? "\(blockedWorkers) to approve" : detail(for: s),
             approvalID: approvalID,
             approvalIsHighRisk: approvalID == nil ? nil : s.firstApprovalIsHighRisk)
     }

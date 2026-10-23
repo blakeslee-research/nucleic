@@ -16,8 +16,9 @@ struct HomeView: View {
     /// Sessions blocking on a human — the dashboard's "which session needs me?" answer (the Mac
     /// home §2). Uses turn disposition so a finished-the-work chat doesn't count; archived hidden.
     private var needsAttention: [WireSessionSummary] {
-        store.liveSessions
-            .filter { $0.status.needsYou($0.disposition) }
+        let blockedWorkers = store.blockedWorkerCounts
+        return store.liveSessions
+            .filter { $0.needsYou(blockedWorkers: blockedWorkers) }
             .sorted { $0.lastTurnAt > $1.lastTurnAt }
     }
     /// Sessions actively working a turn — drives both the "In progress" stat card and the

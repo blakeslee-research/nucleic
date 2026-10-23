@@ -134,7 +134,9 @@ extension NotificationRouter: UNUserNotificationCenterDelegate {
     ) async -> UNNotificationPresentationOptions {
         let sessionID = notification.request.content.userInfo["sessionID"] as? String
         let suppress = await MainActor.run {
-            sessionID != nil && store?.openSessionID?.rawValue == sessionID
+            // Viewing a supervisor also covers its workers' requests, which its composer presents.
+            guard let sessionID, let open = store?.openSessionID else { return false }
+            return store?.session(SessionID(rawValue: sessionID), isWithin: open) == true
         }
         return suppress ? [] : [.banner, .sound, .badge]
     }

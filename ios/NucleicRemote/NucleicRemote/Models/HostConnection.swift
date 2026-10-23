@@ -557,6 +557,10 @@ final class HostConnection {
                 canCast: true,
                 // Hydrangea direct (SYNC §3.3): this phone runs the relay→direct upgrade.
                 canDirectConnect: directEnabled,
+                // Orchestra workers are presented in their supervisor's composer: ask the host for the
+                // whole spawn tree's requests in a subscribe snapshot, and to route a worker's
+                // approval to us while we view its supervisor (`treePendingApprovals`).
+                canServeTreeApprovals: true,
                 // Remote panels (docs/REMOTE_LIVE_VIEWS.md): the Shell view opens live views.
                 canReceiveLiveViews: true))
         self.client = client
@@ -713,7 +717,10 @@ final class HostConnection {
             let becameWaiting = summary.status == .awaitingInput
                 && previous?.status != .awaitingInput
                 && summary.disposition != .waitingBackground
-            if becameWaiting, !summary.archived { callbacks.sessionBecameWaiting(summary) }
+            // A worker finishing a turn is its supervisor's business, not a notification of its own.
+            if becameWaiting, !summary.archived, !summary.isOrchestraWorker {
+                callbacks.sessionBecameWaiting(summary)
+            }
             callbacks.didUpdate()
         case .dashboard(let snapshot):
             dashboard = snapshot
