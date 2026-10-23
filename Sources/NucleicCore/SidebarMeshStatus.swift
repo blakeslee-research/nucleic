@@ -23,6 +23,16 @@ enum SidebarMeshStatus {
     /// How long a missing Mac reads as "Reconnecting…" before it is called offline.
     static let reconnectGrace: TimeInterval = 15
 
+    /// How much of the reconnect grace a Mac that dropped at `missingSince` has left at `now`, or
+    /// nil once it has lapsed — or when the Mac has not been seen dropping at all, which has no
+    /// window to hold anything through. The viewer keeps a dropped Mac's last-known chats, marked
+    /// stale, for exactly this long.
+    static func graceRemaining(missingSince: Date?, now: Date) -> TimeInterval? {
+        guard let missingSince else { return nil }
+        let remaining = missingSince.addingTimeInterval(reconnectGrace).timeIntervalSince(now)
+        return remaining > 0 ? remaining : nil
+    }
+
     struct PairedMac: Codable, Equatable, Sendable {
         let id: String
         let label: String

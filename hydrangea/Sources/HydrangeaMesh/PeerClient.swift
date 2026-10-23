@@ -127,6 +127,11 @@ public actor PeerClient {
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
         public var idleRecheckDelay: Duration
+        /// How long a dropped peer's last-known sessions and dashboard stay on its presence entry
+        /// (marked `connected == false`) while this client redials, before they are cleared. A
+        /// reconnect inside the window replaces them with the fresh snapshot, so a viewer never
+        /// sees the peer's chats vanish across a brief transport drop. Does not touch the backoff.
+        public var disconnectRetention: Duration
         /// Whether relay sessions attempt the direct-path upgrade (Hydrangea direct, SYNC
         /// §3.3). Defaults to the platform + kill-switch truth; tests can force it off.
         public var directEnabled: Bool
@@ -150,6 +155,7 @@ public actor PeerClient {
             intelligenceProfile: IntelligenceWorkerProfile? = nil,
             maxReconnectDelay: Duration = .seconds(30),
             idleRecheckDelay: Duration = .seconds(30),
+            disconnectRetention: Duration = .seconds(15),
             directEnabled: Bool = DirectPathSetting.platformSupported && DirectPathSetting.enabled(),
             mirrorsHydrangea: Bool = true,
             alwaysOn: Bool = false,
@@ -163,6 +169,7 @@ public actor PeerClient {
             self.intelligenceProfile = intelligenceProfile
             self.maxReconnectDelay = maxReconnectDelay
             self.idleRecheckDelay = idleRecheckDelay
+            self.disconnectRetention = disconnectRetention
             self.directEnabled = directEnabled
             self.mirrorsHydrangea = mirrorsHydrangea
             self.alwaysOn = alwaysOn
@@ -243,12 +250,13 @@ public actor PeerClient {
         public var remotePeers: [PeerSummary]
         /// The peer Mac's live session list (mesh session sync): its sidebar's sessions, mirrored
         /// here so this Mac can render the union. Seeded from the peer's `.sessionList` and kept
-        /// current by its `.sessionUpdated` broadcasts; cleared the moment the connection drops, so
-        /// a Mac that leaves the mesh takes its sessions with it.
+        /// current by its `.sessionUpdated` broadcasts; held for `Config.disconnectRetention` after
+        /// the connection drops (marked `connected == false`), then cleared, so a Mac that leaves
+        /// the mesh takes its sessions with it.
         public var sessions: [WireSessionSummary]
         /// The peer Mac's dashboard projection (mesh session sync) — its Home counts / projects /
         /// to-dos / activity, so this Mac can fold them into a union "stats" view. `nil` until the
-        /// peer's `.dashboard` arrives; cleared on disconnect.
+        /// peer's `.dashboard` arrives; cleared with `sessions` after a disconnect.
         public var dashboard: DashboardSnapshot?
         public var appFacets: [String: JSONValue]?
         /// Whether this peer can receive a session transfer (mesh P5) — the "Move to <Mac>"
@@ -1480,6 +1488,8 @@ public actor PeerClient {
     /// then Relay. A Relay session still runs the existing post-connect LAN/STUN optimization.
     private func manage(deviceID: String) async {
         var consecutiveFailures = 0
+        // When the last live session ended, while its rows are still being held for the redial.
+        var heldSince: ContinuousClock.Instant?
         while running, !Task.isCancelled {
             guard let record = await store.device(deviceID),
                   record.kind.canOwnSessions
@@ -1583,16 +1593,43 @@ public actor PeerClient {
             // Check cancellation *before* touching presence — a cancelled loop (unpair,
             // stop) must not resurrect the entry reconcile() just removed.
             if Task.isCancelled || !running { return }
+            // A session that just ended keeps its last-known sessions and dashboard on the
+            // (now disconnected) presence for `disconnectRetention`: the peer usually redials in
+            // seconds, and a viewer that dropped its chats at once showed a flash of "gone" for
+            // every transport blip. After the window they leave the mesh view and the union's stats.
+            let now = ContinuousClock.now
+            if sawSession { heldSince = now }
+            let holding = heldSince.map { now - $0 < config.disconnectRetention } ?? false
             setPresence(deviceID) {
                 $0.connected = false
                 $0.transport = nil
-                $0.sessions = []       // a disconnected peer's sessions leave the mesh view
-                $0.dashboard = nil     // …and its stats drop out of the union
+                if !holding {
+                    $0.sessions = []
+                    $0.dashboard = nil
+                }
             }
+            if !holding { heldSince = nil }
             consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
             let delay = min(
                 Duration.seconds(Double(max(consecutiveFailures, 1)) * 1.5),
                 config.maxReconnectDelay)
+            // The backoff is unchanged; a retention window that lapses inside it clears the held
+            // rows at the window's end rather than at the next redial.
+            if holding, let since = heldSince {
+                let remaining = max(config.disconnectRetention - (ContinuousClock.now - since), .zero)
+                if remaining < delay {
+                    try? await Task.sleep(for: remaining)
+                    if Task.isCancelled || !running { return }
+                    setPresence(deviceID) {
+                        guard !$0.connected else { return }
+                        $0.sessions = []
+                        $0.dashboard = nil
+                    }
+                    heldSince = nil
+                    try? await Task.sleep(for: delay - remaining)
+                    continue
+                }
+            }
             try? await Task.sleep(for: delay)
         }
     }
