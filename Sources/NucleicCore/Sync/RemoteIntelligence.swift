@@ -93,6 +93,71 @@ extension AppStore {
         backendLock: BackendID,
         anchoredAt anchor: IntelligenceLevel
     ) -> IntelligenceLevel {
+        closestIntelligenceLevel(
+            toModel: model, effort: effort, purpose: purpose, backendLock: backendLock,
+            anchoredAt: anchor, posture: RailRoutingPosture(self))
+    }
+
+    /// `closestIntelligenceLevel` against one captured `posture`, memoized on it. Every input
+    /// the result depends on is either in the memo key or fixed by the posture, so a hit returns
+    /// exactly what the five routes would have.
+    func closestIntelligenceLevel(
+        toModel model: String,
+        effort: String,
+        purpose: PromptPurpose,
+        backendLock: BackendID,
+        anchoredAt anchor: IntelligenceLevel,
+        posture: RailRoutingPosture
+    ) -> IntelligenceLevel {
+        let key = RailRoutingPosture.Key(
+            model: model, effort: effort, purpose: purpose, backendLock: backendLock,
+            anchor: anchor)
+        if let memoized = posture.closest[key] { return memoized }
+        let requestedBackend = BackendID.forModel(model)
+        // Fall back to the pair itself, as the Mac rail does. An unreachable lane then scores as
+        // an exact match at the anchor, rather than as the app default at some other stop.
+        let fallback = (model, OrchestrationMode.resolvedEffort(effort) ?? EffortLadder.fallbackEffort)
+        var closest = anchor
+        var closestScore: [Int]?
+        for level in IntelligenceLevel.allCases {
+            // `routeRemote` with a backend lock, against the captured posture: a locked route
+            // never reads the Settings pin.
+            let candidate = IntelligenceRouter.route(
+                purpose: purpose,
+                level: level,
+                connected: posture.connected,
+                pinned: nil,
+                backendLock: backendLock,
+                degraded: posture.degraded,
+                limits: posture.limits,
+                codexPro: posture.codexPro,
+                fallback: fallback)
+            let score = [
+                candidate.model == model ? 0 : 1,
+                BackendID.forModel(candidate.model) == requestedBackend ? 0 : 1,
+                abs(IntelligenceRouter.costTier(of: candidate.model)
+                    - IntelligenceRouter.costTier(of: model)),
+                abs(Self.effortRank(candidate.effort) - Self.effortRank(effort)),
+                abs(level.rawValue - anchor.rawValue),
+            ]
+            if closestScore == nil || score.lexicographicallyPrecedes(closestScore!) {
+                closest = level
+                closestScore = score
+            }
+        }
+        posture.closest[key] = closest
+        return closest
+    }
+
+    /// The unmemoized inference, routing each stop through `routeRemote` against live state.
+    /// Kept as the reference `RemoteIntelligenceLevelMemoTests` checks the memoized path against.
+    func referenceClosestIntelligenceLevel(
+        toModel model: String,
+        effort: String,
+        purpose: PromptPurpose,
+        backendLock: BackendID,
+        anchoredAt anchor: IntelligenceLevel
+    ) -> IntelligenceLevel {
         let requestedBackend = BackendID.forModel(model)
         // Fall back to the pair itself, as the Mac rail does. An unreachable lane then scores as
         // an exact match at the anchor, rather than as the app default at some other stop.
@@ -118,6 +183,44 @@ extension AppStore {
         return closest
     }
 
+    /// The routing posture a locked rail route reads, captured once, plus the inferences already
+    /// made against it. `sessionSummaries()` captures one per pass so its rows share it, instead
+    /// of each row rebuilding the quota limits and incident set for each of the five stops. Kept
+    /// to one pass: the limits are paced against the capture time and the posture moves with
+    /// every quota poll, so a posture outliving its pass would serve stale stops.
+    @MainActor
+    final class RailRoutingPosture {
+        struct Key: Hashable {
+            let model: String
+            let effort: String
+            let purpose: PromptPurpose
+            let backendLock: BackendID
+            let anchor: IntelligenceLevel
+        }
+
+        let connected: Set<BackendID>
+        let degraded: Set<BackendID>
+        let limits: IntelligenceRouter.Limits
+        let codexPro: Bool
+        var closest: [Key: IntelligenceLevel] = [:]
+
+        convenience init(_ store: AppStore) {
+            self.init(
+                connected: store.connectedProviders, degraded: store.degradedRoutingProviders,
+                limits: store.intelligenceRoutingLimits, codexPro: store.isCodexPro)
+        }
+
+        init(
+            connected: Set<BackendID>, degraded: Set<BackendID>,
+            limits: IntelligenceRouter.Limits, codexPro: Bool
+        ) {
+            self.connected = connected
+            self.degraded = degraded
+            self.limits = limits
+            self.codexPro = codexPro
+        }
+    }
+
     /// Effort ordering for `closestIntelligenceLevel`. Unknown values sort with `high`.
     public static func effortRank(_ effort: String) -> Int {
         switch effort {
@@ -139,7 +242,10 @@ extension AppStore {
     ///
     /// Nil when no stop applies: routing is off, the chat's lane isn't in the matrix, or the chat
     /// runs Orchestra, which the rail shows separately.
-    func railIntelligenceLevel(for session: Session) -> Int? {
+    ///
+    /// `posture` is the routing posture a `sessionSummaries()` pass captured once for all of its
+    /// rows. A single-summary caller passes none, and the posture is captured for this call.
+    func railIntelligenceLevel(for session: Session, posture: RailRoutingPosture? = nil) -> Int? {
         if let recorded = session.routedLevel { return recorded }
         guard intelligenceRoutingEnabled,
               IntelligenceRouter.supportsInSessionRouting(on: session.backend),
@@ -154,7 +260,8 @@ extension AppStore {
             effort: effort,
             purpose: session.routedPurpose.flatMap(PromptPurpose.init(rawValue:)) ?? .general,
             backendLock: session.backend,
-            anchoredAt: defaultIntelligenceLevel
+            anchoredAt: defaultIntelligenceLevel,
+            posture: posture ?? RailRoutingPosture(self)
         ).rawValue
     }
 

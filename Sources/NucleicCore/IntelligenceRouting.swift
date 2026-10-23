@@ -704,10 +704,10 @@ public enum IntelligenceRouter {
     ]
 
     /// Every SKU the matrix can produce. Kept derived from the matrix so quota-family
-    /// exclusions automatically cover new cells without a second catalog to maintain.
-    static var routedModels: Set<String> {
+    /// exclusions automatically cover new cells without a second catalog to maintain. Stored,
+    /// because the matrix is: `Limits.init` reads it four times per build.
+    static let routedModels: Set<String> =
         Set(matrix.values.flatMap { $0.values }.flatMap { $0 }.map(\.sku))
-    }
 
     private static let routedBackendLanes = Set(routedModels.compactMap { sku -> BackendID? in
         guard let backend = BackendID.forModel(sku) else { return nil }

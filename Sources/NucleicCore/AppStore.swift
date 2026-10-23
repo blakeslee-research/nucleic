@@ -25349,8 +25349,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Map a host `Session` to the wire `SessionSummary` the phone renders. Takes the session's
     /// pending approvals (not just their count) so it can carry `pendingQuestionCount` for an
     /// `AskUserQuestion` block, letting remotes name it "Question(s) Asked" like the host does.
-    fileprivate func wireSummary(for session: Session, pendingApprovals: [ApprovalRequest] = []) -> WireSessionSummary {
-        WireSessionSummary(
+    ///
+    /// `posture` is the routing posture a `sessionSummaries()` pass shares across its rows; a
+    /// single summary passes none. The rail stop is inferred once and feeds both `routedLevel`
+    /// and the session facet's copy of it.
+    fileprivate func wireSummary(
+        for session: Session, pendingApprovals: [ApprovalRequest] = [],
+        posture: RailRoutingPosture? = nil
+    ) -> WireSessionSummary {
+        let routedLevel = railIntelligenceLevel(for: session, posture: posture)
+        return WireSessionSummary(
             sessionID: session.id,
             projectID: session.projectID.rawValue,
             projectName: projectsByID[session.projectID]?.name ?? "",
@@ -25381,7 +25389,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // with no recorded stop publishes the one this host's rail infers from its pair, with
             // `routedPurpose` left nil. Nothing reads the pair of fields as a routing decision
             // except the owner's own controller, and that reads the session, not this summary.
-            routedLevel: railIntelligenceLevel(for: session),
+            routedLevel: routedLevel,
             routedPurpose: session.routedPurpose,
             auto: session.auto,
             autoShip: session.autoShip,
@@ -25404,7 +25412,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             createdAt: session.createdAt,
             parentRef: session.parentRef,
             appFacets: NucleicFacetCodec.setting(
-                nucleicSessionFacet(for: session), namespace: NucleicFacetNamespace.session),
+                nucleicSessionFacet(for: session, routedLevel: routedLevel),
+                namespace: NucleicFacetNamespace.session),
             ownership: publishedOwnership(for: session),
             // B5 §5.2: the owner names its standby, B6's per-session election (the Standby Mac
             // pinning it); nil (not encoded) without one.
@@ -25425,6 +25434,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// emit), including `orchestra: false`, so a viewer never has to guess from the effort sentinel.
     /// The three card facets carry the owner-minted id a remote must echo back to act on the card.
     func nucleicSessionFacet(for session: Session) -> NucleicSessionFacet {
+        nucleicSessionFacet(for: session, routedLevel: railIntelligenceLevel(for: session))
+    }
+
+    /// The facet with the rail stop already inferred, so `wireSummary` infers it once for both
+    /// the summary field and the facet.
+    func nucleicSessionFacet(for session: Session, routedLevel: Int?) -> NucleicSessionFacet {
         NucleicSessionFacet(
             version: 1,
             orchestra: OrchestrationMode.isOrchestra(session.effort),
@@ -25437,7 +25452,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     dependsOnWorkerID: $0.dependsOnWorkerID)
             },
             autoShip: session.autoShip,
-            routedLevel: railIntelligenceLevel(for: session),
+            routedLevel: routedLevel,
             routedPurpose: session.routedPurpose,
             autoShipFailed: session.autoShipFailed,
             autoShipConflict: session.autoShipConflict,
@@ -27311,6 +27326,10 @@ extension AppStore: SyncHostBridge {
         let activeProjectIDs = Set(projects.map(\.id))
         let rows = (try? await database.loadAllSessions()) ?? []
         let approvals = (try? await database.loadPendingApprovals()) ?? [:]
+        // One routing posture for the whole pass. Rebuilt per row and per rail stop, the quota
+        // limits and incident set were most of this pass's main-thread time, and every row
+        // infers its stop against the same posture anyway.
+        let posture = RailRoutingPosture(self)
         for row in rows
         where activeProjectIDs.contains(row.projectID) && !sessionIsTransferClaimed(row.id) {
             // Ephemeral (Scratch) chats are local-only — never surface them to phones/peers.
@@ -27318,12 +27337,13 @@ extension AppStore: SyncHostBridge {
             if let controller = controllers[row.id] {
                 let snap = await controller.snapshot
                 result.append(wireSummary(
-                    for: snap.session, pendingApprovals: snap.pendingApprovals))
+                    for: snap.session, pendingApprovals: snap.pendingApprovals,
+                    posture: posture))
             } else {
                 // Settled on-demand sessions and moved-away tombstones are completely describable
                 // from metadata; listing them must not decode canonical event bodies.
                 result.append(wireSummary(
-                    for: row, pendingApprovals: approvals[row.id] ?? []))
+                    for: row, pendingApprovals: approvals[row.id] ?? [], posture: posture))
             }
         }
         return result.sorted { $0.updatedAt > $1.updatedAt }
