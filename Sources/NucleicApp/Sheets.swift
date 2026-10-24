@@ -212,6 +212,9 @@ struct ProjectSettingsSheet: View {
     @State private var suggestPullRequestAfterAutoshipPush: Bool
     /// The inverse of `Project.resuscitationOptOut`: on means peers may resuscitate its chats.
     @State private var allowResuscitation: Bool
+    /// Whether this Mac's chats in the project may use other devices' workspaces
+    /// (`WorkspaceLeaseSettings.projectBorrows`). A per-Mac choice; default on.
+    @State private var allowLeaseBorrow: Bool
     /// Whether this Mac rebuilds this project's chats on its own once their owner is confirmed
     /// gone (`Configuration.resuscitationPolicy.automaticProjectIDs`). A per-Mac choice, held by
     /// the store, not a field of the project; default off.
@@ -263,6 +266,7 @@ struct ProjectSettingsSheet: View {
         _suggestPullRequestAfterAutoshipPush = State(
             initialValue: !project.suppressPushPRPrompt)
         _allowResuscitation = State(initialValue: !project.resuscitationOptOut)
+        _allowLeaseBorrow = State(initialValue: WorkspaceLeaseSettings.projectBorrows(project.id))
         let sandbox = project.sandbox ?? ProjectSandbox()
         // A control project is always sandboxed (project-wide), regardless of any stored flag.
         _sandboxEnabled = State(initialValue: project.isNucleicControlled || sandbox.enabled)
@@ -353,6 +357,16 @@ struct ProjectSettingsSheet: View {
                             + "chats in this project and continue them. Turn it off to keep them "
                             + "from being rebuilt elsewhere. This Mac stops advertising them at "
                             + "once; it applies to this Mac only.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(isOn: $allowLeaseBorrow) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Let this project's chats use other devices' workspaces")
+                        Text("When this Mac cannot run a command's container or VM, or is short "
+                            + "of memory, a paired device may run it. Turn it off to keep this "
+                            + "project's commands on this Mac. It applies to this Mac only.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     .fixedSize(horizontal: false, vertical: true)
@@ -703,6 +717,9 @@ struct ProjectSettingsSheet: View {
         if updated.resuscitationOptOut != project.resuscitationOptOut {
             await store.setProjectResuscitationOptOut(
                 project.id, optedOut: updated.resuscitationOptOut)
+        }
+        if allowLeaseBorrow != WorkspaceLeaseSettings.projectBorrows(project.id) {
+            WorkspaceLeaseSettings.setProjectBorrows(allowLeaseBorrow, project.id)
         }
         if automaticFailover != store.projectAutomaticFailover(project.id) {
             await store.setProjectAutomaticFailover(project.id, enabled: automaticFailover)

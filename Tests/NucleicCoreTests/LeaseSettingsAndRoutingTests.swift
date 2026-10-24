@@ -262,4 +262,29 @@ struct LeaseSettingsAndRoutingTests {
         #expect(served.parked == "1 parked edit")
         #expect(WorkspaceLeaseViewerModel(HydrangeaLeaseDiagnostics(), label: { $0 }).isEmpty)
     }
+
+    // MARK: Per-project borrow
+
+    @Test("a project borrows by default, and opting one out leaves the others and the master alone")
+    func projectBorrowOverride() {
+        let defaults = defaults()
+        let a = ProjectID(rawValue: "proj-a")
+        let b = ProjectID(rawValue: "proj-b")
+        #expect(WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
+        WorkspaceLeaseSettings.setProjectBorrows(false, a, in: defaults)
+        #expect(!WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
+        #expect(WorkspaceLeaseSettings.projectBorrows(b, in: defaults))
+        #expect(defaults.object(forKey: "nucleic.leases.borrow.project.proj-a") as? Bool == false)
+        // The override is no class switch: it neither grants nor removes a class.
+        #expect(WorkspaceLeaseSettings.borrowPolicy(in: defaults).classes.isEmpty)
+        WorkspaceLeaseSettings.setBorrows(true, .linuxVM, in: defaults)
+        #expect(WorkspaceLeaseSettings.borrows(.linuxVM, in: defaults))
+        // The master still wins over an on project.
+        defaults.set(false, forKey: WorkspaceLeaseSettings.borrowMasterKey)
+        #expect(WorkspaceLeaseSettings.projectBorrows(b, in: defaults))
+        #expect(!WorkspaceLeaseSettings.borrows(.linuxVM, in: defaults))
+        WorkspaceLeaseSettings.setProjectBorrows(true, a, in: defaults)
+        #expect(WorkspaceLeaseSettings.projectBorrows(a, in: defaults))
+        #expect(defaults.object(forKey: "nucleic.leases.borrow.project.proj-a") == nil)
+    }
 }
