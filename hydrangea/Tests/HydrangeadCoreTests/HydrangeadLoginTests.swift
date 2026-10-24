@@ -175,7 +175,7 @@ private let providerNames = ["claude", "codex", "grok"]
         h.token(refresh: "refresh-fresh")
         try await h.login.complete(attempt, pasted: "CODE")
         #expect(h.store.status(h.provider.kind)?.state == .signedIn)
-        #expect(!FileManager.default.fileExists(atPath: h.store.homeDirectory(h.provider.kind).path))
+        #expect(!FileManager.default.fileExists(atPath: h.store.homeDirectory(h.provider.kind).appendingPathComponent("auth.json").path))
     }
 
     @Test("the pasted text parser reads addresses, queries and codes")
@@ -275,5 +275,28 @@ private let providerNames = ["claude", "codex", "grok"]
         await #expect(throws: HydrangeadLogin.Failure.self) {
             try await login.complete(login.begin(provider: provider), pasted: "CODE")
         }
+    }
+}
+
+extension HydrangeadLoginTests {
+    @Test("a new sign-in removes only the daemon home's login, leaving the session homes a running container mounts")
+    func keepsSessionHomes() async throws {
+        let h = try Harness("codex")
+        defer { h.cleanup() }
+        try CredentialFixtures.seed(h.store, h.provider)
+        let oauth = HydrangeadOAuthCredentials(store: h.store, transport: h.transport.transport, log: { _ in })
+        let daemonHome = try #require(await oauth.home(for: h.provider.kind))
+        let session = try #require(await oauth.home(for: h.provider.kind, session: SessionID(rawValue: "S-run")))
+        let attempt = h.login.begin(provider: h.provider)
+        h.token(refresh: "refresh-fresh")
+        try await h.login.complete(attempt, pasted: "CODE")
+        #expect(!FileManager.default.fileExists(atPath: daemonHome.appendingPathComponent("auth.json").path))
+        var isDirectory: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: session.path, isDirectory: &isDirectory) && isDirectory.boolValue)
+        #expect(FileManager.default.fileExists(atPath: session.appendingPathComponent("auth.json").path))
+        // The next pass hands the new login to the session home.
+        let stored = try #require(h.store.read(h.provider.kind))
+        #expect(await oauth.home(for: h.provider.kind, session: SessionID(rawValue: "S-run")) == session)
+        #expect(HydrangeadCredentialStore.text(at: session.appendingPathComponent("auth.json")) == stored)
     }
 }

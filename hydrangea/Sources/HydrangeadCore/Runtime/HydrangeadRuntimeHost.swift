@@ -86,8 +86,11 @@ public final class HydrangeadApprovalBrokers: @unchecked Sendable {
 ///   ``HydrangeadOAuthCredentials`` before a run and on a timer. They are served as the provider's
 ///   CLI wants them: Claude's access token in `CLAUDE_CODE_OAUTH_TOKEN` (any placement), and for
 ///   a provider that keeps its login in a home directory (Codex, Grok) a daemon-kept home the
-///   variable points at (host placement; a container would need the home mounted, which is not
-///   done). A kind that needs a new sign-in is served as nothing, so the CLI says so itself.
+///   variable points at: on the host the daemon's own home, and in a session container the
+///   session's copy the placement mounted at
+///   ``HydrangeadSessionPlacement/credentialHomeGuestPath(_:)`` (a container created before the
+///   login has no such mount and gets nothing until it is recreated). A kind that needs a new
+///   sign-in is served as nothing, so the CLI says so itself.
 ///
 /// With no directory, or no file, the port holds nothing and every backend reads its own ambient
 /// environment and CLI login. A refresh token is never handed out: ``secret(_:)`` answers nil for an
@@ -159,10 +162,23 @@ public struct HydrangeadCredentialPort: HydrangeaCredentialPort {
             guard let token = await freshAccessToken(login) else { return [:] }
             return ["CLAUDE_CODE_OAUTH_TOKEN": token]
         }
-        // The CLI reads its login from a home directory on this machine: a host run only.
-        guard case .host = placement, let name = variable.home, let home = await oauth?.home(for: login)
-        else { return [:] }
-        return [name: home.path]
+        guard let name = variable.home else { return [:] }
+        switch placement {
+        case .host:
+            // The CLI reads its login from the daemon's home directory on this machine.
+            guard let home = await oauth?.home(for: login) else { return [:] }
+            return [name: home.path]
+        case .container(let spec):
+            // The CLI reads the session's copy the placement mounted; asking for the login first
+            // refreshes it when due, which rewrites the session homes too.
+            let guest = HydrangeadSessionPlacement.credentialHomeGuestPath(login)
+            guard spec.mounts.contains(where: { $0.container == guest }),
+                await oauth?.credential(for: login) != nil
+            else { return [:] }
+            return [name: guest]
+        case .vm:
+            return [:]
+        }
     }
 
     public func subscriptionPlan(_ kind: CredentialKind) async -> String? {

@@ -247,6 +247,8 @@ public actor HydrangeadOAuthCredentials {
                 .init(state: .signedIn, refreshedAt: seconds, attemptedAt: seconds, detail: nil),
                 provider)
         }
+        // Every session's copy follows the stored login, so none starts from a rotated-away token.
+        followStoredLogin(current, for: provider)
 
         var status = store.status(kind)
         if let rejected = status, rejected.state == .needsLogin {
@@ -294,6 +296,7 @@ public actor HydrangeadOAuthCredentials {
             if FileManager.default.fileExists(atPath: homeFile(for: provider).path) {
                 _ = materialize(json, for: provider)
             }
+            followStoredLogin(json, for: provider)
             return .refreshed
         case .invalidGrant:
             let detail = "the provider rejected the refresh token"
@@ -315,6 +318,66 @@ public actor HydrangeadOAuthCredentials {
         return store.homeDirectory(provider.kind).appendingPathComponent(name)
     }
 
+    /// Where the session containers' homes of `kind` live: `session-homes/<kind>/<session>/`, one
+    /// per session, so no session reads another's CLI state. A sibling of `home/`, never inside
+    /// the daemon's own CODEX_HOME/GROK_HOME, where Codex writes its rollouts under `sessions/`.
+    public nonisolated func sessionHomesDirectory(_ kind: CredentialKind) -> URL {
+        store.sessionHomesDirectory(kind)
+    }
+
+    /// The session's home of `kind`, or nil for an id that cannot name a directory.
+    public nonisolated func sessionHomeDirectory(_ kind: CredentialKind, session: SessionID) -> URL? {
+        let name = String(
+            session.rawValue.map { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) ? $0 : "_" })
+        guard !name.isEmpty, name != ".", name != ".." else { return nil }
+        return sessionHomesDirectory(kind).appendingPathComponent(name, isDirectory: true)
+    }
+
+    /// The session's own home of `kind` with the stored login written into it, or nil when the
+    /// kind has no usable login. A session container mounts it read-write; what the CLI refreshes
+    /// there is adopted by the next pass.
+    public func home(for kind: CredentialKind, session: SessionID) async -> URL? {
+        guard let json = await credential(for: kind), let provider = provider(for: kind),
+            let directory = sessionHomeDirectory(kind, session: session)
+        else { return nil }
+        let file = directory.appendingPathComponent(homeFileName(provider))
+        if HydrangeadCredentialStore.text(at: file) != json {
+            do {
+                try HydrangeadCredentialStore.writeSecret(Data(json.utf8), to: file)
+            } catch {
+                log("\(provider.name): cannot write the session's login: \(error)")
+                return nil
+            }
+        }
+        return directory
+    }
+
+    /// Delete every home the session was given (it stopped; its container is gone).
+    public nonisolated func discardHomes(of session: SessionID) {
+        for provider in providers {
+            guard let directory = sessionHomeDirectory(provider.kind, session: session) else { continue }
+            try? FileManager.default.removeItem(at: directory)
+        }
+    }
+
+    private nonisolated func homeFileName(_ provider: HydrangeadLoginProvider) -> String {
+        (provider.flow.credentialFile.homeRelativePath as NSString).lastPathComponent
+    }
+
+    /// The login files in the session homes of the provider's kind.
+    private nonisolated func sessionHomeFiles(for provider: HydrangeadLoginProvider) -> [URL] {
+        let homes = sessionHomesDirectory(provider.kind)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: homes.path)) ?? []
+        return names.sorted().compactMap { name in
+            var isDirectory: ObjCBool = false
+            let directory = homes.appendingPathComponent(name, isDirectory: true)
+            guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+                isDirectory.boolValue
+            else { return nil }
+            return directory.appendingPathComponent(homeFileName(provider))
+        }
+    }
+
     /// Write `json` where the provider's CLI will read it (when it differs from what is there).
     private func materialize(_ json: String, for provider: HydrangeadLoginProvider) -> URL? {
         let file = homeFile(for: provider)
@@ -329,12 +392,34 @@ public actor HydrangeadOAuthCredentials {
         return file.deletingLastPathComponent()
     }
 
-    /// The CLI's copy when the plugin's codec judges it newer than `current`; stored first.
+    /// Rewrite each session home whose copy the stored login is newer than (a refresh, an adopted
+    /// copy, a new sign-in). A copy at least as new as the stored one is the CLI's and is left.
+    private func followStoredLogin(_ json: String, for provider: HydrangeadLoginProvider) {
+        let codec = provider.flow.credentialFile
+        for file in sessionHomeFiles(for: provider) {
+            let copy = HydrangeadCredentialStore.text(at: file)
+            if copy == json { continue }
+            if let copy, !codec.shouldReplace(candidate: json, current: copy) { continue }
+            do {
+                try HydrangeadCredentialStore.writeSecret(Data(json.utf8), to: file)
+            } catch {
+                log("\(provider.name): cannot write the session's login: \(error)")
+            }
+        }
+    }
+
+    /// The newest of the CLIs' copies (the daemon's home and every session home) when the plugin's
+    /// codec judges it newer than `current`; stored first.
     private func adoptCLICopy(for provider: HydrangeadLoginProvider, current: String) -> String? {
         let codec = provider.flow.credentialFile
-        guard let copy = HydrangeadCredentialStore.text(at: homeFile(for: provider)),
-            codec.shouldReplace(candidate: copy, current: current)
-        else { return nil }
+        var newest: String?
+        for file in [homeFile(for: provider)] + sessionHomeFiles(for: provider) {
+            guard let copy = HydrangeadCredentialStore.text(at: file),
+                codec.shouldReplace(candidate: copy, current: newest ?? current)
+            else { continue }
+            newest = copy
+        }
+        guard let copy = newest else { return nil }
         do {
             try store.write(copy, kind: provider.kind)
             return copy

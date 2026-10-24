@@ -82,6 +82,13 @@ public struct HydrangeadCredentialStore: Sendable {
             .appendingPathComponent(Self.stem(kind), isDirectory: true)
     }
 
+    /// The directory holding each session container's home of `kind`, one subdirectory per session.
+    /// A sibling of `home/`, never inside it, so the daemon's own CLI home stays free of them.
+    public func sessionHomesDirectory(_ kind: CredentialKind) -> URL {
+        directory.appendingPathComponent("session-homes", isDirectory: true)
+            .appendingPathComponent(Self.stem(kind), isDirectory: true)
+    }
+
     /// The credential's text, or nil when there is none (absent, unreadable or blank).
     public func read(_ kind: CredentialKind) -> String? {
         Self.text(at: credentialURL(kind))
@@ -116,12 +123,13 @@ public struct HydrangeadCredentialStore: Sendable {
         unlink(probe.path)
     }
 
-    /// Remove the credential and everything kept beside it.
+    /// Remove the credential and everything kept beside it, the session homes included.
     public func remove(_ kind: CredentialKind) {
         let fm = FileManager.default
         try? fm.removeItem(at: credentialURL(kind))
         try? fm.removeItem(at: statusURL(kind))
         try? fm.removeItem(at: homeDirectory(kind))
+        try? fm.removeItem(at: sessionHomesDirectory(kind))
     }
 
     static func text(at url: URL) -> String? {

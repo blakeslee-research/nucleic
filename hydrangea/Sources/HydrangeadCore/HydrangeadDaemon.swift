@@ -157,7 +157,10 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         var placement: HydrangeadSessionPlacement?
         var teardown: (@Sendable (SessionID) async -> Void)?
         if containerProvider != nil {
-            placement = HydrangeadSessionPlacement(configuration: configuration)
+            placement = HydrangeadSessionPlacement(
+                configuration: configuration,
+                credentialHome: { [oauth] kind, session in await oauth.home(for: kind, session: session) },
+                discardCredentialHomes: { [oauth] session in oauth.discardHomes(of: session) })
             teardown = { [host] id in
                 _ = await host.teardown(owner: id, in: .containers, waitForActive: true)
             }
