@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import CoreGraphics
 import HydrangeaCore
 import os
@@ -23,7 +25,7 @@ import Virtualization
 /// lives one layer up in ``MacVMManager``; this engine is the mechanism it drives. The only
 /// entitlement required is `com.apple.security.virtualization` (already carried by the app and the
 /// spike) — macOS guests use it too, and NAT networking needs no extra, restricted entitlement.
-public actor MacVMEngine {
+public actor VZWorkspaceEngine {
     /// Where the engine reports attributed execs and stops for the trace (C3 E1), installed through
     /// ``setObservationSink(_:)``; a no-op without a sink.
     /// Named as the shell feed names a guest (`mac-vm:<name>`), so both feeds agree on the id.
@@ -39,11 +41,11 @@ public actor MacVMEngine {
         #if arch(arm64)
         let instance: MacVMInstance
         /// The native in-guest agent channel for this VM (docs/MACOS_VM_NATIVE_AGENT.md), probed
-        /// lazily by ``MacVMEngine/agentClient(name:)`` and cached here for the VM's lifetime.
+        /// lazily by ``VZWorkspaceEngine/agentClient(name:)`` and cached here for the VM's lifetime.
         var agent: MacVMAgentState = .unprobed
         /// The Linux **a11y (AT-SPI) semantic agent** channel (docs/LINUX_VM_SEMANTIC_AGENT.md) — a
         /// separate vsock port from the C `ping`/`exec` agent above, probed lazily by
-        /// ``MacVMEngine/linuxA11yClient(name:)``. Only meaningful for Linux guests.
+        /// ``VZWorkspaceEngine/linuxA11yClient(name:)``. Only meaningful for Linux guests.
         var a11yAgent: MacVMAgentState = .unprobed
         #endif
         /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
@@ -63,7 +65,7 @@ public actor MacVMEngine {
         /// When the VM was started (for a coarse CPU estimate / uptime).
         let startedAt: Date
         /// True once the boot has **fully completed** — the in-guest agent answered over vsock and the
-        /// host paths were mounted (the tail of ``MacVMEngine/performBoot(_:)``). This is the real
+        /// host paths were mounted (the tail of ``VZWorkspaceEngine/performBoot(_:)``). This is the real
         /// boot-readiness signal the Control panel keys "Booting…" vs. "running" on. ``ipAddress`` must
         /// NOT be used for it: the control plane is vsock-only now, so a fully-ready guest routinely has
         /// a `nil` ``ipAddress`` (no NAT DHCP lease) for its whole life — using the IP as the readiness
@@ -79,22 +81,22 @@ public actor MacVMEngine {
         /// materializes its `VZVirtualMachineView` only while capture/input/viewing is active. This keeps
         /// headless guests off the AppKit render path while preserving host-driver monitor capture.
         var hasSurface: Bool = false
-        /// True while the guest is paused (frozen in RAM) via ``MacVMEngine/suspend(name:)`` — a
+        /// True while the guest is paused (frozen in RAM) via ``VZWorkspaceEngine/suspend(name:)`` — a
         /// `mac_vm_control`/`linux_vm_control` `suspend`. Reuse (``ensureRunning``) transparently thaws
         /// it, so a suspended VM is invisible to the exec/computer-use paths.
         var paused: Bool = false
-        /// True only while a thaw is in flight — set as ``MacVMEngine/resume(name:)`` begins and cleared
+        /// True only while a thaw is in flight — set as ``VZWorkspaceEngine/resume(name:)`` begins and cleared
         /// when it returns. `resume` awaits the VZ call (a suspension point on the engine actor), so a
         /// concurrent ``runningVMs()`` snapshot can observe this window and render "Resuming…".
         var resuming: Bool = false
         /// Whether this guest's configuration supports **suspend-to-disk**
         /// (`VZVirtualMachineConfiguration.validateSaveRestoreSupport()`). Computed once at boot. When
-        /// `true`, ``MacVMEngine/suspend(name:)`` saves the guest to disk and frees its concurrency slot;
+        /// `true`, ``VZWorkspaceEngine/suspend(name:)`` saves the guest to disk and frees its concurrency slot;
         /// when `false` it degrades to a plain RAM-pause (keeps the slot). Practically always `true` on
         /// the supported OS floor — the flag exists so an unexpected unsupported config never crashes.
         var canSaveState: Bool = false
         /// The spec this instance's VZ configuration was actually built from. Suspend records ITS
-        /// hardware, not ``MacVMEngine/lastSpec``'s: every reuse overwrites `lastSpec` with a spec
+        /// hardware, not ``VZWorkspaceEngine/lastSpec``'s: every reuse overwrites `lastSpec` with a spec
         /// built from the current Settings, which can differ from the hardware the guest is running.
         let bootSpec: MacVMSpec
     }
@@ -142,7 +144,7 @@ public actor MacVMEngine {
     /// a contract — whoever was promised the state has to be told it's gone.
     private var restoreFailures: [String: String] = [:]
     /// Managed Git env for each guest that has had the key installed, keyed by name — see
-    /// ``MacVMEngine/gitCredentialEnv(name:)``. Installing writes files into the guest, so it happens
+    /// ``VZWorkspaceEngine/gitCredentialEnv(name:)``. Installing writes files into the guest, so it happens
     /// once per VM and the resulting env is replayed onto every later exec. `[:]` is a legitimate
     /// cached value (Managed Git is off), which is why absence rather than emptiness means "not yet
     /// installed". Dropped with the rest of the VM's state when it stops, so a fresh clone re-installs.
@@ -380,9 +382,9 @@ public actor MacVMEngine {
         /// or crash report names the host's queues. Every instance the engine and its base pipeline
         /// create reads it.
         public var queueLabelPrefix: String
-        /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
+        /// The base port over the engine (``VZWorkspaceEngine/baseImageProvisioner``, C1 D6), built per
         /// read because it holds the engine; `nil` keeps the engine's own base resolution.
-        public var baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)?
+        public var baseImageProvisioner: (@Sendable (VZWorkspaceEngine) -> any VMBaseImageProvisioner)?
         /// The host's live VM settings (C1 D4 groundwork): hardware, prebuilt bases, restore images,
         /// the Linux artifact sources and the base-build switches, read at each decision.
         public var settings: any VMEngineSettings
@@ -403,24 +405,24 @@ public actor MacVMEngine {
         /// The credential a single-blob artifact pull (the Linux VM's kernel and rootfs,
         /// ``OCIBlobArtifact``) presents, asked by reference; `nil` pulls anonymously.
         public var artifactCredentials: (any WorkspaceRegistryCredentials)?
-        /// The base-image host port over the engine (``MacVMEngine/baseImageHost``, C1 M2): the
+        /// The base-image host port over the engine (``VZWorkspaceEngine/baseImageHost``, C1 M2): the
         /// user's choices and secrets the base pipeline and the guest git setup read. Built per read
         /// because the host's answers close over the engine (its agent password, its surfaces).
-        public var baseImageHost: @Sendable (MacVMEngine) -> any MacOSBaseImageHostPort
+        public var baseImageHost: @Sendable (VZWorkspaceEngine) -> any MacOSBaseImageHostPort
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
             guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
             activityReason: String,
             queueLabelPrefix: String,
-            baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil,
+            baseImageProvisioner: (@Sendable (VZWorkspaceEngine) -> any VMBaseImageProvisioner)? = nil,
             settings: any VMEngineSettings,
             guestBranding: VMGuestBranding,
             baseImageBranding: MacOSBaseImageBranding,
             basePackages: @escaping @Sendable () -> [MacOSBasePackage] = { [] },
             assetLocator: @escaping @Sendable (HostAsset) -> [URL],
             artifactCredentials: (any WorkspaceRegistryCredentials)? = nil,
-            baseImageHost: @escaping @Sendable (MacVMEngine) -> any MacOSBaseImageHostPort
+            baseImageHost: @escaping @Sendable (VZWorkspaceEngine) -> any MacOSBaseImageHostPort
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
@@ -661,7 +663,7 @@ public actor MacVMEngine {
         // below rebuilds the hardware the saved state was taken under.
         var bootSpec = spec
         // Set when the guest came back from saved state: its virtiofs node cache is stale and every
-        // share must be remounted (see MacVMEngine+HostPaths).
+        // share must be remounted (see VZWorkspaceEngine+HostPaths).
         var restoredFromSave = false
         let instance: MacVMInstance
         let canSaveState: Bool
@@ -1607,7 +1609,7 @@ public actor MacVMEngine {
     }
 
     /// ``retainedInstanceNames()`` plus every boot in flight: what the SDK conformance's disk GC
-    /// keeps whatever its keep set says (C1 D4, MacVMEngine+Workspace.swift).
+    /// keeps whatever its keep set says (C1 D4, VZWorkspaceEngine+Workspace.swift).
     func workspaceRetainedNames() -> Set<String> {
         retainedInstanceNames().union(boots.keys)
     }
@@ -1653,7 +1655,7 @@ public actor MacVMEngine {
     ///
     /// Each exec gets its OWN vsock connection (the agent listener is one thread per connection), so a
     /// multi-minute build never blocks the control channel and concurrent execs don't interfere.
-    /// `internal` rather than `private` so ``MacVMEngine/installGuestSecrets(name:from:)`` can dispatch
+    /// `internal` rather than `private` so ``VZWorkspaceEngine/installGuestSecrets(name:from:)`` can dispatch
     /// the Managed Git install without going through `run`, which would recurse back into it.
     func execHandle(
         name: String, workdir: String?, env: [String: String], remoteBody: String,
@@ -1917,11 +1919,11 @@ public actor MacVMEngine {
 // MARK: - Base maintenance (C1 D3)
 
 /// The narrow surface the base-image pipeline drives (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
-/// §2.3, slice D3). Each method forwards to the primitive the pipeline's `extension MacVMEngine` files
+/// §2.3, slice D3). Each method forwards to the primitive the pipeline's `extension VZWorkspaceEngine` files
 /// call directly today (`makeConfiguration`, `awaitAgentReady(onInstance:)`, `openExecChannel(instance:)`,
 /// `shutdownBaseGuest`, the instance's own `stop`), so M2 can turn those files into a separate type
 /// over this protocol without a behaviour change.
-extension MacVMEngine: VMBaseMaintenance {
+extension VZWorkspaceEngine: VMBaseMaintenance {
     public func bootMaintenance(_ request: VMMaintenanceBoot) async throws -> VMMaintenanceHandle {
         #if arch(arm64)
         let config = try Self.makeConfiguration(
@@ -2024,7 +2026,7 @@ extension MacVMEngine: VMBaseMaintenance {
 /// boxes but performs every VM operation through this narrow, queue-correct surface.
 final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendable {
     let queue: DispatchQueue
-    /// The wrapped VM. Internal (not private) so the install extension in `MacVMEngine+Base` can drive
+    /// The wrapped VM. Internal (not private) so the install extension in `VZWorkspaceEngine+Base` can drive
     /// `VZMacOSInstaller` against it — but ONLY ever touched on `queue`.
     let vm: VZVirtualMachine
     /// Fired (once) when the guest powers itself off or stops with an error.
@@ -2032,7 +2034,7 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
 
     /// The serial queue's label: the host's prefix, then the instance label (C1 D4). The prefix is
     /// host-supplied so the engine names no product: the engine's own boots pass
-    /// `MacVMEngine.Configuration.queueLabelPrefix` (D6), and so do the base pipeline's (D4+M3).
+    /// `VZWorkspaceEngine.Configuration.queueLabelPrefix` (D6), and so do the base pipeline's (D4+M3).
     static func queueLabel(prefix: String, label: String) -> String { prefix + label }
 
     init(
@@ -2175,4 +2177,5 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
         hook?()
     }
 }
+#endif
 #endif

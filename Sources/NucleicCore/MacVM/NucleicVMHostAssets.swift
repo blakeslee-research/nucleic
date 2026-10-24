@@ -7,6 +7,7 @@
 // Compiled only where MacVMEngine.swift is (Package.swift excludes it on Linux and Windows).
 #if os(macOS)
 import Foundation
+import HydrangeaWorkspacesDarwin
 
 extension MacVMEngine {
     /// The app's ``Configuration/assetLocator``, over the running app's bundle and source tree.

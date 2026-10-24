@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
@@ -15,7 +17,7 @@ import Virtualization
 ///
 /// The transfer itself is network-free: the host `tar`s the bundles and streams the archive straight
 /// into a guest `tar -x` over the native agent's `exec` stdin (``MacVMExecChannel/writeStdinRaw``).
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The `.app` bundle paths in `paths` that still exist on disk as directories (a moved/deleted
     /// bundle, or a non-`.app` path, is silently dropped) — the cheap pre-flight both entry points use.
     static func existingAppBundles(_ paths: [String]) -> [String] {
@@ -398,7 +400,7 @@ extension MacVMEngine {
 
     /// Wait (bounded) until the agent in `instance` answers a vsock `ping` — the instance-based twin of
     /// ``awaitAgentReady(name:)`` for a VM booted outside the `live` registry (the base injection).
-    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    /// Shared by the app and common-package base injectors (`VZWorkspaceEngine+InstallPackages.swift`).
     ///
     /// `label` names the pass that is waiting. The failure is `agentUnavailable`, not
     /// `appInstallFailed`: every caller but the app injector is doing something else entirely, and an
@@ -435,7 +437,7 @@ extension MacVMEngine {
     /// Cleanly power the injection guest off (so the base disk quiesces before it's cloned again):
     /// ask the guest to `shutdown -h` via the agent account's password, then wait for it to stop,
     /// force-stopping only if it overruns. Best effort — a torn disk is the thing we're avoiding.
-    /// Shared by the app and common-package base injectors (`MacVMEngine+InstallPackages.swift`).
+    /// Shared by the app and common-package base injectors (`VZWorkspaceEngine+InstallPackages.swift`).
     ///
     /// This is the last shutdown before the base is cloned, so it also **quits Terminal and clears its
     /// saved window state** first. The base is built by HID-driving Terminal (`typeBootstrapLaunch`),
@@ -480,3 +482,4 @@ extension MacVMEngine {
     }
     #endif
 }
+#endif

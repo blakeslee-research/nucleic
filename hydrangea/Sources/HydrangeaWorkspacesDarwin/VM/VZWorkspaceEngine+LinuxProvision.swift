@@ -1,5 +1,7 @@
+#if os(macOS)
 import CryptoKit
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
@@ -37,7 +39,7 @@ final class OnceResumer: @unchecked Sendable {
     }
 }
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - Linux base build: the two in-guest boots
 
     /// **Phase 1** — boot the kernel + bootstrap initramfs with the empty root disk and the provisioning
@@ -535,4 +537,5 @@ extension MacVMEngine {
         return image
     }
 }
+#endif
 #endif

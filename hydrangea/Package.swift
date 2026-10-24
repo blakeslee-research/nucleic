@@ -275,6 +275,9 @@ let workspacesDarwinTarget: Target = .target(
     name: "HydrangeaWorkspacesDarwin",
     dependencies: [
         "HydrangeaWorkspaces", "HydrangeaProtocol", "HydrangeaRuntime",
+        // The Virtualization VM engine and its macOS base-image pipeline (the D4+M3 move): the
+        // pipeline drives the local MDM plane, and the engine reads the core's portable shims.
+        "HydrangeaWorkspacesMDM", "HydrangeaCore",
         .product(
             name: "Containerization", package: "containerization",
             condition: .when(platforms: [.macOS, .linux])),
@@ -287,7 +290,8 @@ let workspacesDarwinTarget: Target = .target(
         .product(
             name: "NIOPosix", package: "swift-nio",
             condition: .when(platforms: [.macOS, .linux, .windows])),
-    ])
+    ],
+    linkerSettings: [.linkedFramework("Virtualization", .when(platforms: [.macOS]))])
 
 let workspacesDarwinTestsTarget: Target = .testTarget(
     name: "HydrangeaWorkspacesDarwinTests",

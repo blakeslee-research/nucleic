@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import os
 
 
@@ -25,7 +27,7 @@ import os
 // the guest starts from a fresh node table against the live host tree.
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Diagnostics for the guest host-path re-creation step, under the host's subsystem.
     nonisolated var hostPathLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.hostpaths")
@@ -181,7 +183,7 @@ extension MacVMEngine {
             guard result.exitCode != 0 else { return }
             let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             if spec.os == .macOS {
-                // -1 is the timeout sentinel (`MacVMEngine.finalize`): name the known cause so the
+                // -1 is the timeout sentinel (`VZWorkspaceEngine.finalize`): name the known cause so the
                 // failure is actionable instead of a mystery hang report.
                 let hint = result.exitCode == -1
                     ? " The usual cause is the guest's un-granted network-volume consent "
@@ -202,4 +204,5 @@ extension MacVMEngine {
         }
     }
 }
+#endif
 #endif

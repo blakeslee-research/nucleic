@@ -4,6 +4,7 @@ import CoreGraphics
 #endif
 import HydrangeaCore
 import HydrangeaProtocol
+import HydrangeaWorkspacesDarwin
 
 /// One running guest VM, for the VM settings panel and the Control panel's Virtual Machines section:
 /// its name, NAT address, guest OS (the Control panel row's "macOS"/"Linux" subtext), and the

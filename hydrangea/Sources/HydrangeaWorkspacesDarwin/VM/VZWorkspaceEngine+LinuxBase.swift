@@ -1,9 +1,11 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - Linux base bundle resolution
 
     /// Resolve the golden **Linux** base bundle to clone from, without kicking off the (heavy) build.
@@ -69,7 +71,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - Linux base build (fully automated, two in-guest phases)
 
     /// Build the golden **Linux** base bundle end-to-end (docs/LINUX_VM.md §base build). macOS has no
@@ -159,7 +161,7 @@ extension MacVMEngine {
 
             status.provisioned = true
             // Stamp the recipe this build provisioned under, so a later app update that bumps the Linux
-            // recipe can detect this base as stale and force a rebuild (MacVMEngine+Reprovision).
+            // recipe can detect this base as stale and force a rebuild (VZWorkspaceEngine+Reprovision).
             status.provisioningRecipe = Self.linuxProvisioningRecipe
             writeBaseStatus(base, status)
             baseProgress = MacVMBaseProgress(phase: .ready, fraction: 1)
@@ -190,7 +192,7 @@ extension MacVMEngine {
         // The unwrapped `vmlinux` is *derived* from the downloaded vmlinuz, so it is declared as such:
         // when Ubuntu respins the rolling cloud-image directory the derived Image must be discarded
         // too, or ``prepareBootableKernel``'s "dest exists" fast path would keep booting the previous
-        // kernel against the new kernel's modules (MacVMEngine+LinuxArtifactCache).
+        // kernel against the new kernel's modules (VZWorkspaceEngine+LinuxArtifactCache).
         let vmlinux = linuxArtifactsDir.appendingPathComponent("vmlinux")
         let kernelDL = try await downloadLinuxArtifact(
             from: kernelSrc, label: "the hydrangeaOS kernel", derived: [vmlinux])
@@ -235,7 +237,7 @@ extension MacVMEngine {
     ///
     /// "Present on disk" is deliberately *not* the freshness test: these artifacts come from Ubuntu's
     /// rolling `releases/<series>/release/` directory, whose filenames are identical across kernel
-    /// respins, so a name-keyed cache pins the first download forever (MacVMEngine+LinuxArtifactCache).
+    /// respins, so a name-keyed cache pins the first download forever (VZWorkspaceEngine+LinuxArtifactCache).
     private func downloadLinuxArtifact(
         from url: URL, label: String, derived: [URL] = []
     ) async throws -> URL {
@@ -384,4 +386,5 @@ extension MacVMEngine {
         return (which.terminationStatus == 0 && !path.isEmpty) ? URL(fileURLWithPath: path) : nil
     }
 }
+#endif
 #endif

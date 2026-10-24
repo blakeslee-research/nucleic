@@ -1,19 +1,20 @@
 // The VM engine's `VMBaseImageProvisioner` (C1 D4, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3):
 // the SDK's base port over the engine's own base resolution, which reads the base-image host
-// (``MacVMEngine/baseImageHost``) and the host's prebuilt-base settings. Resolution only: building,
+// (``VZWorkspaceEngine/baseImageHost``) and the host's prebuilt-base settings. Resolution only: building,
 // reprovisioning and deleting a base are the engine's own entry points. Generic over the engine's
 // `ensureBaseBundle`, so it names no host (the app calls it `NucleicVMBaseImageProvisioner`).
-// Compiled only where MacVMEngine.swift is (Package.swift excludes it on Linux and Windows).
+// macOS only, like every HydrangeaWorkspacesDarwin source.
 #if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 
-/// Resolves the base a clone boots from exactly as ``MacVMEngine/ensureRunning(_:)`` does: a
+/// Resolves the base a clone boots from exactly as ``VZWorkspaceEngine/ensureRunning(_:)`` does: a
 /// configured prebuilt bundle when complete, else the engine-built base when it passes the current
 /// recipe and policy gate, else the engine's actionable error. Never starts a build.
 public struct VZBaseImageProvisioner: VMBaseImageProvisioner {
-    public let engine: MacVMEngine
+    public let engine: VZWorkspaceEngine
 
-    public init(engine: MacVMEngine) {
+    public init(engine: VZWorkspaceEngine) {
         self.engine = engine
     }
 
@@ -29,16 +30,16 @@ public struct VZBaseImageProvisioner: VMBaseImageProvisioner {
     }
 }
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The base port over this engine (C1 D4): the host's, from
-    /// ``MacVMEngine/Configuration/baseImageProvisioner`` (D6; the app's configuration passes this
+    /// ``VZWorkspaceEngine/Configuration/baseImageProvisioner`` (D6; the app's configuration passes this
     /// file's), else this file's resolution, which is the engine's own.
     public nonisolated var baseImageProvisioner: any VMBaseImageProvisioner {
         configuration.baseImageProvisioner?(self) ?? VZBaseImageProvisioner(engine: self)
     }
 
     /// This engine's answers to the base-image port (C1 M2), from
-    /// ``MacVMEngine/Configuration/baseImageHost``: the host's package selection, bundled apps, git
+    /// ``VZWorkspaceEngine/Configuration/baseImageHost``: the host's package selection, bundled apps, git
     /// credentials and identity store, with the account, keys and `presentVM` the host builds over
     /// this engine (its resolved agent password, its surfaces).
     public nonisolated var baseImageHost: any MacOSBaseImageHostPort {

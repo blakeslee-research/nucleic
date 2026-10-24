@@ -279,7 +279,15 @@ let darwinOnlyTargets: [Target] = [
     // end-to-end on Apple's `Virtualization` framework — clone the golden base, boot the guest,
     // `ssh` a command in, and stream stdout (the `mac_vm_exec` agent path); `NUCLEIC_MACVM_BUILD_BASE=1`
     // runs the one-time macOS install instead. Run signed with signing/spike.entitlements; not shipped.
-    .executableTarget(name: "macvm-spike", dependencies: ["NucleicCore"]),
+    .executableTarget(
+        name: "macvm-spike",
+        dependencies: [
+            "NucleicCore", hydrangea("HydrangeaWorkspaces"),
+            // The VM engine itself (the D4+M3 move); an empty module elsewhere.
+            .product(
+                name: "HydrangeaWorkspacesDarwin", package: "hydrangea",
+                condition: .when(platforms: [.macOS])),
+        ]),
     // Standalone de-risking + ops harness for the MDM plane (docs/MACOS_VM_MDM.md §7 P0): stands
     // up the real `NucleicMDMServer` with a fresh local CA, emits the enrollment profile + CA cert
     // + `mdm-enroll.sh` to a directory, queues the notification-fix profiles, and logs every
@@ -644,32 +652,9 @@ let package = Package(
 func computeNucleicCoreExcludes() -> [String] {
     // The container engine and its helpers moved into the SDK's HydrangeaWorkspacesDarwin (C1 W5
     // move), and the manager into HydrangeaWorkspaces; their app product files compile everywhere
-    // behind `#if canImport(Containerization)` / `#if !os(Linux)`.
+    // behind `#if canImport(Containerization)` / `#if !os(Linux)`. The VM engine and its base
+    // pipeline followed (the D4+M3 move); only the VM policy actor is still Apple-only here.
     let appleOnlyEngineFiles = [
-        "MacVM/MacVMAgentClient.swift",
-        "MacVM/MacVMEngine.swift",
-        "MacVM/MacVMEngine+Base.swift",
-        "MacVM/MacVMEngine+Computer.swift",
-        "MacVM/MacVMEngine+ComputerAgent.swift",
-        "MacVM/MacVMEngine+ConsentGrant.swift",
-        "MacVM/MacVMEngine+GitCredentials.swift",
-        "MacVM/MacVMEngine+HostPaths.swift",
-        "MacVM/MacVMEngine+InstallApps.swift",
-        "MacVM/MacVMEngine+InstallPackages.swift",
-        "MacVM/MacVMEngine+MDM.swift",
-        "MacVM/MacVMEngine+MDMDiagnostics.swift",
-        "MacVM/MacVMEngine+MDMPolicyPass.swift",
-        "MacVM/MacVMEngine+PolicyGrants.swift",
-        "MacVM/MacVMEngine+Readiness.swift",
-        "MacVM/MacVMEngine+LinuxArtifactCache.swift",
-        "MacVM/MacVMEngine+LinuxBase.swift",
-        "MacVM/MacVMEngine+LinuxConfig.swift",
-        "MacVM/MacVMEngine+LinuxProvision.swift",
-        "MacVM/MacVMEngine+Provision.swift",
-        "MacVM/MacVMEngine+Provision27.swift",
-        "MacVM/MacVMEngine+Reprovision.swift",
-        "MacVM/MacVMEngine+ShellDrain.swift",
-        "MacVM/MacVMExecChannel.swift",
         "MacVM/MacVMManager.swift",
     ]
     let windowsOnlyDirs = ["Windows", "Container/Windows"]

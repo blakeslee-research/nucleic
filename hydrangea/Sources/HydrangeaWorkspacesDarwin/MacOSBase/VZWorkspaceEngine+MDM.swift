@@ -1,5 +1,7 @@
+#if os(macOS)
 import CoreGraphics
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaWorkspacesMDM
 import Security
 
@@ -43,7 +45,7 @@ private enum MDMGuestTarget: Sendable {
 // NOT unit-testable without a live guest — the guest-side enroll, the UAMDM GUI approval, and the
 // no-APNs drain are the P0 hardware spike (§8). The pieces they compose (CA, PKCS#12, the protocol
 // server + queue) ARE covered by the SDK's `HydrangeaWorkspacesMDMTests`.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The provisioning share as the guest's automount surfaces it.
     nonisolated var provisionShareGuestPath: String {
         Self.guestSharePath(
@@ -1872,3 +1874,4 @@ extension MacVMEngine {
         }
     }
 }
+#endif

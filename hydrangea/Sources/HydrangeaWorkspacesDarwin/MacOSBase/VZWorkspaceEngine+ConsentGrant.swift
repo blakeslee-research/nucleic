@@ -1,6 +1,8 @@
+#if os(macOS)
 import CoreGraphics
 import CoreText
 import Foundation
+import HydrangeaWorkspaces
 import ImageIO
 import os
 
@@ -24,7 +26,7 @@ import Vision
 // The pass gates the provisioning-recipe stamp: a base that provisioned but could not be granted is
 // left recipe-stale so the next launch retries, and clones of it fail their (now bounded) host-path
 // step with an error naming this consent rather than wedging.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The readiness pass's diagnostics, under the host's subsystem.
     nonisolated var consentLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.consent")
@@ -159,7 +161,7 @@ extension MacVMEngine {
     /// detached — Vision's synchronous `perform` must not park the engine actor.
     ///
     /// `lexicon` is the vocabulary the caller is going to match against (see
-    /// ``MacVMEngine/approvalLexicon``). It is used twice, and both uses are conservative:
+    /// ``VZWorkspaceEngine/approvalLexicon``). It is used twice, and both uses are conservative:
     ///
     ///  * as Vision's `customWords`, so language correction has the proper nouns and UI labels of this
     ///    flow ("Nucleic", "Enroll", "mobileconfig") in its prior rather than fighting them;
@@ -173,7 +175,7 @@ extension MacVMEngine {
     /// merely removed the model's only defence against low-resolution glyph confusion, and the damage
     /// it was meant to prevent ("Password" → "Peseword") happened anyway. Correction plus the flow's
     /// own vocabulary is the configuration that fixes both, and the caller's matching is fuzzy in any
-    /// case (``MacVMEngine/ocrFold(_:)``), so neither side depends on an exact spelling.
+    /// case (``VZWorkspaceEngine/ocrFold(_:)``), so neither side depends on an exact spelling.
     /// One recognition pass: the lines read, and — when the recognizer itself failed — why.
     ///
     /// `failure` exists because its absence cost a live run and a whole investigation. `perform` was
@@ -215,7 +217,7 @@ extension MacVMEngine {
                 try handler.perform([request])
                 return (request.results ?? []).compactMap { observation in
                     let readings = observation.topCandidates(recognitionCandidateCount).map(\.string)
-                    guard let text = MacVMEngine.bestCandidate(among: readings, lexicon: lexicon)
+                    guard let text = VZWorkspaceEngine.bestCandidate(among: readings, lexicon: lexicon)
                     else { return nil }
                     return (text, observation.boundingBox)
                 }
@@ -332,7 +334,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Boot the finished base with a throwaway production-shaped share and verify the whole production
     /// path — Network Volumes file access, hydrashell, and an exec round-trip — then power off. There is
     /// deliberately no interactive fallback: a base whose baked-in policy didn't take is fatal (the
@@ -467,7 +469,7 @@ extension MacVMEngine {
             consentLog.error("base readiness PASSED (\(report.summary, privacy: .public))")
             // This is the base's last boot: whatever sits in the notification store now is what every
             // clone's first login shows. Silence Apple's sources and dismiss everything delivered,
-            // immediately before the power-off (MacVMEngine+QuietNotifications).
+            // immediately before the power-off (VZWorkspaceEngine+QuietNotifications).
             baseMaintenance = MacVMMaintenanceInfo(
                 name: Self.baseConsentSurfaceName, os: .macOS,
                 activity: "Clearing notifications…", booting: false)
@@ -604,4 +606,5 @@ extension MacVMEngine {
         return code == 0 && stdout.contains("GRANTED")
     }
 }
+#endif
 #endif

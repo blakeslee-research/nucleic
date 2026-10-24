@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import os
 
 // MARK: - The base readiness gate
@@ -14,7 +16,7 @@ import os
 // clone does on its first turn — same mount shape, same exec surface, same shell — so "the gate
 // passed" and "a session works" cannot diverge. A base that fails is left unstamped and detectably
 // stale, so the next launch retries rather than shipping a broken guest.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The readiness gate's diagnostics, under the host's subsystem.
     nonisolated var readinessLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.readiness")
@@ -81,7 +83,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Run the production path against a booted base and report what worked. Bounded, so a base that
     /// hangs (the classic un-granted-consent symptom) fails the gate instead of hanging the caller.
     func verifyBaseReadiness(
@@ -138,4 +140,5 @@ extension MacVMEngine {
         return report
     }
 }
+#endif
 #endif

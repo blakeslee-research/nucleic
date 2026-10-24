@@ -1,5 +1,7 @@
+#if os(macOS)
 import CoreGraphics
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaWorkspacesMDM
 
 // Host-side evidence for one Mode A attempt (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0).
@@ -17,7 +19,7 @@ import HydrangeaWorkspacesMDM
 //
 // Nothing here is load-bearing for provisioning: every method is best-effort and silent on failure,
 // because losing evidence must never be the reason a base build fails.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Collects one attempt's evidence under `<base>/Diagnostics/MDM/run-<token>/`.
     ///
     /// Thread-safe by construction: the protocol log sink is invoked off-actor by the server's
@@ -130,7 +132,7 @@ extension MacVMEngine {
             let recognized = lines.isEmpty
                 ? "<nothing recognized>"
                 : lines.joined(separator: " ⏐ ")
-            let measured = capture.flatMap { MacVMEngine.imageSize(ofCapture: $0) }
+            let measured = capture.flatMap { VZWorkspaceEngine.imageSize(ofCapture: $0) }
             let describedCapture: String
             switch (capture, measured) {
             case (nil, _): describedCapture = " capture=nil"
@@ -146,7 +148,7 @@ extension MacVMEngine {
 
             if write, let capture {
                 // Always land as a JPEG the size of a screenshot, whatever the recognizer was handed.
-                let bytes = MacVMEngine.evidenceJPEG(from: capture) ?? capture
+                let bytes = VZWorkspaceEngine.evidenceJPEG(from: capture) ?? capture
                 let url = directory.appendingPathComponent(
                     "frame-\(String(format: "%03d", index)).jpg")
                 try? bytes.write(to: url, options: .atomic)
@@ -194,3 +196,4 @@ extension MacVMEngine {
         }
     }
 }
+#endif

@@ -12,13 +12,10 @@
 #if os(macOS)
 import Foundation
 import HydrangeaCore
+import HydrangeaWorkspacesDarwin
 #if arch(arm64)
 import Virtualization
 #endif
-
-/// The base port over the engine, under its pre-move name (the SDK names it for the engine it
-/// resolves through, `VZBaseImageProvisioner`).
-public typealias NucleicVMBaseImageProvisioner = VZBaseImageProvisioner
 
 extension MacVMEngine.Configuration {
     /// The app's VZ queue-label prefix (C1 D4/D6): every guest's serial queue is
@@ -90,10 +87,6 @@ extension MacVMEngine {
 #endif
 
 extension MacVMEngine {
-    /// The MDM bring-up's error taxonomy under its pre-move name (C1 D4+M3; renamed because the SDK
-    /// may not spell the product's orchestration vocabulary).
-    public typealias MDMOrchestrationError = MDMBringUpError
-
     /// The app's engine (unchanged call sites: the app entry, headless, `macvm-spike`, tests). A
     /// `nil` root uses ``defaultStorageRoot()``.
     public init(storageRoot: URL? = nil) {

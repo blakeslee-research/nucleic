@@ -1,5 +1,7 @@
+#if os(macOS)
 import CoreGraphics
 import Foundation
+import HydrangeaWorkspaces
 import os
 
 #if arch(arm64)
@@ -22,7 +24,7 @@ import Virtualization
 // the screen — the recovery HID is only how the one fixed `csrutil` command is typed. The sealed base
 // ships SIP-ON with the grants baked in. Strictly more capable than Lane A: a TCC row can grant Screen
 // Recording, which no MDM PPPC payload can ever grant silently.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Lane B's diagnostics, under the host's subsystem.
     nonisolated var policyLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.policygrants")
@@ -225,7 +227,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Lane B end-to-end (docs/MACOS_VM_POLICY_ALTERNATIVE.md): disable SIP in Recovery, write + verify
     /// the datastore grants SIP-off, re-enable SIP, and confirm the grants survived. Every leg is
     /// fail-closed: a `csrutil` toggle that didn't take, a row that didn't land, or a grant that didn't
@@ -785,4 +787,5 @@ extension MacVMEngine {
         }
     }
 }
+#endif
 #endif

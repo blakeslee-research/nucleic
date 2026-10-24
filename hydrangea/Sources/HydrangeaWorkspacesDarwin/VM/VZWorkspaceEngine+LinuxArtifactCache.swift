@@ -1,5 +1,6 @@
+#if os(macOS)
 import Foundation
-import enum HydrangeaWorkspacesDarwin.OCIBlobArtifact
+import HydrangeaWorkspaces
 
 // Upstream-pinned caching for the Linux base's downloaded artifacts (docs/LINUX_VM.md §artifact cache).
 //
@@ -21,7 +22,7 @@ import enum HydrangeaWorkspacesDarwin.OCIBlobArtifact
 // its ETag (else Last-Modified + Content-Length). The identity is recorded in a sidecar next to the
 // file; when it moves, the stale copy is deleted and re-downloaded — along with any `derived` files
 // computed from it (the unwrapped `vmlinux`), which would otherwise survive as the stale original.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
 
     /// The sidecar recording the upstream identity of a cached artifact. Kept beside the file (rather
     /// than encoded into its name) so re-downloads reuse one path instead of accreting a copy per
@@ -174,3 +175,4 @@ extension MacVMEngine {
         try? FileManager.default.removeItem(at: linuxArtifactsDir)
     }
 }
+#endif

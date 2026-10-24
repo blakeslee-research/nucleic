@@ -8,14 +8,15 @@
 // a `Bool`, the requirements throw), so a context-free call of either says `as Bool`. No engine
 // member's behaviour changed.
 //
-// Compiled only where MacVMEngine.swift is (Package.swift excludes it on Linux and Windows).
+// macOS only, like every HydrangeaWorkspacesDarwin source.
 #if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 
-extension MacVMEngine: VMWorkspaceEngine {
+extension VZWorkspaceEngine: VMWorkspaceEngine {
     public nonisolated var kind: WorkspaceEngineKind { .darwinVirtualization }
 
-    // `localStorageRoot` (MacVMEngine.swift) is the engine's whole store: clones, both bases, the
+    // `localStorageRoot` (VZWorkspaceEngine.swift) is the engine's whole store: clones, both bases, the
     // restore and Linux caches. Never the protocol's `nil`.
 
     public func probe() async -> WorkspaceHostProfile { workspaceProfile() }
@@ -74,12 +75,12 @@ extension MacVMEngine: VMWorkspaceEngine {
     }
 
     // `stop(name:)`, `remove(name:)`, `runningVMs()`, `changes()` and `sampleResourceUsage(name:)`
-    // are the engine's own (MacVMEngine.swift). `surface` keeps the protocol's `nil`:
+    // are the engine's own (VZWorkspaceEngine.swift). `surface` keeps the protocol's `nil`:
     // `VMWorkspaceSurface` has no members yet, and computer use still goes through `MacVMManager`
     // and the app's `MacVMSurfaceHost`.
 }
 
-/// Why a `VMWorkspaceEngine` call on ``MacVMEngine`` failed where the engine's own member reports
+/// Why a `VMWorkspaceEngine` call on ``VZWorkspaceEngine`` failed where the engine's own member reports
 /// only `false`.
 public enum MacVMWorkspaceEngineError: Error, Sendable, Equatable, CustomStringConvertible {
     /// The guest is not running, or the framework refused to pause it.
@@ -111,10 +112,10 @@ extension VMEntry {
     }
 }
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// This engine as the SDK's `VMWorkspaceEngine` (C1 D4): what a host's `.vm` placement and the
     /// exec adapter drive. The engine itself since D6, which dropped the wrapper.
-    public nonisolated var workspaceEngine: MacVMEngine { self }
+    public nonisolated var workspaceEngine: VZWorkspaceEngine { self }
 
     /// The macOS and Linux guest classes: capacity is the policy's per-OS ceiling and occupancy the
     /// admission gate's, the same counts ``ensureRunning(_:)`` admits against. Trace coverage is not

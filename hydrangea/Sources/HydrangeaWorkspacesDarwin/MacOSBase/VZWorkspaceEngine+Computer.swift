@@ -1,4 +1,7 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
+import func HydrangeaRuntime.withTimeout
 import HydrangeaProtocol
 
 /// Computer-use over the macOS guest: the agent SEES the VM's screen (screenshots) and DRIVES its
@@ -17,7 +20,7 @@ import HydrangeaProtocol
 /// Coordinates: the VZ display renders 1920×1200 logical points (a 3840×2400 @ 2× Retina panel), and
 /// the surface normalizes captures to that space, so screenshot pixels map 1:1 to click coordinates —
 /// the agent targets exactly what it sees, no scaling.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // Absolute paths: `launchctl asuser` provides no PATH.
     static let screencapturePath = "/usr/sbin/screencapture"
     static let cliclickPath = "/usr/local/bin/cliclick"
@@ -871,3 +874,4 @@ extension MacVMEngine {
         asuser("\(cliclickPath) p")
     }
 }
+#endif

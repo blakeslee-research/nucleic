@@ -1,10 +1,12 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - Linux VM configuration builder
 
     /// Assemble the `VZVirtualMachineConfiguration` for a **Linux** guest — the counterpart to
@@ -132,4 +134,5 @@ extension MacVMEngine {
             + "systemd.journald.forward_to_console=1"
     }
 }
+#endif
 #endif

@@ -1,12 +1,14 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaProtocol
 
 /// Computer-use over the **native in-guest agent** (docs/MACOS_VM_NATIVE_AGENT.md): the preferred
 /// path when the guest runs `NucleicVMAgent` — ScreenCaptureKit capture, CGEvent input (with a REAL
 /// scroll wheel), and the AX-semantic ops that have no SSH/cliclick equivalent at all. The SSH path
-/// (`MacVMEngine+Computer`) remains the transparent fallback, so a base image without the agent
+/// (`VZWorkspaceEngine+Computer`) remains the transparent fallback, so a base image without the agent
 /// loses nothing.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The AX-semantic tool actions (§10). Agent-only: the accessibility tree is not reachable over
     /// the SSH/cliclick path, so these never fall back.
     static let axActions: Set<String> = [
@@ -246,10 +248,11 @@ extension MacVMEngine {
 
     /// Bookkeeping for a failed agent request: a transport failure discards the channel (the next
     /// action re-probes once); an op-level `agentError` keeps the healthy channel. Internal (not
-    /// private) because the long-text typing route in `MacVMEngine+Computer` shares it.
+    /// private) because the long-text typing route in `VZWorkspaceEngine+Computer` shares it.
     func noteAgentFailure(name: String, client: MacVMAgentClient, error: Error) async {
         if let agentError = error as? MacVMAgentError, agentError.isTransportFailure {
             await discardAgentClient(name: name, client)
         }
     }
 }
+#endif

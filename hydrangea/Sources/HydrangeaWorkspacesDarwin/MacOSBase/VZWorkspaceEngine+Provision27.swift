@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
@@ -8,12 +10,12 @@ import Virtualization
 /// `agent` account and enable auto-login — unattended, no Setup Assistant. **Remote Login is NOT
 /// enabled**: the host↔guest control plane is vsock-only, so the base never runs sshd. Everything
 /// after the account exists (dev toolchain + the native agent + TCC grants) is driven host-side via
-/// the display surface + a VirtioFS share (`MacVMEngine+Provision.swift`) — no network at any point.
+/// the display surface + a VirtioFS share (`VZWorkspaceEngine+Provision.swift`) — no network at any point.
 ///
 /// The framework evaluates the options ONLY on the first boot after restore, so the provisioning pass
 /// carries them exactly once. Failure there is non-fatal: the freshly installed base is still
 /// published (a multi-GB install must not be discarded).
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Where the generated agent-account password persists (0600) when the host holds no stored
     /// agent password — so an unattended build needs no config and the operator can still find the
     /// credential (it's what the provisioning bootstrap uses to prime sudo).
@@ -107,4 +109,5 @@ extension MacVMInstance {
         await stop()
     }
 }
+#endif
 #endif

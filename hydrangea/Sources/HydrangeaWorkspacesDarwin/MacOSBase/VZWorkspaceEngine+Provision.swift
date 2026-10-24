@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaWorkspacesMDM
 import os
 #if arch(arm64)
@@ -15,7 +17,7 @@ import Virtualization
 /// (docs/MACOS_VM.md §12.5); Phase 7 detects SIP and skips those rows safely when it is on. Ordinary
 /// pixel computer use remains host-side and needs none of them. MDM supplies the required FDA,
 /// Network Volumes, and notification policy in either SIP posture.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Diagnostics for the provisioning passes (the guest's own log lands on the share; this is the
     /// host-side narration that explains what the engine did with it), under the host's subsystem.
     nonisolated var provisionLog: Logger {
@@ -108,7 +110,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Run the account + toolchain + agent provisioning pass on a freshly installed (or already
     /// account-provisioned) base and fold the result into its `bundle.json`. Best-effort on *content*
     /// — a SIP-on guest yields an exec-ready-but-not-AX base — and throws only when the guest never
@@ -1252,4 +1254,5 @@ extension MacVMEngine {
         """
     }
 }
+#endif
 #endif

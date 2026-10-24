@@ -1,7 +1,9 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaProtocol
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Drain hydrashell's spooled shell-event batches out of a **Linux** guest (docs/HYDRASHELL.md §6.2, §7.4, M4).
     ///
     /// hydrashell is the forced default shell in the guest (via hydrangeaOS's `/bin/sh`→hydrashell divert), but inside a
@@ -35,3 +37,4 @@ extension MacVMEngine {
         return MacVMAgentWire.ShellEvents.decodeBatches(base64: b64)
     }
 }
+#endif

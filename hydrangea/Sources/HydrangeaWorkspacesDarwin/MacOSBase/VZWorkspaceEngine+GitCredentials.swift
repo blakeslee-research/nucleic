@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import os
 
 // Managed Git inside a guest VM.
@@ -14,7 +16,7 @@ import os
 // Without this a guest commit is signed by nothing and attributed to whatever identity the guest image
 // happens to carry — which is a different failure from the host's (a guest has no ~/.ssh and no user
 // gitconfig, so it can't reach for the *wrong* key), but it still isn't the Managed Git identity.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The env that pins this guest's `git` to the host's Managed Git key, installing the key material
     /// into the guest the first time it's asked for. `[:]` when the host has no Managed Git (its port
     /// answers `nil`) or the install failed — in which case guest git behaves exactly as it did before,
@@ -114,3 +116,4 @@ extension MacVMEngine {
         return s
     }
 }
+#endif

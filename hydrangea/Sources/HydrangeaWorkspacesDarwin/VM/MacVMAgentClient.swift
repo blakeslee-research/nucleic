@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import HydrangeaProtocol
 // Unconditional: `VZVirtioSocketConnection` (unlike the arm64-only `VZMac*` guest APIs) exists on
 // both architectures, and the client actor must be a real type wherever the engine compiles.
@@ -265,7 +267,7 @@ extension MacVMInstance {
 }
 #endif
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The native in-guest agent channel for a live VM, or `nil` when the VM has none (older base
     /// image, agent not running, or vsock connect unsupported) — the caller then uses the SSH path.
     ///
@@ -371,3 +373,4 @@ func withAgentTimeout<T: Sendable>(
         return winner
     }
 }
+#endif

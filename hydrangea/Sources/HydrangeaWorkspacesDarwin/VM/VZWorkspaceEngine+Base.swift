@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
@@ -79,7 +81,7 @@ public struct MacVMBundle: Sendable, Equatable {
     }
 }
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - Base bundle resolution
 
     /// Resolve the golden base bundle to clone from, without ever kicking off the (heavy, interactive)
@@ -307,7 +309,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     // MARK: - VM configuration builder
 
     /// Assemble the `VZVirtualMachineConfiguration` for a bundle: reconstruct the persisted Mac
@@ -827,4 +829,5 @@ extension MacVMInstance {
         }
     }
 }
+#endif
 #endif

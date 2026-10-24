@@ -1,4 +1,7 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
+import class HydrangeaRuntime.ActivityClock
 import HydrangeaProtocol
 import Virtualization
 
@@ -292,4 +295,5 @@ final class MacVMExecChannel: ProcessHandle, @unchecked Sendable {
     }
 }
 
+#endif
 #endif

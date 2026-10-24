@@ -1,7 +1,7 @@
-// macOS only: this file extends `MacVMEngine`, which Package.swift excludes on Linux and Windows
-// (this file is not on that list), so it must compile to nothing there.
+// macOS only, like every HydrangeaWorkspacesDarwin source: the module is empty on Linux and Windows.
 #if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import os
 
 // MARK: - Base seal: silence system notifications and dismiss everything delivered
@@ -17,7 +17,7 @@ import os
 // usernoted's group container: only a Full-Disk-Access process can read or write it, and the agent is
 // the one that has FDA. Best-effort: a base that is otherwise ready is never refused over a banner, but
 // the outcome is logged either way.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The base seal's notification-quieting diagnostics, under the host's subsystem.
     nonisolated var quietLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.notifications")
@@ -93,7 +93,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Run `macvm-quiet-notifications.sh` on a booted base whose agent has already answered. Never
     /// throws: every failure is logged and the seal proceeds. Call it LAST before the power-off, so
     /// nothing the readiness checks themselves provoke can land in the store after it has been emptied.

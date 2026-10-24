@@ -1,12 +1,14 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 #if arch(arm64)
 import Virtualization
 #endif
 
 /// **Install "Common packages" (``Configuration/basePackages``) into a guest over vsock** — the runtime
 /// counterpart to baking them into the base at build time (`scripts/provision-macos-guest.sh`, via the staged
-/// `install-packages.sh` the engine writes in `MacVMEngine+Provision.swift`). Two entry points share
-/// one core, mirroring `MacVMEngine+InstallApps.swift`:
+/// `install-packages.sh` the engine writes in `VZWorkspaceEngine+Provision.swift`). Two entry points share
+/// one core, mirroring `VZWorkspaceEngine+InstallApps.swift`:
 ///
 ///  * ``installPackages(name:packageIDs:)`` targets a RUNNING session clone (Settings → "Copy to
 ///    running VMs"), so a live VM gets the packages without a restart.
@@ -17,7 +19,7 @@ import Virtualization
 /// Unlike apps, there's nothing to stream from the host: each package's install shell
 /// (``MacOSBasePackage/installScript``) fetches what it needs inside the guest (e.g. Chrome's public
 /// DMG), so both paths just run ``packageInstallShell(forIDs:)`` over the native agent's `exec`.
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The installer body for the host's installable packages among `ids` (unknown ids dropped, order
     /// kept), with the base branding's header and the guest branding's OK marker, or `nil` when
     /// nothing installable remains.
@@ -175,3 +177,4 @@ extension MacVMEngine {
     }
     #endif
 }
+#endif

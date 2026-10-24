@@ -1,4 +1,6 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 
 /// **Provisioning-recipe staleness → forced re-provisioning of an already-built base.**
 ///
@@ -14,7 +16,7 @@ import Foundation
 /// (``MacVMBaseStatus/provisioningRecipe``). On launch the engine compares the on-disk recipe against
 /// the app's current one and, on a mismatch, forces a re-provision — automatically, so an update that
 /// updated the base recipe converges without the user re-clicking "Build base image".
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The current macOS base **provisioning-recipe version**. Bump this whenever a change to the
     /// bundled macOS provisioning assets must re-provision every already-built base — e.g. a new step
     /// in `scripts/provision-macos-guest.sh`, a new `NucleicVMAgent` capability, or a change to the
@@ -36,7 +38,7 @@ extension MacVMEngine {
     //     virtiofs share counts as a network volume; hydrashell was not implicated) is now pre-answered in
     //     the base. SIP off: provisioning writes the row into the agent user's TCC.db (Phase 7d).
     //     SIP on (the supported macOS 27 base — no db write possible): the engine boots the base and
-    //     clicks the real consent's Allow via the host-side surface (MacVMEngine+ConsentGrant).
+    //     clicks the real consent's Allow via the host-side surface (VZWorkspaceEngine+ConsentGrant).
     //     v5-stamped bases take a LIGHT pass (one boot + click, no full re-provision) — see
     //     ``reprovisionStaleBaseIfNeeded(for:)``.
     // v7: v6's consent pass VERIFIED THE WRONG THING and stamped bases that still prompt. It probed
@@ -253,3 +255,4 @@ extension MacVMEngine {
         #endif
     }
 }
+#endif

@@ -1,6 +1,7 @@
 #if os(macOS)
 import Foundation
 import HydrangeaCore
+import HydrangeaWorkspacesDarwin
 import NucleicMDM
 
 /// Nucleic's side of the macOS base-image port (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md

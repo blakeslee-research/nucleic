@@ -1,7 +1,9 @@
+#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
 import os
 
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// The MDM policy pass's diagnostics, under the host's subsystem.
     nonisolated var mdmPassLog: Logger {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.mdm")
@@ -53,7 +55,7 @@ extension MacVMEngine {
 }
 
 #if arch(arm64)
-extension MacVMEngine {
+extension VZWorkspaceEngine {
     /// Boot the writable golden base once, enroll-or-update through the direct maintenance instance,
     /// verify acknowledgements and exact guest inventory, then shut down cleanly. The surrounding
     /// build owns the base-busy guard and cannot proceed to full provisioning until this succeeds.
@@ -190,4 +192,5 @@ extension MacVMEngine {
         return outcome
     }
 }
+#endif
 #endif
