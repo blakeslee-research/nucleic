@@ -473,4 +473,129 @@ import HydrangeaCore
     #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 3, 4])
     #expect(try reader.readReverseBatch(maximumRecords: 10).records.map(\.sequence) == [1, 3, 4])
   }
+
+  /// Paths of this process's open descriptors that live under `directory`. Resolved by path (the
+  /// per-test UUID directory) rather than counted, so parallel tests' descriptors cannot perturb it.
+  private func openDescriptorFileNames(under directory: URL) -> [String] {
+    let marker = directory.lastPathComponent
+    var names: [String] = []
+    #if canImport(Darwin)
+    let listing = (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd")) ?? []
+    for entry in listing {
+      guard let fd = Int32(entry) else { continue }
+      var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+      guard fcntl(fd, F_GETPATH, &buffer) != -1 else { continue }
+      let path = String(cString: buffer)
+      if path.contains(marker) { names.append((path as NSString).lastPathComponent) }
+    }
+    #else
+    let listing = (try? FileManager.default.contentsOfDirectory(atPath: "/proc/self/fd")) ?? []
+    for entry in listing {
+      guard
+        let path = try? FileManager.default.destinationOfSymbolicLink(
+          atPath: "/proc/self/fd/\(entry)")
+      else { continue }
+      if path.contains(marker) { names.append((path as NSString).lastPathComponent) }
+    }
+    #endif
+    return names.sorted()
+  }
+
+  @Test func renderIndexDescriptorsAreReleasedAtTheDurabilityPoint() async throws {
+    let (url, header) = fixture()
+    let directory = url.deletingLastPathComponent()
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+    for index in 1...20 {
+      try await writer.append(
+        event(
+          .assistantText(
+            TextChunk(messageID: "m\(index)", text: "event \(index)", isPartial: false))))
+    }
+    try await writer.append(event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.sync()
+
+    // Only the canonical transcript stays open; neither derived sidecar pins a descriptor.
+    #expect(openDescriptorFileNames(under: directory) == ["transcript.jsonl"])
+
+    // The lazy reopen after the release keeps appending to the same files...
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "after", text: "after sync", isPartial: false))))
+    try await writer.sync()
+    #expect(openDescriptorFileNames(under: directory) == ["transcript.jsonl"])
+    try await writer.close()
+    #expect(openDescriptorFileNames(under: directory).isEmpty)
+
+    // ...and the sidecars it wrote across the released descriptors are intact.
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    #expect(try reader.validate(expectedLastSequence: 22).lastSequence == 22)
+    #expect(FileManager.default.fileExists(atPath: TranscriptRenderIndex.url(for: url).path))
+    #expect(
+      FileManager.default.fileExists(atPath: TranscriptRenderIndex.settledHistoryURL(for: url).path))
+  }
+
+  @Test func invalidatedIndexIsNotResurrectedByALaterAppend() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "m1", text: "one", isPartial: false))))
+    // Release the sidecar descriptors, then delete the sidecars out from under the writer.
+    try await writer.sync()
+    try TranscriptRenderIndex.invalidate(for: url)
+
+    // Reopening without O_CREAT fails with ENOENT instead of recreating a headerless file; the
+    // writer disables its derived index and keeps appending canonically.
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "m2", text: "two", isPartial: false))))
+    try await writer.append(event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.sync()
+    try await writer.close()
+
+    #expect(!FileManager.default.fileExists(atPath: TranscriptRenderIndex.url(for: url).path))
+    #expect(
+      !FileManager.default.fileExists(atPath: TranscriptRenderIndex.settledHistoryURL(for: url).path))
+    #expect(try TranscriptReader(url: url).read().events.map(\.seq) == [1, 2, 3])
+  }
+
+  @Test func settledHistoryAppendsAcrossReopenedDescriptors() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "t1", text: "turn one", isPartial: false))))
+    let firstFinish = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.sync()
+    let afterFirstTurn = try Data(contentsOf: settledURL)
+
+    try await writer.append(
+      event(.assistantText(TextChunk(messageID: "t2", text: "turn two", isPartial: false))))
+    let secondFinish = try await writer.append(
+      event(.runFinished(RunFinished(outcome: .completed))))
+    try await writer.sync()
+    try await writer.close()
+    let afterSecondTurn = try Data(contentsOf: settledURL)
+
+    // The second chunk was appended after the descriptor was released: the first chunk's bytes are
+    // untouched and exactly one new line follows them.
+    #expect(afterSecondTurn.starts(with: afterFirstTurn))
+    let lineCount: (Data) -> Int = { $0.filter { $0 == 0x0A }.count }
+    #expect(lineCount(afterFirstTurn) == 2)  // header + turn one
+    #expect(lineCount(afterSecondTurn) == 3)  // header + turn one + turn two
+
+    let events = try TranscriptReader(url: url).read().events
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settled = try #require(try reader.readSettledHistory(coveredBy: events))
+    #expect(settled.watermarkSequence == secondFinish.seq)
+    #expect(secondFinish.seq > firstFinish.seq)
+    let texts = settled.events.compactMap { event -> String? in
+      if case .assistantText(let chunk) = event.kind { return chunk.text }
+      return nil
+    }
+    #expect(texts.contains("turn one"))
+    #expect(texts.contains("turn two"))
+  }
 }
