@@ -74,29 +74,12 @@ public enum ContainerError: Error, Sendable, CustomStringConvertible {
 #endif
 
 #if !canImport(Virtualization)
-/// `UncheckedSendableBox` lives in `MacVM/MacVMEngine+Base.swift` on Darwin (excluded here);
-/// `MacVMSurfaceHost` (portable, kept) names it in a signature, so mirror the box.
-public struct UncheckedSendableBox<T>: @unchecked Sendable {
-    public let value: T
-    public init(_ value: T) { self.value = value }
-}
+// `UncheckedSendableBox` and `MacVMMaintenanceInfo` are the SDK's on every platform since the D4+M3
+// move (HydrangeaWorkspaces/VM/Engine), so they need no mirror.
 
-/// Mirrors of the two Control-panel value types `MacVM/MacVMManager.swift` defines on Darwin. The
-/// entry is the SDK's `VMEntry` there since C1 D6, so it is the same alias here.
+/// Mirror of the Control-panel entry `MacVM/MacVMManager.swift` defines on Darwin: the SDK's
+/// `VMEntry` there since C1 D6, so it is the same alias here.
 public typealias MacVMEntry = VMEntry
-
-public struct MacVMMaintenanceInfo: Sendable, Equatable {
-    public let name: String
-    public let os: GuestOS
-    public let activity: String
-    public let booting: Bool
-    public init(name: String, os: GuestOS, activity: String, booting: Bool) {
-        self.name = name
-        self.os = os
-        self.activity = activity
-        self.booting = booting
-    }
-}
 
 /// Linux stand-in for the macOS/Linux-VM orchestrator (`mac_vm_*` / `linux_vm_*` tools). The VM
 /// service is Darwin-only (Apple Virtualization); on a runner these tools are simply never

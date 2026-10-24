@@ -637,7 +637,9 @@ public actor MacVMEngine {
                     )
                     // Tell the caller, not just the log. Suspend promised this state would come back;
                     // it isn't coming back, and a silently-fresh guest reads as "my files vanished".
-                    restoreFailures[spec.name] = Self.restoreFailureReason(error, savedUnder: manifest)
+                    restoreFailures[spec.name] = Self.restoreFailureReason(
+                        error, savedUnder: manifest,
+                        productName: configuration.guestBranding.productName)
                     Self.discardSavedState(in: bundle)
                     // A fresh instance with the caller's current spec: the restore candidate may have
                     // been built from different (recorded) hardware, and a cold boot takes new Settings.
@@ -1130,9 +1132,10 @@ public actor MacVMEngine {
     /// Condense a VZ restore error into something a caller can act on. The framework's own message is
     /// generic ("invalid argument") — the useful parts are that a restore was attempted and refused,
     /// VZ's failure reason when it gives one, and what changed since the save (`manifest`), which is
-    /// the usual explanation once the hardware itself is restored exactly.
+    /// the usual explanation once the hardware itself is restored exactly. `productName` names the
+    /// host app when an app update is the explanation.
     nonisolated static func restoreFailureReason(
-        _ error: Error, savedUnder manifest: MacVMSavedStateManifest? = nil,
+        _ error: Error, savedUnder manifest: MacVMSavedStateManifest? = nil, productName: String,
         currentHostOSVersion: String = MacVMSavedStateManifest.currentHostOSVersion,
         currentAppBuild: String = MacVMSavedStateManifest.currentAppBuild
     ) -> String {
@@ -1149,7 +1152,8 @@ public actor MacVMEngine {
             reason = ns.localizedDescription
         }
         if let cause = manifest?.likelyRestoreFailureCause(
-            currentHostOSVersion: currentHostOSVersion, currentAppBuild: currentAppBuild)
+            productName: productName, currentHostOSVersion: currentHostOSVersion,
+            currentAppBuild: currentAppBuild)
         {
             reason += "; likely because \(cause)"
         }
@@ -1325,7 +1329,8 @@ public actor MacVMEngine {
         guard FileManager.default.fileExists(atPath: bundle.savedStateURL.path) else { return false }
         guard let manifest = MacVMSavedStateManifest.load(from: bundle.savedStateManifestURL)
         else { return true }
-        return manifest.likelyRestoreFailureCause() == nil
+        return manifest.likelyRestoreFailureCause(
+            productName: configuration.guestBranding.productName) == nil
     }
 
     /// Change stream of ``admission()``, primed with the current value and deduplicated, for the

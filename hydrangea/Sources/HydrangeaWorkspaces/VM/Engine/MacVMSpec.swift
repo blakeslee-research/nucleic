@@ -1,18 +1,12 @@
 import Foundation
 
-/// Which guest operating system a VM boots. The VM service began macOS-only (`VZMac*` platform,
-/// restore-image install, native AppKit agent) and now also boots **Linux** guests directly on the
-/// Virtualization framework (`VZGenericPlatformConfiguration` + `VZLinuxBootLoader`, a downloaded
-/// kernel + rootfs, and a small vsock agent). The two share the whole control plane (vsock exec,
-/// host-side computer-use surface, NAT, clone-on-boot, idle/ceiling policy); only the platform +
-/// bootloader + device set, the base acquisition/provisioning, and the exec shell fork on this kind.
-///
-/// NB: the surrounding types keep their `MacVM*` names for now to bound churn — a neutral `VMEngine`
-/// rename is a deliberate follow-up. Treat these types as "the VM service," not "the macOS VM service."
-///
-/// The SDK's `WorkspaceGuestOS` since C1 D6 (same cases and raw values, so every stored or encoded
-/// value reads back unchanged).
-public typealias GuestOS = WorkspaceGuestOS
+// The Virtualization VM engine's portable value types (C1 D4+M3 move,
+// hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3.3). The VM service began macOS-only and now
+// also boots Linux guests; the two share the whole control plane, and only the platform, bootloader,
+// device set, base acquisition and exec shell fork on `WorkspaceGuestOS`. The types keep their
+// `MacVM*` names to bound churn; treat them as "the VM service", not "the macOS VM service". The
+// engine itself is HydrangeaWorkspacesDarwin's; these compile on every platform because a host's
+// shared surface names them.
 
 /// Request to bring up a **guest VM** (Apple's `Virtualization` framework) for a session, so
 /// an agent can run Mac-only work — `xcodebuild`, `xcrun simctl`, `codesign`, simulator-driven
@@ -67,10 +61,10 @@ public struct MacVMSpec: Sendable, Equatable {
     /// Stable logical VM name for this session (e.g. `nucleic-mac-<sessionID.short>`). Doubles as
     /// the per-VM on-disk clone directory name and the network-lookup key.
     public let name: String
-    /// Which guest OS this VM boots. Defaults to ``GuestOS/macOS`` so every existing call site keeps
+    /// Which guest OS this VM boots. Defaults to ``WorkspaceGuestOS/macOS`` so every existing call site keeps
     /// its behavior; a Linux session sets `.linux`, which selects the Linux platform/bootloader/device
     /// set, the Linux base bundle, and the `/bin/sh` exec shell.
-    public let os: GuestOS
+    public let os: WorkspaceGuestOS
     /// Virtual CPU count for the guest. Clamped to the framework's allowed range at boot.
     public let cpus: Int
     /// Guest memory ceiling in GiB. Clamped to the framework's allowed range at boot.
@@ -95,16 +89,18 @@ public struct MacVMSpec: Sendable, Equatable {
     /// background queue.
     public let computerUse: Bool
 
+    /// The hardware, idle timeout and account have no SDK default: they are the host's settings
+    /// (a host keeps a defaulted convenience init over its own).
     public init(
         name: String,
-        os: GuestOS = .macOS,
-        cpus: Int = MacVMSettings.defaultVMCPUs,
-        memoryGiB: Int = MacVMSettings.defaultVMMemoryGiB,
+        os: WorkspaceGuestOS = .macOS,
+        cpus: Int,
+        memoryGiB: Int,
         mounts: [Mount] = [],
         workdir: String? = nil,
         env: [String: String] = [:],
-        idleTimeout: TimeInterval = TimeInterval(MacVMSettings.defaultIdleTimeoutSeconds),
-        sshUser: String = MacVMSettings.defaultSSHUser,
+        idleTimeout: TimeInterval,
+        sshUser: String,
         computerUse: Bool = false
     ) {
         self.name = name
@@ -208,7 +204,7 @@ public struct MacVMSpec: Sendable, Equatable {
 /// host software update, and a Nucleic update can change the device set ``MacVMEngine`` builds;
 /// neither is fixable here, but naming the change tells the user why the state was lost.
 public struct MacVMSavedStateManifest: Codable, Sendable, Equatable {
-    public var os: GuestOS
+    public var os: WorkspaceGuestOS
     public var cpus: Int
     public var memoryGiB: Int
     public var mounts: [MacVMSpec.Mount]
@@ -253,8 +249,9 @@ public struct MacVMSavedStateManifest: Codable, Sendable, Equatable {
 
     /// The environment change most likely to explain a refused restore, or `nil` when the host and app
     /// are unchanged since the save. The host OS comes first: Apple documents host software updates as
-    /// a cause of restore failure.
+    /// a cause of restore failure. `productName` names the host app in the app-update sentence.
     public func likelyRestoreFailureCause(
+        productName: String,
         currentHostOSVersion: String = Self.currentHostOSVersion,
         currentAppBuild: String = Self.currentAppBuild
     ) -> String? {
@@ -262,7 +259,7 @@ public struct MacVMSavedStateManifest: Codable, Sendable, Equatable {
             return "the host's macOS changed since the suspend (\(hostOSVersion) → \(currentHostOSVersion))"
         }
         if appBuild != currentAppBuild {
-            return "Nucleic was updated since the suspend (\(appBuild) → \(currentAppBuild)), which can change the VM's virtual hardware"
+            return "\(productName) was updated since the suspend (\(appBuild) → \(currentAppBuild)), which can change the VM's virtual hardware"
         }
         return nil
     }
@@ -337,32 +334,26 @@ public enum MacVMError: Error, Sendable, CustomStringConvertible {
     }
 }
 
-/// A point-in-time reading for a running macOS guest, for the VM panel's resource monitor. Memory
-/// is the configured ceiling and (best-effort) the guest's own reported free/used; CPU is a coarse
-/// host-side estimate. Absent when the VM isn't running. The SDK's `WorkspaceUsageSample` since C1
-/// D6 (the same clamped CPU and memory percentage; the VM engine reports no I/O counter).
-public typealias MacVMResourceSample = WorkspaceUsageSample
-
 /// The engine's two concurrent-guest ceilings and how full they are. It is the one place admission
 /// is decided: ``MacVMEngine/ensureRunning(_:)`` admits a boot only when ``hasSlot(for:)`` holds,
 /// and the host's mesh environment profile (HYDRANGEA_RUNNER §4.1) publishes ``freeSlots(for:)``.
 ///
-/// - Every live or booting guest counts against ``totalLimit``
-///   (``MacVMSettings/maxConcurrentTotalVMs``), which protects the host's memory.
-/// - macOS guests also count against ``macOSLimit`` (``MacVMSettings/maxConcurrentVMs``), macOS's
-///   own cap on simultaneous macOS guests. Linux guests never do.
+/// - Every live or booting guest counts against ``totalLimit`` (the host's total-VM setting),
+///   which protects the host's memory.
+/// - macOS guests also count against ``macOSLimit`` (the host's macOS-VM setting), macOS's own cap
+///   on simultaneous macOS guests. Linux guests never do.
 ///
 /// Disk-suspended guests hold no slot and are not counted.
 public struct MacVMAdmission: Sendable, Equatable {
     public let totalLimit: Int
     public let macOSLimit: Int
     /// Live or booting guests, by OS.
-    public let occupied: [GuestOS: Int]
+    public let occupied: [WorkspaceGuestOS: Int]
     /// Boots parked on the admission queue, by the OS each asked for.
-    public let waiting: [GuestOS: Int]
+    public let waiting: [WorkspaceGuestOS: Int]
 
     public init(
-        totalLimit: Int, macOSLimit: Int, occupied: [GuestOS: Int], waiting: [GuestOS: Int] = [:]
+        totalLimit: Int, macOSLimit: Int, occupied: [WorkspaceGuestOS: Int], waiting: [WorkspaceGuestOS: Int] = [:]
     ) {
         self.totalLimit = totalLimit
         self.macOSLimit = macOSLimit
@@ -378,7 +369,7 @@ public struct MacVMAdmission: Sendable, Equatable {
 
     /// How many more guests of `os` could boot right now: the room left under the total ceiling,
     /// and for macOS also under the macOS ceiling.
-    public func freeSlots(for os: GuestOS) -> Int {
+    public func freeSlots(for os: WorkspaceGuestOS) -> Int {
         let total = totalLimit - occupiedTotal
         switch os {
         case .linux: return max(total, 0)
@@ -386,11 +377,11 @@ public struct MacVMAdmission: Sendable, Equatable {
         }
     }
 
-    public func hasSlot(for os: GuestOS) -> Bool { freeSlots(for: os) > 0 }
+    public func hasSlot(for os: WorkspaceGuestOS) -> Bool { freeSlots(for: os) > 0 }
 
     /// The ceiling a refused `os` boot hit, for the error that names it: the macOS one when that
     /// is what is full, otherwise the total.
-    public func bindingLimit(for os: GuestOS) -> Int {
+    public func bindingLimit(for os: WorkspaceGuestOS) -> Int {
         if os == .macOS, occupied[.macOS, default: 0] >= macOSLimit { return macOSLimit }
         return totalLimit
     }
@@ -409,7 +400,7 @@ public struct MacVMAdmission: Sendable, Equatable {
     /// Whether freeing a guest of `victim`'s OS would give a refused `os` boot its slot. A macOS
     /// boot blocked by the macOS ceiling needs a macOS guest gone, which frees a total slot too;
     /// any other refusal is the total ceiling, and any guest frees that.
-    public func evicting(_ victim: GuestOS, frees os: GuestOS) -> Bool {
+    public func evicting(_ victim: WorkspaceGuestOS, frees os: WorkspaceGuestOS) -> Bool {
         if os == .macOS, occupied[.macOS, default: 0] >= macOSLimit { return victim == .macOS }
         return true
     }
@@ -474,7 +465,7 @@ public struct MacVMBaseProgress: Sendable, Equatable {
     /// The phase's checklist label, phrased for the guest OS being built. The settings panel renders
     /// this for **both** the macOS and Linux base builds, so the Linux phrasings keep the Linux flow
     /// from mislabelling itself as macOS (`firstBootSetup`/`installingAgent` are macOS-only phases).
-    public func label(for os: GuestOS) -> String {
+    public func label(for os: WorkspaceGuestOS) -> String {
         switch (phase, os) {
         case (.downloadingRestoreImage, .macOS): return "Downloading macOS restore image"
         case (.downloadingRestoreImage, .linux): return "Downloading the hydrangeaOS kernel + root filesystem"
@@ -536,7 +527,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public var buildVersion: String?
     /// Which guest OS this base holds. Defaults to macOS so older `bundle.json` files (which predate
     /// the key) read back correctly.
-    public var os: GuestOS
+    public var os: WorkspaceGuestOS
 
     /// The **provisioning-recipe version** this base was last provisioned under
     /// (``MacVMEngine/provisioningRecipe(for:)``) — a monotonic integer the app bumps whenever the
@@ -552,7 +543,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// base's `/Applications`. Recorded so that when a from-scratch rebuild **replaces** this base
     /// (`buildBaseImage` reinstalls macOS into a new bundle), the apps the user had installed here are
     /// carried forward into the new base automatically — even ones since dropped from the live
-    /// "Included apps" list (e.g. a source bundle moved so ``MacVMSettings/bundledAppPaths`` filtered it
+    /// "Included apps" list (e.g. a source bundle moved so the host's bundled-app setting filtered it
     /// out). Empty on a base built before this tracking existed. Best-effort at re-install time: a
     /// carried path whose source no longer exists on the host is simply skipped.
     public var installedAppPaths: [String]
@@ -572,7 +563,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     public init(
         installed: Bool = false, accountProvisioned: Bool = false, provisioned: Bool = false,
         agentInstalled: Bool = false, sipDisabled: Bool = false, axAgentReady: Bool = false,
-        osVersion: String? = nil, buildVersion: String? = nil, os: GuestOS = .macOS,
+        osVersion: String? = nil, buildVersion: String? = nil, os: WorkspaceGuestOS = .macOS,
         provisioningRecipe: Int? = nil, installedAppPaths: [String] = [],
         installedPackageIDs: [String] = [], mdmEnrolled: Bool = false,
         profilesInstalled: Bool = false, policyGrantsVerified: Bool = false,
@@ -608,7 +599,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
             axAgentReady: (json["axAgentReady"] as? Bool) ?? (json["computerUseReady"] as? Bool) ?? false,
             osVersion: json["osVersion"] as? String,
             buildVersion: json["buildVersion"] as? String,
-            os: (json["os"] as? String).flatMap(GuestOS.init(rawValue:)) ?? .macOS,
+            os: (json["os"] as? String).flatMap(WorkspaceGuestOS.init(rawValue:)) ?? .macOS,
             provisioningRecipe: json["provisioningRecipe"] as? Int,
             installedAppPaths: json["installedAppPaths"] as? [String] ?? [],
             installedPackageIDs: json["installedPackageIDs"] as? [String] ?? [],
@@ -658,9 +649,9 @@ public struct MacVMBaseStatus: Sendable, Equatable {
 
 // MARK: - The SDK's VM spec (C1 D4)
 
-extension GuestOS {
-    /// The D4 conversion from the SDK's guest OS, kept for its call sites: since D6 `GuestOS` is
-    /// `WorkspaceGuestOS`, so this is the identity.
+extension WorkspaceGuestOS {
+    /// The D4 conversion from the engine's guest OS, kept for its call sites: since D6 the engine's
+    /// `GuestOS` is this type, so this is the identity.
     public init(_ guestOS: WorkspaceGuestOS) {
         self = guestOS
     }
@@ -678,7 +669,7 @@ extension MacVMSpec {
     public init(_ spec: VMSpec) {
         self.init(
             name: spec.name,
-            os: GuestOS(spec.guestOS),
+            os: spec.guestOS,
             cpus: spec.cpus,
             memoryGiB: spec.memoryGiB,
             mounts: spec.mounts.map {

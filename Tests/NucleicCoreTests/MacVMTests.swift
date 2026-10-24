@@ -36,7 +36,7 @@ import UniformTypeIdentifiers
         let vz = NSError(domain: "VZErrorDomain", code: 12, userInfo: [
             NSLocalizedDescriptionKey: "The virtual machine failed to restore with error “invalid argument”."
         ])
-        let reason = MacVMEngine.restoreFailureReason(vz)
+        let reason = MacVMEngine.restoreFailureReason(vz, productName: "Nucleic")
         #expect(reason.contains("12"))
         #expect(reason.lowercased().contains("rejected"))
 
@@ -45,7 +45,7 @@ import UniformTypeIdentifiers
         let io = NSError(domain: NSCocoaErrorDomain, code: 260, userInfo: [
             NSLocalizedDescriptionKey: "The file couldn’t be opened because it doesn’t exist."
         ])
-        let ioReason = MacVMEngine.restoreFailureReason(io)
+        let ioReason = MacVMEngine.restoreFailureReason(io, productName: "Nucleic")
         #expect(ioReason.contains("couldn’t be opened"))
         #expect(!ioReason.contains("VZErrorDomain"))
         #expect(!ioReason.isEmpty)
@@ -91,18 +91,18 @@ import UniformTypeIdentifiers
         ])
 
         let osChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.1 (Build 26B12)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.1 (Build 26B12)",
             currentAppBuild: "1.0 (100)")
         #expect(osChanged.contains("code 12: invalid argument"))
         #expect(osChanged.contains("26A428") && osChanged.contains("26B12"))
 
         let appChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.0 (Build 26A428)",
             currentAppBuild: "1.0 (101)")
         #expect(appChanged.contains("Nucleic was updated"))
 
         let nothingChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.0 (Build 26A428)",
             currentAppBuild: "1.0 (100)")
         #expect(!nothingChanged.contains("likely because"))
     }

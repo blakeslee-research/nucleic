@@ -18,28 +18,8 @@ import HydrangeaProtocol
 /// `owner` stays nil.
 public typealias MacVMEntry = VMEntry
 
-/// A **system-managed** base-image VM the app has booted for maintenance right now — currently the
-/// brief boot that injects user apps into the golden base without a full rebuild
-/// (``MacVMEngine/installAppsIntoBase(appPaths:)``). Surfaced to the Control panel's Virtual Machines
-/// section so a running base is visible alongside the per-session guests, with a short `activity`
-/// note explaining what it's doing. `nil` in the steady state (no base maintenance in flight).
-public struct MacVMMaintenanceInfo: Sendable, Equatable {
-    /// The opaque name the row keys on (its tooltip); not a per-session clone name.
-    public let name: String
-    /// Which base this is (macOS vs. Linux), for the row's OS subtext.
-    public let os: GuestOS
-    /// Short human note for the row's subtext, e.g. "Starting…" then "Installing apps…".
-    public let activity: String
-    /// The guest is still coming up (drives the amber "booting" dot before it's reachable).
-    public let booting: Bool
-
-    public init(name: String, os: GuestOS, activity: String, booting: Bool) {
-        self.name = name
-        self.os = os
-        self.activity = activity
-        self.booting = booting
-    }
-}
+// `MacVMMaintenanceInfo` (the Control panel's row for a base booted for maintenance) is the SDK's
+// since the D4+M3 move (HydrangeaWorkspaces/VM/Engine/MacVMMaintenanceInfo.swift).
 
 /// App-level coordinator for per-session **macOS guest VMs** (injected like ``ContainerManager``).
 /// Owns the lifecycle policy the low-level ``MacVMEngine`` doesn't track: one long-lived VM per

@@ -216,6 +216,8 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaWorkspaceRuntime"),
+            // The VM engine's portable value types (D4+M3 move), for `@testable` internals.
+            hydrangea("HydrangeaWorkspaces"),
             hydrangea("HydrangeaToolServer"),
             // The macOS container engine (C1 W5 move); an empty module elsewhere.
             .product(

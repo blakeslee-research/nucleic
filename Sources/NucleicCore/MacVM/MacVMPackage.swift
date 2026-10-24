@@ -55,8 +55,8 @@ extension MacVMPackage {
 
     /// Marker a package's install shell prints on success so callers can tell which packages actually
     /// landed (the per-package subshell is best-effort — a failure is logged, not fatal — so the exit
-    /// code alone can't report this).
-    static let okMarker = "__NUCLEIC_PKG_OK__"
+    /// code alone can't report this). `__NUCLEIC_PKG_OK__`, from the app's guest branding.
+    static let okMarker = MacOSBasePackageInstaller.okMarker(branding: .nucleic)
 
     /// Full **Xcode** + iOS simulators. Not a *package* — nothing to opt into and nothing to download:
     /// Xcode's own download is Apple-ID-gated, so instead the base build copies the HOST's
@@ -78,9 +78,7 @@ extension MacVMPackage {
     /// `ids` (unknown or unavailable ids are dropped, order preserved). Returns `nil` when nothing
     /// installable remains, so callers can skip the guest round-trip entirely.
     ///
-    /// Each package runs in its own `set -e` subshell so one failure is isolated (logged, not fatal) and
-    /// can't abort the others. On success the subshell prints ``okMarker`` + the id, which
-    /// ``installedIDs(fromOutput:)`` parses to report exactly which packages landed.
+    /// The body is the SDK's ``MacOSBasePackageInstaller`` with the app's ``okMarker``.
     public static func installShell(
         forIDs ids: [String],
         header: String = MacOSBaseImageBranding.nucleic.packageInstallerHeader
@@ -97,25 +95,13 @@ extension MacVMPackage {
     /// ``MacOSBaseImageBranding/packageInstallerHeader``; the bytes are pinned by
     /// `hydrangea/fixtures/macos-base/v1/package-installer.sh`. `nil` when `packages` is empty.
     public static func installShell(for packages: [MacOSBasePackage], header: String) -> String? {
-        guard !packages.isEmpty else { return nil }
-        var body = header + "\n"
-        for pkg in packages {
-            body += """
-                echo "▸ Installing \(pkg.name) …"
-                (
-                  set -e
-                \(pkg.installScript)
-                  echo "\(okMarker) \(pkg.id)"
-                ) || echo "  ⚠ \(pkg.name) install failed — skipping." >&2
-
-                """
-        }
-        return body
+        MacOSBasePackageInstaller.installShell(for: packages, header: header, okMarker: okMarker)
     }
 
     /// Parse a run's combined stdout for the success markers ``installShell(forIDs:)`` emits, returning
     /// the ids that actually installed (in catalog order).
     public static func installedIDs(fromOutput output: String) -> [String] {
-        catalog.filter { output.contains("\(okMarker) \($0.id)") }.map { $0.id }
+        MacOSBasePackageInstaller.installedIDs(
+            fromOutput: output, among: catalog.map(\.id), okMarker: okMarker)
     }
 }
