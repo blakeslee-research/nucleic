@@ -4213,6 +4213,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The overrides object is built before the store (the manager needs it at its own init), so
         // this is where it learns which store to read `Project.obsidian` from.
         obsidianProjectOverrides?.bind(self)
+        // Test-only: a no-op in production, where no `AppStoreTestScope` is ever bound.
+        AppStoreTestScope.current?.register(self)
     }
 
     // MARK: - MCP registry and runtime
@@ -5497,6 +5499,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Idempotent, and safe on a store that never started anything. Only this store's own
     /// projects are evicted from ``KnowledgeStoreManager/shared``: it is a process-wide cache that
     /// concurrently running tests also use.
+    ///
+    /// Tests rarely need to call this: every `AppStore` built inside an `AppStoreTestScope` (which
+    /// `.isolatedContainerSettings` binds around each test) is registered at `init` and stopped
+    /// when the test ends, bounded by a timeout. An explicit call is still fine and cheaper than
+    /// relying on the drain when a fixture wants the descriptors back mid-test.
+    ///
+    /// It does **not** stop the sync server, the Obsidian services or the Hydrangea node; fixtures
+    /// that start those stop them themselves.
     func stopForTesting() async {
         let live = Array(controllers.values)
         controllers.removeAll()

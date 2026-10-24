@@ -150,7 +150,11 @@ struct IsolatedContainerSettingsTrait: TestTrait, SuiteTrait, TestScoping {
         // host-run path. A test that wants the real service removes this key from its own suite.
         store.set(true, forKey: ContainerServiceSettings.serviceDisabledForTestingKey)
         try await ContainerServiceSettings.withDefaults(store) {
-            try await function()
+            // Stops every AppStore the test built, after its body and `defer`s have run, so a
+            // test that forgets `stopForTesting()` can't leak descriptors into the process.
+            try await AppStoreTestScope.withScope {
+                try await function()
+            }
         }
     }
 }
