@@ -31869,16 +31869,22 @@ extension AppStore {
     public func refreshObsidianKnowledgeSync() async {
         await stopObsidianKnowledgeSync()
         let settings = ObsidianSettings()
-        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject,
-              let service = obsidianSyncService(for: project)
+        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject
         else { return }
+        guard let service = await obsidianSyncService(for: project) else { return }
         await service.start()
     }
 
     /// Runs one sync pass now and publishes its outcome for the Settings pane.
     public func obsidianSyncNow(for project: Project) async {
-        guard !obsidianSyncInFlight, let service = obsidianSyncService(for: project) else { return }
+        guard !obsidianSyncInFlight else { return }
+        // Claimed before the await: AppStore is @MainActor but reentrant, so a double click would
+        // otherwise pass the guard twice while the state directory resolves.
         obsidianSyncInFlight = true
+        guard let service = await obsidianSyncService(for: project) else {
+            obsidianSyncInFlight = false
+            return
+        }
         let report = await service.syncNow()
         obsidianSyncInFlight = false
         obsidianLastSyncReport = report
@@ -31923,15 +31929,20 @@ extension AppStore {
     /// Builds (and caches) the sync service for one project, resolving the vault and folder through
     /// the project's override before the global defaults. Nil for the Scratch pseudo-project, which
     /// has no knowledge graph to sync.
-    private func obsidianSyncService(for project: Project) -> ObsidianKnowledgeSyncService? {
+    private func obsidianSyncService(for project: Project) async -> ObsidianKnowledgeSyncService? {
         guard let obsidianManager, hasKnowledgeGraph(project.id) else { return nil }
+        if let existing = obsidianSyncServices[project.id] { return existing }
+        // Beside `knowledge.sqlite`, under whichever root the graph itself uses (instance root,
+        // then the test process root, then NucleicPaths — the shipped default).
+        let stateDirectory = await KnowledgeStoreManager.shared.projectDirectory(for: project.id)
+            .appendingPathComponent("obsidian", isDirectory: true)
+        // Re-check: another caller may have built the service while we were suspended.
         if let existing = obsidianSyncServices[project.id] { return existing }
         let settings = ObsidianSettings()
         let service = ObsidianKnowledgeSyncService(
             manager: obsidianManager,
             graph: KnowledgeStoreGraphAccess(projectID: project.id),
-            stateDirectory: NucleicPaths.projectDataDirectory(for: project.id.rawValue)
-                .appendingPathComponent("obsidian", isDirectory: true),
+            stateDirectory: stateDirectory,
             vaultID: project.obsidian?.vaultID ?? settings.defaultVaultID,
             folder: project.obsidian?.kgSyncFolder ?? settings.kgSyncFolder)
         obsidianSyncServices[project.id] = service

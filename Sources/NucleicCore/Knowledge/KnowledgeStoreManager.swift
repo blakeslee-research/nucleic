@@ -99,16 +99,25 @@ public actor KnowledgeStoreManager {
             // writing WAL/shm files back into a directory we just removed.
             try? await store.close()
         }
-        try? FileManager.default.removeItem(at: directory(for: projectID))
+        try? FileManager.default.removeItem(at: projectDirectory(for: projectID))
     }
 
     /// `<data root>/projects/<projectID>/knowledge.sqlite`.
     public func databasePath(for projectID: ProjectID) -> String {
-        directory(for: projectID).appendingPathComponent("knowledge.sqlite").path
+        projectDirectory(for: projectID).appendingPathComponent("knowledge.sqlite").path
     }
 
-    private func directory(for projectID: ProjectID) -> URL {
-        if let root = root ?? Self.processRootDirectory {
+    /// The project's data directory: instance root, then the process root, then `NucleicPaths`.
+    public func projectDirectory(for projectID: ProjectID) -> URL {
+        Self.projectDirectory(for: projectID, instanceRoot: root, processRoot: Self.processRootDirectory)
+    }
+
+    /// The same resolution with both roots given, so a test can see the shipped default without
+    /// touching the process-global root.
+    public static func projectDirectory(
+        for projectID: ProjectID, instanceRoot: URL?, processRoot: URL?
+    ) -> URL {
+        if let root = instanceRoot ?? processRoot {
             return root
                 .appendingPathComponent("projects", isDirectory: true)
                 .appendingPathComponent(projectID.rawValue, isDirectory: true)
