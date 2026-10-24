@@ -718,7 +718,10 @@ extension AppStore {
             tap: leaseGuestTraceTap())
         return WorkspaceLeaseServer(
             leasableClasses: classes, resolver: resolver, provider: { providers[$0] },
-            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) })
+            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) },
+            observe: { guest, observations in
+                HydrangeaLeaseGuestTaps.shared.tap?.ingest(observations: observations, forGuest: guest)
+            })
     }
 }
 
@@ -741,7 +744,9 @@ struct HydrangeaHostedLeaseResolver: WorkspaceLeaseSpecResolver {
     {
         let resolution = try await base.resolve(spec, for: offer)
         if let name = resolution.spec.logicalName {
-            tap.host(container: name, as: LeaseHostedWorkspace(
+            // A container is named by its gate; a VM has none, so the tap also declares the
+            // shell-only environment its launcher can vouch for (B7 still asks about the rest).
+            tap.host(guest: name, as: LeaseHostedWorkspace(
                 leaseID: offer.leaseID, owner: offer.sessionID,
                 workspaceClass: resolution.spec.workspaceClass,
                 guestWorktree: resolution.guestWorktreePath))

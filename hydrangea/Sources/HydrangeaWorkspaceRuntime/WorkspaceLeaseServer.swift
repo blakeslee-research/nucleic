@@ -45,15 +45,23 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
             specification: entry.resolution.spec, workspaces: workspaces, workdir: workdir, factory: factory)
     }
 
+    /// Where the grantor's launcher reports a leased command's start and exit, under the guest's
+    /// own name (the resolved spec's logical name): the trace evidence of a guest with no gate
+    /// (`LeaseGuestTraceTap.ingest(observations:forGuest:)`). Nil reports nothing.
+    public typealias Observe = @Sendable (_ guest: String, _ observations: [LeaseGuestObservation]) -> Void
+    private let observe: Observe?
+
     public init(
         leasableClasses: Set<WorkspaceClass>, resolver: any WorkspaceLeaseSpecResolver,
         provider: @escaping @Sendable (WorkspaceClass) -> (any WorkspaceExecProvider)?,
-        checkout: @escaping @Sendable (SessionID) async -> URL?
+        checkout: @escaping @Sendable (SessionID) async -> URL?,
+        observe: Observe? = nil
     ) {
         self.leasableClasses = leasableClasses.subtracting([.host])
         self.resolver = resolver
         self.provider = provider
         self.checkout = checkout
+        self.observe = observe
     }
 
     public func acquire(_ offer: WorkspaceLeaseOffer, adopting: WorkspaceLease?) async throws
@@ -111,7 +119,14 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
         guard let entry = entries[lease.id] else { throw WorkspaceExecError.unknownLease }
         let local = try await acquired(lease)
         guard entries[lease.id] != nil else { throw WorkspaceExecError.unknownLease }
-        return try await entry.provider.exec(exec, in: local)
+        let handle = try await entry.provider.exec(exec, in: local)
+        guard let observe, let guest = entry.resolution.spec.logicalName else { return handle }
+        let id = UUID().uuidString
+        observe(guest, [.execStarted(id: id, argv: exec.argv, cwd: exec.workdir)])
+        return ObservedExecHandle(wrapping: handle) { code, durationMs in
+            observe(guest, [.execExited(
+                id: id, argv: exec.argv, cwd: exec.workdir, exitCode: Int(code), durationMs: durationMs)])
+        }
     }
 
     /// The grantor's lane reported the checkout (C5 P8): acquire a deferred workspace now, so the
@@ -185,5 +200,49 @@ public actor WorkspaceLeaseServer: WorkspaceLeaseServing {
                 workdir: s.workdir, env: s.env, idleTimeout: s.idleTimeout, guestUser: s.guestUser,
                 baseImage: s.baseImage, display: s.display))
         }
+    }
+}
+
+/// A leased command's handle that reports the exit the first time `wait()` returns, and otherwise
+/// forwards everything: the grantor waits exactly once, and a second waiter on a handle is not
+/// something every launcher's handle supports.
+private final class ObservedExecHandle: ProcessHandle, @unchecked Sendable {
+    private let inner: any ProcessHandle
+    private let started = ContinuousClock.now
+    private let exited: @Sendable (_ code: Int32, _ durationMs: Int) -> Void
+    private let lock = NSLock()
+    private var reported = false
+
+    init(wrapping inner: any ProcessHandle, exited: @escaping @Sendable (Int32, Int) -> Void) {
+        self.inner = inner
+        self.exited = exited
+    }
+
+    var stdoutLines: AsyncThrowingStream<Data, Error> { inner.stdoutLines }
+    var stderrLines: AsyncThrowingStream<Data, Error> { inner.stderrLines }
+    var processID: Int32 { inner.processID }
+    var lastActivityNanos: UInt64 { inner.lastActivityNanos }
+    var supportsHostCPUSampling: Bool { inner.supportsHostCPUSampling }
+    var hasByteStreams: Bool { inner.hasByteStreams }
+    var stdoutBytes: AsyncThrowingStream<Data, Error> { inner.stdoutBytes }
+    var stderrBytes: AsyncThrowingStream<Data, Error> { inner.stderrBytes }
+    func writeLine(_ data: Data) throws { try inner.writeLine(data) }
+    func writeBytes(_ data: Data) throws { try inner.writeBytes(data) }
+    func closeStdin() { inner.closeStdin() }
+    func sendSignal(_ sig: Int32) { inner.sendSignal(sig) }
+    func forceCloseStreams() { inner.forceCloseStreams() }
+
+    func wait() async -> Int32 {
+        let code = await inner.wait()
+        let first = lock.withLock {
+            defer { reported = true }
+            return !reported
+        }
+        if first {
+            let elapsed = ContinuousClock.now - started
+            let ms = elapsed.components.seconds * 1_000 + elapsed.components.attoseconds / 1_000_000_000_000_000
+            exited(code, Int(max(0, ms)))
+        }
+        return code
     }
 }
