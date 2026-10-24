@@ -228,12 +228,16 @@ public extension HydrangeaNode {
     /// Removes the aside copies of `paths`, and the stamp directories that held only them.
     internal static func removeAsideCopies(root: URL, paths: Set<String>) {
         let fm = FileManager.default
+        // `contentsOfDirectory` may hand back the symlink-resolved form of `root` (`/private/var`
+        // for `/var` on macOS), so the climb compares resolved paths, never lengths.
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
         for path in paths {
             for copy in asideCopies(root: root, path: path) {
                 try? fm.removeItem(at: copy)
                 // Empty folders up to (not including) the namespace root.
                 var parent = copy.deletingLastPathComponent()
-                while parent.path.count > root.path.count,
+                while parent.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(
+                        resolvedRoot + "/"),
                     (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true
                 {
                     try? fm.removeItem(at: parent)
