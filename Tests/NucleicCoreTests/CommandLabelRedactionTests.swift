@@ -102,4 +102,17 @@ import Testing
         let once = CommandLabelRedaction.redact("env GH_TOKEN=ghp_abc run sk-xyz")
         #expect(CommandLabelRedaction.redact(once) == once)
     }
+
+    @Test func redactsCommandNameLoggedAsCmd() throws {
+        // The CMDTRACE `cmd=` field logs `CommandSummary`'s `command`: the basename of argv[0]. A path
+        // prefix keeps an assignment or a credential-shaped word out of the env-assignment strip, so the
+        // name reaches the log as-is and needs the same scrub as the label.
+        let assignment = try #require(CommandSummary.classify(argv: ["./GITHUB_TOKEN=ghp_abc123"]))
+        #expect(assignment.command == "GITHUB_TOKEN=ghp_abc123")
+        #expect(CommandLabelRedaction.redact(assignment.command) == "GITHUB_TOKEN=<redacted>")
+        let token = try #require(CommandSummary.classify(argv: ["/tmp/ghp_abc123XYZ"]))
+        #expect(CommandLabelRedaction.redact(token.command) == "<redacted>")
+        let plain = try #require(CommandSummary.classify(argv: ["/usr/bin/grep", "x"]))
+        #expect(CommandLabelRedaction.redact(plain.command) == "grep")
+    }
 }

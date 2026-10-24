@@ -12055,7 +12055,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
         }
         commandLog.notice(
-            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
+            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(CommandLabelRedaction.redact(op.command), privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
     }
 
     /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
