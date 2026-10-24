@@ -126,13 +126,24 @@ public struct NucleicProjection: Sendable, Equatable {
 public typealias NucleicUIProjection = NucleicProjection
 
 public enum NucleicProjectionFold {
+    /// `memo`, when given, carries each ready host's fold and decoded facets across calls, so an
+    /// unchanged host is reused rather than rebuilt (see `NucleicProjectionFoldMemo` for the key).
+    /// The result is identical with or without it; without it is the reference fold the memo is
+    /// tested against. `workerTreeConstructionObserver` fires only for hosts actually folded.
     public static func fold(
         rows: HydrangeaProjectionSnapshot,
         localHostID: String,
         overlays: NucleicViewerOverlays = NucleicViewerOverlays(),
         workerTokenTallies: [NucleicProjectionSessionKey: Int]? = nil,
+        memo: NucleicProjectionFoldMemo? = nil,
         workerTreeConstructionObserver: ((NucleicProjectionSessionKey) -> Void)? = nil
     ) -> NucleicProjection {
+        memo?.lock.lock()
+        defer { memo?.lock.unlock() }
+        let overlaySlices = memo?.overlaySlices(overlays)
+        let tallySlices = memo?.tallySlices(workerTokenTallies)
+        var readyHostIDs: Set<HydrangeaProjectionHostID> = []
+
         var projectedHosts: [NucleicHostProjection] = []
         var allProjects: [NucleicProjectProjection] = []
         var allRows: [NucleicSessionRow] = []
@@ -159,10 +170,32 @@ public enum NucleicProjectionFold {
                 continue
             }
 
-            let hostFold = foldReadyHost(
-                host, localHostID: localHostID, overlays: overlays,
-                workerTokenTallies: workerTokenTallies,
-                workerTreeConstructionObserver: workerTreeConstructionObserver)
+            let hostFold: ReadyHostFold
+            if let memo {
+                readyHostIDs.insert(host.id)
+                let key = NucleicProjectionFoldMemo.HostKey(
+                    host: host,
+                    localHostID: localHostID,
+                    overlays: overlaySlices?[host.id] ?? [:],
+                    workerTokenTallies: tallySlices.map { $0[host.id] ?? [:] })
+                if let reused = memo.reusableFold(for: key) {
+                    hostFold = reused
+                } else {
+                    var facets: FacetDecoder? = FacetDecoder(
+                        hostID: host.id, previous: memo.previousFacets(for: host.id))
+                    hostFold = foldReadyHost(
+                        host, localHostID: localHostID, overlays: overlays,
+                        workerTokenTallies: workerTokenTallies, facets: &facets,
+                        workerTreeConstructionObserver: workerTreeConstructionObserver)
+                    memo.store(hostFold, for: key, decoder: facets!)
+                }
+            } else {
+                var facets: FacetDecoder?
+                hostFold = foldReadyHost(
+                    host, localHostID: localHostID, overlays: overlays,
+                    workerTokenTallies: workerTokenTallies, facets: &facets,
+                    workerTreeConstructionObserver: workerTreeConstructionObserver)
+            }
             projectedHosts.append(hostFold.host)
             allProjects.append(contentsOf: hostFold.projects)
             allRows.append(contentsOf: hostFold.rows)
@@ -172,6 +205,7 @@ public enum NucleicProjectionFold {
             allOpenSessions.merge(hostFold.openSessions) { _, new in new }
             diagnostics.append(contentsOf: hostFold.diagnostics)
         }
+        memo?.retain(only: readyHostIDs)
 
         return NucleicProjection(
             revision: rows.revision,
@@ -206,7 +240,8 @@ public enum NucleicProjectionFold {
         }
     }
 
-    private struct ReadyHostFold {
+    /// Internal rather than private so `NucleicProjectionFoldMemo` can hold one per host.
+    struct ReadyHostFold {
         let host: NucleicHostProjection
         let projects: [NucleicProjectProjection]
         let rows: [NucleicSessionRow]
@@ -222,6 +257,7 @@ public enum NucleicProjectionFold {
         localHostID: String,
         overlays: NucleicViewerOverlays,
         workerTokenTallies: [NucleicProjectionSessionKey: Int]?,
+        facets facetDecoder: inout FacetDecoder?,
         workerTreeConstructionObserver: ((NucleicProjectionSessionKey) -> Void)?
     ) -> ReadyHostFold {
         let lineage = HostLineageIndex(host: host)
@@ -232,7 +268,8 @@ public enum NucleicProjectionFold {
             let key = NucleicProjectionSessionKey(
                 hostID: host.id, sessionID: summary.sessionID)
             let decoded: (value: NucleicSessionFacet?, diagnostic: NucleicFacetDiagnostic?) =
-                NucleicFacetCodec.decode(
+                facetDecoder?.session(summary)
+                ?? NucleicFacetCodec.decode(
                     from: summary.appFacets,
                     namespace: NucleicFacetNamespace.session,
                     hostID: host.id,
@@ -367,7 +404,8 @@ public enum NucleicProjectionFold {
         for row in finalRows { rowsByProject[row.projectID, default: []].append(row) }
         let projects = host.projects.map { project in
             let decoded: (value: NucleicProjectFacet?, diagnostic: NucleicFacetDiagnostic?) =
-                NucleicFacetCodec.decode(
+                facetDecoder?.project(project)
+                ?? NucleicFacetCodec.decode(
                     from: project.appFacets,
                     namespace: NucleicFacetNamespace.project,
                     hostID: host.id,
