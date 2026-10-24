@@ -54,6 +54,13 @@ public struct HydrangeaTraceCoverage: Sendable, Hashable, Codable {
     public static let containerWithShell = HydrangeaTraceCoverage(
         [.shellCommands, .processExec, .fileWrites, .network])
     public static let shellOnly = HydrangeaTraceCoverage([.shellCommands])
+    /// A macOS VM guest the host sees only through its shell drain (§6): the same facets as
+    /// `shellOnly`, named for the environment so a reader of the guest path does not have to infer it.
+    public static let macGuestShell = shellOnly
+    /// A macOS VM guest with an active, entitled Endpoint Security client (§6): exec and file-write
+    /// events as well as the shell, and never network, DNS or credential reads. Reads as `.partial`.
+    public static let macGuestEndpointSecurity = HydrangeaTraceCoverage(
+        [.shellCommands, .processExec, .fileWrites])
 
     public var isKnown: Bool { facets != nil }
 

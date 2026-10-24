@@ -1,0 +1,10 @@
+{
+  "es" : {
+    "extensionID" : "com.example.guest.es",
+    "extensionVersion" : "1.0.0",
+    "reason" : "Endpoint Security refused the client: NOT_PERMITTED",
+    "state" : "notPermitted"
+  },
+  "ok" : true,
+  "version" : 4
+}

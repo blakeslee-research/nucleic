@@ -135,26 +135,41 @@ extension AppStore {
     /// reports the exec of a gated container itself, so the engine copy is held back for those
     /// (`WorkspaceObservedExec.kernelReports`); what the engines add is the exec of an ungated
     /// container, the macOS VM's execs, and a stop's coverage change.
+    ///
+    /// The macOS VM engine gets the sink behind `VMGuestEndpointSecurityPump` (C4): a VM's first
+    /// session declares its coverage (shell only, gate `es:absent`, until the guest has an Endpoint
+    /// Security feed), and a leased VM's evidence goes to the lease's owner through the tap
+    /// the serving delegate built. The container engine keeps the bare sink.
     @discardableResult
     func installHydrangeaTraceEngineSink(_ trace: HydrangeaNodeTrace) -> WorkspaceTraceSink {
         let sink = Self.replaceHydrangeaTraceEngineSink(over: trace)
         let containerEngine = containerManager?.engine
         #if os(macOS)
         let vmManager = macVMManager
+        let worktrees = NucleicVMEndpointSecurity.Roots { [weak self] session in
+            await self?.hydrangeaGateSessionInfo(session)?.worktree
+        }
+        // The tap the serving delegate made and installed; making another would replace it.
+        let vmSink = vmManager.map { _ in
+            NucleicVMEndpointSecurity.makePump(
+                downstream: sink, roots: worktrees.closure, leaseTap: HydrangeaLeaseGuestTaps.shared.tap)
+        }
         #endif
         Task {
             await containerEngine?.setObservationSink(sink)
             #if os(macOS)
-            await vmManager?.setObservationSink(sink)
+            await vmManager?.setObservationSink(vmSink)
             #endif
         }
         return sink
     }
 
     /// The process's one engine sink, over `trace`: the previous one (a re-created node's) is
-    /// closed, so an engine still holding it hands nothing to a node that is gone.
+    /// closed, so an engine still holding it hands nothing to a node that is gone. The macOS VM
+    /// pump over the previous sink is closed with it.
     static func replaceHydrangeaTraceEngineSink(over trace: HydrangeaNodeTrace) -> WorkspaceTraceSink {
         HydrangeaGateTraceFeed.engineSink?.close()
+        NucleicVMEndpointSecurity.closeCurrentPump()
         let sink = WorkspaceTraceSink(port: trace)
         HydrangeaGateTraceFeed.engineSink = sink
         HydrangeaGateTraceFeed.engineSinkInstalls += 1

@@ -1,0 +1,10 @@
+{
+  "bootID" : "0f8a6c1e-5b7d-4c3a-9e21-7d4b8a2c6f10",
+  "es" : {
+    "extensionID" : "com.example.guest.es",
+    "extensionVersion" : "1.0.0",
+    "state" : "active"
+  },
+  "events" : "",
+  "truncated" : false
+}
