@@ -1433,7 +1433,10 @@ actor HydrangeaNodeLanes {
 
     private func capture(_ subject: LaneSubject, scope: Set<String>?) async {
         guard let path = served[subject]?.path else { return }
-        let listing = await LaneCapturer.list(root: path, scope: scope)
+        // One listing per served lane would otherwise run at once; the gate bounds them.
+        let listing = await LaneCaptureGate.shared.run {
+            await LaneCapturer.list(root: path, scope: scope)
+        }
         guard served[subject] != nil else { return }
         // Phase 4: a root lane streams a device-user edit only while this device holds the
         // path's implicit lock. An edit it cannot take stays out of the lane (parked).

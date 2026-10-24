@@ -1,6 +1,12 @@
 import Foundation
 import HydrangeaCore
 
+#if canImport(os)
+import os
+#endif
+
+private let laneListLog = Logger(subsystem: "com.nucleic", category: "lanes")
+
 /// What one capture of a lane produced: the ops for real differences, and the bytes of every
 /// chunk those ops name (whether or not a follower already holds them; the publisher decides).
 public struct LaneCapture: Sendable, Equatable {
@@ -83,25 +89,117 @@ public struct LaneCapturer: Sendable {
 
     // MARK: - Listing (git)
 
+    /// Pathspec bytes one `git ls-files` argv carries: well under `ARG_MAX` (1 MiB on macOS, with
+    /// the environment counted in it) and `MAX_ARG_STRLEN`, so a watcher burst never fails exec.
+    static let pathspecChunkBytes = 64 * 1024
+    /// Chunks a scope may take before one unscoped `git ls-files` filtered in memory is cheaper
+    /// than that many git processes each matching thousands of pathspecs.
+    static let maxPathspecChunks = 8
+    /// What one listing may spend in git before it falls back.
+    static let gitListTimeout: TimeInterval = 120
+
     /// Lists the tree, narrowed to `scope` (watcher paths, relative) when given.
+    ///
+    /// A scope is handed to git in chunks of `pathspecChunkBytes`. A scope too large for
+    /// `maxPathspecChunks`, or a git failure, falls back to one unscoped `git ls-files` filtered
+    /// in memory; only a failure of that too (not a repository) walks the disk.
     public static func list(
         root: String, scope: Set<String>? = nil, git: GitRunner = GitRunner()
     ) async -> LaneListing {
-        var args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+        var narrowed: [String] = []
         if let scope {
-            let narrowed = scope.filter { !$0.isEmpty }.sorted()
+            narrowed = scope.filter { !$0.isEmpty }.sorted()
             if narrowed.isEmpty { return LaneListing(paths: [], base: await head(root, git), scope: scope) }
-            args += ["--"] + narrowed.map { ":(literal)" + $0 }
         }
         let paths: Set<String>
-        if let result = try? await git.run(args, in: root, timeout: 120), result.ok {
-            paths = Set(result.stdout.split(separator: "\0").map(String.init).filter {
-                !$0.isEmpty && !isGitInternal($0)
-            })
+        if let listed = await gitListing(root, scope: scope, narrowed: narrowed, git: git) {
+            paths = listed
         } else {
             paths = walk(root, scope: scope)
         }
         return LaneListing(paths: paths, base: await head(root, git), scope: scope)
+    }
+
+    private static let lsFilesArguments = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+
+    /// The listing git gives, or nil when it can give none.
+    private static func gitListing(
+        _ root: String, scope: Set<String>?, narrowed: [String], git: GitRunner
+    ) async -> Set<String>? {
+        guard let scope else {
+            switch await lsFiles(lsFilesArguments, in: root, git: git) {
+            case .success(let paths): return paths
+            case .failure(let reason):
+                laneListLog.warning("LANELIST ls-files failed (\(reason.text, privacy: .public)); walking \(root, privacy: .public)")
+                return nil
+            }
+        }
+        let chunks = pathspecChunks(narrowed)
+        var fallback = ""
+        if chunks.count > maxPathspecChunks {
+            fallback = "scope of \(narrowed.count) paths needs \(chunks.count) pathspec chunks (cap \(maxPathspecChunks))"
+        } else {
+            var union = Set<String>()
+            let deadline = Date().addingTimeInterval(gitListTimeout)
+            for chunk in chunks {
+                let args = lsFilesArguments + ["--"] + chunk.map { ":(literal)" + $0 }
+                switch await lsFiles(
+                    args, in: root, git: git, timeout: max(1, deadline.timeIntervalSinceNow))
+                {
+                case .success(let paths): union.formUnion(paths)
+                case .failure(let reason):
+                    fallback = "scoped ls-files of \(narrowed.count) paths failed (\(reason.text))"
+                }
+                if !fallback.isEmpty { break }
+            }
+            if fallback.isEmpty { return union }
+        }
+        switch await lsFiles(lsFilesArguments, in: root, git: git) {
+        case .success(let all):
+            laneListLog.notice("LANELIST \(fallback, privacy: .public); filtered an unscoped ls-files of \(root, privacy: .public)")
+            let matcher = LaneScopeMatcher(scope)
+            return all.filter { matcher.contains($0) }
+        case .failure(let reason):
+            laneListLog.warning("LANELIST \(fallback, privacy: .public); unscoped ls-files failed too (\(reason.text, privacy: .public)); walking \(root, privacy: .public)")
+            return nil
+        }
+    }
+
+    /// `paths` in runs whose pathspecs (`:(literal)` prefix and separator included) stay within
+    /// `pathspecChunkBytes`, in order.
+    static func pathspecChunks(_ paths: [String]) -> [[String]] {
+        var chunks: [[String]] = []
+        var current: [String] = []
+        var bytes = 0
+        for path in paths {
+            let cost = path.utf8.count + ":(literal)".utf8.count + 1
+            if !current.isEmpty, bytes + cost > pathspecChunkBytes {
+                chunks.append(current)
+                current = []
+                bytes = 0
+            }
+            current.append(path)
+            bytes += cost
+        }
+        if !current.isEmpty { chunks.append(current) }
+        return chunks
+    }
+
+    private static func lsFiles(
+        _ args: [String], in root: String, git: GitRunner, timeout: TimeInterval = gitListTimeout
+    ) async -> Result<Set<String>, LaneListFailure> {
+        do {
+            let result = try await git.run(args, in: root, timeout: timeout)
+            guard result.ok else {
+                let detail = result.stderr.split(separator: "\n").first.map(String.init) ?? ""
+                return .failure(LaneListFailure(text: "exit \(result.status) \(detail)"))
+            }
+            return .success(Set(result.stdout.split(separator: "\0").map(String.init).filter {
+                !$0.isEmpty && !isGitInternal($0)
+            }))
+        } catch {
+            return .failure(LaneListFailure(text: "\(error)"))
+        }
     }
 
     private static func head(_ root: String, _ git: GitRunner) async -> String? {
@@ -113,20 +211,41 @@ public struct LaneCapturer: Sendable {
     }
 
     /// The listing outside a repository: every file and symlink, `.git/` excluded.
-    static func walk(_ root: String, scope: Set<String>?) -> Set<String> {
+    ///
+    /// With a `scope`, a path is tested against it before it is stat'ed, and a subtree that is
+    /// neither inside the scope nor on the way to a scope path is never descended into.
+    static func walk(
+        _ root: String, scope: Set<String>?,
+        fileType: (String) -> FileAttributeType? = { path in
+            (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
+        }
+    ) -> Set<String> {
         let fm = FileManager.default
+        let matcher = scope.map(LaneScopeMatcher.init)
         var result = Set<String>()
         guard let enumerator = fm.enumerator(atPath: root) else { return result }
-        while let next = enumerator.nextObject() as? String {
+        while let entry = enumerator.nextObject() as? String {
+            // The enumerator hands back bridged paths; compare and hash native ones.
+            var next = entry
+            next.makeContiguousUTF8()
+            // On Darwin, `skipDescendants()` after a regular file ends the rest of that directory's
+            // enumeration, so it is only called for a directory.
             if isGitInternal(next) {
-                enumerator.skipDescendants()
+                if enumerator.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                    enumerator.skipDescendants()
+                }
                 continue
             }
-            let type = (try? fm.attributesOfItem(atPath: root + "/" + next))?[.type] as? FileAttributeType
+            if let matcher, !matcher.contains(next) {
+                if !matcher.isAncestor(next),
+                    enumerator.fileAttributes?[.type] as? FileAttributeType == .typeDirectory
+                {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            let type = fileType(root + "/" + next)
             guard type == .typeRegular || type == .typeSymbolicLink else { continue }
-            if let scope, !scope.contains(where: { next == $0 || next.hasPrefix($0 + "/") }) {
-                continue
-            }
             result.insert(next)
         }
         return result
@@ -161,8 +280,9 @@ public struct LaneCapturer: Sendable {
         _ listing: LaneListing, withholding: Set<String> = []
     ) -> LaneCapture {
         let scope = listing.scope
+        let matcher = scope.map(LaneScopeMatcher.init)
         var candidates = listing.paths
-        for path in shadow.keys where Self.inScope(path, scope) { candidates.insert(path) }
+        for path in shadow.keys where matcher?.contains(path) ?? true { candidates.insert(path) }
         var capture = LaneCapture()
         var removed: [String: LaneEntry] = [:]
         var written: [(String, LaneEntry, [String: Data])] = []
@@ -228,8 +348,9 @@ public struct LaneCapturer: Sendable {
     /// exactly these before anything is streamed.
     public func changedPaths(_ listing: LaneListing) -> Set<String> {
         let scope = listing.scope
+        let matcher = scope.map(LaneScopeMatcher.init)
         var candidates = listing.paths
-        for path in shadow.keys where Self.inScope(path, scope) { candidates.insert(path) }
+        for path in shadow.keys where matcher?.contains(path) ?? true { candidates.insert(path) }
         var changed = Set<String>()
         for path in candidates {
             let previous = shadow[path]
@@ -244,11 +365,6 @@ public struct LaneCapturer: Sendable {
             changed.insert(path)
         }
         return changed
-    }
-
-    private static func inScope(_ path: String, _ scope: Set<String>?) -> Bool {
-        guard let scope else { return true }
-        return scope.contains { path == $0 || path.hasPrefix($0 + "/") }
     }
 
     /// Records that this host itself wrote `digest` at `path` (a lane apply), so the next capture
@@ -336,5 +452,80 @@ public struct LaneCapturer: Sendable {
             let chunk = data.subdata(in: range)
             return (key.chunkID(chunk), chunk)
         }
+    }
+}
+
+/// Why a `git ls-files` listing did not succeed, for the one line that names the fallback.
+struct LaneListFailure: Error {
+    let text: String
+}
+
+/// Whether a path is inside a watcher scope: the path is a scope entry or lies under one. The
+/// entries are a set and a path is tested through its own ancestors, so a test costs the path's
+/// depth, not the scope's size.
+struct LaneScopeMatcher: Sendable {
+    private let entries: Set<String>
+    /// Every proper ancestor directory of an entry: where a walk must keep descending.
+    private let ancestors: Set<String>
+
+    init(_ scope: Set<String>) {
+        entries = scope
+        var ancestors = Set<String>()
+        for entry in scope {
+            Self.forEachPrefix(of: entry) { ancestors.insert($0); return false }
+        }
+        self.ancestors = ancestors
+    }
+
+    /// The same answer as `scope.contains { path == $0 || path.hasPrefix($0 + "/") }`.
+    func contains(_ path: String) -> Bool {
+        if entries.isEmpty { return false }
+        if entries.contains(path) { return true }
+        return Self.forEachPrefix(of: path) { entries.contains($0) }
+    }
+
+    /// Whether `path` is a proper ancestor directory of some entry.
+    func isAncestor(_ path: String) -> Bool { ancestors.contains(path) }
+
+    /// Calls `body` with each prefix of `path` that ends before a `/`, shortest first, stopping at
+    /// the first `true`. Splits on characters, as `hasPrefix` compares them.
+    @discardableResult
+    private static func forEachPrefix(of path: String, _ body: (String) -> Bool) -> Bool {
+        var index = path.startIndex
+        while index < path.endIndex {
+            if path[index] == "/" && body(String(path[..<index])) { return true }
+            index = path.index(after: index)
+        }
+        return false
+    }
+}
+
+/// An async counting semaphore bounding how many lane listings run at once: each is a git
+/// process, plus a disk walk when git cannot answer, and one per served lane at the same moment
+/// can occupy every core. Waiters are served first come, first served.
+public actor LaneCaptureGate {
+    /// The gate the node's lane captures share.
+    public static let shared = LaneCaptureGate(limit: 3)
+
+    public let limit: Int
+    private var running = 0
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// The most captures that ever ran together. Read by tests.
+    public private(set) var peak = 0
+
+    public init(limit: Int) { self.limit = max(1, limit) }
+
+    /// Runs `body` once fewer than `limit` others are running.
+    public func run<T: Sendable>(_ body: @Sendable () async -> T) async -> T {
+        if running >= limit {
+            // A finishing run hands its slot straight to the head waiter.
+            await withCheckedContinuation { waiting.append($0) }
+        } else {
+            running += 1
+        }
+        peak = max(peak, running)
+        let result = await body()
+        if waiting.isEmpty { running -= 1 } else { waiting.removeFirst().resume() }
+        return result
     }
 }
