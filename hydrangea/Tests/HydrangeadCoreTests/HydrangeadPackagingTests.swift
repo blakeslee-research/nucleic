@@ -45,6 +45,7 @@ import Glibc
         #expect(unit["StateDirectoryMode"] == ["0700"])
         #expect(unit["RuntimeDirectory"] == ["hydrangead"])
         #expect(unit["RuntimeDirectoryMode"] == ["0710"])
+        #expect(unit["LimitNOFILE"] == ["65536"])
         // The base unit is the ordinary-user host: no delegation, no capabilities.
         #expect(unit["Delegate"] == nil)
         #expect(unit["AmbientCapabilities"] == nil)
@@ -62,6 +63,8 @@ import Glibc
         ] {
             #expect(dropIn[restriction] == nil, "the drop-in must not set \(restriction)")
         }
+        // The file limit is the base unit's; the drop-in inherits it rather than overriding it.
+        #expect(dropIn["LimitNOFILE"] == nil)
     }
 
     @Test("the packaged configuration decodes and matches the unit's directories and the rung 2 writer")
@@ -99,6 +102,10 @@ import Glibc
         #expect(arguments.dropFirst().first == "--config")
         #expect(arguments.last == "/usr/local/etc/hydrangead/config.json")
         #expect(plist["RunAtLoad"] as? Bool == true)
+        for limits in ["SoftResourceLimits", "HardResourceLimits"] {
+            let resources = plist[limits] as? [String: Any]
+            #expect(resources?["NumberOfFiles"] as? Int == 65536, "\(limits)")
+        }
 
         let configuration = try JSONDecoder().decode(
             HydrangeadConfiguration.self,

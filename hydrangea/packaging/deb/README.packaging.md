@@ -12,6 +12,7 @@
 
 The postinst creates the `hydrangead` account and `/var/lib/hydrangead` (0700), then enables and
 (re)starts the unit when systemd is running.
+The unit sets `LimitNOFILE=65536`, because systemd's default of 1024 is too few descriptors for a daemon with many open transcripts, sockets and SQLite files.
 
 ## First use
 
