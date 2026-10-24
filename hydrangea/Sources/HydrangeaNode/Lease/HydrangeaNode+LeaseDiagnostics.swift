@@ -79,8 +79,8 @@ public struct HydrangeaLeaseDiagnostics: Sendable, Equatable {
 
 extension HydrangeaNode {
     /// The node's leases for a viewer: held (borrowed) and served (lent). Empty before either role
-    /// has started. A served lease without a lane checkout (no worktree) is not listed: the grantor
-    /// keeps no readable record of it outside its private table (a follow-up for its owner).
+    /// has started. Served rows cover every lease the grantor lends, with or without a lane
+    /// checkout, oldest grant first.
     public func leaseDiagnostics() async -> HydrangeaLeaseDiagnostics {
         // An immutable, Sendable snapshot: the grantor's closures below run across isolation.
         var counts: [UUID: Int] = [:]
@@ -105,15 +105,15 @@ extension HydrangeaNode {
         }
         if let grantor = leaseGrantor {
             let device = serverDependencies.ownerDeviceIDProvider.value() ?? ""
-            func row(_ grant: HydrangeaLeaseLaneGrant, _ state: HydrangeaLeaseRow.State) -> HydrangeaLeaseRow {
+            diagnostics.served = await grantor.servedLeases().map { served in
                 HydrangeaLeaseRow(
-                    leaseID: grant.leaseID, role: .served, grantorDeviceID: device,
-                    borrowerDeviceID: grant.borrowerDeviceID, sessionID: grant.sessionID,
-                    state: state, parkedCount: parked[grant.leaseID] ?? 0)
+                    leaseID: served.lease.id, role: .served, grantorDeviceID: device,
+                    borrowerDeviceID: served.borrower, sessionID: served.session,
+                    workspaceClass: served.lease.local.workspace.workspaceClass.rawValue,
+                    kind: served.lease.local.kind.rawValue, architecture: served.lease.architecture,
+                    state: served.state, grantedAt: served.lease.grantedAt,
+                    parkedCount: parked[served.lease.id] ?? 0)
             }
-            diagnostics.served =
-                await grantor.laneGrants().map { row($0, .active) }
-                + grantor.warmLaneGrants().map { row($0, .warmForAdoption) }
         }
         return diagnostics
     }

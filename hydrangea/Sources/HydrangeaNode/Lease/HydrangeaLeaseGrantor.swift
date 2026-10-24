@@ -341,6 +341,32 @@ actor HydrangeaLeaseGrantor {
 
     var leaseCount: Int { table.entries.count }
     func entry(_ leaseID: UUID) -> WorkspaceLeaseGrantorTable.Entry? { table.entry(leaseID) }
+    /// One lease the grantor lends, as ``servedLeases()`` reports it.
+    struct HydrangeaServedLease: Sendable, Equatable {
+        let lease: MeshWorkspaceLease
+        let session: SessionID
+        let borrower: String
+        let state: HydrangeaLeaseRow.State
+        let runningCount: Int
+        /// Whether the workspace is a lane checkout of the owner's session (a worktree lease).
+        let hasLane: Bool
+    }
+
+    /// Every lease in the table, oldest grant first: what a viewer lists of the leases this node
+    /// lends, with or without a lane checkout. An orphaned lease still counts as active; a fenced
+    /// one is warm for adoption.
+    func servedLeases() -> [HydrangeaServedLease] {
+        table.entries.values.sorted {
+            ($0.lease.grantedAt, $0.lease.id.uuidString) < ($1.lease.grantedAt, $1.lease.id.uuidString)
+        }.map { entry in
+            let state: HydrangeaLeaseRow.State
+            if case .fenced = entry.state { state = .warmForAdoption } else { state = .active }
+            return HydrangeaServedLease(
+                lease: entry.lease, session: entry.sessionID, borrower: entry.borrowerDeviceID,
+                state: state, runningCount: entry.running.count,
+                hasLane: laneInfo[entry.lease.id] != nil)
+        }
+    }
     func isAttached(_ borrower: String) -> Bool { borrowers[borrower]?.channel != nil }
     func channelID(of borrower: String) -> UUID? { borrowers[borrower]?.channel?.id }
     func bufferedBytes(leaseID: UUID, execID: UUID) -> Int {
