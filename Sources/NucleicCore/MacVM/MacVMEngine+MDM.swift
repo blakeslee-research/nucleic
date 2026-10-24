@@ -46,7 +46,9 @@ private enum MDMGuestTarget: Sendable {
 extension MacVMEngine {
     /// The provisioning share as the guest's automount surfaces it.
     nonisolated var provisionShareGuestPath: String {
-        Self.guestSharePath(os: .macOS, name: configuration.guestBranding.provisionShareName)
+        Self.guestSharePath(
+            os: .macOS, name: configuration.guestBranding.provisionShareName,
+            guest: configuration.guestBranding)
     }
 
     /// Outcome of an enrollment or push attempt, with a captured log for the provisioning STATUS line
@@ -470,19 +472,16 @@ extension MacVMEngine {
         "suppress-notifications.mobileconfig",
     ]
 
-    /// Resolve the complete built-in policy set from a packaged app first, then the source tree for
-    /// SwiftPM/development runs. A partial set is never accepted: silently omitting one policy would
-    /// turn a deterministic build failure back into a GUI prompt later in provisioning.
+    /// Resolve the complete built-in policy set from the first of `candidateDirectories` that holds
+    /// all of it (the host's ``HostAsset/mdmPolicyProfileDirectories``: a packaged app first, then
+    /// the source tree for development runs). A partial set is never accepted: silently omitting one
+    /// policy would turn a deterministic build failure back into a GUI prompt later in provisioning.
     static func builtInMDMPolicyProfileURLs(
-        bundleResourceURL: URL?, devRepoRoot: URL?, guest: VMGuestBranding
+        in candidateDirectories: [URL], guest: VMGuestBranding
     ) -> [URL]? {
         let names = builtInMDMPolicyProfileNames(guest)
         let fm = FileManager.default
-        let candidateDirectories = [
-            bundleResourceURL?.appendingPathComponent("macvm", isDirectory: true),
-            devRepoRoot?.appendingPathComponent("scripts/macos-notification-fix", isDirectory: true),
-        ]
-        for directory in candidateDirectories.compactMap({ $0 }) {
+        for directory in candidateDirectories {
             let urls = names.map { directory.appendingPathComponent($0) }
             if urls.allSatisfy({ fm.isReadableFile(atPath: $0.path) }) { return urls }
         }
@@ -609,8 +608,8 @@ extension MacVMEngine {
     /// Load the exact policy payloads to queue during Mode A enrollment, bound to the actual agent.
     func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
         guard let urls = Self.builtInMDMPolicyProfileURLs(
-            bundleResourceURL: Bundle.main.resourceURL,
-            devRepoRoot: Self.devRepoRoot(), guest: configuration.guestBranding)
+            in: configuration.assetLocator(.mdmPolicyProfileDirectories),
+            guest: configuration.guestBranding)
         else {
             throw MDMBringUpError.missingPolicyAssets(
                 Self.builtInMDMPolicyProfileNames(configuration.guestBranding))

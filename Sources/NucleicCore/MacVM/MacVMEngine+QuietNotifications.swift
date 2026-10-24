@@ -23,16 +23,10 @@ extension MacVMEngine {
         Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.notifications")
     }
 
-    /// The bundled `scripts/macvm-quiet-notifications.sh` (packaged under `Resources/macvm/`), or, for a
-    /// dev/SwiftPM run, the copy in the source tree. Mirrors ``resolvePolicyGrantsScript()``.
+    /// `macvm-quiet-notifications.sh`, wherever the host ships it (``Configuration/assetLocator``).
+    /// Mirrors ``resolvePolicyGrantsScript()``.
     func resolveQuietNotificationsScript() -> URL? {
-        if let bundled = Bundle.main.resourceURL?
-            .appendingPathComponent("macvm/macvm-quiet-notifications.sh"),
-            FileManager.default.fileExists(atPath: bundled.path)
-        {
-            return bundled
-        }
-        return Self.devRepoRoot()?.appendingPathComponent("scripts/macvm-quiet-notifications.sh")
+        configuration.assetLocator(.quietNotificationsScript).first
     }
 
     // MARK: - Pure helpers (unit-tested)

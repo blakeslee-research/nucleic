@@ -66,7 +66,7 @@ public struct MacVMBundle: Sendable, Equatable {
 
     /// True when every artifact needed to boot `os` is present. A macOS guest needs the Mac platform
     /// identity + NVRAM + disk; a Linux guest needs the kernel + initrd + rootfs disk.
-    public func isComplete(for os: GuestOS) -> Bool {
+    public func isComplete(for os: WorkspaceGuestOS) -> Bool {
         let fm = FileManager.default
         let required: [URL]
         switch os {
@@ -88,7 +88,7 @@ extension MacVMEngine {
     /// pointer to the explicit build path — the ~14 GB install + toolchain provisioning is a deliberate
     /// one-time action (Settings ▸ Virtual Machines ▸ Build base image, `macvm-spike`, or
     /// `scripts/build-macos-base.sh`), never a surprise on an agent's first turn.
-    func ensureBaseBundle(for os: GuestOS = .macOS) async throws -> MacVMBundle {
+    func ensureBaseBundle(for os: WorkspaceGuestOS = .macOS) async throws -> MacVMBundle {
         if os == .linux { return try ensureLinuxBaseBundle() }
         if let prebuilt = configuration.settings.prebuiltBasePath(for: .macOS) {
             let bundle = MacVMBundle(root: URL(fileURLWithPath: prebuilt))
@@ -271,7 +271,7 @@ extension MacVMEngine {
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
     /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
     /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
-    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: GuestOS = .macOS) throws -> String {
+    func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: WorkspaceGuestOS = .macOS) throws -> String {
         let fm = FileManager.default
         do {
             try? fm.removeItem(at: dest.root)
@@ -320,23 +320,26 @@ extension MacVMEngine {
     /// objects — no engine-actor state — so both the actor and the main-actor GUI window (the Recovery
     /// helper) can build a config from the same code without crossing isolation.
     public nonisolated static func makeConfiguration(
-        bundle: MacVMBundle, os: GuestOS = .macOS, cpus: Int, memoryGiB: Int, mac: String,
-        mounts: [MacVMSpec.Mount]
+        bundle: MacVMBundle, os: WorkspaceGuestOS = .macOS, cpus: Int, memoryGiB: Int, mac: String,
+        mounts: [MacVMSpec.Mount], guest: VMGuestBranding
     ) throws -> VZVirtualMachineConfiguration {
         switch os {
         case .macOS:
             return try makeMacConfiguration(
-                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts,
+                guest: guest)
         case .linux:
             return try makeLinuxConfiguration(
-                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts)
+                bundle: bundle, cpus: cpus, memoryGiB: memoryGiB, mac: mac, mounts: mounts,
+                guest: guest)
         }
     }
 
     /// Assemble the config for a **macOS** guest (the original ``makeConfiguration`` body): the Mac
     /// platform + `VZMacOSBootLoader` + `VZMac*` graphics/keyboard/trackpad.
     public nonisolated static func makeMacConfiguration(
-        bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
+        bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount],
+        guest: VMGuestBranding
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
         config.platform = try loadMacPlatform(bundle: bundle)
@@ -384,7 +387,8 @@ extension MacVMEngine {
                 let directory = VZSharedDirectory(
                     url: URL(fileURLWithPath: m.host), readOnly: m.readOnly)
                 if directMacOSMount(m) {
-                    let fs = VZVirtioFileSystemDeviceConfiguration(tag: macOSShareTag(index: index))
+                    let fs = VZVirtioFileSystemDeviceConfiguration(
+                        tag: guest.macOSMountTag(index: index))
                     fs.share = VZSingleDirectoryShare(directory: directory)
                     devices.append(fs)
                 } else {
@@ -577,9 +581,10 @@ extension MacVMEngine {
                 bundle: tmpBundle,
                 cpus: max(requirements.minimumSupportedCPUCount, configuration.settings.hardware.defaultCPUs),
                 memoryGiB: configuration.settings.hardware.defaultMemoryGiB,
-                mac: installMAC, mounts: [])
+                mac: installMAC, mounts: [], guest: configuration.guestBranding)
 
-            let instance = MacVMInstance(configuration: config, label: "base-install")
+            let instance = MacVMInstance(configuration: config, label: "base-install",
+                queueLabelPrefix: configuration.queueLabelPrefix)
             try await instance.installMacOS(restoreImageURL: restoreURL) { [weak self] fraction in
                 Task { await self?.setBaseProgress(.init(phase: .installing, fraction: fraction)) }
             }

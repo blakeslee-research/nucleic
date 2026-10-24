@@ -123,16 +123,10 @@ extension MacVMEngine {
         return scan
     }
 
-    /// The bundled `scripts/macvm-policy-grants.sh` (packaged under `Resources/macvm/`), or, for a
-    /// dev/SwiftPM run, the copy in the source tree. Mirrors ``resolveProvisionScript()``.
+    /// `macvm-policy-grants.sh`, wherever the host ships it (``Configuration/assetLocator``). Mirrors
+    /// ``resolveProvisionScript()``.
     func resolvePolicyGrantsScript() -> URL? {
-        if let bundled = Bundle.main.resourceURL?
-            .appendingPathComponent("macvm/macvm-policy-grants.sh"),
-            FileManager.default.fileExists(atPath: bundled.path)
-        {
-            return bundled
-        }
-        return Self.devRepoRoot()?.appendingPathComponent("scripts/macvm-policy-grants.sh")
+        configuration.assetLocator(.policyGrantsScript).first
     }
 
     // MARK: - Pure helpers (unit-tested)
@@ -325,8 +319,9 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: Self.randomMAC(), mounts: [])
-        let instance = MacVMInstance(configuration: config, label: Self.baseRecoverySurfaceName)
+            mac: Self.randomMAC(), mounts: [], guest: configuration.guestBranding)
+        let instance = MacVMInstance(configuration: config, label: Self.baseRecoverySurfaceName,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         do {
             try await instance.startInRecovery()
         } catch {
@@ -739,9 +734,10 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: Self.randomMAC(), mounts: [])
+            mac: Self.randomMAC(), mounts: [], guest: configuration.guestBranding)
         let instance = MacVMInstance(
-            configuration: config, label: Self.basePolicyGrantsSurfaceName)
+            configuration: config, label: Self.basePolicyGrantsSurfaceName,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         do {
             try await instance.start()
         } catch {

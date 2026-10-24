@@ -229,8 +229,8 @@ import UniformTypeIdentifiers
     }
 
     @Test func macShareTagsAreStableShortAndDirectMountPolicyHonorsOptOut() {
-        #expect(MacVMEngine.macOSShareTag(index: 0) == "nucleic-mount-0")
-        #expect(MacVMEngine.macOSShareTag(index: 123).utf8.count < 36)
+        #expect(VMGuestBranding.nucleic.macOSMountTag(index: 0) == "nucleic-mount-0")
+        #expect(VMGuestBranding.nucleic.macOSMountTag(index: 123).utf8.count < 36)
         #expect(MacVMEngine.directMacOSMount(
             MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)))
         #expect(!MacVMEngine.directMacOSMount(
@@ -1827,9 +1827,9 @@ import UniformTypeIdentifiers
         #expect(script.contains("/bin/ls '\(mountPoint)' >/dev/null 2>&1"))
         #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
         // Each leg reports its own marker, so a partial failure names what broke.
-        #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))
-        #expect(script.contains(MacVMEngine.ReadinessMarker.hydrashell))
-        #expect(script.contains(MacVMEngine.ReadinessMarker.exec))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).mounted))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).hydrashell))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).exec))
         #expect(script.contains(MacVMEngine.guestHydrashellPath))
     }
 
@@ -3490,7 +3490,23 @@ extension MacVMEngine {
 
     static func builtInMDMPolicyProfileURLs(bundleResourceURL: URL?, devRepoRoot: URL?) -> [URL]? {
         builtInMDMPolicyProfileURLs(
-            bundleResourceURL: bundleResourceURL, devRepoRoot: devRepoRoot, guest: .nucleic)
+            in: nucleicMDMPolicyProfileDirectories(
+                bundleResourceURL: bundleResourceURL, devRepoRoot: devRepoRoot),
+            guest: .nucleic)
+    }
+
+    static func screenshotCommand() -> String { screenshotCommand(guest: .nucleic) }
+
+    static func linuxLaunchBinaryCommand(
+        candidates: [String], url: String? = nil, args: [String] = []
+    ) -> String {
+        linuxLaunchBinaryCommand(
+            candidates: candidates, url: url, args: args,
+            desktopUser: VMGuestBranding.nucleic.guestPaths.linuxDesktopUser)
+    }
+
+    static func baseReadinessScript(mountPoint: String, mountScript: String) -> String {
+        baseReadinessScript(mountPoint: mountPoint, mountScript: mountScript, guest: .nucleic)
     }
 
     static func policyProfiles(_ profiles: [Data], agentCodeRequirement: String) throws -> [Data] {
@@ -3506,6 +3522,16 @@ extension MacVMEngine {
 
     static func minimalAgentBootstrapScript(user: String) -> String {
         minimalAgentBootstrapScript(user: user, guest: .nucleic, branding: baseImageBranding)
+    }
+
+    static func hostPathRecreationScript(
+        os: GuestOS, mounts: [MacVMSpec.Mount], forceRemount: Bool = false
+    ) -> String? {
+        hostPathRecreationScript(os: os, mounts: mounts, guest: .nucleic, forceRemount: forceRemount)
+    }
+
+    static func bootstrapCacheName(initScript: Data?) -> String {
+        bootstrapCacheName(initScript: initScript, guest: .nucleic)
     }
     #endif
 }

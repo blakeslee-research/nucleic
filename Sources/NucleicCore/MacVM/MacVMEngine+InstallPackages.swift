@@ -102,8 +102,9 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: base, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: Self.randomMAC(), mounts: [])
-        let instance = MacVMInstance(configuration: config, label: "base-pkg-install")
+            mac: Self.randomMAC(), mounts: [], guest: configuration.guestBranding)
+        let instance = MacVMInstance(configuration: config, label: "base-pkg-install",
+            queueLabelPrefix: configuration.queueLabelPrefix)
         do {
             try await instance.start()
         } catch {

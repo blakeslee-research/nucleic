@@ -50,8 +50,8 @@ extension MacVMEngine {
 
     /// The probe share, built in ONE place: the VM configuration and the in-guest mount script must
     /// describe the same mount, and the virtiofs tag is derived from the mount's index in the
-    /// configuration's array (``macOSShareTag(index:)``) — so a second construction that drifted in
-    /// order or flags would mount the wrong device, or none. Callers pass it to
+    /// configuration's array (``VMGuestBranding/macOSMountTag(index:)``) — so a second construction
+    /// that drifted in order or flags would mount the wrong device, or none. Callers pass it to
     /// `makeConfiguration(mounts:)` as the sole mount and to `hostPathRecreationScript` unchanged.
     static func consentProbeMount(
         hostDirectory: String, user: String, guest: VMGuestBranding
@@ -381,8 +381,9 @@ extension MacVMEngine {
             let config = try Self.makeConfiguration(
                 bundle: bundle, cpus: configuration.settings.hardware.cpus,
                 memoryGiB: configuration.settings.hardware.memoryGiB,
-                mac: Self.randomMAC(), mounts: [mount])
-            instance = MacVMInstance(configuration: config, label: Self.baseConsentSurfaceName)
+                mac: Self.randomMAC(), mounts: [mount], guest: configuration.guestBranding)
+            instance = MacVMInstance(configuration: config, label: Self.baseConsentSurfaceName,
+                queueLabelPrefix: configuration.queueLabelPrefix)
             do {
                 try await instance.start()
             } catch {
@@ -587,7 +588,8 @@ extension MacVMEngine {
     ///   still prompt, which is exactly how a stamped-but-broken base shipped once already.
     private func shareTouchGranted(instance: MacVMInstance, hostPath: String) async throws -> Bool {
         let mount = consentProbeMount(hostDirectory: hostPath)
-        let mountScript = Self.hostPathRecreationScript(os: .macOS, mounts: [mount]) ?? ""
+        let mountScript = Self.hostPathRecreationScript(
+            os: .macOS, mounts: [mount], guest: configuration.guestBranding) ?? ""
         let body = mountScript + "\n"
             + "/bin/ls \(Self.shQuote(Self.macOSMountPoint(mount))) >/dev/null 2>&1 && echo GRANTED"
         let channel = try await openExecChannel(

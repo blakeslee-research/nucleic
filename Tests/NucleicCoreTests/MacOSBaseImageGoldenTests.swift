@@ -171,7 +171,8 @@ struct MacOSBaseImageGoldenTests {
             as: "provision-bootstrap.sh")
         try Self.pin(
             Self.text(MacVMEngine.provisionBootstrapScript(
-                user: "agent", mountTag: MacVMEngine.macOSShareTag(index: 0), guest: .nucleic)),
+                user: "agent", mountTag: VMGuestBranding.nucleic.macOSMountTag(index: 0),
+                guest: .nucleic)),
             as: "provision-bootstrap-remount.sh")
         try Self.pin(
             Self.text(MacVMEngine.minimalAgentBootstrapScript(
@@ -264,7 +265,9 @@ struct MacOSBaseImageGoldenTests {
     /// that runs the quiet-notification seal script.
     @Test func thePolicyAndQuietNotificationPayloadsAreUnchanged() throws {
         let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
-            bundleResourceURL: nil, devRepoRoot: Self.repoRoot, guest: .nucleic))
+            in: MacVMEngine.nucleicMDMPolicyProfileDirectories(
+                bundleResourceURL: nil, devRepoRoot: Self.repoRoot),
+            guest: .nucleic))
         let profiles = try MacVMEngine.policyProfiles(
             urls.map { try Data(contentsOf: $0) },
             agentCodeRequirement: #"identifier "golden.agent" and anchor apple generic"#,

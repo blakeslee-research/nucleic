@@ -75,64 +75,28 @@ extension MacVMEngine {
         return flags
     }
 
-    // MARK: - Provisioning-asset resolution (bundled in the app; dev fallback to the source tree)
+    // MARK: - Provisioning-asset resolution (the host's ``Configuration/assetLocator``)
 
-    /// The staged `scripts/provision-macos-guest.sh` — bundled into the app under `Resources/macvm/`
-    /// (`scripts/package-app.sh`), or, for a dev/SwiftPM run, the copy in the source tree.
+    /// The full provisioner `provision-macos-guest.sh`, wherever the host ships it.
     func resolveProvisionScript() -> URL? {
-        if let bundled = Bundle.main.resourceURL?
-            .appendingPathComponent("macvm/provision-macos-guest.sh"),
-            FileManager.default.fileExists(atPath: bundled.path)
-        {
-            return bundled
-        }
-        return Self.devRepoRoot()?.appendingPathComponent("scripts/provision-macos-guest.sh")
+        configuration.assetLocator(.macOSProvisionScript).first
     }
 
-    /// The signed `NucleicVMAgent.app` to bake in — bundled under `Resources/macvm/`, or, for a dev
-    /// run, the `scripts/build-vm-agent.sh` output (built on demand if absent). `nil` is fatal to a
-    /// recipe-v8 base: this agent is the control plane used for mandatory Mode A enrollment.
+    /// The signed native guest agent to bake in (``VMGuestBranding/GuestAgent/appBundleName``).
+    /// `nil` is fatal to a recipe-v8 base: this agent is the control plane used for mandatory Mode A
+    /// enrollment.
     func resolveVMAgentApp() -> URL? {
-        if let bundled = Bundle.main.resourceURL?
-            .appendingPathComponent("macvm/NucleicVMAgent.app"),
-            FileManager.default.fileExists(atPath: bundled.path)
-        {
-            return bundled
-        }
-        guard let root = Self.devRepoRoot() else { return nil }
-        let dist = root.appendingPathComponent("guest/NucleicVMAgent/dist/NucleicVMAgent.app")
-        if FileManager.default.fileExists(atPath: dist.path) { return dist }
-        // Dev convenience: build it once via the same script the packaging step uses.
-        let build = Process()
-        build.executableURL = URL(fileURLWithPath: "/bin/bash")
-        build.arguments = [root.appendingPathComponent("scripts/build-vm-agent.sh").path]
-        build.standardOutput = Pipe()
-        build.standardError = Pipe()
-        try? build.run()
-        build.waitUntilExit()
-        return FileManager.default.fileExists(atPath: dist.path) ? dist : nil
+        configuration.assetLocator(.macOSAgentApp).first
     }
 
-    /// The universal `hydrashell` binary to bake into the guest (docs/HYDRASHELL.md §7.5) — bundled under
-    /// `Resources/macvm/` (`scripts/package-app.sh`, which now *fails* rather than shipping without
-    /// it), or, for a dev run, the `scripts/build-hydrashell-macos.sh` output.
+    /// The universal `hydrashell` binary to bake into the guest (docs/HYDRASHELL.md §7.5).
     ///
     /// `nil` is a **fatal** condition for a base build, not a degradation: hydrashell is the only shell
     /// the guest exec surface runs (§7.5 — locked), so a base without it has a dead exec surface and
     /// `provisionBase` refuses to provision one (the provisioner's Phase 5⅓ aborts in-guest for the
     /// same reason). The superseded "no binary, no swap" posture silently produced zsh guests.
-    /// Unlike the VM agent there is deliberately no build-on-demand fallback: a silent multi-minute
-    /// cargo build inside provisioning (on hosts that mostly have no Rust toolchain) is worse than
-    /// failing fast with a message that names the fix.
     func resolveHydrashellBinary() -> URL? {
-        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("macvm/hydrashell"),
-            FileManager.default.isExecutableFile(atPath: bundled.path)
-        {
-            return bundled
-        }
-        guard let root = Self.devRepoRoot() else { return nil }
-        let dist = root.appendingPathComponent("hydrangea/shell/dist/macos/hydrashell")
-        return FileManager.default.isExecutableFile(atPath: dist.path) ? dist : nil
+        configuration.assetLocator(.hydrashell).first
     }
 
     /// The LaunchAgent plist that rides alongside the agent app (same directory as `resolveVMAgentApp`).
@@ -140,21 +104,6 @@ extension MacVMEngine {
         let plist = app.deletingLastPathComponent()
             .appendingPathComponent(configuration.guestBranding.agent.launchAgentPlistName)
         return FileManager.default.fileExists(atPath: plist.path) ? plist : nil
-    }
-
-    /// Locate the repo root from this source file (dev/SwiftPM runs only): ascend until
-    /// `scripts/provision-macos-guest.sh` is found. `nil` from a shipped app (no source tree).
-    static func devRepoRoot() -> URL? {
-        var dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-        for _ in 0..<6 {
-            if FileManager.default.fileExists(
-                atPath: dir.appendingPathComponent("scripts/provision-macos-guest.sh").path)
-            {
-                return dir
-            }
-            dir = dir.deletingLastPathComponent()
-        }
-        return nil
     }
 }
 
@@ -406,7 +355,7 @@ extension MacVMEngine {
         user: String, guest: VMGuestBranding, branding: MacOSBaseImageBranding
     ) -> String {
         let agent = guest.agent
-        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName, guest: guest)
         let plist = agent.launchAgentPlistPath
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
         return """
@@ -709,9 +658,10 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: Self.randomMAC(), mounts: [mount])
+            mac: Self.randomMAC(), mounts: [mount], guest: configuration.guestBranding)
         let instance = MacVMInstance(
-            configuration: config, label: Self.baseMinimalAgentSurfaceName)
+            configuration: config, label: Self.baseMinimalAgentSurfaceName,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseMinimalAgentSurfaceName, os: .macOS,
             activity: "Installing minimal exec agent…", booting: true)
@@ -986,7 +936,7 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: mac, mounts: [entryMount])
+            mac: mac, mounts: [entryMount], guest: configuration.guestBranding)
 
         let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName(guest))
         try Self.provisionBootstrapScript(user: user, mountTag: nil, guest: guest).write(
@@ -994,7 +944,8 @@ extension MacVMEngine {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
 
         let instance = MacVMInstance(
-            configuration: config, label: Self.baseProvisionSurfaceName)
+            configuration: config, label: Self.baseProvisionSurfaceName,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.baseProvisionSurfaceName, os: .macOS,
             activity: "Provisioning…", booting: true)
@@ -1216,7 +1167,7 @@ extension MacVMEngine {
         await pause(0.5)
         // Run the staged bootstrap from the automount — the only share path allowed before the MDM
         // Network Volumes policy has been installed and verified.
-        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName, guest: guest)
         let command = " /bin/bash '\(entry)/\(bootstrapScriptName(guest))'"
         await surface.send(name: name, .text(command))
         await surface.send(name: name, .key(chord: "return"))
@@ -1238,7 +1189,7 @@ extension MacVMEngine {
     ) -> String {
         let agent = guest.agent
         let mountPoint = mountPoint ?? guest.provisionMountPoint
-        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName, guest: guest)
         // Best effort, and verified before it's adopted: an unmountable device, or one that somehow
         // isn't this share, leaves SHARE on the automount and the build proceeds exactly as before.
         let remount = mountTag.map { tag in

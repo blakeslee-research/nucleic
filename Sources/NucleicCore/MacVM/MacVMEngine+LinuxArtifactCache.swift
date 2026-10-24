@@ -1,4 +1,5 @@
 import Foundation
+import enum HydrangeaWorkspacesDarwin.OCIBlobArtifact
 
 // Upstream-pinned caching for the Linux base's downloaded artifacts (docs/LINUX_VM.md §artifact cache).
 //
@@ -67,7 +68,8 @@ extension MacVMEngine {
 
         let upstream: String?
         do {
-            upstream = try await OCIArtifact.resolveLayerDigest(imageRef: ref)
+            upstream = try await OCIBlobArtifact.resolveLayerDigest(
+                imageRef: ref, credential: configuration.artifactCredentials?.credential(for: ref))
         } catch {
             guard have else { throw error }
             return cache  // offline (or registry down) with a copy in hand: use it.
@@ -84,7 +86,9 @@ extension MacVMEngine {
             at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
         baseProgress = MacVMBaseProgress(
             phase: .downloadingRestoreImage, fraction: nil, detail: "Downloading \(label)")
-        let digest = try await OCIArtifact.fetchSingleBlob(imageRef: ref, to: cache)
+        let digest = try await OCIBlobArtifact.fetchSingleBlob(
+            imageRef: ref, to: cache,
+            credential: configuration.artifactCredentials?.credential(for: ref))
         Self.writeUpstreamStamp(digest, for: cache)
         return cache
     }

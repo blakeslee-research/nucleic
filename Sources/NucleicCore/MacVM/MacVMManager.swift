@@ -767,7 +767,7 @@ public actor MacVMManager {
 
     /// The engine's base-image host port, for ``NucleicWorkspaceHost/macOSBaseImageHost(_:)``
     /// (C1 M3 routing).
-    public nonisolated var baseImageHost: NucleicMacOSBaseImageHost { engine.baseImageHost }
+    public nonisolated var baseImageHost: any MacOSBaseImageHostPort { engine.baseImageHost }
 
     /// The engine's base-image provisioner, for ``NucleicWorkspaceHost/baseImageProvisioner(_:)``.
     public nonisolated var baseImageProvisioner: any VMBaseImageProvisioner {

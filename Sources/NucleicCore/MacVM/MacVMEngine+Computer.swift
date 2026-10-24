@@ -221,7 +221,7 @@ extension MacVMEngine {
             guard let tx = x, let ty = y else {
                 return (nil, "left_click_drag requires x and y (the drag target).")
             }
-            let start = await surfaceCursorBounded(name: name) ?? Point(x: tx, y: ty)
+            let start = await surfaceCursorBounded(name: name) ?? VMSurfacePoint(x: tx, y: ty)
             guard await sendSurfaceInputBounded(
                 name: name, .drag(fromX: start.x, fromY: start.y, toX: tx, toY: ty))
             else { return surfaceActionTimedOut(action) }
@@ -252,9 +252,9 @@ extension MacVMEngine {
             // targeted), else the last known pointer, else the screen centre. The surface moves the
             // guest pointer there first — a wheel event carries no coordinates of its own, so the guest
             // routes it to whatever view the pointer happens to be over.
-            var pos = x.flatMap { px in y.map { Point(x: px, y: $0) } }
+            var pos = x.flatMap { px in y.map { VMSurfacePoint(x: px, y: $0) } }
             if pos == nil { pos = await surfaceCursorBounded(name: name) }
-            let target = pos ?? Point(x: 960, y: 600)
+            let target = pos ?? VMSurfacePoint(x: 960, y: 600)
             let scroll = MacVMSurfaceInput.scroll(x: target.x, y: target.y, dx: dx, dy: dy)
             guard await sendSurfaceInputBounded(name: name, scroll) else {
                 return surfaceActionTimedOut(action)
@@ -268,7 +268,9 @@ extension MacVMEngine {
             // macOS launches an `.app` by name via `open -a`; the Linux desktop has no `open`, so run
             // the named binary in the guest's GUI session instead (see `linuxLaunchBinaryCommand`).
             let launch = (live[name]?.os == .linux)
-                ? Self.linuxLaunchBinaryCommand(candidates: [app])
+                ? Self.linuxLaunchBinaryCommand(
+                    candidates: [app],
+                    desktopUser: configuration.guestBranding.guestPaths.linuxDesktopUser)
                 : Self.launchAppCommand(app)
             _ = try? await run(name: name, command: launch, workdir: nil)
 
@@ -427,7 +429,7 @@ extension MacVMEngine {
 
     /// Read the surface cursor under the same deadline as input and capture. A timeout is equivalent to
     /// an unavailable position; drag/scroll already have safe coordinate fallbacks.
-    private func surfaceCursorBounded(name: String) async -> Point? {
+    private func surfaceCursorBounded(name: String) async -> VMSurfacePoint? {
         await withTimeout(Self.surfaceComputerActionTimeoutSeconds) { [self] in
             await surfaceCursor(name: name)
         }
@@ -593,7 +595,8 @@ extension MacVMEngine {
     /// screenshot→act loop doesn't blow up the model context; the bounded drain discards a pathological
     /// oversize capture (a truncated base64 would be unusable anyway).
     func captureScreenshotBase64(name: String) async throws -> String? {
-        let (raw, truncated) = try await rawStdout(name: name, command: Self.screenshotCommand())
+        let (raw, truncated) = try await rawStdout(
+            name: name, command: Self.screenshotCommand(guest: configuration.guestBranding))
         if truncated { return nil }
         // `base64` wraps at 76 columns; strip all whitespace so the MCP image `data` is clean base64.
         let b64 = raw.filter { !$0.isWhitespace }
@@ -614,8 +617,8 @@ extension MacVMEngine {
 
     /// Capture the full screen to a temp JPEG and emit it base64 on stdout, then clean up. JPEG keeps
     /// the payload small enough to return on every action in a loop.
-    static func screenshotCommand() -> String {
-        let f = "/tmp/nucleic-shot-$$.jpg"
+    static func screenshotCommand(guest: VMGuestBranding) -> String {
+        let f = "/tmp/\(guest.fileName("shot"))-$$.jpg"
         return asuser("\(screencapturePath) -x -t jpg \(f)")
             + " >/dev/null 2>&1; base64 -i \(f) 2>/dev/null; rm -f \(f)"
     }
@@ -726,9 +729,9 @@ extension MacVMEngine {
 
     // MARK: - `open_browser` shortcut
 
-    /// The autologin desktop account on the Linux base (see `guest/linux-base/provision`). GUI apps
-    /// must run inside ITS Wayland/D-Bus session, not as the root the exec agent runs as.
-    static let linuxDesktopUser = "nucleic"
+    // The autologin desktop account on the Linux base (see `guest/linux-base/provision`) is the guest
+    // branding's `guestPaths.linuxDesktopUser`. GUI apps must run inside ITS Wayland/D-Bus session,
+    // not as the root the exec agent runs as.
 
     /// Well-known browsers the `open_browser` shortcut resolves, so the agent can open one by a short,
     /// stable name instead of guessing the exact app or binary. `macApps` are the macOS `.app` names to
@@ -817,7 +820,8 @@ extension MacVMEngine {
                 )
             }
             command = Self.linuxLaunchBinaryCommand(
-                candidates: browser.linuxBins, url: startURL, args: browser.linuxArgs)
+                candidates: browser.linuxBins, url: startURL, args: browser.linuxArgs,
+                desktopUser: configuration.guestBranding.guestPaths.linuxDesktopUser)
         } else {
             command = Self.launchAppCommand(browser.macApps, url: startURL)
         }
@@ -841,15 +845,15 @@ extension MacVMEngine {
     /// Launch the first available GUI binary from `candidates` in the Linux VM's desktop session,
     /// optionally passing `url` as its argument (every browser here takes a starting URL that way). The
     /// exec agent runs as root, but the GNOME/Mutter Wayland desktop belongs to the autologin
-    /// `nucleic` user, so drop to that account with its session runtime dir + Wayland/X/D-Bus env and
+    /// `desktopUser` account, so drop to it with its session runtime dir + Wayland/X/D-Bus env and
     /// detach (`setsid`, backgrounded) so the launcher returns immediately. `args` are extra flags the
     /// binary always gets (e.g. Chromium's `--force-renderer-accessibility`), passed before `url` since
     /// the URL is positional. Emits `no browser found` on stderr and a non-zero exit when nothing
     /// matches.
     static func linuxLaunchBinaryCommand(
-        candidates: [String], url: String? = nil, args: [String] = []
+        candidates: [String], url: String? = nil, args: [String] = [], desktopUser: String
     ) -> String {
-        let user = shQuote(linuxDesktopUser)
+        let user = shQuote(desktopUser)
         let picks = candidates.map { shQuote($0) }.joined(separator: " ")
         let flags = args.map { " \(shQuote($0))" }.joined()
         let arg = flags + ((url.map { $0.isEmpty ? "" : " \(shQuote($0))" }) ?? "")

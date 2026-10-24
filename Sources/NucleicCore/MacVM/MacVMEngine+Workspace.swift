@@ -1,9 +1,9 @@
 // The VM engine as the SDK's `VMWorkspaceEngine` (C1 D4, D6;
 // hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §1.10, §2.3).
 //
-// A direct conformance since D6, as ContainerEngine's has been since D2: `GuestOS`, `MacVMEntry` and
-// `MacVMResourceSample` are now the SDK's `WorkspaceGuestOS`, `VMEntry` and `WorkspaceUsageSample`,
-// so the engine's own `runningVMs`, `changes` and `sampleResourceUsage` are the witnesses and D4's
+// A direct conformance since D6, as ContainerEngine's has been since D2: the engine's guest OS,
+// registry row and resource sample are the SDK's `WorkspaceGuestOS`, `VMEntry` and
+// `WorkspaceUsageSample`, so the engine's own `runningVMs`, `changes` and `sampleResourceUsage` are the witnesses and D4's
 // `MacVMWorkspaceEngine` wrapper is gone. Only `suspend`/`resume` keep a twin (the engine's report
 // a `Bool`, the requirements throw), so a context-free call of either says `as Bool`. No engine
 // member's behaviour changed.
@@ -104,9 +104,9 @@ public enum MacVMWorkspaceEngineError: Error, Sendable, Equatable, CustomStringC
 
 extension VMEntry {
     /// D4's mapping from the engine's registry row, kept for its call sites. Since D6 the row is a
-    /// `VMEntry` (``MacVMEntry``) whose registry-flag initializer derives the state, so this is the
-    /// identity.
-    init(_ entry: MacVMEntry) {
+    /// `VMEntry` (the app's `MacVMEntry`) whose registry-flag initializer derives the state, so this
+    /// is the identity.
+    init(_ entry: VMEntry) {
         self = entry
     }
 }
@@ -134,7 +134,7 @@ extension MacVMEngine {
                 WorkspaceHostProfile.ClassOffer(
                     workspaceClass: os.workspaceClass, engine: .darwinVirtualization,
                     nativeArchitectures: ["arm64"], capacity: capacity.limit(for: os),
-                    inUse: occupied[GuestOS(os), default: 0], coverage: .unknown,
+                    inUse: occupied[WorkspaceGuestOS(os), default: 0], coverage: .unknown,
                     kernelGate: os == .macOS
                         ? .notApplicable
                         : .unavailable("Linux guests boot a stock kernel until C4"))

@@ -10,24 +10,21 @@ import Testing
 @Suite("Mac VM managed git install script")
 struct MacVMGitCredentialsTests {
 
-    /// Stage a directory tree, run `installScript` over it, hand back the script.
+    /// Hand `files` over as the base-image host port does, run `installScript` over them, hand back
+    /// the script.
     private func script(
         _ files: [String: (contents: String, executable: Bool)],
-        guestDir: String = "/tmp/.nucleic-git"
+        guestDir: String = VMGuestBranding.nucleic.guestPaths.gitHome
     ) throws -> String {
-        let stage = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("nucleic-vmgit-test-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: stage) }
-        for (relative, file) in files {
-            let path = stage.appendingPathComponent(relative)
-            try FileManager.default.createDirectory(
-                at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            FileManager.default.createFile(
-                atPath: path.path, contents: Data(file.contents.utf8),
-                attributes: [.posixPermissions: file.executable ? 0o700 : 0o600])
-        }
-        let result = MacVMEngine.installScript(stagedAt: stage.path, guestDir: guestDir)
+        let credentials = WorkspaceGitCredentials(
+            guestDirectory: guestDir,
+            files: files.sorted { $0.key < $1.key }.map { relative, file in
+                WorkspaceGitCredentials.File(
+                    relativePath: relative, contents: Data(file.contents.utf8),
+                    mode: file.executable ? 0o700 : 0o600)
+            },
+            environment: [:])
+        let result = MacVMEngine.installScript(for: credentials, guest: .nucleic)
         return try #require(result)
     }
 

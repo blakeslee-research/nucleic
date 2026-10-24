@@ -79,7 +79,8 @@ extension MacVMEngine {
             rootDisk: bundle.diskImageURL, consoleLog: bundle.root.appendingPathComponent("provision.log"),
             withNetwork: true, withVsock: true, payloadDisk: nil)
 
-        let instance = MacVMInstance(configuration: config, label: "linux-provision")
+        let instance = MacVMInstance(configuration: config, label: "linux-provision",
+            queueLabelPrefix: configuration.queueLabelPrefix)
         try await instance.start()
         defer { Task { await instance.stop() } }
 
@@ -140,7 +141,8 @@ extension MacVMEngine {
     /// Written on **every** provision failure, debug switch or not — it is the difference between
     /// "rebuild and hope" and a diagnosable bug report. Best-effort: `nil` when it can't write.
     func writeLinuxDebugReport(bundle: MacVMBundle, phase: String, underlying: Error) -> URL? {
-        var r = "\(configuration.guestBranding.productName) Linux base build — debug report\n"
+        let guest = configuration.guestBranding
+        var r = "\(guest.productName) Linux base build — debug report\n"
         r += "generated: \(ISO8601DateFormatter().string(from: Date()))\n"
         r += "failed phase: \(phase)\n"
         r += "error: \(String(describing: underlying))\n\n"
@@ -156,8 +158,10 @@ extension MacVMEngine {
             let tail = Self.consoleTail(of: bundle.root.appendingPathComponent(log), lines: 80)
             r += "[\(log) tail]\n" + (tail.isEmpty ? "(missing or empty)" : tail) + "\n\n"
         }
-        r += "Guest-side markers: '[nucleic-modsetup]' lines record kernel-module setup; the "
-        r += "'[nucleic-bootdebug]' snapshot (~15s after multi-user) records agent/vsock state.\n"
+        r += "Guest-side markers: '[\(guest.fileName("modsetup"))]' lines record kernel-module "
+        r += "setup; "
+        r += "the '[\(guest.fileName("bootdebug"))]' snapshot (~15s after multi-user) records "
+        r += "agent/vsock state.\n"
         let url = bundle.root.appendingPathComponent("debug-report.txt")
         do {
             try r.write(to: url, atomically: true, encoding: .utf8)
@@ -223,7 +227,8 @@ extension MacVMEngine {
     private func bootAndAwaitPowerOff(
         config: VZVirtualMachineConfiguration, label: String, timeout: TimeInterval, onTimeout: String
     ) async throws {
-        let instance = MacVMInstance(configuration: config, label: label)
+        let instance = MacVMInstance(configuration: config, label: label,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         let resumer = OnceResumer()
         // Register the stop hook BEFORE start so a fast poweroff can't be missed.
         instance.setOnStop { resumer.fire(true) }
@@ -291,6 +296,7 @@ extension MacVMEngine {
     /// the minimal rootfs ships none, and modern kernels modularize vsock/gpu). The guest *agents* are
     /// not here: they come baked into the rootfs from the hydrangeaOS apt pool.
     func stageProvisioningPayload(rootfsTarball: URL, kernel: URL) async throws -> URL {
+        let guest = configuration.guestBranding
         let fm = FileManager.default
         let dir = storageRoot.appendingPathComponent("linux-prov-payload", isDirectory: true)
         try? fm.removeItem(at: dir)
@@ -304,25 +310,26 @@ extension MacVMEngine {
             at: linuxAsset("guest/linux-base/provision/provision-linux-guest.sh"),
             to: dir.appendingPathComponent("provision-linux-guest.sh"))
         try fm.copyItem(
-            at: linuxAsset("guest/linux-base/provision/nucleic-firstboot.service"),
-            to: dir.appendingPathComponent("nucleic-firstboot.service"))
+            at: linuxAsset("guest/linux-base/provision/\(guest.fileName("firstboot.service"))"),
+            to: dir.appendingPathComponent(guest.fileName("firstboot.service")))
         try fm.copyItem(
-            at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.service"),
-            to: dir.appendingPathComponent("nucleic-modsetup.service"))
+            at: linuxAsset("guest/linux-base/provision/\(guest.fileName("modsetup.service"))"),
+            to: dir.appendingPathComponent(guest.fileName("modsetup.service")))
         try fm.copyItem(
-            at: linuxAsset("guest/linux-base/provision/nucleic-modsetup.sh"),
-            to: dir.appendingPathComponent("nucleic-modsetup.sh"))
+            at: linuxAsset("guest/linux-base/provision/\(guest.fileName("modsetup.sh"))"),
+            to: dir.appendingPathComponent(guest.fileName("modsetup.sh")))
         // The boot-health snapshot unit (docs/LINUX_VM.md §Debugging a failed base build): the guest's
         // own diagnosis pushed out through the serial console, for boots the host can't exec into.
         try fm.copyItem(
-            at: linuxAsset("guest/linux-base/provision/nucleic-bootdebug.service"),
-            to: dir.appendingPathComponent("nucleic-bootdebug.service"))
+            at: linuxAsset("guest/linux-base/provision/\(guest.fileName("bootdebug.service"))"),
+            to: dir.appendingPathComponent(guest.fileName("bootdebug.service")))
         try fm.copyItem(
-            at: linuxAsset("guest/linux-base/provision/nucleic-bootdebug.sh"),
-            to: dir.appendingPathComponent("nucleic-bootdebug.sh"))
+            at: linuxAsset("guest/linux-base/provision/\(guest.fileName("bootdebug.sh"))"),
+            to: dir.appendingPathComponent(guest.fileName("bootdebug.sh")))
         // The debug switch rides in as a marker file the bootstrap bakes to /etc/nucleic-debug.
         if configuration.settings.linuxBaseBuildDebug {
-            fm.createFile(atPath: dir.appendingPathComponent("nucleic-debug").path, contents: Data())
+            fm.createFile(
+                atPath: dir.appendingPathComponent(guest.fileName("debug")).path, contents: Data())
         }
         // NOTE: no guest-agent binaries ride in this payload. The vsock control agent, the AT-SPI
         // semantic agent (docs/LINUX_VM_SEMANTIC_AGENT.md) and the Mutter geometry helper are all baked
@@ -397,12 +404,16 @@ extension MacVMEngine {
     func ensureBootstrapInitramfs() throws -> URL {
         let fm = FileManager.default
         let initData = try? Data(contentsOf: linuxAsset("guest/linux-base/bootstrap/init"))
-        let out = linuxArtifactsDir.appendingPathComponent(Self.bootstrapCacheName(initScript: initData))
+        let out = linuxArtifactsDir.appendingPathComponent(Self.bootstrapCacheName(
+            initScript: initData, guest: configuration.guestBranding))
         if fm.fileExists(atPath: out.path) { return out }
         try fm.createDirectory(at: linuxArtifactsDir, withIntermediateDirectories: true)
         // One initramfs in the cache: drop superseded revisions (and the legacy unkeyed name).
         if let entries = try? fm.contentsOfDirectory(atPath: linuxArtifactsDir.path) {
-            for e in entries where e.hasPrefix("nucleic-bootstrap") && e.hasSuffix(".cpio.gz") {
+            for e in entries
+            where e.hasPrefix(configuration.guestBranding.fileName("bootstrap"))
+                && e.hasSuffix(".cpio.gz")
+            {
                 try? fm.removeItem(at: linuxArtifactsDir.appendingPathComponent(e))
             }
         }
@@ -438,30 +449,17 @@ extension MacVMEngine {
     /// The content-keyed cache filename for the bootstrap initramfs: the first 12 hex chars of the
     /// `/init` script's SHA-256, so editing the script invalidates the cache. Pure and unit-testable;
     /// `nil` (unreadable init) gets a fixed non-hash tag rather than colliding with a real digest.
-    static func bootstrapCacheName(initScript: Data?) -> String {
-        guard let initScript else { return "nucleic-bootstrap-unhashed.cpio.gz" }
+    static func bootstrapCacheName(initScript: Data?, guest: VMGuestBranding) -> String {
+        guard let initScript else { return guest.fileName("bootstrap-unhashed.cpio.gz") }
         let digest = SHA256.hash(data: initScript).map { String(format: "%02x", $0) }.joined()
-        return "nucleic-bootstrap-\(digest.prefix(12)).cpio.gz"
+        return guest.fileName("bootstrap-\(digest.prefix(12)).cpio.gz")
     }
 
-    /// Resolve a repo-relative Linux asset. Order: `NUCLEIC_LINUX_ASSETS` override, a bundled
-    /// `LinuxAssets` resource dir, else the repo root inferred from this source file (dev / spike /
-    /// tests). Returns the path even if absent so callers surface a precise "missing X" error.
+    /// Resolve a tree-relative Linux asset through the host's ``Configuration/assetLocator``. Returns
+    /// the path even if absent so callers surface a precise "missing X" error.
     func linuxAsset(_ relativePath: String) -> URL {
-        let fm = FileManager.default
-        if let override = ProcessInfo.processInfo.environment["NUCLEIC_LINUX_ASSETS"] {
-            let u = URL(fileURLWithPath: override).appendingPathComponent(relativePath)
-            if fm.fileExists(atPath: u.path) { return u }
-        }
-        if let res = Bundle.main.resourceURL {
-            let u = res.appendingPathComponent("LinuxAssets").appendingPathComponent(relativePath)
-            if fm.fileExists(atPath: u.path) { return u }
-        }
-        // Dev fallback: …/Sources/NucleicCore/MacVM/<thisfile> → repo root is four levels up.
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        return repoRoot.appendingPathComponent(relativePath)
+        configuration.assetLocator(.linuxAsset(relativePath)).first
+            ?? URL(fileURLWithPath: relativePath)
     }
 
     // MARK: - Phase config builder

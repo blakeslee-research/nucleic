@@ -1,8 +1,6 @@
 import Foundation
 import os
 
-/// Diagnostics for the guest host-path re-creation step.
-private let hostPathLog = Logger(subsystem: "com.nucleic", category: "macvm.hostpaths")
 
 // MARK: - Host-path re-creation inside the guest
 //
@@ -28,22 +26,27 @@ private let hostPathLog = Logger(subsystem: "com.nucleic", category: "macvm.host
 
 #if arch(arm64)
 extension MacVMEngine {
+    /// Diagnostics for the guest host-path re-creation step, under the host's subsystem.
+    nonisolated var hostPathLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.hostpaths")
+    }
+
     /// Where opted-out **macOS** shares retain Apple's automatic mounting behavior.
     public static let macOSShareRoot = "/Volumes/My Shared Files"
-    /// Where a **Linux** guest mounts the `nucleicshare` device.
-    public static let linuxShareRoot = "/mnt/nucleic"
+    // A **Linux** guest mounts the branding's share device at its `guestPaths.linuxShareRoot`.
 
-    /// The legacy/natural guest path for an automounted or multi-directory share.
-    static func guestSharePath(os: GuestOS, name: String) -> String {
+    /// The legacy/natural guest path for an automounted or multi-directory share (`guest` names the
+    /// Linux share root; a macOS automount is Apple's).
+    static func guestSharePath(os: WorkspaceGuestOS, name: String, guest: VMGuestBranding) -> String {
         switch os {
         case .macOS: return "\(macOSShareRoot)/\(name)"
-        case .linux: return "\(linuxShareRoot)/\(name)"
+        case .linux: return "\(guest.guestPaths.linuxShareRoot)/\(name)"
         }
     }
 
-    /// Custom virtiofs tags must be non-empty and shorter than 36 UTF-8 bytes. The mount index is stable
-    /// for a spec and also keeps duplicate/user-supplied share names from colliding.
-    static func macOSShareTag(index: Int) -> String { "nucleic-mount-\(index)" }
+    // A direct macOS share's custom virtiofs tag is ``VMGuestBranding/macOSMountTag(index:)``. Custom
+    // tags must be non-empty and shorter than 36 UTF-8 bytes; the mount index is stable for a spec and
+    // also keeps duplicate/user-supplied share names from colliding.
 
     /// Where a directly-mounted share lands in a macOS guest: its explicit custom mountpoint when one
     /// is set, else its original host path.
@@ -59,16 +62,18 @@ extension MacVMEngine {
         return (mount.recreateHostPath || mount.guestPath != nil)
             && !mount.host.isEmpty
             && !target.isEmpty
-            && target != guestSharePath(os: .macOS, name: mount.name)
+            && target != "\(macOSShareRoot)/\(mount.name)"
     }
 
     /// Build the idempotent shell snippet that re-creates each opted-in mount's original host path.
     /// Pure, so the safety and quoting rules are unit-testable.
     ///
     /// `forceRemount` (set after a restore from saved state) first unmounts each share that is still
-    /// mounted, so the ordinary path below mounts it afresh instead of keeping the stale one.
+    /// mounted, so the ordinary path below mounts it afresh instead of keeping the stale one. `guest`
+    /// names the macOS mount tags and the Linux share device and root.
     static func hostPathRecreationScript(
-        os: GuestOS, mounts: [MacVMSpec.Mount], forceRemount: Bool = false
+        os: WorkspaceGuestOS, mounts: [MacVMSpec.Mount], guest: VMGuestBranding,
+        forceRemount: Bool = false
     ) -> String? {
         // Keep each mount's original index: it is part of the matching custom device tag on macOS.
         let targets = mounts.enumerated().filter { _, m in
@@ -77,7 +82,7 @@ extension MacVMEngine {
             case .linux:
                 return m.recreateHostPath
                     && !m.host.isEmpty
-                    && m.host != guestSharePath(os: .linux, name: m.name)
+                    && m.host != guestSharePath(os: .linux, name: m.name, guest: guest)
             }
         }
         guard !targets.isEmpty else { return nil }
@@ -94,8 +99,8 @@ extension MacVMEngine {
             for (index, m) in targets {
                 let target = macOSMountPoint(m)
                 let host = shQuote(target)
-                let legacy = shQuote(guestSharePath(os: .macOS, name: m.name))
-                let tag = shQuote(macOSShareTag(index: index))
+                let legacy = shQuote(guestSharePath(os: .macOS, name: m.name, guest: guest))
+                let tag = shQuote(guest.macOSMountTag(index: index))
                 let mountMarker = shQuote(" on \(target) (")
                 let unrelated = shQuote("refusing to replace unrelated symlink at \(target)")
                 let occupied = shQuote("refusing to hide existing path at \(target)")
@@ -123,7 +128,7 @@ extension MacVMEngine {
             return blocks.joined(separator: "\n")
 
         case .linux:
-            let root = shQuote(linuxShareRoot)
+            let root = shQuote(guest.guestPaths.linuxShareRoot)
             var lines: [String] = []
             if forceRemount {
                 // Bind mounts first (they pin the share root), lazily so a busy one still detaches.
@@ -134,14 +139,15 @@ extension MacVMEngine {
                 }
                 lines.append("mountpoint -q \(root) 2>/dev/null && umount -l \(root) 2>/dev/null")
             }
+            let shareTag = shQuote(guest.shareTags.linuxShare)
             lines += [
                 "mkdir -p \(root)",
                 "mountpoint -q \(root) 2>/dev/null || "
-                    + "mount -t virtiofs \(shQuote(nucleicShareTag)) \(root) 2>/dev/null || true",
+                    + "mount -t virtiofs \(shareTag) \(root) 2>/dev/null || true",
             ]
             for (_, m) in targets {
                 let host = shQuote(m.host)
-                let src = shQuote(guestSharePath(os: .linux, name: m.name))
+                let src = shQuote(guestSharePath(os: .linux, name: m.name, guest: guest))
                 lines.append("mkdir -p \(host)")
                 lines.append(
                     "mountpoint -q \(host) 2>/dev/null || mount --bind \(src) \(host) 2>/dev/null || "
@@ -165,7 +171,8 @@ extension MacVMEngine {
     func recreateHostPaths(_ spec: MacVMSpec, forceRemount: Bool = false) async throws {
         guard
             let script = Self.hostPathRecreationScript(
-                os: spec.os, mounts: spec.mounts, forceRemount: forceRemount)
+                os: spec.os, mounts: spec.mounts, guest: configuration.guestBranding,
+                forceRemount: forceRemount)
         else { return }
         do {
             let result = try await run(

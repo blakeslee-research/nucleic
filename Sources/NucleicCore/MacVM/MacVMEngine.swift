@@ -48,7 +48,7 @@ public actor MacVMEngine {
         #endif
         /// Which guest OS this VM is running — selects the exec shell and gates macOS-only computer-use
         /// paths (the semantic AX ops have no Linux equivalent).
-        let os: GuestOS
+        let os: WorkspaceGuestOS
         /// The clone bundle this VM booted from (its writable disk + aux storage live here).
         let bundle: MacVMBundle
         /// Locally-administered MAC assigned to this clone, used only to find its NAT DHCP lease for
@@ -106,7 +106,7 @@ public actor MacVMEngine {
     /// so another can boot in its place.
     struct DiskSuspendState {
         /// Guest OS, so the listing can label it and the restore rebuilds the right config.
-        let os: GuestOS
+        let os: WorkspaceGuestOS
         /// The spec needed to rebuild the config and restore the saved state on resume.
         let spec: MacVMSpec
         /// The clone bundle holding the writable disk + the saved-state file.
@@ -191,7 +191,7 @@ public actor MacVMEngine {
     #endif
     /// One parked boot: the OS it is waiting to boot, and how to wake it.
     private struct SlotWaiter {
-        let os: GuestOS
+        let os: WorkspaceGuestOS
         let continuation: CheckedContinuation<Bool, Never>
     }
 
@@ -200,15 +200,15 @@ public actor MacVMEngine {
     /// ``changes()``; ``emitRegistryChanged()`` feeds them from every mutation of ``live`` /
     /// `diskSuspended` that alters what ``runningVMs()`` would report. Same subscriber idiom as
     /// `MergeQueue.updates()`.
-    private var registrySubscribers: [UUID: AsyncStream<[MacVMEntry]>.Continuation] = [:]
+    private var registrySubscribers: [UUID: AsyncStream<[VMEntry]>.Continuation] = [:]
     /// The last snapshot actually emitted, so a mutation that leaves the visible registry
     /// value-identical never wakes subscribers for nothing (plan item 7: don't publish an
     /// unchanged derived value).
-    private var lastEmittedRegistry: [MacVMEntry]?
+    private var lastEmittedRegistry: [VMEntry]?
     /// Guests whose most recent admission met a full pool with nothing reclaimable (it waited, or
     /// was refused), keyed by name, with the OS asked for. Cleared by a later admission that did
     /// not wait. Read through ``contendedVMs()`` to find sessions waiting for a slot here.
-    private var contended: [String: GuestOS] = [:]
+    private var contended: [String: WorkspaceGuestOS] = [:]
     /// Subscribers to ``admissionChanges()`` and the last value they were sent.
     private var admissionSubscribers: [UUID: AsyncStream<MacVMAdmission>.Continuation] = [:]
     private var lastEmittedAdmission: MacVMAdmission?
@@ -243,7 +243,7 @@ public actor MacVMEngine {
     /// right section and to keep showing the "Starting…" state after the user navigates out of and back
     /// into Settings — which resets the view-local build flags but not this actor state. Set alongside
     /// ``baseBuilding`` at each build's start and cleared in its `defer`.
-    var baseBuildGuest: GuestOS?
+    var baseBuildGuest: WorkspaceGuestOS?
     /// True while the base is booted writable to **inject user apps** into its `/Applications`
     /// (``installAppsIntoBase(appPaths:)`` — the "add an app without a full rebuild" path). Like the
     /// build/Recovery flags it must block cutting a fresh clone while the base disk is mid-write.
@@ -338,9 +338,34 @@ public actor MacVMEngine {
         evictionRanker = ranker
     }
 
+    /// A host-shipped file the engine stages into guests (C1 D4+M3): where it lives is the host's
+    /// (an app bundle's resources, a development source tree, a daemon's install prefix), so the
+    /// engine asks ``Configuration/assetLocator`` for it.
+    public enum HostAsset: Sendable, Hashable {
+        /// `provision-macos-guest.sh`, the macOS base's full provisioner.
+        case macOSProvisionScript
+        /// `macvm-policy-grants.sh`, Lane B's datastore grant writer.
+        case policyGrantsScript
+        /// `macvm-quiet-notifications.sh`, the base seal's notification quieting.
+        case quietNotificationsScript
+        /// The signed native guest agent (``VMGuestBranding/GuestAgent/appBundleName``), with its
+        /// LaunchAgent plist beside it when the build emits one.
+        case macOSAgentApp
+        /// The darwin `hydrashell` binary, the only shell the guest exec surface runs.
+        case hydrashell
+        /// The directories that may each hold the complete built-in MDM policy-profile set, in
+        /// preference order (the engine takes the first that holds all of them).
+        case mdmPolicyProfileDirectories
+        /// A file of the Linux base's asset tree, by its tree-relative path (for example
+        /// `guest/linux-base/provision/...`). The host answers with where it would be even when it is
+        /// absent, so the caller can name exactly what is missing.
+        case linuxAsset(String)
+    }
+
     /// Everything product-specific the engine reads (C1 D3, hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
-    /// §2.3). Nested in the engine because it moves with it (D4). The app's value is
-    /// `.nucleic(storageRoot:)` in `MacVMManager+Product.swift`.
+    /// §2.3). Nested in the engine because it moves with it (D4). Every product value is required: an
+    /// SDK engine has no product to default to. The app's value is `.nucleic(storageRoot:)` in
+    /// `MacVMManager+Product.swift`.
     public struct Configuration: Sendable {
         /// Clones, bases, restore images and credentials (`WorkspaceArtifacts.vmStorageRoot`).
         public var storageRoot: URL
@@ -352,8 +377,8 @@ public actor MacVMEngine {
         /// The App Nap assertion's reason while any guest runs.
         public var activityReason: String
         /// The head of every guest's VZ serial-queue label (`<prefix><label>`, C1 D4/D6), so a sample
-        /// or crash report names the host's queues. The engine's own boots read it; the base pipeline's
-        /// instances still take ``MacVMInstance``'s default until it moves (M3).
+        /// or crash report names the host's queues. Every instance the engine and its base pipeline
+        /// create reads it.
         public var queueLabelPrefix: String
         /// The base port over the engine (``MacVMEngine/baseImageProvisioner``, C1 D6), built per
         /// read because it holds the engine; `nil` keeps the engine's own base resolution.
@@ -361,8 +386,8 @@ public actor MacVMEngine {
         /// The host's live VM settings (C1 D4 groundwork): hardware, prebuilt bases, restore images,
         /// the Linux artifact sources and the base-build switches, read at each decision.
         public var settings: any VMEngineSettings
-        /// The product strings written into guests, share tags, markers and temp names (C1 D4
-        /// groundwork). Only part of the engine reads it yet; the rest move to it with the files.
+        /// The product strings written into guests, share tags, markers, temp names and the log
+        /// subsystem (C1 D4 groundwork, D4+M3).
         public var guestBranding: VMGuestBranding
         /// The strings every macOS base this engine builds is given (C1 M2): the MDM controller, the
         /// staged artifact names, the minimal-agent bootstrap, the package installer's header and the
@@ -371,18 +396,31 @@ public actor MacVMEngine {
         /// Every installable common package the host offers (its catalog, in display order), read when
         /// a base build or a package install resolves ids.
         public var basePackages: @Sendable () -> [MacOSBasePackage]
+        /// Where each ``HostAsset`` lives, as candidate URLs in preference order (D4+M3); the engine
+        /// takes the first (or, for ``HostAsset/mdmPolicyProfileDirectories``, the first complete
+        /// one), and no candidate means the host doesn't ship the asset.
+        public var assetLocator: @Sendable (HostAsset) -> [URL]
+        /// The credential a single-blob artifact pull (the Linux VM's kernel and rootfs,
+        /// ``OCIBlobArtifact``) presents, asked by reference; `nil` pulls anonymously.
+        public var artifactCredentials: (any WorkspaceRegistryCredentials)?
+        /// The base-image host port over the engine (``MacVMEngine/baseImageHost``, C1 M2): the
+        /// user's choices and secrets the base pipeline and the guest git setup read. Built per read
+        /// because the host's answers close over the engine (its agent password, its surfaces).
+        public var baseImageHost: @Sendable (MacVMEngine) -> any MacOSBaseImageHostPort
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
             guestCredentials: @escaping @Sendable () -> VMGuestCredentials,
             activityReason: String,
-            queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
+            queueLabelPrefix: String,
             baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil,
-            settings: any VMEngineSettings = Configuration.productSettings,
-            guestBranding: VMGuestBranding = Configuration.productGuestBranding,
-            baseImageBranding: MacOSBaseImageBranding = Configuration.productBaseImageBranding,
-            basePackages: @escaping @Sendable () -> [MacOSBasePackage] = Configuration
-                .productBasePackages
+            settings: any VMEngineSettings,
+            guestBranding: VMGuestBranding,
+            baseImageBranding: MacOSBaseImageBranding,
+            basePackages: @escaping @Sendable () -> [MacOSBasePackage] = { [] },
+            assetLocator: @escaping @Sendable (HostAsset) -> [URL],
+            artifactCredentials: (any WorkspaceRegistryCredentials)? = nil,
+            baseImageHost: @escaping @Sendable (MacVMEngine) -> any MacOSBaseImageHostPort
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
@@ -394,6 +432,9 @@ public actor MacVMEngine {
             self.guestBranding = guestBranding
             self.baseImageBranding = baseImageBranding
             self.basePackages = basePackages
+            self.assetLocator = assetLocator
+            self.artifactCredentials = artifactCredentials
+            self.baseImageHost = baseImageHost
         }
 
         /// Clones, bases and caches under ``storageRoot`` (C1 D4).
@@ -405,6 +446,15 @@ public actor MacVMEngine {
     public init(configuration: Configuration) {
         self.configuration = configuration
         self.storageRoot = configuration.storageRoot
+    }
+
+    /// The engine's diagnostics (`log stream --predicate 'subsystem == "<logSubsystem>" && category ==
+    /// "macvm"'`), under the host's subsystem. Suspend-to-disk save/restore failures MUST land here:
+    /// both degrade silently by design (save falls back to a RAM-pause, restore falls back to a cold
+    /// boot), so without a log record a discarded saved state is indistinguishable from a resume that
+    /// never ran.
+    nonisolated var macvmLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm")
     }
 
     // MARK: - Capability
@@ -460,7 +510,7 @@ public actor MacVMEngine {
     /// The guest OS of the base build currently in flight, or `nil` when none is. Lets the settings
     /// panel re-derive which section a shared ``baseProgress`` belongs to after its view-local state was
     /// torn down (navigating out of and back into Settings).
-    public func currentBaseBuildGuest() -> GuestOS? { baseBuildGuest }
+    public func currentBaseBuildGuest() -> WorkspaceGuestOS? { baseBuildGuest }
 
     // MARK: - Lifecycle
 
@@ -595,7 +645,7 @@ public actor MacVMEngine {
             do {
                 config = try Self.makeConfiguration(
                     bundle: bundle, os: s.os, cpus: s.cpus, memoryGiB: s.memoryGiB, mac: mac,
-                    mounts: s.mounts)
+                    mounts: s.mounts, guest: configuration.guestBranding)
             } catch {
                 throw MacVMError.startFailed("configuration: \(error)")
             }
@@ -787,7 +837,7 @@ public actor MacVMEngine {
     /// later resumed on this actor. A detached timer resumes the still-parked waiter at the deadline; a
     /// waiter already woken by a freed slot is a no-op for that timer (it was removed on wake). `os` is
     /// what the caller is waiting to boot, so ``admission()`` can report waiters per ceiling.
-    private func awaitSlotOrTimeout(_ timeout: TimeInterval, os: GuestOS) async -> Bool {
+    private func awaitSlotOrTimeout(_ timeout: TimeInterval, os: WorkspaceGuestOS) async -> Bool {
         let id = UUID()
         return await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             slotWaiters[id] = SlotWaiter(os: os, continuation: cont)
@@ -813,7 +863,7 @@ public actor MacVMEngine {
     /// injected ``evictionRanker`` (only the app layer knows which chats are done and how recently each
     /// was used); returns `nil` when no policy is wired or nothing is safe to evict (so the caller
     /// queues instead).
-    private func pickEvictable(excluding requester: String, for os: GuestOS) async -> String? {
+    private func pickEvictable(excluding requester: String, for os: WorkspaceGuestOS) async -> String? {
         guard let evictionRanker else { return nil }
         let current = admission()
         let occupying = live.filter { name, vm in
@@ -1249,15 +1299,15 @@ public actor MacVMEngine {
     /// each guest's OS so the Control panel's Virtual Machines section can label it macOS vs. Linux.
     /// Includes **disk-suspended** guests: they hold no slot (deliberately not in ``live``) but must
     /// still be listed as suspended so the user sees them and can resume/remove them.
-    public func runningVMs() async -> [MacVMEntry] { registrySnapshot() }
+    public func runningVMs() async -> [VMEntry] { registrySnapshot() }
 
     /// The visible registry as a value snapshot, shared by ``runningVMs()`` and the change stream.
     /// Sorted by name so consecutive snapshots of the same state are value-identical — dictionary
     /// iteration order would otherwise fake a change on every read, defeating both the stream's
     /// dedupe and consumers' compare-before-assign guards.
-    private func registrySnapshot() -> [MacVMEntry] {
+    private func registrySnapshot() -> [VMEntry] {
         var entries = live.map { name, vm in
-            MacVMEntry(
+            VMEntry(
                 name: name, ipAddress: vm.ipAddress, os: vm.os,
                 paused: vm.paused, resuming: vm.resuming,
                 // Still coming up until the agent answered + host paths mounted. Keyed on the real
@@ -1266,7 +1316,7 @@ public actor MacVMEngine {
         }
         for (name, s) in diskSuspended {
             entries.append(
-                MacVMEntry(
+                VMEntry(
                     name: name, ipAddress: nil, os: s.os,
                     paused: true, resuming: false, suspendedToDisk: true))
         }
@@ -1280,7 +1330,7 @@ public actor MacVMEngine {
     /// guest-initiated power-off. Latest-wins buffering (`bufferingNewest(1)`) keeps a slow
     /// consumer from queueing stale intermediate snapshots — only the newest state matters.
     /// Follows `MergeQueue.updates()`'s multi-subscriber idiom.
-    public func changes() -> AsyncStream<[MacVMEntry]> {
+    public func changes() -> AsyncStream<[VMEntry]> {
         let id = UUID()
         let snapshot = registrySnapshot()
         return AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
@@ -1312,13 +1362,13 @@ public actor MacVMEngine {
     /// How full the concurrent-guest ceiling is right now: live and booting guests by OS, and the
     /// boots parked waiting for a slot. The same counts ``ensureRunning(_:)`` admits against.
     public func admission() -> MacVMAdmission {
-        var occupied: [GuestOS: Int] = [:]
+        var occupied: [WorkspaceGuestOS: Int] = [:]
         for name in Set(live.keys).union(boots.keys) {
             // A booting guest is not in `live` yet; its spec says which OS it will be.
             guard let os = live[name]?.os ?? lastSpec[name]?.os else { continue }
             occupied[os, default: 0] += 1
         }
-        var waiting: [GuestOS: Int] = [:]
+        var waiting: [WorkspaceGuestOS: Int] = [:]
         for waiter in slotWaiters.values { waiting[waiter.os, default: 0] += 1 }
         let capacity = configuration.policy().capacity
         return MacVMAdmission(
@@ -1330,7 +1380,7 @@ public actor MacVMEngine {
     /// each asked for. A guest that waited and then booted stays listed until a later admission
     /// gets a slot straight away; a caller that cares whether it is running now asks
     /// ``holdsRestorableState(name:)``.
-    public func contendedVMs() -> [String: GuestOS] { contended }
+    public func contendedVMs() -> [String: WorkspaceGuestOS] { contended }
 
     /// Whether `name` has guest state a session transfer would leave behind: the guest is live, or
     /// it is suspended to disk with a save that should restore. A save is not counted when its
@@ -1392,14 +1442,14 @@ public actor MacVMEngine {
     ///
     /// This is called off the Control panel's critical path (a background refresh that caches the
     /// result), never inline — the `top -l 2` read alone sleeps ~1 s in the guest.
-    public func sampleResourceUsage(name: String) async -> MacVMResourceSample? {
+    public func sampleResourceUsage(name: String) async -> WorkspaceUsageSample? {
         guard let entry = live[name] else { return nil }
         let total = entry.memoryCeilingBytes
         // Still booting → the vsock probe below has nothing to talk to yet; report the ceiling only.
         // Gate on the real readiness flag, not `ipAddress`: the probe runs over vsock (`run`), not SSH,
         // so it never needs a NAT IP — which a vsock-ready guest routinely lacks.
         guard entry.ready else {
-            return MacVMResourceSample(cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: total)
+            return WorkspaceUsageSample(cpuPercent: 0, memoryUsedBytes: 0, memoryTotalBytes: total)
         }
         let probe = "vm_stat; echo __CPU__; top -l 2 -n 0 | awk '/CPU usage/{c=$0} END{print c}'"
         let stdout = (try? await run(name: name, command: probe, workdir: nil))?.stdout ?? ""
@@ -1410,7 +1460,7 @@ public actor MacVMEngine {
     /// memory is `(active + wired + compressed) × page-size`; CPU is `100 − idle%` from `top`. Pure
     /// and total-driven so it's unit-testable without a live guest — a blank/garbled probe yields a
     /// ceiling-only sample (zeros) rather than throwing.
-    static func parseResourceProbe(_ output: String, memoryTotal: UInt64) -> MacVMResourceSample {
+    static func parseResourceProbe(_ output: String, memoryTotal: UInt64) -> WorkspaceUsageSample {
         var pageSize: UInt64 = 4096
         var active: UInt64 = 0, wired: UInt64 = 0, compressed: UInt64 = 0
         var cpuPercent = 0.0
@@ -1429,7 +1479,7 @@ public actor MacVMEngine {
         }
 
         let used = (active &+ wired &+ compressed) &* pageSize
-        return MacVMResourceSample(
+        return WorkspaceUsageSample(
             cpuPercent: cpuPercent, memoryUsedBytes: used, memoryTotalBytes: memoryTotal)
     }
 
@@ -1485,7 +1535,7 @@ public actor MacVMEngine {
     }
 
     /// Host-tracked pointer position for a computer-use VM (we synthesize the moves).
-    func surfaceCursor(name: String) async -> Point? {
+    func surfaceCursor(name: String) async -> VMSurfacePoint? {
         guard hasComputerSurface(name) else { return nil }
         return await surfaceHost?.cursorPosition(name: name)
     }
@@ -1876,8 +1926,9 @@ extension MacVMEngine: VMBaseMaintenance {
         #if arch(arm64)
         let config = try Self.makeConfiguration(
             bundle: MacVMBundle(root: request.bundle),
-            os: GuestOS(rawValue: request.guestOS.rawValue) ?? .macOS,
-            cpus: request.cpus, memoryGiB: request.memoryGiB, mac: Self.randomMAC(), mounts: [])
+            os: WorkspaceGuestOS(rawValue: request.guestOS.rawValue) ?? .macOS,
+            cpus: request.cpus, memoryGiB: request.memoryGiB, mac: Self.randomMAC(), mounts: [],
+            guest: configuration.guestBranding)
         let instance = MacVMInstance(
             configuration: config, label: request.label,
             queueLabelPrefix: configuration.queueLabelPrefix)
@@ -1941,7 +1992,7 @@ extension MacVMEngine: VMBaseMaintenance {
     public func setMaintenanceActivity(_ activity: VMMaintenanceActivity?) async {
         baseMaintenance = activity.map {
             MacVMMaintenanceInfo(
-                name: $0.name, os: GuestOS(rawValue: $0.guestOS.rawValue) ?? .macOS,
+                name: $0.name, os: WorkspaceGuestOS(rawValue: $0.guestOS.rawValue) ?? .macOS,
                 activity: $0.activity, booting: $0.booting)
         }
     }
@@ -1981,13 +2032,12 @@ final class MacVMInstance: NSObject, VZVirtualMachineDelegate, @unchecked Sendab
 
     /// The serial queue's label: the host's prefix, then the instance label (C1 D4). The prefix is
     /// host-supplied so the engine names no product: the engine's own boots pass
-    /// `MacVMEngine.Configuration.queueLabelPrefix` (D6), and the base pipeline's instances take the
-    /// default, the app's ``productQueueLabelPrefix`` (MacVMManager+Product.swift), until M3.
+    /// `MacVMEngine.Configuration.queueLabelPrefix` (D6), and so do the base pipeline's (D4+M3).
     static func queueLabel(prefix: String, label: String) -> String { prefix + label }
 
     init(
         configuration: VZVirtualMachineConfiguration, label: String,
-        queueLabelPrefix: String = MacVMInstance.productQueueLabelPrefix
+        queueLabelPrefix: String
     ) {
         // EVERY VM runs on its own dedicated serial queue — never the main queue — so guest virtio
         // device I/O never contends with the app's UI on the main thread. This includes VMs whose

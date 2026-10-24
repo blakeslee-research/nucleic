@@ -85,8 +85,9 @@ extension MacVMEngine {
         let config = try Self.makeConfiguration(
             bundle: bundle, cpus: configuration.settings.hardware.cpus,
             memoryGiB: configuration.settings.hardware.memoryGiB,
-            mac: Self.randomMAC(), mounts: [mount])
-        let instance = MacVMInstance(configuration: config, label: Self.baseMDMPolicySurfaceName)
+            mac: Self.randomMAC(), mounts: [mount], guest: configuration.guestBranding)
+        let instance = MacVMInstance(configuration: config, label: Self.baseMDMPolicySurfaceName,
+            queueLabelPrefix: configuration.queueLabelPrefix)
         do {
             try await instance.start()
         } catch {

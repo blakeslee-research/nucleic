@@ -1,8 +1,6 @@
 import Foundation
 import os
 
-private let readinessLog = Logger(subsystem: "com.nucleic", category: "macvm.readiness")
-
 // MARK: - The base readiness gate
 //
 // Provisioning's recurring failure mode has not been any single bug — it's been *stamping success on
@@ -17,6 +15,11 @@ private let readinessLog = Logger(subsystem: "com.nucleic", category: "macvm.rea
 // passed" and "a session works" cannot diverge. A base that fails is left unstamped and detectably
 // stale, so the next launch retries rather than shipping a broken guest.
 extension MacVMEngine {
+    /// The readiness gate's diagnostics, under the host's subsystem.
+    nonisolated var readinessLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.readiness")
+    }
+
     /// What the gate checked, for the log and for an actionable failure message.
     struct BaseReadinessReport: Sendable {
         /// The workspace share was mounted at its original absolute host path and is readable —
@@ -40,25 +43,35 @@ extension MacVMEngine {
         }
     }
 
-    /// Markers the probe script echoes. Parsed rather than inferred from the exit code so a partial
-    /// failure names the leg that broke instead of collapsing to "exit 1".
-    enum ReadinessMarker {
-        static let mounted = "NUCLEIC_READY_WORKSPACE"
-        static let hydrashell = "NUCLEIC_READY_HYDRASHELL"
-        static let exec = "NUCLEIC_READY_EXEC"
+    /// Markers the probe script echoes, after the guest branding's marker prefix. Parsed rather than
+    /// inferred from the exit code so a partial failure names the leg that broke instead of
+    /// collapsing to "exit 1".
+    struct ReadinessMarker: Sendable, Equatable {
+        let mounted: String
+        let hydrashell: String
+        let exec: String
+
+        init(_ guest: VMGuestBranding) {
+            mounted = guest.marker("READY_WORKSPACE")
+            hydrashell = guest.marker("READY_HYDRASHELL")
+            exec = guest.marker("READY_EXEC")
+        }
     }
 
     /// Build the probe script: mount the workspace exactly as a session does, read it, confirm hydrashell,
     /// and prove the exec surface round-trips. `mountPoint` is where the share lands *in the guest*
     /// (``macOSMountPoint(_:)``) — the path the read must target, since reading anything easier is
     /// what let a broken base pass. Pure, so the contract is unit-testable without a VM.
-    static func baseReadinessScript(mountPoint: String, mountScript: String) -> String {
+    static func baseReadinessScript(
+        mountPoint: String, mountScript: String, guest: VMGuestBranding
+    ) -> String {
+        let markers = ReadinessMarker(guest)
         let quoted = shQuote(mountPoint)
         return """
         \(mountScript)
-        /bin/ls \(quoted) >/dev/null 2>&1 && echo \(ReadinessMarker.mounted)
-        [ -x \(shQuote(guestHydrashellPath)) ] && echo \(ReadinessMarker.hydrashell)
-        echo \(ReadinessMarker.exec)
+        /bin/ls \(quoted) >/dev/null 2>&1 && echo \(markers.mounted)
+        [ -x \(shQuote(guestHydrashellPath)) ] && echo \(markers.hydrashell)
+        echo \(markers.exec)
         """
     }
 
@@ -79,7 +92,9 @@ extension MacVMEngine {
         let mountPoint = Self.macOSMountPoint(mount)
         let script = Self.baseReadinessScript(
             mountPoint: mountPoint,
-            mountScript: Self.hostPathRecreationScript(os: .macOS, mounts: [mount]) ?? "")
+            mountScript: Self.hostPathRecreationScript(
+                os: .macOS, mounts: [mount], guest: configuration.guestBranding) ?? "",
+            guest: configuration.guestBranding)
 
         let started = Date()
         let channel = try await openExecChannel(
@@ -98,9 +113,10 @@ extension MacVMEngine {
                     + "network-volume consent prompt blocking the first share access")
             return report
         }
-        report.workspaceMounted = stdout.contains(ReadinessMarker.mounted)
-        report.hydrashellInstalled = stdout.contains(ReadinessMarker.hydrashell)
-        report.execWorks = stdout.contains(ReadinessMarker.exec)
+        let markers = ReadinessMarker(configuration.guestBranding)
+        report.workspaceMounted = stdout.contains(markers.mounted)
+        report.hydrashellInstalled = stdout.contains(markers.hydrashell)
+        report.execWorks = stdout.contains(markers.exec)
 
         if !report.execWorks {
             let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)

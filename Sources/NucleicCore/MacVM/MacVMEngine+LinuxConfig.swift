@@ -26,7 +26,8 @@ extension MacVMEngine {
     /// are byte-for-byte the same devices the Mac config uses. `nonisolated static` for the same reason
     /// ``makeMacConfiguration`` is: it reads only the (Sendable) bundle files and builds VZ objects.
     public nonisolated static func makeLinuxConfiguration(
-        bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount]
+        bundle: MacVMBundle, cpus: Int, memoryGiB: Int, mac: String, mounts: [MacVMSpec.Mount],
+        guest: VMGuestBranding
     ) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
         config.platform = VZGenericPlatformConfiguration()
@@ -82,16 +83,16 @@ extension MacVMEngine {
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
         config.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
 
-        // Shared host directories → virtiofs (one device, tag `nucleicShareTag`). Unlike macOS there is
-        // no automount: the guest agent/fstab mounts the tag and exposes each share as a subdirectory
-        // under the guest mount root (see docs/LINUX_VM.md).
+        // Shared host directories → virtiofs (one device, `guest.shareTags.linuxShare`). Unlike macOS
+        // there is no automount: the guest agent/fstab mounts the tag and exposes each share as a
+        // subdirectory under the guest mount root (see docs/LINUX_VM.md).
         if !mounts.isEmpty {
             var shares: [String: VZSharedDirectory] = [:]
             for m in mounts {
                 shares[m.name] = VZSharedDirectory(
                     url: URL(fileURLWithPath: m.host), readOnly: m.readOnly)
             }
-            let fs = VZVirtioFileSystemDeviceConfiguration(tag: Self.nucleicShareTag)
+            let fs = VZVirtioFileSystemDeviceConfiguration(tag: guest.shareTags.linuxShare)
             fs.share = VZMultipleDirectoryShare(directories: shares)
             config.directorySharingDevices = [fs]
         }
@@ -100,13 +101,9 @@ extension MacVMEngine {
         return config
     }
 
-    /// The virtiofs tag the Linux guest mounts the session's shared directories under. A fixed,
-    /// tag-valid token both sides agree on (the guest fstab/agent uses the same string).
-    public static let nucleicShareTag = "nucleicshare"
-
-    /// The virtiofs tag the Linux **base build** stages its provisioning payload under (tarball, agent
-    /// binary, scripts) — distinct from the session share so the two never collide.
-    public static let nucleicProvisionTag = "nucleicprov"
+    // The virtiofs tags are the guest branding's ``VMGuestBranding/shareTags``: the session share's
+    // (`linuxShare`, the token the guest fstab/agent mounts) and the base build's provisioning
+    // payload's (`linuxProvision`), distinct so the two never collide.
 
     /// The kernel command line for a Linux clone: the bundle's persisted `cmdline` if present (so a
     /// clone boots exactly as the base was provisioned), else a sane default that puts the console on

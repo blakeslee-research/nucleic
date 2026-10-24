@@ -127,7 +127,7 @@ extension MacVMEngine {
     public static let linuxProvisioningRecipe = 3
 
     /// The current recipe version for `os`.
-    public static func provisioningRecipe(for os: GuestOS) -> Int {
+    public static func provisioningRecipe(for os: WorkspaceGuestOS) -> Int {
         switch os {
         case .macOS: return macOSProvisioningRecipe
         case .linux: return linuxProvisioningRecipe
@@ -139,7 +139,7 @@ extension MacVMEngine {
     /// control plane rides it — without the agent no clone is ever reachable); a Linux base bakes its
     /// agent into the rootfs during the provision build, so `provisioned` alone is the signal. Pure,
     /// unit-tested; drives the launch staleness check's retry-on-failed-pass behavior.
-    static func baseIsUsable(_ status: MacVMBaseStatus, os: GuestOS) -> Bool {
+    static func baseIsUsable(_ status: MacVMBaseStatus, os: WorkspaceGuestOS) -> Bool {
         switch os {
         case .macOS:
             // Either policy lane satisfies usability (docs/MACOS_VM_POLICY_ALTERNATIVE.md): a Lane B
@@ -170,7 +170,7 @@ extension MacVMEngine {
     /// bases are never grandfathered now: recipe 13 made a verified Xcode/SwiftUI toolchain a
     /// publication invariant, and a missing stamp cannot prove that invariant.
     @discardableResult
-    public func reprovisionStaleBaseIfNeeded(for os: GuestOS) async -> BaseRecipeCheck {
+    public func reprovisionStaleBaseIfNeeded(for os: WorkspaceGuestOS) async -> BaseRecipeCheck {
         // A user-supplied prebuilt base isn't ours to reprovision (we didn't build it, and its path may
         // be read-only). The engine only manages its own `builtBaseDir` / `builtLinuxBaseDir`.
         let prebuilt = os == .linux
@@ -216,7 +216,7 @@ extension MacVMEngine {
     /// landed the control plane). Split from ``reprovisionStaleBaseIfNeeded(for:)`` so both triggers
     /// share the busy guard and the per-OS build path.
     private func reprovision(
-        os: GuestOS, bundle: MacVMBundle, status: MacVMBaseStatus
+        os: WorkspaceGuestOS, bundle: MacVMBundle, status: MacVMBaseStatus
     ) async -> BaseRecipeCheck {
         var status = status
         // Don't stomp an in-flight build/Recovery; the next launch will catch it.

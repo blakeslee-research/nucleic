@@ -472,4 +472,26 @@ private extension WorkspaceExec {
         return copy
     }
 }
+
+extension MacVMEngine.Configuration {
+    /// A configuration with the app's product values for everything these tests don't set (the
+    /// engine's pre-D4+M3 defaults): its settings, branding, package catalog, assets, artifact
+    /// credential and base-image host, and its queue prefix unless one is given.
+    init(
+        storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
+        guestCredentials: @escaping @Sendable () -> VMGuestCredentials, activityReason: String,
+        queueLabelPrefix: String = Self.productQueueLabelPrefix,
+        baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
+    ) {
+        self.init(
+            storageRoot: storageRoot, policy: policy, guestCredentials: guestCredentials,
+            activityReason: activityReason, queueLabelPrefix: queueLabelPrefix,
+            baseImageProvisioner: baseImageProvisioner, settings: Self.productSettings,
+            guestBranding: Self.productGuestBranding,
+            baseImageBranding: Self.productBaseImageBranding,
+            basePackages: Self.productBasePackages, assetLocator: MacVMEngine.nucleicAssetLocator,
+            artifactCredentials: NucleicArtifactCredentials(),
+            baseImageHost: { MacVMEngine.nucleicBaseImageHost(engine: $0) })
+    }
+}
 #endif
