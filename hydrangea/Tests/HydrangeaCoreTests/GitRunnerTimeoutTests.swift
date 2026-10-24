@@ -95,13 +95,16 @@ struct GitRunnerTimeoutTests {
         try unrelated.run()
         defer { if unrelated.isRunning { unrelated.terminate() } }
 
+        // timeout 5, not 0.3: the deadline counts from posix_spawn returning, and shell startup under
+        // full load exceeded 0.3 s. 5 s is over 16x that yet far inside the holder's 30 s sleep, so
+        // the run still has to time out.
         do {
             _ = try await GitRunner(executable: "/bin/sh").run(
                 ["-c", detachedHolderScript(pidFile: fixture.pidFile, seconds: 30)],
-                in: fixture.root, timeout: 0.3)
+                in: fixture.root, timeout: 5)
             Issue.record("a group whose reparented child holds the pipes must time out")
         } catch let GitError.timedOut(_, seconds) {
-            #expect(seconds == 0.3)
+            #expect(seconds == 5)
         } catch {
             Issue.record("expected GitError.timedOut, got \(error)")
         }
@@ -352,7 +355,8 @@ private struct ProcessGroupFixture: Sendable {
     }
 
     func waitForPID() async throws {
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
             if (try? recordedPID()) != nil { return }
             try await Task.sleep(for: .milliseconds(25))
         }
@@ -394,7 +398,8 @@ private struct ProcessGroupFixture: Sendable {
             return false
             #endif
         }
-        for _ in 0..<200 {
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
             if kill(-pid, 0) != 0, errno == ESRCH { return true }
             if onlyZombiesRemain() { return true }
             try? await Task.sleep(for: .milliseconds(25))

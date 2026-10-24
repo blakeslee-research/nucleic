@@ -20,7 +20,8 @@ struct AppStoreHydrangeaFixture {
     /// LOCKING §11 re-entrancy on the node route.
     init(
         controlled: Bool = false,
-        backendFactory: AppStore.BackendFactory? = nil
+        backendFactory: AppStore.BackendFactory? = nil,
+        probe: AppHydrangeaNodeRuntime? = nil
     ) async throws {
         let repo = try await GitTestRepo(controlled: controlled)
         let database = try GRDBMetadataStore(path: nil)
@@ -42,10 +43,16 @@ struct AppStoreHydrangeaFixture {
                 events.emit(.runFinished(RunFinished(outcome: .completed)))
             }
         }
-        // Bind this store to whichever probe is installed right now. The node-dependency override is
-        // one process-global consulted on every construction, so a probe must serve only the stores
-        // its own test created — see `AppHydrangeaNodeRuntime.installedProbe`.
-        AppHydrangeaNodeRuntime.installedProbe?.bind(self.store)
+        // Bind this store to a probe only on purpose: the one passed in, or the installed one when
+        // this test holds the override gate. The node-dependency override is one process-global
+        // consulted on every construction, so a probe must serve only the stores its own test
+        // created — and a test outside the gate (which cannot know whose probe is installed) must
+        // never adopt it. See `AppHydrangeaNodeRuntime.installedProbe`.
+        if let probe {
+            probe.bind(self.store)
+        } else if SerializedHydrangeaNodeOverrideTrait.GateScope.isHeld {
+            AppHydrangeaNodeRuntime.installedProbe?.bind(self.store)
+        }
     }
 
     func seedRemoteArtifacts(deviceID: String) async throws -> SessionID {
@@ -1529,7 +1536,7 @@ final class AppNodePathMonitorRuntime: HydrangeaPathMonitorRuntime, @unchecked S
 }
 
 func hydrangeaEventually(
-    timeout: Duration = .seconds(3),
+    timeout: Duration = .seconds(30),
     _ predicate: @Sendable () async -> Bool
 ) async -> Bool {
     let deadline = ContinuousClock.now.advanced(by: timeout)

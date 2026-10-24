@@ -99,6 +99,15 @@ struct OrchestraRebindTests {
         let turns = LockedBox<[SessionID: Int]>([:])
         let supervisorID: SessionID
         let workerID: SessionID
+        /// Polls `condition` on the wall clock for up to 30 s; true when it held.
+        func eventually(_ condition: @MainActor () -> Bool) async -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while !condition() {
+                if ContinuousClock.now >= deadline { return false }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return true
+        }
 
         do {
             let store = AppStore(
@@ -110,9 +119,9 @@ struct OrchestraRebindTests {
             supervisorID = try await store.createSession(
                 in: project, title: "supervisor", prompt: "plan",
                 effort: OrchestrationMode.effortSentinel)
-            await waitFor {
+            try #require(await eventually {
                 store.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
-            }
+            }, "supervisor never reached awaitingInput")
             let supervisor = try #require(await store.liveSnapshot(supervisorID)).session
             let spawned = await store.spawnOrchestraWorker(
                 OrchestraWorkerRequest(task: "inspect", prompt: "first pass"),
@@ -122,9 +131,22 @@ struct OrchestraRebindTests {
                 return
             }
             workerID = id
-            await waitFor {
+            try #require(await eventually {
                 store.summaries.first { $0.id == workerID }?.disposition == .completed
+            }, "worker never completed")
+            // The relaunch reads the worker's backend session ID from the database row, so wait
+            // for the persisted copy rather than the in-memory summary.
+            let reader = try GRDBMetadataStore(path: dbPath)
+            var persisted = false
+            let persistDeadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while !persisted, ContinuousClock.now < persistDeadline {
+                let rows = (try? await reader.loadSessions(projectID: project.id)) ?? []
+                persisted = rows.first { $0.id == workerID }?.backendSessionID != nil
+                if !persisted { try? await Task.sleep(for: .milliseconds(10)) }
             }
+            try #require(persisted, "worker backendSessionID never persisted")
+            // A real relaunch tears the old store down before the new one opens the database.
+            await store.stopForTesting()
         }
 
         let restoredBackends = LockedBox<[SessionID: ScriptedBackend]>([:])
@@ -145,9 +167,9 @@ struct OrchestraRebindTests {
         // Hydrating and continuing the supervisor proves reconstructed controllers receive every
         // Orchestra handler, not only their persisted effort marker.
         try await restored.sendInput(supervisorID, AgentInput(text: "continue supervising"))
-        await waitFor {
+        try #require(await eventually {
             restored.summaries.first { $0.id == supervisorID }?.status == .awaitingInput
-        }
+        }, "restored supervisor never reached awaitingInput")
         let supervisorResume = try #require(restoredBackends.get()[supervisorID]?.lastResume)
         #expect(supervisorResume.orchestraWorkerSpawner != nil)
         #expect(supervisorResume.orchestraPlanHandler != nil)

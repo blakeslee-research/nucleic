@@ -329,11 +329,20 @@ struct SerializedHydrangeaNodeOverrideTrait: TestTrait, SuiteTrait, TestScoping 
         }
     }
 
+    /// True inside a test that holds the override slot. `AppStoreHydrangeaFixture` binds the
+    /// installed probe to the store it builds only when this holds, so a fixture built by a suite
+    /// that never took the gate cannot adopt a probe another suite installed.
+    enum GateScope {
+        @TaskLocal static var isHeld = false
+    }
+
     func provideScope(
         for test: Test, testCase: Test.Case?,
         performing function: @Sendable () async throws -> Void
     ) async throws {
-        try await Self.withGate(label: test.name, performing: function)
+        try await GateScope.$isHeld.withValue(true) {
+            try await Self.withGate(label: test.name, performing: function)
+        }
     }
 
     static func withGate(

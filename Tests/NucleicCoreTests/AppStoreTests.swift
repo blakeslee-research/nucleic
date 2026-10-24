@@ -3441,6 +3441,13 @@ struct AppStoreTests {
             store.summaries.first { $0.id == doer }?.status == .awaitingInput
                 && store.summaries.first { $0.id == asker }?.status == .awaitingInput
         }
+        // Real content in the doer's worktree, so the turn-end sweep sees genuine work and keeps
+        // the lock instead of releasing it as untouched.
+        let doerWorktree = try #require(
+            await store.sessions(for: project.id).first { $0.id == doer }?.worktreePath)
+        try "work in progress\n".write(
+            toFile: (doerWorktree as NSString).appendingPathComponent("made.txt"),
+            atomically: true, encoding: .utf8)
 
         // The doer acquires made.txt; the snapshot shows it as the holder, no waiters yet.
         #expect(await store.arbitrate(sessionID: doer, task: "edit made", files: ["made.txt"]).resolution == .proceed)
@@ -3454,8 +3461,16 @@ struct AppStoreTests {
         let arbitration = Task { await store.arbitrate(sessionID: asker, task: "edit made", files: ["made.txt"]) }
         await waitFor { store.sessionsWaitingForAccess.contains(asker) }
 
+        // The waiter row appears a beat after the pre-flight flag; poll on the wall clock.
+        var queued = await store.lockQueueSnapshot()
+        let queuedDeadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while !queued.waiters.contains(where: { $0.sessionID == asker }),
+              ContinuousClock.now < queuedDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
+            queued = await store.lockQueueSnapshot()
+        }
+
         // Now the snapshot shows the doer holding made.txt and the asker waiting on it.
-        let queued = await store.lockQueueSnapshot()
         let madeQueued = try #require(queued.files.first { $0.path == "made.txt" })
         #expect(madeQueued.holders.contains { $0.sessionID == doer })
         #expect(madeQueued.waiters.contains { $0.sessionID == asker })

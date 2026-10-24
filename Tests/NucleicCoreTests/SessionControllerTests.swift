@@ -1139,6 +1139,19 @@ struct SessionControllerTests {
 
         try await controller.sendInput(AgentInput(text: "q2"))
         await waitForStatus(controller, .awaitingInput)
+        // Both turns' `runFinished` must be in the transcript and the run closed before shutdown,
+        // else shutdown can race the second turn and drop its events from the collected stream.
+        func finishCount() async -> Int {
+            await controller.transcriptSoFar().filter {
+                if case .runFinished = $0.kind { return true } else { return false }
+            }.count
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while await finishCount() < 2, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await finishCount() >= 2, "timed out waiting for both turns to finish")
+        try await waitUntilBetweenTurns(controller)
 
         await controller.shutdown()
         let events = await collected.value
@@ -1609,6 +1622,7 @@ struct SessionControllerTests {
             if case .userText(let c) = e.kind { return c.text == "q2" } else { return false }
         }).seq
 
+        try await settle("the run to close") { await controller.snapshot.isBetweenTurns }
         let reverted = await controller.revert(toSeq: q2Seq)
         #expect(reverted == "q2")
 
@@ -1657,6 +1671,7 @@ struct SessionControllerTests {
             if case .userText = e.kind { return true } else { return false }
         }).seq
 
+        try await waitUntilBetweenTurns(controller)
         let reverted = await controller.revert(toSeq: firstSeq)
         #expect(reverted == "only")
         #expect(await controller.transcriptSoFar().isEmpty)
@@ -1936,8 +1951,20 @@ struct SessionControllerTests {
         #expect(await controller.snapshot.session.queuedMessages.map(\.text) == ["q2"])
 
         await controller.interruptAndSendQueuedMessages()
-        await waitFor { await self.userTexts(controller) == ["q1", "q2"] }
-        await waitForStatus(controller, .awaitingInput)
+        // `awaitingInput` flashes after the interrupted run's `runFinished`, before the queued
+        // turn has started, so settle on the second `runFinished` and then the between-turn window.
+        func finishCount() async -> Int {
+            await controller.transcriptSoFar().filter {
+                if case .runFinished = $0.kind { return true } else { return false }
+            }.count
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while await finishCount() < 2, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(await finishCount() >= 2, "timed out waiting for both runs to finish")
+        #expect(await self.userTexts(controller) == ["q1", "q2"])
+        try await waitUntilBetweenTurns(controller)
 
         let finishes = await controller.transcriptSoFar().compactMap { event -> RunFinished? in
             if case .runFinished(let finished) = event.kind { return finished }
@@ -1957,6 +1984,20 @@ struct SessionControllerTests {
             try? await Task.sleep(for: .milliseconds(10))
             elapsed += 10
         }
+    }
+
+    /// Waits for the controller's safe between-turn window (`revert`'s precondition). `awaitingInput`
+    /// alone is not it: a terminal event sets that status while the finished run's stream is still
+    /// unwinding, and a queued follow-up can already be preparing its next run. Fails loudly on
+    /// expiry rather than continuing against a half-finished turn.
+    private func waitUntilBetweenTurns(_ controller: SessionController) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while !(await controller.snapshot.isBetweenTurns), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(
+            await controller.snapshot.isBetweenTurns,
+            "timed out waiting for the controller to reach between-turns")
     }
 
     @Test func streamErrorSynthesizesTerminalStatus() async throws {
