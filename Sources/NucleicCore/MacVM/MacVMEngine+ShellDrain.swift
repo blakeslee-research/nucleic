@@ -15,7 +15,7 @@ extension MacVMEngine {
     /// no agent, no hydrashell, or an empty spool returns `[]`, and any transport error is swallowed (and
     /// discards the channel so the next drain re-probes). Each returned `JSONValue` is one decoded
     /// `shell-batch` object, ready for ``MCPApprovalServer/parseShellBatch(_:)``.
-    func drainShellEvents(name: String) async -> [JSONValue] {
+    public func drainShellEvents(name: String) async -> [JSONValue] {
         guard let client = await agentClient(name: name) else { return [] }
         let reply: JSONValue
         do {

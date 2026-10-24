@@ -225,12 +225,12 @@ struct MacVMNamingGoldenTests {
     /// The VZ queue label: the host-supplied prefix plus the instance label, the same bytes as before.
     @Test func vzQueueLabelIsByteIdentical() {
         #if arch(arm64)
-        #expect(MacVMInstance.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(MacVMEngine.Configuration.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
         #expect(MacVMInstance.queueLabel(
-            prefix: MacVMInstance.productQueueLabelPrefix, label: "nucleic-mac-abcdef12")
+            prefix: MacVMEngine.Configuration.productQueueLabelPrefix, label: "nucleic-mac-abcdef12")
             == "xyz.blakeslee.nucleic.macvm.nucleic-mac-abcdef12")
         #expect(MacVMInstance.queueLabel(
-            prefix: MacVMInstance.productQueueLabelPrefix, label: "base-install")
+            prefix: MacVMEngine.Configuration.productQueueLabelPrefix, label: "base-install")
             == "xyz.blakeslee.nucleic.macvm.base-install")
         #endif
     }
@@ -388,7 +388,7 @@ struct MacVMNamingGoldenTests {
         #expect(app.baseImageProvisioner != nil)
         #expect(MacVMEngine(configuration: app).baseImageProvisioner is NucleicVMBaseImageProvisioner)
         #if arch(arm64)
-        #expect(MacVMInstance.productQueueLabelPrefix == app.queueLabelPrefix)
+        #expect(MacVMEngine.Configuration.productQueueLabelPrefix == app.queueLabelPrefix)
         #endif
 
         let bare = MacVMEngine.Configuration(

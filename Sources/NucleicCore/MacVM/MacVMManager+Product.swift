@@ -75,12 +75,6 @@ extension MacVMEngine.Configuration {
 }
 
 #if arch(arm64)
-extension MacVMInstance {
-    /// The app's VZ queue-label prefix (C1 D4); the same bytes as
-    /// ``MacVMEngine/Configuration/productQueueLabelPrefix``.
-    static let productQueueLabelPrefix = MacVMEngine.Configuration.productQueueLabelPrefix
-}
-
 extension MacVMEngine {
     /// ``makeConfiguration(bundle:os:cpus:memoryGiB:mac:mounts:guest:)`` with the app's guest
     /// branding (the call shape `macvm-spike` and the tests use).

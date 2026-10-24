@@ -117,7 +117,7 @@ public actor MacVMEngine {
 
     /// On-disk root for engine artifacts: the cached restore image, the agent-account credential, the
     /// golden base bundle, and per-session clone bundles.
-    let storageRoot: URL
+    public nonisolated let storageRoot: URL
     /// Live VMs keyed by logical name. Empty at launch (nothing survives the app process).
     var live: [String: LiveVM] = [:]
     /// Frozen screen (raw JPEG `Data`) grabbed the instant each VM was suspended, keyed by name. A paused
@@ -441,7 +441,7 @@ public actor MacVMEngine {
         public var layout: VMStorageLayout { VMStorageLayout(root: storageRoot) }
     }
 
-    let configuration: Configuration
+    public nonisolated let configuration: Configuration
 
     public init(configuration: Configuration) {
         self.configuration = configuration
@@ -1543,7 +1543,7 @@ public actor MacVMEngine {
     /// Show/hide the operator-assist viewer for a computer-use VM: bring its live, interactive
     /// `VZVirtualMachineView` on-screen so the user can drive the guest by hand (`mac_vm_request_operator`),
     /// or send it back off-screen. No-op without a computer-use surface for `name`.
-    func presentOperatorAssist(name: String, visible: Bool) async {
+    public func presentOperatorAssist(name: String, visible: Bool) async {
         guard hasComputerSurface(name) else { return }
         await surfaceHost?.presentOperatorAssist(name: name, visible: visible)
     }
@@ -1602,7 +1602,7 @@ public actor MacVMEngine {
     ///
     /// ``reconcileDisk(keepNames:)`` is unconditional by design, because at launch nothing is live.
     /// A mid-session reclamation pass has no such luxury, so it unions this in first.
-    func retainedInstanceNames() -> Set<String> {
+    public func retainedInstanceNames() -> Set<String> {
         Set(live.keys).union(diskSuspended.keys)
     }
 
@@ -1729,7 +1729,7 @@ public actor MacVMEngine {
 
     /// Newest-last snapshot of the named guest's recent `mac_vm_exec` output. Empty when the VM has run
     /// nothing (or has stopped). Read by the app layer for the monitor's under-screen console.
-    func backgroundLog(name: String) -> [MacVMLogLine] {
+    public func backgroundLog(name: String) -> [MacVMLogLine] {
         backgroundLogLines[name] ?? []
     }
 
@@ -1739,7 +1739,7 @@ public actor MacVMEngine {
     /// *stops*, so a long-lived guest's console would accumulate every command it ever ran for its whole
     /// life — and resurface that backlog (historically including the resource probe's `vm_stat` spam)
     /// whenever the monitor re-reads it, e.g. when the user clicks back into the session.
-    func resetBackgroundLog(name: String) {
+    public func resetBackgroundLog(name: String) {
         clearBackgroundLog(name: name)
     }
 

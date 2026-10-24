@@ -48,7 +48,7 @@ extension MacVMEngine {
     /// Show or hide `name` for a person: a computer-use session VM through its operator-assist viewer,
     /// a base-maintenance guest (provisioning, the MDM approval) through its observer window. What a
     /// base-image host's `presentVM` does.
-    func presentBaseImageVM(_ name: String, visible: Bool) async {
+    public func presentBaseImageVM(_ name: String, visible: Bool) async {
         if hasComputerSurface(name) {
             await presentOperatorAssist(name: name, visible: visible)
         } else {

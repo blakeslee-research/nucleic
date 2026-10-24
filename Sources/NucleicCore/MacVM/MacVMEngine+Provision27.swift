@@ -21,7 +21,7 @@ extension MacVMEngine {
 
     /// The password for the declaratively-created guest account: the configured setting, else the
     /// previously generated one, else a fresh random one persisted for reuse.
-    func resolveAgentPassword() throws -> String {
+    public func resolveAgentPassword() throws -> String {
         if let configured = configuration.settings.storedAgentPassword { return configured }
         if let stored = try? String(contentsOf: agentPasswordURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty
