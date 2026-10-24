@@ -4,8 +4,6 @@
 import Foundation
 import os
 
-private let quietLog = Logger(subsystem: "com.nucleic", category: "macvm.notifications")
-
 // MARK: - Base seal: silence system notifications and dismiss everything delivered
 //
 // Anything left in usernoted's store when the base powers off is re-presented on every clone's first
@@ -20,6 +18,11 @@ private let quietLog = Logger(subsystem: "com.nucleic", category: "macvm.notific
 // the one that has FDA. Best-effort: a base that is otherwise ready is never refused over a banner, but
 // the outcome is logged either way.
 extension MacVMEngine {
+    /// The base seal's notification-quieting diagnostics, under the host's subsystem.
+    nonisolated var quietLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.notifications")
+    }
+
     /// The bundled `scripts/macvm-quiet-notifications.sh` (packaged under `Resources/macvm/`), or, for a
     /// dev/SwiftPM run, the copy in the source tree. Mirrors ``resolvePolicyGrantsScript()``.
     func resolveQuietNotificationsScript() -> URL? {

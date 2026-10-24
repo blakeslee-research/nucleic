@@ -244,8 +244,8 @@ extension MacVMEngine {
         let handle: VMMaintenanceHandle
         do {
             handle = try await bootMaintenance(VMMaintenanceBoot(
-                bundle: base.root, guestOS: .macOS, cpus: MacVMSettings.vmCPUs,
-                memoryGiB: MacVMSettings.vmMemoryGiB, label: "base-app-install"))
+                bundle: base.root, guestOS: .macOS, cpus: configuration.settings.hardware.cpus,
+                memoryGiB: configuration.settings.hardware.memoryGiB, label: "base-app-install"))
         } catch {
             throw MacVMError.appInstallFailed("could not boot the base image: \(error)")
         }

@@ -3,8 +3,8 @@ import Foundation
 import Virtualization
 #endif
 
-/// **Install "Common packages" (``MacVMPackage``) into a guest over vsock** — the runtime counterpart
-/// to baking them into the base at build time (`scripts/provision-macos-guest.sh`, via the staged
+/// **Install "Common packages" (``Configuration/basePackages``) into a guest over vsock** — the runtime
+/// counterpart to baking them into the base at build time (`scripts/provision-macos-guest.sh`, via the staged
 /// `install-packages.sh` the engine writes in `MacVMEngine+Provision.swift`). Two entry points share
 /// one core, mirroring `MacVMEngine+InstallApps.swift`:
 ///
@@ -15,9 +15,27 @@ import Virtualization
 ///    WITHOUT the ~30-minute rebuild (Settings → "Add to base image").
 ///
 /// Unlike apps, there's nothing to stream from the host: each package's install shell
-/// (``MacVMPackage/installScript``) fetches what it needs inside the guest (e.g. Chrome's public DMG),
-/// so both paths just run ``MacVMPackage/installShell(forIDs:)`` over the native agent's `exec`.
+/// (``MacOSBasePackage/installScript``) fetches what it needs inside the guest (e.g. Chrome's public
+/// DMG), so both paths just run ``packageInstallShell(forIDs:)`` over the native agent's `exec`.
 extension MacVMEngine {
+    /// The installer body for the host's installable packages among `ids` (unknown ids dropped, order
+    /// kept), with the base branding's header and the guest branding's OK marker, or `nil` when
+    /// nothing installable remains.
+    nonisolated func packageInstallShell(forIDs ids: [String]) -> String? {
+        let catalog = configuration.basePackages()
+        return MacOSBasePackageInstaller.installShell(
+            for: ids.compactMap { id in catalog.first { $0.id == id } },
+            header: configuration.baseImageBranding.packageInstallerHeader,
+            okMarker: MacOSBasePackageInstaller.okMarker(branding: configuration.guestBranding))
+    }
+
+    /// The ids, in catalog order, whose success marker a package install's stdout carries.
+    nonisolated func installedPackageIDs(fromOutput output: String) -> [String] {
+        MacOSBasePackageInstaller.installedIDs(
+            fromOutput: output, among: configuration.basePackages().map(\.id),
+            okMarker: MacOSBasePackageInstaller.okMarker(branding: configuration.guestBranding))
+    }
+
     /// Install each installable package in `packageIDs` into the named **running** guest. Returns the
     /// package ids that actually landed (parsed from the run's success markers). Throws
     /// ``MacVMError/notRunning(_:)`` if the VM isn't live, or ``MacVMError/appInstallFailed(_:)`` if the
@@ -43,7 +61,7 @@ extension MacVMEngine {
     @discardableResult
     public func installPackagesIntoBase(packageIDs: [String]) async throws -> [String] {
         #if arch(arm64)
-        guard MacVMPackage.installShell(forIDs: packageIDs) != nil else { return [] }
+        guard packageInstallShell(forIDs: packageIDs) != nil else { return [] }
         guard !baseIsBusy else {
             throw MacVMError.baseBusy(
                 baseBuilding
@@ -82,7 +100,8 @@ extension MacVMEngine {
         }
 
         let config = try Self.makeConfiguration(
-            bundle: base, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: base, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: Self.randomMAC(), mounts: [])
         let instance = MacVMInstance(configuration: config, label: "base-pkg-install")
         do {
@@ -122,13 +141,13 @@ extension MacVMEngine {
     }
 
     #if arch(arm64)
-    /// Shared core: run ``MacVMPackage/installShell(forIDs:)`` in `instance` over `exec` and return the
+    /// Shared core: run ``packageInstallShell(forIDs:)`` in `instance` over `exec` and return the
     /// package ids the run reported installing (from its success markers). `label` names the target only
     /// for error text. A set with nothing installable is a no-op returning `[]`.
     private func installPackages(
         onInstance instance: MacVMInstance, label: String, packageIDs: [String]
     ) async throws -> [String] {
-        guard let body = MacVMPackage.installShell(forIDs: packageIDs) else { return [] }
+        guard let body = packageInstallShell(forIDs: packageIDs) else { return [] }
 
         let channel: MacVMExecChannel
         do {
@@ -151,7 +170,7 @@ extension MacVMEngine {
             let detail = stderr.isEmpty ? "guest exit \(code)" : stderr
             throw MacVMError.appInstallFailed("installing packages into \"\(label)\": \(detail)")
         }
-        return MacVMPackage.installedIDs(fromOutput: stdoutText)
+        return installedPackageIDs(fromOutput: stdoutText)
     }
     #endif
 }

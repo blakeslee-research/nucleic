@@ -75,7 +75,7 @@ extension MacVMEngine {
         instance: MacVMInstance, hostPath: String
     ) async throws -> BaseReadinessReport {
         var report = BaseReadinessReport()
-        let mount = Self.consentProbeMount(hostDirectory: hostPath)
+        let mount = consentProbeMount(hostDirectory: hostPath)
         let mountPoint = Self.macOSMountPoint(mount)
         let script = Self.baseReadinessScript(
             mountPoint: mountPoint,

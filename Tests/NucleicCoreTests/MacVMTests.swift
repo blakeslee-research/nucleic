@@ -1541,7 +1541,7 @@ import UniformTypeIdentifiers
             "sudo /sbin/mount_virtiofs 'nucleic-mount-1' '/Volumes/nucleic-provision'"))
         #expect(script.contains("[ -f '/Volumes/nucleic-provision/provision-macos-guest.sh' ]"))
         #expect(script.contains("SHARE='/Volumes/nucleic-provision'"))
-        #expect(!MacVMEngine.provisionMountPoint.contains(" "))
+        #expect(!VMGuestBranding.nucleic.provisionMountPoint.contains(" "))
         // The provisioner runs FROM that path (so its own $0-derived lookups are space-free too) and
         // is told which share to signal the host through.
         #expect(script.contains("NUCLEIC_PROVISION_SHARE=\"$SHARE\""))
@@ -1804,7 +1804,9 @@ import UniformTypeIdentifiers
     @Test func baseReadinessScriptExercisesTheProductionPath() throws {
         // The probe share is built by ONE helper, shared with the VM configuration, so the script and
         // the attached device can't drift (the virtiofs tag is the mount's index in that array).
-        let mount = MacVMEngine.consentProbeMount(hostDirectory: "/var/folders/zz/T/nucleic-consent-1")
+        let mount = MacVMEngine.consentProbeMount(
+            hostDirectory: "/var/folders/zz/T/nucleic-consent-1", user: MacVMSettings.sshUser,
+            guest: .nucleic)
         let mountPoint = MacVMEngine.macOSMountPoint(mount)
         let mountScript = try #require(
             MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
@@ -1815,7 +1817,8 @@ import UniformTypeIdentifiers
         #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(mountPoint)'"))
         // …at an explicit guest mountpoint, NOT the host's per-run temp path (which would mount a
         // device inside the guest's own /var/folders TMPDIR tree — the reason `guestPath` exists).
-        #expect(mountPoint == MacVMEngine.consentProbeGuestPath)
+        #expect(mountPoint == MacVMEngine.consentProbeGuestPath(
+            user: MacVMSettings.sshUser, guest: .nucleic))
         #expect(!script.contains("/var/folders"))
         // …and the readiness READ must target that same mountpoint. Reading the automount instead
         // (which doesn't trip the network-volume consent gate) is precisely the vacuous probe that
@@ -2394,7 +2397,7 @@ import UniformTypeIdentifiers
         #expect(!script.contains("mount_virtiofs"))
         #expect(!script.contains("INSERT OR REPLACE INTO access"))
 
-        let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist.utf8)
+        let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist(VMGuestBranding.nucleic.agent).utf8)
         let parsed = try PropertyListSerialization.propertyList(
             from: plist, options: [], format: nil) as? [String: Any]
         #expect(parsed?["Label"] as? String == "xyz.blakeslee.nucleic.vmagent")
@@ -2804,7 +2807,7 @@ import UniformTypeIdentifiers
     /// invent text — only choose among readings Vision itself proposed — and must keep Vision's own
     /// order when the lexicon says nothing.
     @Test func recognitionPrefersTheReadingWithKnownVocabulary() {
-        let lexicon = MacVMEngine.approvalLexicon
+        let lexicon = MacVMEngine.approvalLexicon(MacVMEngine.baseImageBranding)
         #expect(MacVMEngine.bestCandidate(among: ["EnroII", "Enroll", "Enrol"], lexicon: lexicon)
             == "Enroll")
         #expect(MacVMEngine.bestCandidate(
@@ -2875,7 +2878,7 @@ import UniformTypeIdentifiers
             Self.syntheticCapture(["Nucleic MDM Enrollment", "Enroll", "Password"]),
             "could not synthesize a capture to recognize")
         let recognition = await MacVMEngine.recognizeTextLines(
-            inCapture: capture, lexicon: MacVMEngine.approvalLexicon)
+            inCapture: capture, lexicon: MacVMEngine.approvalLexicon(MacVMEngine.baseImageBranding))
         #expect(recognition.failure == nil, "recognizer reported: \(recognition.failure ?? "")")
         #expect(!recognition.lines.isEmpty, "the recognizer returned no observations at all")
         let joined = recognition.lines.map(\.text).joined(separator: " ")
@@ -3236,7 +3239,7 @@ import UniformTypeIdentifiers
         try FileManager.default.createDirectory(
             at: sourcePolicies, withIntermediateDirectories: true)
 
-        let names = MacVMEngine.builtInMDMPolicyProfileNames
+        let names = MacVMEngine.builtInMDMPolicyProfileNames(.nucleic)
         #expect(names == [
             "nucleic-vmagent-fda.mobileconfig",
             "nucleic-suppress-notifications.mobileconfig",
@@ -3454,4 +3457,55 @@ import UniformTypeIdentifiers
             #expect(await engine.currentBaseProgress() == nil, "progress is cleared")
         }
     }
+}
+
+// MARK: - The engine's branded helpers with the app's branding
+
+// The base pipeline's static helpers take the guest and base-image branding explicitly since the
+// D4+M3 move (an SDK engine names no product). These tests pin the app's behaviour, so they call them
+// through these spellings, which pass `VMGuestBranding.nucleic` and `MacVMEngine.baseImageBranding`.
+// `MacOSBaseImageGoldenTests` calls the branded forms directly.
+extension MacVMEngine {
+    static func uamdmApprovalAction(
+        in lines: [(text: String, box: CGRect)], profile: ProfileTarget? = nil
+    ) -> UAMDMApprovalAction {
+        uamdmApprovalAction(in: lines, profile: profile, branding: baseImageBranding)
+    }
+
+    static func verifyTextRecognition() async -> String? {
+        await verifyTextRecognition(branding: baseImageBranding)
+    }
+
+    static func mdmPolicyPassMount(hostDirectory: String) -> MacVMSpec.Mount {
+        mdmPolicyPassMount(hostDirectory: hostDirectory, guest: .nucleic)
+    }
+
+    static func policyGrantsRemoteBody(
+        scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool
+    ) -> String {
+        policyGrantsRemoteBody(
+            scriptBase64: scriptBase64, csreqHex: csreqHex, requireCsreq: requireCsreq, user: user,
+            verifyOnly: verifyOnly, guest: .nucleic)
+    }
+
+    static func builtInMDMPolicyProfileURLs(bundleResourceURL: URL?, devRepoRoot: URL?) -> [URL]? {
+        builtInMDMPolicyProfileURLs(
+            bundleResourceURL: bundleResourceURL, devRepoRoot: devRepoRoot, guest: .nucleic)
+    }
+
+    static func policyProfiles(_ profiles: [Data], agentCodeRequirement: String) throws -> [Data] {
+        try policyProfiles(
+            profiles, agentCodeRequirement: agentCodeRequirement,
+            agentBundleIdentifier: VMGuestBranding.nucleic.agent.bundleIdentifier)
+    }
+
+    #if arch(arm64)
+    static func provisionBootstrapScript(user: String, mountTag: String?) -> String {
+        provisionBootstrapScript(user: user, mountTag: mountTag, guest: .nucleic)
+    }
+
+    static func minimalAgentBootstrapScript(user: String) -> String {
+        minimalAgentBootstrapScript(user: user, guest: .nucleic, branding: baseImageBranding)
+    }
+    #endif
 }

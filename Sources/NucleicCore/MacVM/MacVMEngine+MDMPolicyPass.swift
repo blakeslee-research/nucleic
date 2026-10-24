@@ -1,17 +1,22 @@
 import Foundation
 import os
 
-private let mdmPassLog = Logger(subsystem: "com.nucleic", category: "macvm.mdm")
-
 extension MacVMEngine {
+    /// The MDM policy pass's diagnostics, under the host's subsystem.
+    nonisolated var mdmPassLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.mdm")
+    }
+
     /// Surface/VM label for the mandatory Mode A enrollment and policy-maintenance boot.
     public static let baseMDMPolicySurfaceName = "base-mdm-policy"
 
     /// Mode A must reach its staged artifacts through Apple's safe automount. A direct/custom mount
     /// would touch the Network Volumes TCC service before the very policy intended to grant it lands.
-    static func mdmPolicyPassMount(hostDirectory: String) -> MacVMSpec.Mount {
+    static func mdmPolicyPassMount(
+        hostDirectory: String, guest: VMGuestBranding
+    ) -> MacVMSpec.Mount {
         MacVMSpec.Mount(
-            host: hostDirectory, name: "nucleic-provision", readOnly: false,
+            host: hostDirectory, name: guest.provisionShareName, readOnly: false,
             recreateHostPath: false)
     }
 
@@ -21,7 +26,7 @@ extension MacVMEngine {
         byApplying outcome: MDMOutcome, to status: MacVMBaseStatus
     ) -> MacVMBaseStatus? {
         guard outcome.enrolled,
-              outcome.profilesInstalled == builtInMDMPolicyProfileNames.count
+              outcome.profilesInstalled == builtInMDMPolicyProfileSuffixes.count
         else { return nil }
         var verified = status
         verified.mdmEnrolled = true
@@ -36,7 +41,7 @@ extension MacVMEngine {
     /// the verified TCC grants (``MacVMBaseStatus/policyGrantsVerified``); the MDM lane (Lane A) keeps
     /// the enrollment + profile invariant it always had.
     static func baseStatusReadyForRecipe(
-        _ status: MacVMBaseStatus, lane: MacVMPolicyLane = .datastore
+        _ status: MacVMBaseStatus, lane: MacOSBaseBuildOptions.PolicyLane = .datastore
     ) -> Bool {
         let common = status.installed && status.accountProvisioned && status.provisioned
             && status.agentInstalled
@@ -65,7 +70,9 @@ extension MacVMEngine {
 
         let fm = FileManager.default
         let shareDir = fm.temporaryDirectory
-            .appendingPathComponent("nucleic-mdm-policy-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(
+                configuration.guestBranding.fileName("mdm-policy-\(UUID().uuidString)"),
+                isDirectory: true)
         try fm.createDirectory(at: shareDir, withIntermediateDirectories: true)
         // Held for inspection on the failure path (below): removing the staged share out from under a
         // guest we deliberately kept running would unmount the artifacts we want to look at.
@@ -73,9 +80,11 @@ extension MacVMEngine {
         defer { if releaseShareDir { try? fm.removeItem(at: shareDir) } }
 
         let profiles = try resolveBuiltInMDMPolicyProfiles()
-        let mount = Self.mdmPolicyPassMount(hostDirectory: shareDir.path)
+        let mount = Self.mdmPolicyPassMount(
+            hostDirectory: shareDir.path, guest: configuration.guestBranding)
         let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: bundle, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: Self.randomMAC(), mounts: [mount])
         let instance = MacVMInstance(configuration: config, label: Self.baseMDMPolicySurfaceName)
         do {
@@ -106,7 +115,7 @@ extension MacVMEngine {
             await shutdownBaseGuest(instance)
             return outcome
         } catch {
-            if MacVMSettings.holdBaseOnMDMFailure {
+            if configuration.settings.baseBuildOptions.holdBaseOnMDMFailure {
                 // Keep the guest booted, on-screen, and still attached to its staged share, so the
                 // screen that defeated the bounded approval flow can be driven by hand instead of
                 // reconstructed from captures. `baseIsBusy` stays true for as long as we hold the
@@ -115,10 +124,11 @@ extension MacVMEngine {
                 heldDiagnosticInstances.append(instance)
                 await surface.setObserverVisible(
                     name: Self.baseMDMPolicySurfaceName, visible: true)
+                let holdKey = configuration.settings.keys.holdBaseOnMDMFailure
                 mdmPassLog.error(
                     """
                     MDM policy pass failed and is being HELD for inspection \
-                    (\(MacVMSettings.holdBaseOnMDMFailureKey, privacy: .public)): the guest is still \
+                    (\(holdKey, privacy: .public)): the guest is still \
                     running with its monitor visible and its staged share at \
                     \(shareDir.path, privacy: .public). The base is pinned busy until the app quits. \
                     Failure: \(String(describing: error), privacy: .public)

@@ -6,8 +6,6 @@ import os
 import Virtualization
 #endif
 
-private let policyLog = Logger(subsystem: "com.nucleic", category: "macvm.policygrants")
-
 // MARK: - Lane B — deterministic datastore policy grants under transient SIP-off
 //
 // docs/MACOS_VM_POLICY_ALTERNATIVE.md. Instead of enrolling the base in a local MDM to deliver a PPPC
@@ -25,6 +23,11 @@ private let policyLog = Logger(subsystem: "com.nucleic", category: "macvm.policy
 // ships SIP-ON with the grants baked in. Strictly more capable than Lane A: a TCC row can grant Screen
 // Recording, which no MDM PPPC payload can ever grant silently.
 extension MacVMEngine {
+    /// Lane B's diagnostics, under the host's subsystem.
+    nonisolated var policyLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.policygrants")
+    }
+
     /// Surface/VM label for the SIP-off datastore write + read-back boots.
     public static let basePolicyGrantsSurfaceName = "base-policy-grants"
     /// Surface/VM label for the recoveryOS `csrutil` toggle boots.
@@ -144,14 +147,15 @@ extension MacVMEngine {
     /// ``designatedRequirementData(forAgentAt:)``), or `nil` for an ad-hoc build with no requirement —
     /// then the rows are written with `csreq` NULL and `requireCsreq` must be false.
     static func policyGrantsRemoteBody(
-        scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool
+        scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool,
+        guest: VMGuestBranding
     ) -> String {
         let hex = csreqHex ?? ""
         let env =
-            "NUCLEIC_VMAGENT_CSREQ_HEX=\(shQuote(hex)) "
-            + "NUCLEIC_REQUIRE_CSREQ=\(requireCsreq ? "1" : "0") "
-            + "NUCLEIC_POLICY_GRANTS_VERIFY_ONLY=\(verifyOnly ? "1" : "0") "
-            + "NUCLEIC_AGENT_USER=\(shQuote(user))"
+            "\(guest.marker("VMAGENT_CSREQ_HEX"))=\(shQuote(hex)) "
+            + "\(guest.marker("REQUIRE_CSREQ"))=\(requireCsreq ? "1" : "0") "
+            + "\(guest.marker("POLICY_GRANTS_VERIFY_ONLY"))=\(verifyOnly ? "1" : "0") "
+            + "\(guest.marker("AGENT_USER"))=\(shQuote(user))"
         return "printf %s \(shQuote(scriptBase64)) | /usr/bin/base64 --decode "
             + "| /usr/bin/sudo \(env) /bin/bash"
     }
@@ -319,7 +323,8 @@ extension MacVMEngine {
                 ? "Preparing to grant base permissions…" : "Securing the base image…",
             booting: true)
         let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: bundle, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: Self.randomMAC(), mounts: [])
         let instance = MacVMInstance(configuration: config, label: Self.baseRecoverySurfaceName)
         do {
@@ -422,7 +427,7 @@ extension MacVMEngine {
         }
         let deadline = Date().addingTimeInterval(timeout)
         let agentPassword = try? resolveAgentPassword()
-        let user = MacVMSettings.sshUser
+        let user = configuration.guestCredentials().user
         var selectedUser = false
         var answeredAuth = false
         var lastLoggedText = ""
@@ -724,14 +729,16 @@ extension MacVMEngine {
         }
         let body = Self.policyGrantsRemoteBody(
             scriptBase64: scriptBase64, csreqHex: csreqHex,
-            requireCsreq: csreqHex != nil, user: MacVMSettings.sshUser, verifyOnly: verifyOnly)
+            requireCsreq: csreqHex != nil, user: configuration.guestCredentials().user,
+            verifyOnly: verifyOnly, guest: configuration.guestBranding)
 
         baseMaintenance = MacVMMaintenanceInfo(
             name: Self.basePolicyGrantsSurfaceName, os: .macOS,
             activity: verifyOnly ? "Verifying policy grants…" : "Writing policy grants…",
             booting: true)
         let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: bundle, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: Self.randomMAC(), mounts: [])
         let instance = MacVMInstance(
             configuration: config, label: Self.basePolicyGrantsSurfaceName)

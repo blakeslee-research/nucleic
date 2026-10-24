@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
 import Security
 
 /// Guest execution target for MDM orchestration. Base-maintenance VMs are intentionally absent from
@@ -31,19 +31,24 @@ private enum MDMGuestTarget: Sendable {
     #endif
 }
 
-// Host-side orchestration for the Nucleic MDM plane (docs/MACOS_VM_MDM.md §4). These are the reusable
+// Host-side orchestration for the local MDM plane (docs/MACOS_VM_MDM.md §4). These are the reusable
 // building blocks the provisioning flow (Mode A) and the live-clone push path (Mode B) call. The MDM
-// *protocol* server, CA, and artifact generation live in the SDK's `HydrangeaWorkspacesMDM` module
-// (re-exported by the app's `NucleicMDM` shim); this file wires them to a running guest via the
-// existing vsock exec transport (registered clone or direct maintenance instance), and the
-// `MacVMSurfaceHost` for GUI approval. Every product string it hands the module comes from
-// ``MacVMEngine/baseImageBranding``, passed explicitly (C1 M2). Everything here is Darwin-only in
-// effect (it drives `MDMServer`, which is `#if canImport(Network)`).
+// *protocol* server, CA, and artifact generation live in the SDK's `HydrangeaWorkspacesMDM` module;
+// this file wires them to a running guest via the existing vsock exec transport (registered clone or
+// direct maintenance instance), and the `MacVMSurfaceHost` for GUI approval. Every product string it
+// hands the module comes from ``Configuration/baseImageBranding``, and every guest name from
+// ``Configuration/guestBranding`` (C1 M2, D4+M3). Everything here is Darwin-only in effect (it
+// drives `MDMServer`, which is `#if canImport(Network)`).
 //
 // NOT unit-testable without a live guest — the guest-side enroll, the UAMDM GUI approval, and the
 // no-APNs drain are the P0 hardware spike (§8). The pieces they compose (CA, PKCS#12, the protocol
 // server + queue) ARE covered by the SDK's `HydrangeaWorkspacesMDMTests`.
 extension MacVMEngine {
+    /// The provisioning share as the guest's automount surfaces it.
+    nonisolated var provisionShareGuestPath: String {
+        Self.guestSharePath(os: .macOS, name: configuration.guestBranding.provisionShareName)
+    }
+
     /// Outcome of an enrollment or push attempt, with a captured log for the provisioning STATUS line
     /// and the settings panel.
     public struct MDMOutcome: Sendable {
@@ -97,10 +102,17 @@ extension MacVMEngine {
     /// here is recognized exactly as before.
     ///
     /// Single words on purpose — `customWords` is matched at the word-recognition stage, so a phrase
-    /// entry would never match anything.
-    static let approvalLexicon: Set<String> = [
+    /// entry would never match anything. `branding`'s organization names the profile, so its words
+    /// join the flow's own.
+    static func approvalLexicon(_ branding: MacOSBaseImageBranding) -> Set<String> {
+        approvalVocabulary.union(
+            branding.organization.lowercased().split(separator: " ").map(String.init))
+    }
+
+    /// ``approvalLexicon(_:)`` without the organization's words.
+    static let approvalVocabulary: Set<String> = [
         // What the profile and this flow are called.
-        "nucleic", "mdm", "enrollment", "enroll", "agent", "device", "management",
+        "mdm", "enrollment", "enroll", "agent", "device", "management",
         // The Device Management pane and its row states.
         "profile", "profiles", "install", "installed", "downloaded", "verified", "settings",
         "setting", "configuration", "remote", "supervision", "work", "school", "account",
@@ -296,18 +308,21 @@ extension MacVMEngine {
         let displayName: String
         let keyword: String
 
-        static let enrollment = ProfileTarget(
-            displayName: MacVMEngine.baseImageBranding.payloadDisplayNames.profile,
-            keyword: "Enrollment")
+        /// The enrollment profile `branding` names.
+        static func enrollment(_ branding: MacOSBaseImageBranding) -> ProfileTarget {
+            ProfileTarget(displayName: branding.payloadDisplayNames.profile, keyword: "Enrollment")
+        }
     }
 
     /// `branding` names the enrollment context the review sheet is recognized in: its management
-    /// payload's display name, or "Device Management" next to its organization.
+    /// payload's display name, or "Device Management" next to its organization. `profile` defaults
+    /// to its enrollment profile.
     static func uamdmApprovalAction(
         in lines: [(text: String, box: CGRect)],
-        profile: ProfileTarget = .enrollment,
-        branding: MacOSBaseImageBranding = MacVMEngine.baseImageBranding
+        profile: ProfileTarget? = nil,
+        branding: MacOSBaseImageBranding
     ) -> UAMDMApprovalAction {
+        let profile = profile ?? .enrollment(branding)
         let normalized = lines.map {
             (text: $0.text.trimmingCharacters(in: .whitespacesAndNewlines), box: $0.box)
         }
@@ -391,7 +406,7 @@ extension MacVMEngine {
         return .unknown
     }
 
-    public enum MDMOrchestrationError: Error, CustomStringConvertible {
+    public enum MDMBringUpError: Error, CustomStringConvertible {
         case guestCommandFailed(String)
         case enrollmentNotApproved(String)
         case missingPolicyAssets([String])
@@ -445,24 +460,30 @@ extension MacVMEngine {
 
     /// Profiles that make the ordinary VM-agent path non-interactive. Keep this list small: these
     /// policies are installed into every golden base, unlike optional semantic-AX declarations.
-    static let builtInMDMPolicyProfileNames = [
-        "nucleic-vmagent-fda.mobileconfig",
-        "nucleic-suppress-notifications.mobileconfig",
+    static func builtInMDMPolicyProfileNames(_ guest: VMGuestBranding) -> [String] {
+        builtInMDMPolicyProfileSuffixes.map(guest.fileName)
+    }
+
+    /// The built-in profiles' file names after the guest branding's file stem.
+    static let builtInMDMPolicyProfileSuffixes = [
+        "vmagent-fda.mobileconfig",
+        "suppress-notifications.mobileconfig",
     ]
 
     /// Resolve the complete built-in policy set from a packaged app first, then the source tree for
     /// SwiftPM/development runs. A partial set is never accepted: silently omitting one policy would
     /// turn a deterministic build failure back into a GUI prompt later in provisioning.
     static func builtInMDMPolicyProfileURLs(
-        bundleResourceURL: URL?, devRepoRoot: URL?
+        bundleResourceURL: URL?, devRepoRoot: URL?, guest: VMGuestBranding
     ) -> [URL]? {
+        let names = builtInMDMPolicyProfileNames(guest)
         let fm = FileManager.default
         let candidateDirectories = [
             bundleResourceURL?.appendingPathComponent("macvm", isDirectory: true),
             devRepoRoot?.appendingPathComponent("scripts/macos-notification-fix", isDirectory: true),
         ]
         for directory in candidateDirectories.compactMap({ $0 }) {
-            let urls = builtInMDMPolicyProfileNames.map { directory.appendingPathComponent($0) }
+            let urls = names.map { directory.appendingPathComponent($0) }
             if urls.allSatisfy({ fm.isReadableFile(atPath: $0.path) }) { return urls }
         }
         return nil
@@ -475,14 +496,14 @@ extension MacVMEngine {
             let dictionary: [String: Any]
             do { dictionary = try MDMPlist.parse(data) }
             catch {
-                throw MDMOrchestrationError.invalidPolicyProfile(
+                throw MDMBringUpError.invalidPolicyProfile(
                     "profile \(index + 1) is not a property-list dictionary: \(error)")
             }
             guard dictionary["PayloadType"] as? String == "Configuration",
                   let identifier = dictionary["PayloadIdentifier"] as? String,
                   !identifier.isEmpty
             else {
-                throw MDMOrchestrationError.invalidPolicyProfile(
+                throw MDMBringUpError.invalidPolicyProfile(
                     "profile \(index + 1) has no top-level Configuration PayloadIdentifier")
             }
             return identifier
@@ -492,8 +513,9 @@ extension MacVMEngine {
     /// Rewrite PPPC entries to the designated requirement of the exact agent bundle this build will
     /// install. Release agents retain their stable Developer ID chain; ad-hoc development agents get
     /// their actual requirement instead of silently receiving a profile for an unrelated Team ID.
+    /// `agentBundleIdentifier` is the identifier the shipped profiles grant.
     static func policyProfiles(
-        _ profiles: [Data], agentCodeRequirement: String
+        _ profiles: [Data], agentCodeRequirement: String, agentBundleIdentifier: String
     ) throws -> [Data] {
         var replacements = 0
         let rewritten = try profiles.map { data -> Data in
@@ -509,7 +531,7 @@ extension MacVMEngine {
                     guard var entries = services[service] as? [[String: Any]] else { continue }
                     for entryIndex in entries.indices
                     where entries[entryIndex]["Identifier"] as? String
-                        == "xyz.blakeslee.nucleic.vmagent"
+                        == agentBundleIdentifier
                     {
                         entries[entryIndex]["CodeRequirement"] = agentCodeRequirement
                         replacements += 1
@@ -525,7 +547,7 @@ extension MacVMEngine {
                 fromPropertyList: root, format: .xml, options: 0)
         }
         guard replacements == 2 else {
-            throw MDMOrchestrationError.invalidPolicyProfile(
+            throw MDMBringUpError.invalidPolicyProfile(
                 "expected exactly two VM-agent PPPC entries, rewrote \(replacements)")
         }
         return rewritten
@@ -588,19 +610,21 @@ extension MacVMEngine {
     func resolveBuiltInMDMPolicyProfiles() throws -> [Data] {
         guard let urls = Self.builtInMDMPolicyProfileURLs(
             bundleResourceURL: Bundle.main.resourceURL,
-            devRepoRoot: Self.devRepoRoot())
+            devRepoRoot: Self.devRepoRoot(), guest: configuration.guestBranding)
         else {
-            throw MDMOrchestrationError.missingPolicyAssets(Self.builtInMDMPolicyProfileNames)
+            throw MDMBringUpError.missingPolicyAssets(
+                Self.builtInMDMPolicyProfileNames(configuration.guestBranding))
         }
         guard let agent = resolveVMAgentApp(),
               let requirement = Self.designatedRequirement(forAgentAt: agent),
               !requirement.isEmpty
         else {
-            throw MDMOrchestrationError.invalidPolicyProfile(
+            throw MDMBringUpError.invalidPolicyProfile(
                 "could not derive the staged VM agent's designated code requirement")
         }
         return try Self.policyProfiles(
-            urls.map { try Data(contentsOf: $0) }, agentCodeRequirement: requirement)
+            urls.map { try Data(contentsOf: $0) }, agentCodeRequirement: requirement,
+            agentBundleIdentifier: configuration.guestBranding.agent.bundleIdentifier)
     }
 
     /// Load the identity already associated with this base, or create it exactly once. A corrupt or
@@ -608,9 +632,9 @@ extension MacVMEngine {
     func loadOrCreateMDMController(for bundle: MacVMBundle) throws -> MDMServerController {
         if FileManager.default.fileExists(atPath: bundle.mdmStateURL.path) {
             return try MDMServerController.loadPersistedState(
-                from: bundle.mdmStateURL, branding: Self.baseImageBranding)
+                from: bundle.mdmStateURL, branding: configuration.baseImageBranding)
         }
-        let controller = try MDMServerController.makeFresh(branding: Self.baseImageBranding)
+        let controller = try MDMServerController.makeFresh(branding: configuration.baseImageBranding)
         try controller.writePersistedState(to: bundle.mdmStateURL)
         return controller
     }
@@ -643,7 +667,7 @@ extension MacVMEngine {
             guestEnrolled: enrolled, persistedStateExists: stateExists)
         {
         case .orphanedEnrollment:
-            throw MDMOrchestrationError.orphanedEnrollment(
+            throw MDMBringUpError.orphanedEnrollment(
                 "the guest reports User Approved, but \(bundle.mdmStateURL.path) is absent; "
                     + "refusing to replace its CA or attempt a second enrollment")
         case .update:
@@ -701,7 +725,7 @@ extension MacVMEngine {
         // its automount path. Mode A addresses the maintenance instance directly because base VMs
         // deliberately never enter the ordinary session registry.
         let scriptGuestPath =
-            Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+            provisionShareGuestPath
             + "/\(controller.artifactFileNames.enrollScript)"
         // Run the enroll script as the console (agent) user, NOT under `sudo bash`: `open` must
         // register the profile for the console user's System Settings, and its privileged steps
@@ -715,7 +739,7 @@ extension MacVMEngine {
             "mdm-enroll.sh exit \(enroll.exitCode)\n"
                 + Self.indentedGuestOutput(stdout: enroll.stdout, stderr: enroll.stderr))
         guard enroll.exitCode == 0, enroll.stdout.contains("MDM_ENROLL_STAGED") else {
-            throw MDMOrchestrationError.guestCommandFailed(
+            throw MDMBringUpError.guestCommandFailed(
                 "mdm-enroll.sh exit \(enroll.exitCode) (marker "
                     + "\(enroll.stdout.contains("MDM_ENROLL_STAGED") ? "present" : "absent")): "
                     + Self.boundedGuestOutput(stdout: enroll.stdout, stderr: enroll.stderr))
@@ -751,12 +775,12 @@ extension MacVMEngine {
 
         // ── Queue and install the ENROLLMENT profile.
         let openEnrollment = controller.openEnrollmentProfileCommand(
-            guestShareDirectory: Self.guestSharePath(os: .macOS, name: Self.provisionShareName))
+            guestShareDirectory: provisionShareGuestPath)
         let opened = try await runMDMGuest(target, command: openEnrollment)
         guard opened.stdout.contains("MDM_ENROLL_PROFILE_OPENED") else {
             await captureGuestMDMState(target: target, recorder: recorder, label: "open-profile")
             preserveStagedArtifacts(from: shareDir, recorder: recorder)
-            throw MDMOrchestrationError.guestCommandFailed(
+            throw MDMBringUpError.guestCommandFailed(
                 "could not open the enrollment profile: "
                     + Self.boundedGuestOutput(stdout: opened.stdout, stderr: opened.stderr))
         }
@@ -777,7 +801,8 @@ extension MacVMEngine {
         do {
             try await installProfileViaComputerUse(
                 target: target, bundle: bundle, surface: surface, recorder: recorder,
-                profile: .enrollment, approvalTimeout: approvalTimeout,
+                profile: .enrollment(configuration.baseImageBranding),
+                approvalTimeout: approvalTimeout,
                 isComplete: { await self.verifyEnrolled(target: target) })
         } catch {
             await recordReachability("after-enrollment-profile")
@@ -802,7 +827,7 @@ extension MacVMEngine {
             let pending = await controller.queue.pendingCount
             recorder?.note("drain timed out with \(pending) command(s) still queued")
             throw await failing(
-                "queue-drain", MDMOrchestrationError.drainTimedOut(pending: pending))
+                "queue-drain", MDMBringUpError.drainTimedOut(pending: pending))
         }
         let installed: Int
         do {
@@ -818,7 +843,7 @@ extension MacVMEngine {
         guard enrolled else {
             throw await failing(
                 "enrollment-verification",
-                MDMOrchestrationError.enrollmentNotApproved(
+                MDMBringUpError.enrollmentNotApproved(
                     "`profiles status -type enrollment` did not report User Approved"))
         }
         step("profiles status: User Approved")
@@ -827,7 +852,7 @@ extension MacVMEngine {
             target: target, requiredIdentifiers: requiredIdentifiers)
         guard missingIdentifiers.isEmpty else {
             throw await failing(
-                "profile-inventory", MDMOrchestrationError.profilesMissing(missingIdentifiers))
+                "profile-inventory", MDMBringUpError.profilesMissing(missingIdentifiers))
         }
         step("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
         // Persist identifiers only after both MDM acknowledgements and the guest inventory agree.
@@ -871,7 +896,7 @@ extension MacVMEngine {
             """
         let pinResult = try await runMDMGuest(target, command: pin)
         guard pinResult.exitCode == 0 else {
-            throw MDMOrchestrationError.guestCommandFailed(
+            throw MDMBringUpError.guestCommandFailed(
                 "could not re-pin the MDM server: \(pinResult.stderr.suffix(400))")
         }
         step("re-pinned \(controller.config.serverDNSName) to the guest gateway")
@@ -885,7 +910,7 @@ extension MacVMEngine {
 
         let drained = await waitForDrain(controller: controller, timeout: timeout)
         guard drained else {
-            throw MDMOrchestrationError.drainTimedOut(pending: await controller.queue.pendingCount)
+            throw MDMBringUpError.drainTimedOut(pending: await controller.queue.pendingCount)
         }
         let installed = try await acknowledgedProfileCount(
             commandUUIDs: commandUUIDs, controller: controller)
@@ -895,7 +920,7 @@ extension MacVMEngine {
         let missingIdentifiers = try await missingInstalledProfileIdentifiers(
             target: target, requiredIdentifiers: requiredIdentifiers)
         guard missingIdentifiers.isEmpty else {
-            throw MDMOrchestrationError.profilesMissing(missingIdentifiers)
+            throw MDMBringUpError.profilesMissing(missingIdentifiers)
         }
         step("verified installed profiles: \(requiredIdentifiers.joined(separator: ", "))")
         if let baseBundle {
@@ -975,7 +1000,7 @@ extension MacVMEngine {
         else {
             let detail = (result.stdout + result.stderr).trimmingCharacters(
                 in: .whitespacesAndNewlines)
-            throw MDMOrchestrationError.guestCommandFailed(
+            throw MDMBringUpError.guestCommandFailed(
                 "could not discover a usable IPv4 NAT gateway"
                     + (detail.isEmpty ? "" : ": \(detail.prefix(400))"))
         }
@@ -1024,7 +1049,7 @@ extension MacVMEngine {
         // in the System keychain with its SSL trust unset, the exact state that cannot enrol. It is
         // reported alongside the verdict now so "installed but untrusted" is legible at a glance.
         let caPath = Self.shQuote(
-            Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+            provisionShareGuestPath
                 + "/\(controller.artifactFileNames.caCertificate)")
         let command = """
             N=$(/usr/bin/security find-certificate -a -c \(Self.shQuote(controller.branding.rootCACommonName)) \
@@ -1115,7 +1140,7 @@ extension MacVMEngine {
         let result = try await runMDMGuest(
             target, command: "sudo profiles show -type configuration -output stdout-xml")
         guard result.exitCode == 0 else {
-            throw MDMOrchestrationError.guestCommandFailed(
+            throw MDMBringUpError.guestCommandFailed(
                 "profiles inventory exit \(result.exitCode): \(result.stderr.suffix(400))")
         }
         let inventory = result.stdout + result.stderr
@@ -1166,7 +1191,7 @@ extension MacVMEngine {
             (uuid, completed[uuid] ?? "Missing")
         })
         guard statuses.values.allSatisfy({ $0 == "Acknowledged" }) else {
-            throw MDMOrchestrationError.policyCommandsFailed(statuses)
+            throw MDMBringUpError.policyCommandsFailed(statuses)
         }
         return statuses.count
     }
@@ -1284,7 +1309,7 @@ extension MacVMEngine {
     fileprivate func captureGuestMDMState(
         target: MDMGuestTarget, recorder: MDMDiagnosticsRecorder?, label: String
     ) async {
-        let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+        let share = provisionShareGuestPath
         // `ProfileHelper` and `ProfilesSettingsExt` are separate processes from `System Settings` and do
         // the actual staging and payload validation; `securityd`/`trustd` are where the *reason* lands.
         // Run 21's `-323` was caught only because ProfilesSettingsExt happens to log under the
@@ -1360,7 +1385,9 @@ extension MacVMEngine {
         target: MDMGuestTarget, controller: MDMServerController,
         recorder: MDMDiagnosticsRecorder?
     ) async throws {
-        let share = Self.guestSharePath(os: .macOS, name: Self.provisionShareName)
+        let share = provisionShareGuestPath
+        let identTemplate = configuration.guestBranding.fileName("ident-XXXXXX")
+        let probeKeychainPassword = configuration.guestBranding.fileName("probe")
         let caPath = Self.shQuote("\(share)/\(controller.artifactFileNames.caCertificate)")
         let profilePath = Self.shQuote("\(share)/\(controller.artifactFileNames.enrollmentProfile)")
         let checkIn = Self.shQuote(controller.config.checkInURL)
@@ -1391,7 +1418,7 @@ extension MacVMEngine {
             # well-formed the blob is. That cost a build — the probe failed a PKCS#12 this same host
             # imported fine one directory over. An explicit `-f pkcs12` also works but suppresses the
             # "N identity imported" line this classifier reads, so the extension is the right lever.
-            IDDIR="$(/usr/bin/mktemp -d /tmp/nucleic-ident-XXXXXX 2>/dev/null || true)"
+            IDDIR="$(/usr/bin/mktemp -d /tmp/\(identTemplate) 2>/dev/null || true)"
             if [ -n "$IDDIR" ]; then
               P12="$IDDIR/identity.p12"
               IDX=
@@ -1407,7 +1434,7 @@ extension MacVMEngine {
                      \(profilePath) 2>/dev/null | /usr/bin/base64 -D -o "$P12" 2>/dev/null \\
                    && [ -s "$P12" ]; then
                   KC="$IDDIR/probe.keychain"
-                  /usr/bin/security create-keychain -p nucleic-probe "$KC" >/dev/null 2>&1
+                  /usr/bin/security create-keychain -p \(probeKeychainPassword) "$KC" >/dev/null 2>&1
                   IMPORT="$(/usr/bin/security import "$P12" -k "$KC" -P "$IDPW" -A -x 2>&1)"; IRC=$?
                   case "$IMPORT" in
                     *"identity imported"*) IDENT=ok ;;
@@ -1466,7 +1493,7 @@ extension MacVMEngine {
         guard output.contains("PREFLIGHT reach=1 profile=plist")
             || output.contains("PREFLIGHT reach=1 profile=cms")
         else {
-            throw MDMOrchestrationError.preflightFailed(
+            throw MDMBringUpError.preflightFailed(
                 Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
         }
         // `identity=` IS a gate, unlike `ssl`/`tls`, because it measures the guest's own verdict on the
@@ -1475,7 +1502,7 @@ extension MacVMEngine {
         // say why. `skip` (the payload could not be extracted — e.g. a CMS-signed profile) stays
         // advisory: an unprobeable profile is not evidence of a broken one.
         guard !output.contains("identity=fail"), !output.contains("identity=certonly") else {
-            throw MDMOrchestrationError.preflightFailed(
+            throw MDMBringUpError.preflightFailed(
                 Self.boundedGuestOutput(stdout: result.stdout, stderr: result.stderr))
         }
     }
@@ -1493,9 +1520,10 @@ extension MacVMEngine {
         // a recognizer that cannot run makes the whole pass a five-minute no-op that then blames the
         // guest — which is exactly what a live run did. Checked BEFORE the deadline is taken: the cold
         // model load is measured in tens of seconds and must not come out of the approval budget.
-        if let failure = await Self.verifyTextRecognition() {
+        if let failure = await Self.verifyTextRecognition(
+            branding: configuration.baseImageBranding) {
             recorder?.note("text recognition self-test FAILED: \(failure)")
-            throw MDMOrchestrationError.textRecognitionUnavailable(failure)
+            throw MDMBringUpError.textRecognitionUnavailable(failure)
         }
         recorder?.note("text recognition self-test passed (Vision models warm)")
 
@@ -1530,7 +1558,8 @@ extension MacVMEngine {
             }
             lastCapture = capture
             let recognition = await Self.recognizeTextLines(
-                inCapture: capture, lexicon: Self.approvalLexicon)
+                inCapture: capture,
+                lexicon: Self.approvalLexicon(configuration.baseImageBranding))
             let lines = recognition.lines
             if let failure = recognition.failure, failure != lastRecognitionFailure {
                 // Once per distinct failure, not once per frame: a broken recognizer would otherwise
@@ -1540,7 +1569,8 @@ extension MacVMEngine {
             }
             if lines.isEmpty { capturedButUnread += 1 }
             lastLines = lines
-            let action = Self.uamdmApprovalAction(in: lines, profile: profile)
+            let action = Self.uamdmApprovalAction(
+                in: lines, profile: profile, branding: configuration.baseImageBranding)
             // Once the ENROLLMENT UI (profile row / review sheet / installed) has appeared, stop
             // re-opening Device Management panes: a review sheet can momentarily read as `.unknown`,
             // and re-navigating then would dismiss it. Deliberately NOT latched by a password sheet —
@@ -1652,7 +1682,8 @@ extension MacVMEngine {
                     var landed = false
                     if let check = await surface.captureForRecognition(name: target.name) {
                         let after = await Self.recognizeTextLines(
-                            inCapture: check, lexicon: Self.approvalLexicon)
+                            inCapture: check,
+                            lexicon: Self.approvalLexicon(configuration.baseImageBranding))
                         // A recognition FAILURE must not read as "the placeholder is gone" — that
                         // would submit into a field we never confirmed was filled.
                         landed = after.failure == nil && !after.lines.isEmpty
@@ -1683,7 +1714,7 @@ extension MacVMEngine {
                 _ = await recordMDMApprovalDiagnostic(
                     bundle: bundle, target: target, capture: capture, lines: lines,
                     reason: "macOS showed an install-failure alert", recorder: recorder)
-                throw MDMOrchestrationError.profileInstallRejected(
+                throw MDMBringUpError.profileInstallRejected(
                     Self.boundedGuestOutput(stdout: screen, stderr: ""))
             case .installed:
                 // Deliberately does NOT return. The screen saying "installed" is a reason to ask the
@@ -1754,7 +1785,7 @@ extension MacVMEngine {
         let diagnostic = await recordMDMApprovalDiagnostic(
             bundle: bundle, target: target, capture: lastCapture, lines: lastLines,
             reason: reason, recorder: recorder)
-        throw MDMOrchestrationError.enrollmentNotApproved(
+        throw MDMBringUpError.enrollmentNotApproved(
             reason
                 + (diagnostic.map { "; diagnostic: \($0.deletingLastPathComponent().path)" }
                     ?? "; diagnostic capture also failed"))

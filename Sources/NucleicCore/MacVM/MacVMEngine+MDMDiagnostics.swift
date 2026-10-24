@@ -1,6 +1,6 @@
 import CoreGraphics
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
 
 // Host-side evidence for one Mode A attempt (docs/MACOS_VM_PROVISIONING_REPAIR_PLAN.md, Workstream 0).
 //

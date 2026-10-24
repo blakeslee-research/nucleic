@@ -364,6 +364,13 @@ public actor MacVMEngine {
         /// The product strings written into guests, share tags, markers and temp names (C1 D4
         /// groundwork). Only part of the engine reads it yet; the rest move to it with the files.
         public var guestBranding: VMGuestBranding
+        /// The strings every macOS base this engine builds is given (C1 M2): the MDM controller, the
+        /// staged artifact names, the minimal-agent bootstrap, the package installer's header and the
+        /// approval loop's recognizers. Pinned for the app by `hydrangea/fixtures/macos-base/v1`.
+        public var baseImageBranding: MacOSBaseImageBranding
+        /// Every installable common package the host offers (its catalog, in display order), read when
+        /// a base build or a package install resolves ids.
+        public var basePackages: @Sendable () -> [MacOSBasePackage]
 
         public init(
             storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
@@ -372,7 +379,10 @@ public actor MacVMEngine {
             queueLabelPrefix: String = Configuration.productQueueLabelPrefix,
             baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil,
             settings: any VMEngineSettings = Configuration.productSettings,
-            guestBranding: VMGuestBranding = Configuration.productGuestBranding
+            guestBranding: VMGuestBranding = Configuration.productGuestBranding,
+            baseImageBranding: MacOSBaseImageBranding = Configuration.productBaseImageBranding,
+            basePackages: @escaping @Sendable () -> [MacOSBasePackage] = Configuration
+                .productBasePackages
         ) {
             self.storageRoot = storageRoot
             self.policy = policy
@@ -382,6 +392,8 @@ public actor MacVMEngine {
             self.baseImageProvisioner = baseImageProvisioner
             self.settings = settings
             self.guestBranding = guestBranding
+            self.baseImageBranding = baseImageBranding
+            self.basePackages = basePackages
         }
 
         /// Clones, bases and caches under ``storageRoot`` (C1 D4).

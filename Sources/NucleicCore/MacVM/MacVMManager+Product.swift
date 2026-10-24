@@ -32,6 +32,17 @@ extension MacVMEngine.Configuration {
     /// The app's guest strings (C1 D4 groundwork), the configuration's default.
     public static let productGuestBranding = VMGuestBranding.nucleic
 
+    /// The app's base-image strings (``MacVMEngine/baseImageBranding``), the configuration's default.
+    public static let productBaseImageBranding = MacVMEngine.baseImageBranding
+
+    /// Settings → "Common packages": the catalog's installable entries, the configuration's default.
+    public static let productBasePackages: @Sendable () -> [MacOSBasePackage] = {
+        MacVMPackage.catalog.compactMap { package in
+            guard package.isInstallable, let script = package.installScript else { return nil }
+            return MacOSBasePackage(id: package.id, name: package.name, installScript: script)
+        }
+    }
+
     /// The app's engine configuration: clones under `storageRoot`, the host's settings-backed policy
     /// (C1 D5; the same ``MacVMSettings/workspacePolicy()`` as before) and the guest account (both
     /// read live), the App Nap reason the app has always used, and (D6) the app's queue-label prefix
@@ -45,7 +56,8 @@ extension MacVMEngine.Configuration {
             activityReason: "Nucleic macOS VM running",
             queueLabelPrefix: productQueueLabelPrefix,
             baseImageProvisioner: { NucleicVMBaseImageProvisioner(engine: $0) },
-            settings: productSettings, guestBranding: productGuestBranding)
+            settings: productSettings, guestBranding: productGuestBranding,
+            baseImageBranding: productBaseImageBranding, basePackages: productBasePackages)
     }
 
     /// The app's engine configuration over a host's artifacts (C1 D4): the VM store is
@@ -67,6 +79,10 @@ extension MacVMInstance {
 #endif
 
 extension MacVMEngine {
+    /// The MDM bring-up's error taxonomy under its pre-move name (C1 D4+M3; renamed because the SDK
+    /// may not spell the product's orchestration vocabulary).
+    public typealias MDMOrchestrationError = MDMBringUpError
+
     /// The app's engine (unchanged call sites: the app entry, headless, `macvm-spike`, tests). A
     /// `nil` root uses ``defaultStorageRoot()``.
     public init(storageRoot: URL? = nil) {

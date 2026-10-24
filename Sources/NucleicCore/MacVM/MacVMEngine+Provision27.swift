@@ -14,15 +14,15 @@ import Virtualization
 /// carries them exactly once. Failure there is non-fatal: the freshly installed base is still
 /// published (a multi-GB install must not be discarded).
 extension MacVMEngine {
-    /// Where the generated agent-account password persists (0600) when `MacVMSettings.agentPassword`
-    /// isn't configured — so an unattended build needs no config and the operator can still find the
+    /// Where the generated agent-account password persists (0600) when the host holds no stored
+    /// agent password — so an unattended build needs no config and the operator can still find the
     /// credential (it's what the provisioning bootstrap uses to prime sudo).
     var agentPasswordURL: URL { credentialsDir.appendingPathComponent("agent-password") }
 
     /// The password for the declaratively-created guest account: the configured setting, else the
     /// previously generated one, else a fresh random one persisted for reuse.
     func resolveAgentPassword() throws -> String {
-        if let configured = MacVMSettings.agentPassword { return configured }
+        if let configured = configuration.settings.storedAgentPassword { return configured }
         if let stored = try? String(contentsOf: agentPasswordURL, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines), !stored.isEmpty
         {

@@ -8,8 +8,6 @@ import os
 import Vision
 #endif
 
-private let consentLog = Logger(subsystem: "com.nucleic", category: "macvm.consent")
-
 // MARK: - Network Volumes policy/readiness validation
 //
 // On a macOS guest the virtiofs workspace share counts as a **network volume**, so the first exec'd
@@ -27,22 +25,27 @@ private let consentLog = Logger(subsystem: "com.nucleic", category: "macvm.conse
 // left recipe-stale so the next launch retries, and clones of it fail their (now bounded) host-path
 // step with an error naming this consent rather than wedging.
 extension MacVMEngine {
+    /// The readiness pass's diagnostics, under the host's subsystem.
+    nonisolated var consentLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.consent")
+    }
+
     /// Surface/VM label for the consent-grant maintenance boot (Control-panel visible).
     public static let baseConsentSurfaceName = "base-consent"
     /// The throwaway share's name (its custom virtiofs tag's basis).
-    static let consentShareName = "nucleic-consent"
+    static func consentShareName(_ guest: VMGuestBranding) -> String { guest.fileName("consent") }
 
-    /// Where the probe share is mounted **inside the guest**. An explicit mountpoint
+    /// Where the probe share is mounted **inside the guest**, in `user`'s home. An explicit mountpoint
     /// (``MacVMSpec/Mount/guestPath``) rather than the share's own host path, for the same reason
-    /// the provisioning share has one (``provisionMountPoint``): the host path is a per-run
-    /// `FileManager.temporaryDirectory` URL, so re-creating it verbatim would mount a virtiofs
+    /// the provisioning share has one (``VMGuestBranding/provisionMountPoint``): the host path is a
+    /// per-run `FileManager.temporaryDirectory` URL, so re-creating it verbatim would mount a virtiofs
     /// device inside the *guest's* system-managed `/var/folders` TMPDIR tree — unrepresentative of
     /// production and needlessly fragile. This keeps the production *mechanism* (custom-tagged
     /// single-directory device + `mount_virtiofs`) while pinning a stable path in the same
     /// filesystem region a real workspace share lands in. The TCC network-volume grant is per-app,
     /// so the mountpoint doesn't narrow what it covers.
-    static var consentProbeGuestPath: String {
-        "/Users/\(MacVMSettings.sshUser)/nucleic-readiness-probe"
+    static func consentProbeGuestPath(user: String, guest: VMGuestBranding) -> String {
+        "/Users/\(user)/\(guest.fileName("readiness-probe"))"
     }
 
     /// The probe share, built in ONE place: the VM configuration and the in-guest mount script must
@@ -50,10 +53,19 @@ extension MacVMEngine {
     /// configuration's array (``macOSShareTag(index:)``) — so a second construction that drifted in
     /// order or flags would mount the wrong device, or none. Callers pass it to
     /// `makeConfiguration(mounts:)` as the sole mount and to `hostPathRecreationScript` unchanged.
-    static func consentProbeMount(hostDirectory: String) -> MacVMSpec.Mount {
+    static func consentProbeMount(
+        hostDirectory: String, user: String, guest: VMGuestBranding
+    ) -> MacVMSpec.Mount {
         MacVMSpec.Mount(
-            host: hostDirectory, name: consentShareName, readOnly: false,
-            recreateHostPath: false, guestPath: consentProbeGuestPath)
+            host: hostDirectory, name: consentShareName(guest), readOnly: false,
+            recreateHostPath: false, guestPath: consentProbeGuestPath(user: user, guest: guest))
+    }
+
+    /// ``consentProbeMount(hostDirectory:user:guest:)`` for this engine's account and branding.
+    nonisolated func consentProbeMount(hostDirectory: String) -> MacVMSpec.Mount {
+        Self.consentProbeMount(
+            hostDirectory: hostDirectory, user: configuration.guestCredentials().user,
+            guest: configuration.guestBranding)
     }
 
     // MARK: - Pure helpers (unit-tested)
@@ -246,12 +258,13 @@ extension MacVMEngine {
     /// process with cold Vision models took **45 seconds** on this machine — inside a loop that
     /// captures every 500 ms against a 300 s deadline, that alone can consume a sixth of the budget
     /// before the first frame is ever classified. Doing it here means the loop starts warm.
-    static func verifyTextRecognition() async -> String? {
-        let probeWords = ["Nucleic", "Enroll", "Password"]
+    static func verifyTextRecognition(branding: MacOSBaseImageBranding) async -> String? {
+        let probeWords = [branding.organization, "Enroll", "Password"]
         guard let capture = syntheticTextCapture(probeWords) else {
             return nil  // Could not build a probe; never fail the build on the self-test's own tooling.
         }
-        let recognition = await recognizeTextLines(inCapture: capture, lexicon: approvalLexicon)
+        let recognition = await recognizeTextLines(
+            inCapture: capture, lexicon: approvalLexicon(branding))
         if let failure = recognition.failure { return failure }
         let joined = recognition.lines.map(\.text).joined(separator: " ")
         guard probeWords.allSatisfy({ fuzzyContains(joined, $0) }) else {
@@ -337,9 +350,11 @@ extension MacVMEngine {
         defer { baseMaintenance = nil }
         let fm = FileManager.default
         let shareDir = fm.temporaryDirectory
-            .appendingPathComponent("nucleic-consent-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(
+                configuration.guestBranding.fileName("consent-\(UUID().uuidString)"),
+                isDirectory: true)
         try fm.createDirectory(at: shareDir, withIntermediateDirectories: true)
-        try Data("nucleic network-volumes consent probe\n".utf8)
+        try Data("\(configuration.guestBranding.fileStem) network-volumes consent probe\n".utf8)
             .write(to: shareDir.appendingPathComponent("probe"))
         defer { try? fm.removeItem(at: shareDir) }
 
@@ -350,7 +365,7 @@ extension MacVMEngine {
         // automount doesn't trip the network-volume gate, so the touch succeeded with no prompt, the
         // click loop never ran, and the recipe was stamped on a guest that still prompted for real
         // work.) Read-write, like the real workspace share.
-        let mount = Self.consentProbeMount(hostDirectory: shareDir.path)
+        let mount = consentProbeMount(hostDirectory: shareDir.path)
 
         // Boot the finished base and wait for its in-guest agent — RETRYING once with a fresh reboot.
         // A base that has just been through a big toolchain install plus several reboots occasionally
@@ -364,7 +379,8 @@ extension MacVMEngine {
         var diagnosticsDir: URL?
         for attempt in 1...2 {
             let config = try Self.makeConfiguration(
-                bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+                bundle: bundle, cpus: configuration.settings.hardware.cpus,
+                memoryGiB: configuration.settings.hardware.memoryGiB,
                 mac: Self.randomMAC(), mounts: [mount])
             instance = MacVMInstance(configuration: config, label: Self.baseConsentSurfaceName)
             do {
@@ -514,18 +530,19 @@ extension MacVMEngine {
         // binary runs and it's a launchd/plist problem; nothing + "Killed: 9" means a pre-main kill
         // (code signature / dyld); a dyld line names a missing library. Then the launchd exit fields
         // (state/runs/last exit/reason) the previous capture cut off, plus codesign/spctl/log tail.
+        let agent = configuration.guestBranding.agent
         let diag =
             " clear; echo '== DIAG =='; csrutil status 2>&1; "
             + "echo '-- DIRECT RUN 3s --'; "
             + "perl -e 'alarm 3; exec @ARGV' "
-            + "/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent 2>&1 | head -5; "
-            + "echo '-- CODESIGN --'; codesign -v /Applications/NucleicVMAgent.app 2>&1 | tail -1; "
-            + "echo '-- SPCTL --'; spctl -a -t exec /Applications/NucleicVMAgent.app 2>&1 | head -1; "
+            + "\(agent.executablePath) 2>&1 | head -5; "
+            + "echo '-- CODESIGN --'; codesign -v \(agent.installedAppPath) 2>&1 | tail -1; "
+            + "echo '-- SPCTL --'; spctl -a -t exec \(agent.installedAppPath) 2>&1 | head -1; "
             + "echo '-- LAUNCHD --'; "
-            + "launchctl print gui/$(id -u)/xyz.blakeslee.nucleic.vmagent 2>&1 "
+            + "launchctl print gui/$(id -u)/\(agent.bundleIdentifier) 2>&1 "
             + "| grep -iE 'state =|runs =|last exit|reason'; "
             + "echo '-- MOUNTS --'; mount | grep -iE 'virtiofs|Shared' | head -2; "
-            + "echo '-- LOGTAIL --'; tail -2 /tmp/nucleic-vmagent.log 2>&1; echo '== END =='"
+            + "echo '-- LOGTAIL --'; tail -2 \(agent.logPath) 2>&1; echo '== END =='"
         await surface.send(name: name, .text(diag))
         await surface.send(name: name, .key(chord: "return"))
         await pause(4.0)
@@ -569,7 +586,7 @@ extension MacVMEngine {
     /// * **Shape fidelity** — probing anything easier (the automount) can pass while real sessions
     ///   still prompt, which is exactly how a stamped-but-broken base shipped once already.
     private func shareTouchGranted(instance: MacVMInstance, hostPath: String) async throws -> Bool {
-        let mount = Self.consentProbeMount(hostDirectory: hostPath)
+        let mount = consentProbeMount(hostDirectory: hostPath)
         let mountScript = Self.hostPathRecreationScript(os: .macOS, mounts: [mount]) ?? ""
         let body = mountScript + "\n"
             + "/bin/ls \(Self.shQuote(Self.macOSMountPoint(mount))) >/dev/null 2>&1 && echo GRANTED"

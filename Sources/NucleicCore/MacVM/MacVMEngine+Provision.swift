@@ -1,13 +1,9 @@
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
 import os
 #if arch(arm64)
 import Virtualization
 #endif
-
-/// Diagnostics for the provisioning passes (the guest's own log lands on the share; this is the
-/// host-side narration that explains what the engine did with it).
-private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.provision")
 
 /// Three-stage provisioning of the golden macOS base: a minimal automount/HID boot installs hydrashell and
 /// the native vsock agent; a direct-instance boot enrolls the lightweight MDM and verifies policy;
@@ -20,6 +16,12 @@ private let provisionLog = Logger(subsystem: "com.nucleic", category: "macvm.pro
 /// pixel computer use remains host-side and needs none of them. MDM supplies the required FDA,
 /// Network Volumes, and notification policy in either SIP posture.
 extension MacVMEngine {
+    /// Diagnostics for the provisioning passes (the guest's own log lands on the share; this is the
+    /// host-side narration that explains what the engine did with it), under the host's subsystem.
+    nonisolated var provisionLog: Logger {
+        Logger(subsystem: configuration.guestBranding.logSubsystem, category: "macvm.provision")
+    }
+
     /// What the provisioning pass achieved, folded into the base's `bundle.json`.
     struct ProvisionResult: Sendable {
         var provisioned: Bool        // the toolchain script ran to completion (exec-ready)
@@ -136,7 +138,7 @@ extension MacVMEngine {
     /// The LaunchAgent plist that rides alongside the agent app (same directory as `resolveVMAgentApp`).
     func resolveVMAgentPlist(near app: URL) -> URL? {
         let plist = app.deletingLastPathComponent()
-            .appendingPathComponent("xyz.blakeslee.nucleic.vmagent.plist")
+            .appendingPathComponent(configuration.guestBranding.agent.launchAgentPlistName)
         return FileManager.default.fileExists(atPath: plist.path) ? plist : nil
     }
 
@@ -178,7 +180,9 @@ extension MacVMEngine {
         bundle: MacVMBundle, base: MacVMBaseStatus, declarativeFirstBoot: Bool,
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws {
-        startBuildHostLog(bundle: bundle, label: "macOS provision (lane=\(MacVMSettings.policyLane))")
+        startBuildHostLog(
+            bundle: bundle,
+            label: "macOS provision (lane=\(configuration.settings.baseBuildOptions.policyLane))")
         let logURL = buildLogURL
         defer { hostLog("── provisionAndFinalize returned ──"); buildLogURL = nil }
         // Drop the previous attempt's reason now, not at the first phase write minutes from now, so a
@@ -253,7 +257,7 @@ extension MacVMEngine {
         // survive re-enabling SIP; Lane A (MDM) enrolls in the local User-Approved MDM and installs the
         // PPPC/notification profiles. Either way a partial/failed pass is fatal: the recipe stamp is
         // withheld and the base is left retry-stale. (docs/MACOS_VM_POLICY_ALTERNATIVE.md.)
-        let policyLane = MacVMSettings.policyLane
+        let policyLane = configuration.settings.baseBuildOptions.policyLane
         hostLog("Phase 2: applying base policy (lane=\(policyLane))")
         switch policyLane {
         case .datastore:
@@ -271,8 +275,8 @@ extension MacVMEngine {
                 baseProgress = nil
                 throw MacVMError.provisionFailed(
                     "Lane B datastore policy grants failed: \(error). The recipe stamp was withheld; "
-                        + "fix the cause (or set nucleic.macvm.policyLane=mdm to use the MDM lane) and "
-                        + "rebuild.")
+                        + "fix the cause (or set \(configuration.settings.keys.policyLane)=mdm to use "
+                        + "the MDM lane) and rebuild.")
             }
         case .mdm:
             baseProgress = MacVMBaseProgress(phase: .applyingPolicy, fraction: nil)
@@ -282,7 +286,7 @@ extension MacVMEngine {
                     throw MacVMError.provisionFailed(
                         "MDM returned incomplete state (enrolled=\(outcome.enrolled), "
                             + "profiles=\(outcome.profilesInstalled)/"
-                            + "\(Self.builtInMDMPolicyProfileNames.count))")
+                            + "\(Self.builtInMDMPolicyProfileSuffixes.count))")
                 }
                 status = verifiedStatus
                 writeBaseStatus(bundle, status)
@@ -365,39 +369,45 @@ extension MacVMEngine {
     public static let baseMinimalAgentSurfaceName = "base-minimal-agent"
 
     /// Canonical LaunchAgent used when a development agent build did not emit a sibling plist.
-    static let minimalAgentLaunchAgentPlist = """
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-        <key>Label</key>
-        <string>xyz.blakeslee.nucleic.vmagent</string>
-        <key>ProgramArguments</key>
-        <array>
-            <string>/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent</string>
-        </array>
-        <key>RunAtLoad</key><true/>
-        <key>KeepAlive</key><true/>
-        <key>LimitLoadToSessionType</key><string>Aqua</string>
-        <key>AssociatedBundleIdentifiers</key><string>xyz.blakeslee.nucleic.vmagent</string>
-        <key>StandardOutPath</key><string>/tmp/nucleic-vmagent.log</string>
-        <key>StandardErrorPath</key><string>/tmp/nucleic-vmagent.log</string>
-    </dict>
-    </plist>
-    """
+    static func minimalAgentLaunchAgentPlist(_ agent: VMGuestBranding.GuestAgent) -> String {
+        """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>Label</key>
+            <string>\(agent.bundleIdentifier)</string>
+            <key>ProgramArguments</key>
+            <array>
+                <string>\(agent.executablePath)</string>
+            </array>
+            <key>RunAtLoad</key><true/>
+            <key>KeepAlive</key><true/>
+            <key>LimitLoadToSessionType</key><string>Aqua</string>
+            <key>AssociatedBundleIdentifiers</key><string>\(agent.bundleIdentifier)</string>
+            <key>StandardOutPath</key><string>\(agent.logPath)</string>
+            <key>StandardErrorPath</key><string>\(agent.logPath)</string>
+        </dict>
+        </plist>
+        """
+    }
 
     /// The staged admin-domain trust settings installed when no API can establish trust
     /// non-interactively (``MDMAdminTrustSettings``).
-    static let minimalAgentTrustSettingsName = "nucleic-mdm-trust-admin.plist"
+    static func minimalAgentTrustSettingsName(_ guest: VMGuestBranding) -> String {
+        guest.fileName("mdm-trust-admin.plist")
+    }
 
     /// The only pre-MDM guest mutation: durable sudo, hydrashell, auto-login, the native vsock agent, and
     /// system trust for the MDM CA. It deliberately performs no toolchain download, custom mount, TCC
-    /// write, or optional app copy. `branding` names the staged CA root and its keychain common name.
+    /// write, or optional app copy. `guest` names the agent, its LaunchAgent and the share; `branding`
+    /// names the staged CA root and its keychain common name.
     static func minimalAgentBootstrapScript(
-        user: String, branding: MacOSBaseImageBranding = MacVMEngine.baseImageBranding
+        user: String, guest: VMGuestBranding, branding: MacOSBaseImageBranding
     ) -> String {
-        let entry = guestSharePath(os: .macOS, name: provisionShareName)
-        let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+        let agent = guest.agent
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
+        let plist = agent.launchAgentPlistPath
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
         return """
         #!/bin/bash
@@ -421,7 +431,7 @@ extension MacVMEngine {
           return 0
         }
 
-        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; mkdir -p /etc/sudoers.d; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null || CODE=1
+        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; mkdir -p /etc/sudoers.d; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/\(agent.sudoersFileName); chmod 0440 /etc/sudoers.d/\(agent.sudoersFileName)' 2>/dev/null || CODE=1
 
         run_required sudo /bin/mkdir -p /usr/local/bin
         run_required sudo /bin/cp "$SHARE/hydrashell" /usr/local/bin/hydrashell
@@ -430,21 +440,21 @@ extension MacVMEngine {
 
         AGENT_UID="$(/usr/bin/id -u "\(user)")"
         # A reentrant base has the previous agent running out of the bundle about to be replaced.
-        sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
-        run_required sudo /bin/rm -rf /Applications/NucleicVMAgent.app
-        run_required sudo /bin/cp -R "$SHARE/NucleicVMAgent.app" /Applications/NucleicVMAgent.app
-        sudo /usr/bin/xattr -dr com.apple.quarantine /Applications/NucleicVMAgent.app 2>/dev/null || true
+        sudo /bin/launchctl bootout "gui/$AGENT_UID/\(agent.bundleIdentifier)" 2>/dev/null || true
+        run_required sudo /bin/rm -rf \(agent.installedAppPath)
+        run_required sudo /bin/cp -R "$SHARE/\(agent.appBundleName)" \(agent.installedAppPath)
+        sudo /usr/bin/xattr -dr com.apple.quarantine \(agent.installedAppPath) 2>/dev/null || true
         # Modes are not covered by the code signature, so normalise them regardless of the umask the
         # copy ran under: the LaunchAgent executes this bundle as \(user), not root.
-        run_required sudo /usr/sbin/chown -R root:wheel /Applications/NucleicVMAgent.app
-        run_required sudo /bin/chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app
-        if ! sudo -u "\(user)" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent; then
+        run_required sudo /usr/sbin/chown -R root:wheel \(agent.installedAppPath)
+        run_required sudo /bin/chmod -R u=rwX,go=rX \(agent.installedAppPath)
+        if ! sudo -u "\(user)" /bin/test -x \(agent.executablePath); then
           echo "✗ the installed agent is not executable by \(user):" >&2
-          /bin/ls -le /Applications/NucleicVMAgent.app/Contents /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+          /bin/ls -le \(agent.installedAppPath)/Contents \(agent.installedAppPath)/Contents/MacOS >&2
           CODE=1
         fi
-        run_required /usr/bin/codesign -v /Applications/NucleicVMAgent.app
-        run_required sudo /bin/cp "$SHARE/xyz.blakeslee.nucleic.vmagent.plist" "\(plist)"
+        run_required /usr/bin/codesign -v \(agent.installedAppPath)
+        run_required sudo /bin/cp "$SHARE/\(agent.launchAgentPlistName)" "\(plist)"
         run_required sudo /usr/sbin/chown root:wheel "\(plist)"
         run_required sudo /bin/chmod 0644 "\(plist)"
 
@@ -457,7 +467,7 @@ extension MacVMEngine {
         else
           echo "⚠ Auto-login refresh reported an error; the next-boot agent probe will verify it." >&2
         fi
-        sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
+        sudo /bin/launchctl bootout "gui/$AGENT_UID/\(agent.bundleIdentifier)" 2>/dev/null || true
         # bootstrap may race launchd's automatic /Library/LaunchAgents load. Its exit status is not
         # authoritative; the final service lookup below is.
         sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "\(plist)" 2>/dev/null || true
@@ -467,21 +477,21 @@ extension MacVMEngine {
         AGENT_RUNNING=0
         for _ in 1 2 3 4 5 6 7 8 9 10; do
           /bin/sleep 2
-          if sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null \\
+          if sudo /bin/launchctl print "gui/$AGENT_UID/\(agent.bundleIdentifier)" 2>/dev/null \\
             | /usr/bin/grep -q "state = running"; then
             AGENT_RUNNING=1
             break
           fi
         done
-        run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent"
+        run_required sudo /bin/launchctl print "gui/$AGENT_UID/\(agent.bundleIdentifier)"
         if [ "$AGENT_RUNNING" -ne 1 ]; then
-          echo "✗ the NucleicVMAgent LaunchAgent is loaded but not running (see its state and last" >&2
+          echo "✗ the \(agent.appName) LaunchAgent is loaded but not running (see its state and last" >&2
           echo "  exit code above; 78 = EX_CONFIG means launchd could not spawn the executable)." >&2
-          /bin/ls -le /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+          /bin/ls -le \(agent.installedAppPath)/Contents/MacOS >&2
           CODE=1
         fi
 
-        # ── System trust for the Nucleic MDM CA ───────────────────────────────────────────────────
+        # ── System trust for the \(branding.organization) MDM CA ───────────────────────────────────────────────────
         # This boot is the ONLY place the guest can gain trust in our CA, and it must happen before
         # any profile is opened (docs/MACOS_VM_MDM.md §2.3). Both of the obvious alternatives are
         # closed by Apple, for different reasons:
@@ -512,7 +522,7 @@ extension MacVMEngine {
         # there — so a plain `cp` establishes the same trust while calling no authorization-gated API
         # at all, and `cp`/`chown`/`chmod` cannot prompt.
         CA_CERT="$SHARE/\(branding.artifactFileNames.caCertificate)"
-        CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName)"
+        CA_TRUST_PLIST="$SHARE/\(minimalAgentTrustSettingsName(guest))"
         ADMIN_TRUST="/Library/Security/Trust Settings/Admin.plist"
         CA=0
         CAFILE=0
@@ -590,7 +600,7 @@ extension MacVMEngine {
         fi
 
         if [ "$CA" -eq 1 ]; then
-          echo "✓ CA trust: the Nucleic MDM root verifies for SSL in this guest."
+          echo "✓ CA trust: the \(branding.organization) MDM root verifies for SSL in this guest."
         elif [ "$CAFILE" -eq 1 ]; then
           echo "⚠ CA trust: the trust domain is installed and the CA is in the System keychain, but"
           echo "  this running system does not honour it yet. Trust settings are read when trustd"
@@ -615,10 +625,10 @@ extension MacVMEngine {
         fi
 
         test -x /usr/local/bin/hydrashell || CODE=1
-        test -d /Applications/NucleicVMAgent.app || CODE=1
+        test -d \(agent.installedAppPath) || CODE=1
         test -f "\(plist)" || CODE=1
         SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
-        APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
+        APP=$(test -d \(agent.installedAppPath) && echo 1 || echo 0)
         LA=$(test -f "\(plist)" && echo 1 || echo 0)
         TCC=$(sudo sqlite3 "\(tccDB)" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s CA=%s CAFILE=%s\\n' \\
@@ -644,7 +654,7 @@ extension MacVMEngine {
         }
         guard let app = resolveVMAgentApp() else {
             throw MacVMError.provisionFailed(
-                "the signed NucleicVMAgent.app could not be located")
+                "the signed \(configuration.guestBranding.agent.appBundleName) could not be located")
         }
         guard let hydrashell = resolveHydrashellBinary() else {
             throw MacVMError.provisionFailed(
@@ -652,10 +662,12 @@ extension MacVMEngine {
         }
         let user = configuration.guestCredentials().user
         let password = try resolveAgentPassword()
-        let branding = Self.baseImageBranding
+        let branding = configuration.baseImageBranding
+        let guest = configuration.guestBranding
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory
-            .appendingPathComponent("nucleic-minimal-agent-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(
+                guest.fileName("minimal-agent-\(UUID().uuidString)"), isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
         defer {
             try? fm.removeItem(at: stageDir)
@@ -667,18 +679,18 @@ extension MacVMEngine {
         try fm.setAttributes(
             [.posixPermissions: 0o600],
             ofItemAtPath: stageDir.appendingPathComponent("password").path)
-        try fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
+        try fm.copyItem(at: app, to: stageDir.appendingPathComponent(guest.agent.appBundleName))
         try fm.copyItem(at: hydrashell, to: stageDir.appendingPathComponent("hydrashell"))
         let stagedPlist = stageDir.appendingPathComponent(
-            "xyz.blakeslee.nucleic.vmagent.plist")
+            guest.agent.launchAgentPlistName)
         if let sourcePlist = resolveVMAgentPlist(near: app) {
             try fm.copyItem(at: sourcePlist, to: stagedPlist)
         } else {
-            try Self.minimalAgentLaunchAgentPlist.write(
+            try Self.minimalAgentLaunchAgentPlist(guest.agent).write(
                 to: stagedPlist, atomically: true, encoding: .utf8)
         }
-        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
-        try Self.minimalAgentBootstrapScript(user: user, branding: branding).write(
+        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName(guest))
+        try Self.minimalAgentBootstrapScript(user: user, guest: guest, branding: branding).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
         // Stage the CA root so this boot can put it in the guest's admin trust domain, plus the
@@ -689,13 +701,14 @@ extension MacVMEngine {
         try mdm.caCertificateDER().write(
             to: stageDir.appendingPathComponent(branding.artifactFileNames.caCertificate))
         try mdm.adminTrustSettingsPlist().write(
-            to: stageDir.appendingPathComponent(Self.minimalAgentTrustSettingsName))
+            to: stageDir.appendingPathComponent(Self.minimalAgentTrustSettingsName(guest)))
 
         let mount = MacVMSpec.Mount(
-            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
+            host: stageDir.path, name: guest.provisionShareName, readOnly: false,
             recreateHostPath: false)
         let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: bundle, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: Self.randomMAC(), mounts: [mount])
         let instance = MacVMInstance(
             configuration: config, label: Self.baseMinimalAgentSurfaceName)
@@ -704,7 +717,7 @@ extension MacVMEngine {
             activity: "Installing minimal exec agent…", booting: true)
         if declarativeFirstBoot, #available(macOS 27.0, *) {
             try await instance.startWithProvisioning(
-                fullName: "Nucleic Agent", username: user, password: password)
+                fullName: guest.agent.accountFullName, username: user, password: password)
         } else {
             try await instance.start()
         }
@@ -791,6 +804,7 @@ extension MacVMEngine {
         carryAppPaths: [String] = [], carryPackageIDs: [String] = []
     ) async throws -> ProvisionResult {
         let user = configuration.guestCredentials().user
+        let guest = configuration.guestBranding
         let password = try resolveAgentPassword()
         guard let scriptURL = resolveProvisionScript() else {
             throw MacVMError.provisionFailed(
@@ -805,7 +819,8 @@ extension MacVMEngine {
         // ── 1. Stage everything into one READ-WRITE virtiofs share (the guest writes STATUS back).
         let fm = FileManager.default
         let stageDir = fm.temporaryDirectory
-            .appendingPathComponent("nucleic-provision-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent(
+                guest.fileName("provision-\(UUID().uuidString)"), isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: stageDir) }
         // Surface the provisioning base as a system-managed VM in the Control panel's Virtual Machines
@@ -823,9 +838,10 @@ extension MacVMEngine {
 
         guard let app = resolveVMAgentApp() else {
             throw MacVMError.provisionFailed(
-                "the mandatory NucleicVMAgent.app could not be located for full provisioning")
+                "the mandatory \(guest.agent.appBundleName) could not be located for full "
+                    + "provisioning")
         }
-        try fm.copyItem(at: app, to: stageDir.appendingPathComponent("NucleicVMAgent.app"))
+        try fm.copyItem(at: app, to: stageDir.appendingPathComponent(guest.agent.appBundleName))
         if let plist = resolveVMAgentPlist(near: app) {
             try fm.copyItem(
                 at: plist, to: stageDir.appendingPathComponent(plist.lastPathComponent))
@@ -861,7 +877,8 @@ extension MacVMEngine {
         // bundles that still exist on the host (`existingAppBundles`); a vanished source is dropped, and
         // deduped by leaf name so a carried path and a settings path for the same app don't double-stage.
         let userApps = Self.dedupedByLeaf(
-            Self.existingAppBundles(Self.orderedUnion(MacVMSettings.bundledAppPaths, carryAppPaths)))
+            Self.existingAppBundles(
+                Self.orderedUnion(configuration.settings.bundledAppPaths, carryAppPaths)))
         // Bake the host's FULL Xcode in too, unasked — it is the ONLY way a guest can have a `metal`
         // compiler. The Command Line Tools ship no `xcodebuild` (so `-downloadComponent metalToolchain`,
         // the only supported Metal installer, is unreachable) and `xcrun` can't resolve `metal` unless a
@@ -941,18 +958,16 @@ extension MacVMEngine {
         // installs itself in the guest (e.g. the latest Chrome, over the guest's NAT network). Nothing
         // selected → no file, and the provisioner skips the phase. Like the apps above, the id set is
         // the Settings selection unioned with `carryPackageIDs` carried from the base being replaced, so
-        // a package installed here survives a rebuild even if since deselected. `installShell` filters
-        // the union to installable catalog ids.
-        let installablePkgIDs = Set(MacVMPackage.catalog.filter { $0.isInstallable }.map { $0.id })
+        // a package installed here survives a rebuild even if since deselected. The union is filtered
+        // to the host's installable catalog (``Configuration/basePackages``).
+        let installablePkgIDs = Set(configuration.basePackages().map(\.id))
         // The installable subset we're staging — recorded into `bundle.json` for carry-forward.
         // The selection comes through the base-image host port (C1 M2), already narrowed to
         // installable entries in the stored order, so the union below is unchanged.
         let selectedPackageIDs = await baseImageHost.packageSelection().map(\.id)
         let stagedPackageIDs = Self.orderedUnion(selectedPackageIDs, carryPackageIDs)
             .filter { installablePkgIDs.contains($0) }
-        if let pkgShell = MacVMPackage.installShell(
-            forIDs: stagedPackageIDs, header: Self.baseImageBranding.packageInstallerHeader)
-        {
+        if let pkgShell = packageInstallShell(forIDs: stagedPackageIDs) {
             try? pkgShell.write(
                 to: stageDir.appendingPathComponent("install-packages.sh"),
                 atomically: true, encoding: .utf8)
@@ -966,14 +981,15 @@ extension MacVMEngine {
         // boot exercises the custom-tagged production mount explicitly; making the long toolchain pass
         // depend on that mount too would add no coverage and would complicate failure attribution.
         let entryMount = MacVMSpec.Mount(
-            host: stageDir.path, name: Self.provisionShareName, readOnly: false,
+            host: stageDir.path, name: guest.provisionShareName, readOnly: false,
             recreateHostPath: false)
         let config = try Self.makeConfiguration(
-            bundle: bundle, cpus: MacVMSettings.vmCPUs, memoryGiB: MacVMSettings.vmMemoryGiB,
+            bundle: bundle, cpus: configuration.settings.hardware.cpus,
+            memoryGiB: configuration.settings.hardware.memoryGiB,
             mac: mac, mounts: [entryMount])
 
-        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName)
-        try Self.provisionBootstrapScript(user: user, mountTag: nil).write(
+        let bootstrapURL = stageDir.appendingPathComponent(Self.bootstrapScriptName(guest))
+        try Self.provisionBootstrapScript(user: user, mountTag: nil, guest: guest).write(
             to: bootstrapURL, atomically: true, encoding: .utf8)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bootstrapURL.path)
 
@@ -1039,20 +1055,19 @@ extension MacVMEngine {
     }
 
     /// The staged bootstrap's filename on the share.
-    static let bootstrapScriptName = "nucleic-bootstrap.sh"
+    static func bootstrapScriptName(_ guest: VMGuestBranding) -> String {
+        guest.fileName("bootstrap.sh")
+    }
 
-    /// The provisioning share's logical name. Apple's automount surfaces it at
-    /// `/Volumes/My Shared Files/nucleic-provision` — the one guest path reachable before anything
-    /// in the guest can run, so it's what the HID launch types.
-    static let provisionShareName = "nucleic-provision"
-
-    /// The **custom mountpoint** the bootstrap re-mounts that same share at, and runs the whole
-    /// provisioner from. Deliberately space-free: the automount root's spaces have to survive every
-    /// shell step and every tool the provisioner shells out to, and a single dropped quote costs a
-    /// half-hour build. Under `/Volumes` to stay idiomatic for a mountpoint (and adjacent to the
-    /// automount it shadows); the empty directory left behind after the unmount is harmless in the
-    /// sealed base.
-    static let provisionMountPoint = "/Volumes/nucleic-provision"
+    // The provisioning share's logical name is ``VMGuestBranding/provisionShareName``: Apple's
+    // automount surfaces it at `/Volumes/My Shared Files/<name>` — the one guest path reachable
+    // before anything in the guest can run, so it's what the HID launch types. The bootstrap
+    // re-mounts that same share at ``VMGuestBranding/provisionMountPoint`` and runs the whole
+    // provisioner from there. Deliberately space-free: the automount root's spaces have to survive
+    // every shell step and every tool the provisioner shells out to, and a single dropped quote costs
+    // a half-hour build. Under `/Volumes` to stay idiomatic for a mountpoint (and adjacent to the
+    // automount it shadows); the empty directory left behind after the unmount is harmless in the
+    // sealed base.
 
     /// Surface (and VM) name for the base-build provisioning VM — the key the diagnostic monitor and
     /// the HID bootstrap both address.
@@ -1098,7 +1113,8 @@ extension MacVMEngine {
             if !running, Date() >= nextLaunch {
                 // Input is delivered straight to the guest's virtual keyboard (background; no focus
                 // stealing), so we can just type whenever we retry the launch.
-                await Self.typeBootstrapLaunch(surface: surface, name: name)
+                await Self.typeBootstrapLaunch(
+                    surface: surface, name: name, guest: configuration.guestBranding)
                 nextLaunch = Date().addingTimeInterval(25)  // retry login-timing until STARTED appears
             }
             let detail = running
@@ -1169,7 +1185,9 @@ extension MacVMEngine {
 
     /// Synthesize the keystrokes that open Terminal via Spotlight and run the staged bootstrap. Timed
     /// generously — this is a one-time base build, not a latency-sensitive path.
-    private static func typeBootstrapLaunch(surface: any MacVMSurfaceHost, name: String) async {
+    private static func typeBootstrapLaunch(
+        surface: any MacVMSurfaceHost, name: String, guest: VMGuestBranding
+    ) async {
         func pause(_ seconds: Double) async {
             try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
         }
@@ -1198,8 +1216,8 @@ extension MacVMEngine {
         await pause(0.5)
         // Run the staged bootstrap from the automount — the only share path allowed before the MDM
         // Network Volumes policy has been installed and verified.
-        let entry = guestSharePath(os: .macOS, name: provisionShareName)
-        let command = " /bin/bash '\(entry)/\(bootstrapScriptName)'"
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
+        let command = " /bin/bash '\(entry)/\(bootstrapScriptName(guest))'"
         await surface.send(name: name, .text(command))
         await surface.send(name: name, .key(chord: "return"))
     }
@@ -1211,13 +1229,16 @@ extension MacVMEngine {
     /// host to stop re-typing.
     ///
     /// It enters through Apple's automount (the only share path reachable cold) and, as soon as it has
-    /// passwordless sudo, re-mounts the SAME share at ``provisionMountPoint`` from `mountTag`'s device
+    /// passwordless sudo, re-mounts the SAME share at the branding's provision mountpoint (or
+    /// `mountPoint`) from `mountTag`'s device
     /// and does everything else from there — a path with no spaces to quote. `mountTag` is `nil` when
     /// that device isn't attached, which keeps the whole run on the automount path.
     static func provisionBootstrapScript(
-        user: String, mountTag: String?, mountPoint: String = provisionMountPoint
+        user: String, mountTag: String?, guest: VMGuestBranding, mountPoint: String? = nil
     ) -> String {
-        let entry = guestSharePath(os: .macOS, name: provisionShareName)
+        let agent = guest.agent
+        let mountPoint = mountPoint ?? guest.provisionMountPoint
+        let entry = guestSharePath(os: .macOS, name: guest.provisionShareName)
         // Best effort, and verified before it's adopted: an unmountable device, or one that somehow
         // isn't this share, leaves SHARE on the automount and the build proceeds exactly as before.
         let remount = mountTag.map { tag in
@@ -1241,7 +1262,7 @@ extension MacVMEngine {
             ? ""
             : "sudo /sbin/umount '\(mountPoint)' 2>/dev/null || true\n"
                 + "sudo /bin/rmdir '\(mountPoint)' 2>/dev/null || true"
-        let plist = "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+        let plist = agent.launchAgentPlistPath
         let tccDB = "/Library/Application Support/com.apple.TCC/TCC.db"
         let tccQuery =
             "SELECT count(*) FROM access WHERE service IN "
@@ -1257,12 +1278,12 @@ extension MacVMEngine {
         PW="$(cat "$SHARE/password")"
         # Install durable passwordless sudo for the agent account. Provisioning and later agent turns
         # are both non-interactive, so neither can satisfy a password prompt.
-        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/nucleic-agent; chmod 0440 /etc/sudoers.d/nucleic-agent' 2>/dev/null
+        printf '%s\\n' "$PW" | sudo -S sh -c 'grep -q "includedir /private/etc/sudoers.d" /etc/sudoers || printf "%s\\n" "@includedir /private/etc/sudoers.d" >> /etc/sudoers; printf "%s\\n" "\(user) ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/\(agent.sudoersFileName); chmod 0440 /etc/sudoers.d/\(agent.sudoersFileName)' 2>/dev/null
         \(remount)
-        NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 NUCLEIC_PROVISION_SHARE="$SHARE" /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
+        \(guest.marker("AGENT_PW"))="$PW" \(guest.marker("PROVISION_NO_SHUTDOWN"))=1 \(guest.marker("PROVISION_SHARE"))="$SHARE" /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
         CODE=$?
         SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
-        APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
+        APP=$(test -d \(agent.installedAppPath) && echo 1 || echo 0)
         LA=$(test -f "\(plist)" && echo 1 || echo 0)
         TCC=$(sudo sqlite3 "\(tccDB)" "\(tccQuery)" 2>/dev/null || echo 0)
         printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
