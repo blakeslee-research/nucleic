@@ -56,6 +56,9 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     /// the host policy.
     public let backendHostFactory: HydrangeadBackendHostFactory
     public let plugins: HydrangeadPluginRegistry
+    /// What this daemon lends to the mesh (`leases`): nil for a default configuration, and for one
+    /// that names classes this host has no container provider for.
+    public let leaseLending: HydrangeadLeaseLending?
     public let sessionController: HydrangeadSessionController
     public let pairing: HydrangeadPairingRequests
     /// Where the control socket learns its peers (the kernel, unless a test substitutes one).
@@ -152,8 +155,13 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             ?? HydrangeadPluginRegistry(
                 host: hostFactory, settings: configuration.plugins, log: HydrangeadLogSink())
         self.plugins = plugins
+        // Lending is opt-in (`leases.serve`); the lease server rides the container provider, so a
+        // daemon on the shell-only rung lends nothing however it is configured.
+        self.leaseLending = HydrangeadLeaseLending.compose(
+            configuration: configuration, containers: containerProvider)
         // On rung 2 a session's agent runs in the session's container; its removal at stop goes
-        // through the workspace host, which drives the engine the provider serves.
+        // through the workspace host, which drives the engine the provider serves. A Codex or Grok
+        // session's container mounts that session's own copy of the login's home.
         var placement: HydrangeadSessionPlacement?
         var teardown: (@Sendable (SessionID) async -> Void)?
         if containerProvider != nil {
@@ -234,9 +242,15 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         Task { await oauth.refreshAll() }
         await oauth.startTimer(interval: configuration.credentials.refreshCheckSeconds)
 
+        // Run leases install their backend factory before the node can admit one.
+        try await leaseLending?.install(host: backendHostFactory, settings: configuration.plugins)
+
         let hostID = try resolveHostID()
         let node = try HydrangeadNodeFactory.make(
-            configuration, hostID: hostID, control: nodeControl, sessions: sessionController)
+            configuration, hostID: hostID, control: nodeControl, sessions: sessionController,
+            credentials: HydrangeadCredentialDelegate(
+                store: configuration.credentialStore, oauth: oauth, deviceID: hostID),
+            workspaceLeases: leaseLending?.server, leaseServing: leaseLending?.classes ?? [])
         lock.withLock {
             self.hostID = hostID
             self.node = node
@@ -383,6 +397,71 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         await sessions.finish(session)
         await sessionController.leaseEnded(session)
         return true
+    }
+}
+
+/// The daemon's workspace lending (C5, brief C3): a `WorkspaceLeaseServer` over its container
+/// provider, resolving offers under the `leases` section, and, when `leases.servesRuns` is set,
+/// able to host a borrower's agent run in the lent container.
+///
+/// Nothing exists unless `leases.serve` names a container class and a provider is present. Classes
+/// without a provider here (VMs; containers off the host-kernel rung) are dropped, so the node never
+/// advertises a class it would refuse.
+public struct HydrangeadLeaseLending: Sendable {
+    public let server: WorkspaceLeaseServer
+    /// The classes lent: `leases.serve` restricted to the containers this host can provide.
+    public let classes: Set<WorkspaceClass>
+    public let servesRuns: Bool
+    public let guestBridgePort: UInt16
+    /// The short directory run leases' relayed control sockets live in: the one the daemon's own
+    /// session containers use, under the runtime directory.
+    public let socketDirectory: String
+
+    public static func compose(
+        configuration: HydrangeadConfiguration, containers: (any WorkspaceExecProvider)?
+    ) -> HydrangeadLeaseLending? {
+        let classes = Set(configuration.leases.serve.filter(\.isContainer))
+        guard !classes.isEmpty, let containers else { return nil }
+        let socketDirectory = (configuration.runtimeDirectory as NSString).appendingPathComponent("ws")
+        let policy = WorkspaceLeaseServePolicy(classes: classes)
+        let base = PolicyWorkspaceLeaseSpecResolver(
+            policy: { policy }, hostArchitecture: Self.hostArchitecture,
+            defaults: .init(
+                containerImage: configuration.workspaces.image,
+                containerIdleTimeout: configuration.policy.defaultIdleTimeoutSeconds))
+        let servesRuns = configuration.leases.servesRuns
+        // Only container classes are served here, so every offer that reaches the wrapper is one a
+        // run can use.
+        let resolver: any WorkspaceLeaseSpecResolver = servesRuns
+            ? RunWorkspaceLeaseSpecResolver(base: base, socketDirectory: socketDirectory) : base
+        let server = WorkspaceLeaseServer(
+            leasableClasses: classes, resolver: resolver,
+            provider: { $0.isContainer ? containers : nil }, checkout: { _ in nil })
+        return HydrangeadLeaseLending(
+            server: server, classes: classes, servesRuns: servesRuns,
+            guestBridgePort: configuration.leases.guestBridgePort
+                ?? configuration.workspaces.controlBridgePort,
+            socketDirectory: socketDirectory)
+    }
+
+    /// Make the socket directory and install the run backend factory when runs are served.
+    func install(host: HydrangeadBackendHostFactory, settings: HydrangeadConfiguration.Plugins)
+        async throws
+    {
+        guard servesRuns else { return }
+        try FileManager.default.createDirectory(
+            atPath: socketDirectory, withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700])
+        await host.configureRunLeases(on: server, settings: settings, guestBridgePort: guestBridgePort)
+    }
+
+    /// What this build runs natively, in the spelling leases compare.
+    private static var hostArchitecture: String {
+        #if arch(arm64)
+        return "arm64"
+        #else
+        return "x86_64"
+        #endif
     }
 }
 

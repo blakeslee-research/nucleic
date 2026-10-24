@@ -184,3 +184,12 @@ public struct HydrangeadCredentialStore: Sendable {
 private func posixWrite(_ descriptor: Int32, _ bytes: UnsafeRawPointer, _ count: Int) -> Int {
     write(descriptor, bytes, count)
 }
+
+extension HydrangeadCredentialStore {
+    /// The daemon's credential-sealing key (a raw 32-byte X25519 private key, 0600): what devices
+    /// seal a provision to (``HydrangeadCredentialDelegate``). Not a credential: ``remove(_:)``
+    /// leaves it.
+    public var sealingKeyURL: URL {
+        directory.appendingPathComponent("credential-sealing.key")
+    }
+}

@@ -3,6 +3,7 @@ import HydrangeaContinuity
 import HydrangeaCore
 import HydrangeaNode
 import HydrangeaProtocol
+import HydrangeaWorkspaces
 
 /// What the daemon's node reads about its host. The control scope is ``HydrangeadNodeControl``
 /// (slice 2): pairing approvals through the control socket, input and starts through the session
@@ -17,7 +18,8 @@ struct HydrangeadNodeObservation: HydrangeaHostObservationDelegate {
     func hostSnapshot() async -> HydrangeaHostSnapshot {
         HydrangeaHostSnapshot(
             hostInfo: hostInfo, hostKind: kind,
-            capabilities: WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: []),
+            capabilities: WireCapabilities(
+                canModifyToolInput: false, allowAlwaysScopes: [], canReceiveSealedCredentials: true),
             modelCatalog: .empty, intelligenceCatalog: .empty)
     }
 
@@ -90,15 +92,24 @@ enum HydrangeadNodeFactory {
     static func make(
         _ configuration: HydrangeadConfiguration, hostID: String,
         control: (any HydrangeaHostControlDelegate)?,
-        sessions: HydrangeadSessionController? = nil
+        sessions: HydrangeadSessionController? = nil,
+        credentials: (any HydrangeaCredentialDelegate)? = nil,
+        workspaceLeases: (any WorkspaceLeaseServing)? = nil,
+        leaseServing: Set<WorkspaceClass> = []
     ) throws -> HydrangeaNode {
         let observation = HydrangeadNodeObservation(
             hostInfo: HostInfo(hostID: hostID, hostName: configuration.hostName),
             kind: PeerKind(rawValue: configuration.node.kind), controller: sessions)
-        let delegates = HydrangeaNode.Delegates(
+        // The credential files back the node's credential mesh: devices seal logins and keys to
+        // this host; nil lands nothing.
+        var delegates = HydrangeaNode.Delegates(
             hostObservation: observation, hostControl: control,
-            durability: HydrangeadDurabilitySource(), dispatch: nil)
-        return try HydrangeaNode(
-            configuration: Self.configuration(configuration), delegates: delegates)
+            durability: HydrangeadDurabilitySource(), dispatch: nil, credentials: credentials)
+        // Lending is the daemon's opt-in (`leases.serve`): with no server or no classes the node
+        // grants nothing and advertises no `canServeWorkspaceLeases`.
+        delegates.workspaceLeases = workspaceLeases
+        var node = Self.configuration(configuration)
+        node.leaseServing = leaseServing
+        return try HydrangeaNode(configuration: node, delegates: delegates)
     }
 }
