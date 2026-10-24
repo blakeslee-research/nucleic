@@ -1489,12 +1489,75 @@ Slice 4b built the host side of "plugins run" (§3.12); slice 5 built the rest o
 slice-4 list (the container placement, session observation) and the stored-key half of the credential
 slice (§3.14); slice 5b built provider login and OAuth refresh (§3.17). What is left:
 
-- **Subscription logins in session containers, and the node's credential delegate** (finding 35).
+- ~~**Subscription logins in session containers, and the node's credential delegate** (finding 35).
   Codex and Grok logins reach host runs only; mounting the daemon's home into the session container
   on rung 2 is the missing piece. The mesh side (`HydrangeaCredentialDelegate`, which lands sealed
   credentials by kind) is not backed by this store yet: a credential a peer pushes does not reach
   `credential.<kind>`. Neither is needed to run D2's host-placed sessions; both are needed before a
-  rung 2 runner drops its app-managed logins.
+  rung 2 runner drops its app-managed logins.~~ **Built 2026-10-24 (committed on dev):** per-session
+  homes in rung-2 containers (fa71a9e63, below) and the node's credential delegate on the store
+  (5e1912b94, below). Not yet run on a real mesh pairing.
+- **Per-session Codex and Grok homes (fa71a9e63, 2026-10-24; owner decision 2026-10-23).** Claude
+  needs no home (`CLAUDE_CODE_OAUTH_TOKEN` works in any placement); Codex and Grok are served as
+  `CODEX_HOME`/`GROK_HOME` pointing at a host directory, which a container could not see. One shared
+  home mounted read-write into every container would let each session read the others' (`CODEX_HOME`
+  also holds Codex's rollouts), so each session gets its own: `secrets/session-homes/<kind-stem>/
+  <session>/auth.json` (session ids restricted to `[A-Za-z0-9-_.]`; `.` and `..` get none), a
+  sibling of the daemon's own home, mounted read-write at `credentialHomeGuestPath(kind)` =
+  `/run/hydrangea/credentials/<kind-stem>` for `.codex`/`.codexExec`/`.grok` only.
+  `HydrangeadSessionPlacement` holds `credentialHome` and `discardCredentialHomes` closures; the
+  controller computes the home before building the spec at start and rehydrate and discards it on
+  stop and in `finishSession` (`stopAll` keeps it: the session can resume). The port's container
+  branch answers `CODEX_HOME`/`GROK_HOME` = the guest path when the spec carries the mount and the
+  login is usable (a stored API key still wins); `.vm` answers nothing. OAuth refresh runs
+  `followStoredLogin` on every pass: a session copy is rewritten only when the stored login is
+  newer, and a copy at least as new is the CLI's and is adopted (`adoptCLICopy` picks the newest
+  across the daemon's home and every session home). `hydrangead login` removes only the daemon
+  home's login file, so a running container's mount stays valid. **Residual:** a container's mounts
+  are fixed at creation, so a login made after the container exists reaches it only after stop and
+  recreate. Tests: 71 in 12 suites on Linux, including the real-crun `sessionExecInItsContainer`
+  with a fake codex printing `$CODEX_HOME/auth.json` byte-equal to the stored login.
+- **The node's credential delegate (5e1912b94, 2026-10-24; D1 §5, C5 §8.16).**
+  `HydrangeadCredentialDelegate` (a `HydrangeaCredentialDelegate` over `HydrangeadCredentialStore`)
+  was missing from `HydrangeadNodeFactory.make`, so the node offered and landed nothing.
+  `credentialNeed` lists the linked login kinds that are absent or `needsLogin`, and a provider's
+  API key only when that provider has no usable login (a provisioned key cannot outrank the
+  daemon's subscription login), minus tombstoned kinds, plus the daemon's X25519 sealing public key
+  (`secrets/credential-sealing.key`, 0600, created on first use, never logged).
+  `landCredentialProvision`/`Update` open each `SealedCredentialRecord` with the private key and the
+  kind as additional data, refuse project-key bundles, unknown kinds, blank text, unopenable boxes
+  and logins the plugin codec rejects, write only what is newer, mark the status signed in, delete
+  only the daemon home's CLI copy, rewrite every per-session home in place, and return the landed
+  kinds. Both seals return nil (the daemon hands out no material); `beginAgentLogin` finishes at
+  once with a "run `hydrangead login <provider>`" failure (login stays CLI-only, §3.17).
+  `HydrangeadNodeObservation` advertises `canReceiveSealedCredentials`, so a connecting Mac or peer
+  sends its `credentialManifest` and the daemon answers with `credentialNeeded`. The app seals the
+  provider's own credential-file bytes (Codex and Grok `auth.json`; the Claude Keychain item in
+  `.credentials.json` layout; API keys as UTF-8); the node pins the sending device at handshake and
+  requires `approve` scope on the provision path. Tests: `HydrangeadCredentialDelegateTests`.
+  `hydrangead-control/v1` is unchanged.
+- **Opt-in workspace lending (5e1912b94, 2026-10-24; owner decision 2026-10-23: the daemon lends
+  only on opt-in, the app grantor never serves runs, no app UI).** `HydrangeadNodeFactory.make`
+  threads `credentials`, `workspaceLeases` and `leaseServing`. The enabling config stanza:
+
+  ```json
+  "leases": { "serve": ["sessionContainer"], "servesRuns": true }
+  ```
+
+  on a rung-2 daemon. `HydrangeadConfiguration.leases { serve: [WorkspaceClass] = [], guestBridgePort
+  (defaults to the control bridge port), servesRuns = false }`; an absent section is tolerated, a
+  host is rejected, and classes with no provider on this host are dropped. A default config lends
+  nothing and keeps its bytes. The resolver and `configureRunLeases` are described in the C5 plan
+  §8.22.
+- **Open question — refresh-token rotation (OWNER-GATED, recorded 2026-10-24).** Once `hydrangead`
+  refreshes a login it was given, the provider rotates the refresh token and the Mac's copy loses
+  it. Should the daemon send rotations back to the granting Mac (both seals return nil today, so
+  there is no path), or should refreshing stay with the Mac and the daemon only be handed fresh
+  access tokens? Not decided; nothing in the code depends on the answer yet.
+- **D2 residuals (2026-10-24).** `approve` scope suffices for provisioning a credential on the
+  daemon (a paired device with `approve` can land a login), which is wider than a dedicated scope
+  would be. `providerAuthStatuses` maps the stored statuses and claims a provider installed without
+  checking that its CLI exists on the host.
 - **A real provider login.** Every test and the real-binary run used a stand-in token server; no
   production sign-in was performed from `hydrangead login`, so the consent URLs, the Codex pinned
   redirect and Claude's paste page are exercised only through the plugins' parity tests (A2 P10).
@@ -1549,11 +1612,13 @@ slice (§3.14); slice 5b built provider login and OAuth refresh (§3.17). What i
     refresh on the SDK credential port (§3.17): `hydrangead login <provider>` on a headless host, a
     refresh before every run and on a timer, a rejected token reported by `--check` and `control
     status`. What D2's credential half still needs from the daemon:
-    - Codex and Grok logins inside a rung 2 session container (finding 35: mount the daemon's home
-      per backend), so the runner's subscription sessions run in their own gated containers;
-    - the node's credential delegate on this store, so a credential a peer seals and pushes lands in
+    - ~~Codex and Grok logins inside a rung 2 session container (finding 35: mount the daemon's home
+      per backend), so the runner's subscription sessions run in their own gated containers;~~
+      **built 2026-10-24 (fa71a9e63): per-session homes, not the daemon's home (§5);**
+    - ~~the node's credential delegate on this store, so a credential a peer seals and pushes lands in
       `credential.<kind>` (the files already are the providers' own formats, so a migrated login is
-      a file copy: the store treats a credential file written after a rejection as a new login);
+      a file copy: the store treats a credential file written after a rejection as a new login);~~
+      **built 2026-10-24 (5e1912b94, §5); open: the refresh-rotation question (§5);**
     - one real provider sign-in with `hydrangead login` (every run so far used a stand-in server);
     - Darwin: the commands in §3.17, run once;
   - slice 7 (built): the image switches to the `.deb`. What remains for D2 on the package side:
