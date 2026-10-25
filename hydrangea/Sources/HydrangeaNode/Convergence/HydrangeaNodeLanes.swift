@@ -78,6 +78,13 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// C5 workspace leases: the lease roles' view of the lanes (the leases to follow and serve
     /// for, and where lane progress is reported). Nil: this node has no leases.
     var leaseLanes: HydrangeaLeaseLanePort?
+    /// What a follower of a subject may do to files already on its disk. The default is
+    /// `LaneFollowerPolicy.default(for:)`: root lanes are non-destructive (the D4-D6 pause,
+    /// 2026-10-25), so a delete or an overwrite of an existing local file is parked as pending
+    /// reconcile; session and lease lanes are unchanged. Only root lanes read this today.
+    var followerPolicy: @Sendable (LaneSubject) -> LaneFollowerPolicy = {
+        LaneFollowerPolicy.default(for: $0)
+    }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -165,6 +172,8 @@ actor HydrangeaNodeLanes {
         var stagedNativeWrites = 0
         /// Staged lanes that made way for an arriving transfer of their session (B6).
         var stagedLanesYielded = 0
+        /// Deletes and overwrites a non-destructive root lane held back instead of applying.
+        var reconcilesParked = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -2002,7 +2011,9 @@ actor HydrangeaNodeLanes {
                 .appendingPathComponent(Self.directoryName("\(uuid.uuidString)-\(writer)"))
             replica = LaneReplica(
                 subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
-                options: LaneReplicaOptions(backupRoot: stateRoot.appendingPathComponent("backup")))
+                options: LaneReplicaOptions(
+                    backupRoot: stateRoot.appendingPathComponent("backup"),
+                    followerPolicy: environment.followerPolicy(subject)))
         case .lease(let leaseID):
             // A lease's write-back, into the session's own worktree (C5): a tree the owner edits,
             // so the replica adopts what it receives against the owner's published state (P8): a
@@ -2159,6 +2170,7 @@ actor HydrangeaNodeLanes {
                 "lanes: \(Self.describe(frame.subject)) backed up local "
                     + receipt.backedUp.joined(separator: ", "))
         }
+        await noteReconciles(frame.subject, receipt.reconciles)
         if !receipt.touched.isEmpty { noteEchoes(follow.replica.treeRoot, receipt.touched) }
         await noteRootApplied(frame.subject, follow: follow, receipt: receipt)
         await recordLeaseParked(frame.subject, receipt.parked)
@@ -2236,6 +2248,63 @@ actor HydrangeaNodeLanes {
         }
         guard !stamped.isEmpty else { return }
         await port.forwardApplied(session, cursor, stamped)
+    }
+
+    // MARK: - Pending reconcile (non-destructive root lanes)
+
+    /// The window a lane's pending-reconcile log lines are rate-limited over: the first
+    /// `reconcileLogBurst` held operations of each window get a line (path redacted to its last
+    /// two components), the rest are counted and summarised in one line when the window ends.
+    private struct ReconcileLogWindow {
+        var start: Date
+        var logged = 0
+        var suppressed = 0
+    }
+
+    private var reconcileLogWindows: [LaneSubject: ReconcileLogWindow] = [:]
+    static let reconcileLogBurst = 5
+    static let reconcileLogInterval: TimeInterval = 60
+
+    private func noteReconciles(_ subject: LaneSubject, _ held: [PendingReconcile]) async {
+        guard !held.isEmpty else { return }
+        stats.reconcilesParked += held.count
+        let now = environment.clock.now()
+        var window = reconcileLogWindows[subject] ?? ReconcileLogWindow(start: now)
+        var lines: [String] = []
+        if now.timeIntervalSince(window.start) >= Self.reconcileLogInterval {
+            if window.suppressed > 0 {
+                lines.append("\(window.suppressed) more operations held in the last window")
+            }
+            window = ReconcileLogWindow(start: now)
+        }
+        for item in held {
+            if window.logged < Self.reconcileLogBurst {
+                window.logged += 1
+                lines.append(item.logLine)
+            } else {
+                window.suppressed += 1
+            }
+        }
+        reconcileLogWindows[subject] = window
+        for line in lines { await environment.log("lanes: \(Self.describe(subject)) \(line)") }
+    }
+
+    /// Each followed root lane that holds operations back, for a viewer ("N files pending
+    /// reconcile on <host>"); lanes with none are left out.
+    func rootLanePendingReconciles() -> [HydrangeaRootLanePendingReconcile] {
+        followed.compactMap { subject, follow -> HydrangeaRootLanePendingReconcile? in
+            guard case .projectRoot(let namespace, let writer) = subject else { return nil }
+            let status = follow.replica.pendingReconcileStatus
+            guard !status.isEmpty else { return nil }
+            return HydrangeaRootLanePendingReconcile(
+                projectUUID: namespace, writerDeviceID: writer, count: status.count,
+                deletes: status.byOperation[.delete, default: 0]
+                    + status.byOperation[.resetOmission, default: 0]
+                    + status.byOperation[.renameSource, default: 0],
+                overwrites: status.byOperation[.overwrite, default: 0]
+                    + status.byOperation[.digestOnly, default: 0]
+                    + status.byOperation[.renameTarget, default: 0])
+        }.sorted { ($0.writerDeviceID, $0.projectUUID.uuidString) < ($1.writerDeviceID, $1.projectUUID.uuidString) }
     }
 
     // MARK: - Root lane marker (B5 root lanes)

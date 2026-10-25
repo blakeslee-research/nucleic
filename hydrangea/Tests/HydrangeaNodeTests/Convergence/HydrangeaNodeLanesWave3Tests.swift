@@ -369,9 +369,10 @@ import HydrangeaProtocol
     // MARK: - Root lanes
 
     @Test func aMaterializedCheckoutFollowsItsRootSourcesRootLaneAndBacksUpLocalEdits() async throws {
+        // Verifies the destructive mode the owner paused on 2026-10-25 (D4-D6): the backup path.
         let mesh = try await Mesh.make(files: [
             "README.md": Data("# root\n".utf8), "keep.txt": Data("same\n".utf8),
-        ])
+        ], standbyFollowerPolicy: .destructive)
         defer { mesh.cleanup() }
         let namespace = Mesh.projectUUID
         let subject = LaneSubject.projectRoot(projectUUID: namespace, writerDeviceID: Mesh.ownerID)

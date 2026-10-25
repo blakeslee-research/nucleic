@@ -256,7 +256,9 @@ struct LaneTestMesh {
         latestRootPin: ProjectConvergenceFollower.LaneFloor? = nil,
         clock givenClock: HydrangeaDrillVirtualClock? = nil,
         ownerTraceTail: (@Sendable (SessionID) async -> HydrangeaTraceTail?)? = nil,
-        standbyTraceTail: (@Sendable (HydrangeaTraceTail, UUID) async -> Void)? = nil
+        standbyTraceTail: (@Sendable (HydrangeaTraceTail, UUID) async -> Void)? = nil,
+        // Nil: the node's default (`LaneFollowerPolicy.default(for:)`, root lanes non-destructive).
+        standbyFollowerPolicy: LaneFollowerPolicy? = nil
     ) async throws -> LaneTestMesh {
         // `pin` is both hosts' "Standby Mac" (B5); `elected` is the standby the owner's election
         // stamped on the session (B6), which its worktree and the standby's ledger then name.
@@ -335,6 +337,7 @@ struct LaneTestMesh {
                 if let standbyTraceTail { environment.followedTraceTail = standbyTraceTail }
                 if let standbyRootApplied { environment.rootLaneApplied = standbyRootApplied }
                 if let latestRootPin { environment.latestRootPin = { _, _ in latestRootPin } }
+                if let standbyFollowerPolicy { environment.followerPolicy = { _ in standbyFollowerPolicy } }
                 environment.mirror = mirror.port
                 environment.setStreamedSessions = { await streamed.record($0) }
             }

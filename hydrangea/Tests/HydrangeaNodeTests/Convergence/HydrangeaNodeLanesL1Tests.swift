@@ -129,6 +129,7 @@ import HydrangeaProtocol
     // MARK: - Root lane marker
 
     @Test func theRootLanesFilesMoveTheAppliedMarkerAndItCarriesTheFloor() async throws {
+        // Verifies the destructive mode the owner paused on 2026-10-25 (D4-D6): removals apply.
         let mesh = try await Mesh.make(
             files: ["README.md": Data("# root\n".utf8)], committed: true,
             standbyRootApplied: { writer, repo, floor, touched in
@@ -139,7 +140,7 @@ import HydrangeaProtocol
                     Issue.record(error)
                 }
             },
-            latestRootPin: .init(generation: 1, seq: 7))
+            latestRootPin: .init(generation: 1, seq: 7), standbyFollowerPolicy: .destructive)
         defer { mesh.cleanup() }
         let namespace = Mesh.projectUUID
         let subject = LaneSubject.projectRoot(projectUUID: namespace, writerDeviceID: Mesh.ownerID)
@@ -198,6 +199,61 @@ import HydrangeaProtocol
         #expect(names.contains("last.txt"))
     }
 
+    // MARK: - Pending reconcile (D4-D6 pause)
+
+    @Test func aRootLaneFollowerParksDeletesAndOverwritesAndReportsThemButStillTakesNewFiles() async throws {
+        let mesh = try await Mesh.make(files: [
+            "README.md": Data("# root\n".utf8), "keep.txt": Data("same\n".utf8),
+        ])
+        defer { mesh.cleanup() }
+        let namespace = Mesh.projectUUID
+        mesh.ownerDelegate.setProjects([HydrangeaConvergenceProject(
+            projectID: "origin", name: "P", projectUUID: namespace, rootPath: mesh.worktree)])
+        let copy = (mesh.container as NSString).appendingPathComponent("copy")
+        try FileManager.default.createDirectory(atPath: copy, withIntermediateDirectories: true)
+        let copyURL = URL(fileURLWithPath: copy)
+        try Data("same\n".utf8).write(to: copyURL.appendingPathComponent("keep.txt"))
+        try Data("mine\n".utf8).write(to: copyURL.appendingPathComponent("local.txt"))
+        mesh.standbyDelegate.setCandidates([])
+        mesh.standbyDelegate.setProjects([HydrangeaConvergenceProject(
+            projectID: "copy", name: "P", projectUUID: UUID(), rootPath: copy,
+            sourceNamespaces: [namespace], rootSourceDeviceID: Mesh.ownerID)])
+        mesh.standbyDelegate.setFollowsRootLanes(true)
+
+        // The default policy: the reset would remove local.txt, so it is parked and left alone.
+        await mesh.advance(0)
+        #expect(Mesh.files(under: copy)["local.txt"] == Data("mine\n".utf8))
+        #expect(await mesh.standby.stats.localBackups == 0)
+        var rows = await mesh.standby.rootLanePendingReconciles()
+        #expect(rows.map(\.count) == [1] && rows.first?.writerDeviceID == Mesh.ownerID)
+        #expect(rows.first?.deletes == 1 && rows.first?.overwrites == 0)
+
+        // A new file still arrives; an upstream edit of an untouched local copy is applied, its
+        // pre-image kept in the follower's backup.
+        try mesh.write("added.txt", "from the source\n")
+        try mesh.write("keep.txt", "changed upstream\n")
+        await mesh.advance(2)
+        #expect(Mesh.files(under: copy)["added.txt"] == Data("from the source\n".utf8))
+        #expect(Mesh.files(under: copy)["keep.txt"] == Data("changed upstream\n".utf8))
+        let backedUp = FileManager.default.enumerator(atPath: mesh.container)?.allObjects
+            .compactMap { $0 as? String }
+            .filter { $0.contains("/backup/") && $0.hasSuffix("/keep.txt") } ?? []
+        #expect(backedUp.compactMap {
+            FileManager.default.contents(atPath: (mesh.container as NSString).appendingPathComponent($0))
+        } == [Data("same\n".utf8)])
+        rows = await mesh.standby.rootLanePendingReconciles()
+        #expect(rows.map(\.count) == [1] && rows.first?.overwrites == 0)
+
+        // An upstream edit of a copy the follower changed itself is parked, the local copy kept.
+        try Data("my edit\n".utf8).write(to: copyURL.appendingPathComponent("keep.txt"))
+        try mesh.write("keep.txt", "changed again\n")
+        await mesh.advance(2)
+        #expect(Mesh.files(under: copy)["keep.txt"] == Data("my edit\n".utf8))
+        rows = await mesh.standby.rootLanePendingReconciles()
+        #expect(rows.map(\.count) == [2] && rows.first?.overwrites == 1)
+        #expect(await mesh.standby.stats.reconcilesParked == 2)
+    }
+
     // MARK: - Implicit locks on the root lane
 
     @Test func aRootEditWaitsOnAnotherHoldersLockAndStreamsOnceItIsGranted() async throws {
@@ -205,8 +261,9 @@ import HydrangeaProtocol
         let authority = FakeAuthority()
         let locks = ImplicitPathLocks(
             port: authority, now: { clock.nodeClock.now() }, park: { await authority.park($0) })
+        // Verifies the destructive mode the owner paused on 2026-10-25 (D4-D6): overwrites apply.
         let mesh = try await Mesh.make(
-            ownerImplicitLocks: { _ in locks }, clock: clock)
+            ownerImplicitLocks: { _ in locks }, clock: clock, standbyFollowerPolicy: .destructive)
         defer { mesh.cleanup() }
         let namespace = Mesh.projectUUID
         let subject = LaneSubject.projectRoot(projectUUID: namespace, writerDeviceID: Mesh.ownerID)

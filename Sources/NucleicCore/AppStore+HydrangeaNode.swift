@@ -731,6 +731,13 @@ extension AppStore {
     public func leaseDiagnostics() async -> HydrangeaLeaseDiagnostics {
         await hydrangeaNode?.leaseDiagnostics() ?? HydrangeaLeaseDiagnostics()
     }
+
+    /// The root lanes this Mac follows that hold deletes and overwrites back as pending reconcile
+    /// (the D4-D6 pause: root-lane followers are non-destructive by default), for the Mesh Viewer.
+    /// Empty before the node exists and when nothing is parked.
+    public func rootLanePendingReconciles() async -> [HydrangeaRootLanePendingReconcile] {
+        await hydrangeaNode?.rootLanePendingReconciles() ?? []
+    }
 }
 
 /// The grantor's resolver: the policy's, plus the note of which of this Mac's guests now serves
