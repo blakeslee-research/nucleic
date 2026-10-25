@@ -261,7 +261,7 @@ struct LaneOpStreamTests {
     // MARK: - The ring
 
     @Test func theRingEvictsAtItsLimitsAndAResetStartsANewEpoch() {
-        var log = LaneOpLog(epoch: 7, maxOps: 3, maxChunkBytes: 10)
+        var log = LaneOpLog(epoch: 7, maxOps: 3, maxChunkBytes: 256)
         log.append([.delete(path: "a"), .delete(path: "b")])
         #expect(log.lastOpSeq == 2)
         #expect(log.canReplay(from: LaneCursor(epoch: 7, opSeq: 0)))
@@ -272,7 +272,7 @@ struct LaneOpStreamTests {
         #expect(log.records(after: 1)?.map(\.opSeq) == [2, 3, 4])
         #expect(!log.canReplay(from: LaneCursor(epoch: 6, opSeq: 4)))
         #expect(!log.canReplay(from: nil))
-        // The chunk budget evicts too, and the chunk rides with the op that brought it.
+        // The byte budget evicts too (it counts every payload byte plus op metadata), and the chunk rides with the op that brought it.
         log.append(
             [.write(path: "w", executable: false, size: 12, digest: "d", chunks: ["k"])],
             newChunks: ["k": Data(count: 12)])

@@ -40,6 +40,12 @@ public enum LaneOp: Codable, Sendable, Hashable {
         return []
     }
 
+    /// The bytes this op carries inline, outside any chunk (a native append's tail).
+    public var payloadBytes: Int {
+        if case .nativeAppend(_, _, _, let bytes) = self { return bytes.count }
+        return 0
+    }
+
     private enum CodingKeys: String, CodingKey {
         case kind, path, executable, size, digest, chunks, target, from, to, commit
         case backendSessionID, relativePath, offset, bytes
