@@ -7,6 +7,8 @@ import Testing
 import UniformTypeIdentifiers
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Unit coverage for the pure/logic surface of the macOS-VM subsystem (docs/MACOS_VM.md). The VZ
 /// runtime itself (install / boot / SSH) needs Apple silicon + a provisioned base and is exercised by

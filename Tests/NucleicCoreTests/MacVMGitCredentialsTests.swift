@@ -2,6 +2,8 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Covers the script that ships Managed Git's key material into a guest VM. The install itself needs a
 /// booted guest, but the script it dispatches is pure and is where the interesting failure modes live:

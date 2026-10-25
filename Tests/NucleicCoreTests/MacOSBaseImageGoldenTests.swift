@@ -5,6 +5,8 @@ import NucleicMDM
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Nucleic's half of the macOS base-image golden corpus (`hydrangea/fixtures/macos-base/v1/`,
 /// hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3.2). The SDK's `MacOSBaseGoldenCorpusTests`

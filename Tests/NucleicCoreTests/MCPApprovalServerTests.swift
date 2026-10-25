@@ -6,6 +6,8 @@ import Testing
 import HydrangeaTestSupport
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Exercises the in-process MCP server over real HTTP (URLSession ↔ NWListener),
 /// the same path the claude CLI uses (ADAPTERS §1.2).

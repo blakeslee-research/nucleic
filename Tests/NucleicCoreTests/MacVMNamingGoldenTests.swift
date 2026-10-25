@@ -3,6 +3,8 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Pins every VM name the app produces, byte for byte, across the C1 D3 seams: the manager now
 /// derives its names from an injected `WorkspaceNaming` (the app's is `.nucleic`), and launch-time
