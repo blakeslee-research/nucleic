@@ -181,6 +181,13 @@ public protocol RelayRoomSocket: AnyObject, Sendable {
     func messages() -> AsyncStream<RelayWebSocket.Message>
     func send(_ data: Data)
     func close()
+    /// Bytes handed to `send` that the socket has not finished writing, or nil when it cannot
+    /// tell. Diagnostics only (the queue totals); nothing gates on it.
+    var outboundBufferedBytes: Int? { get }
+}
+
+extension RelayRoomSocket {
+    public var outboundBufferedBytes: Int? { nil }
 }
 
 /// A connected relay WebSocket: ordered sends, an inbound message stream, and a keepalive
@@ -197,6 +204,10 @@ public protocol RelayRoomSocket: AnyObject, Sendable {
 /// (see the second `RelayWebSocket` below) — corelibs-foundation's WebSocket task rides
 /// libcurl's experimental WS support, absent from distro builds.
 #if canImport(Darwin)
+import os
+
+private let relaySocketLog = Logger(subsystem: "com.nucleic", category: "relay-socket")
+
 public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public enum Message: Sendable {
         case binary(Data)
@@ -207,6 +218,9 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     private let inbound: AsyncStream<Message>
     private let inboundContinuation: AsyncStream<Message>.Continuation
     private let outboundContinuation: AsyncStream<Data>.Continuation
+    /// Payload bytes in the unbounded outbound stream or in flight in `task.send`. Counts only:
+    /// nothing reads it to defer, gate or drop (relay back-pressure is M4's later work).
+    private let outboundBacklog: OutboundBacklog
     private var writerTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -269,11 +283,24 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         var outCont: AsyncStream<Data>.Continuation!
         let outbound = AsyncStream<Data>(bufferingPolicy: .unbounded) { outCont = $0 }
         outboundContinuation = outCont
+        let backlog = OutboundBacklog()
+        outboundBacklog = backlog
 
         // Single writer so wire order matches send order (the Noise nonce sequence).
         writerTask = Task { [task] in
             for await data in outbound {
-                do { try await task.send(.data(data)) } catch { break }
+                do {
+                    try await task.send(.data(data))
+                    backlog.written(data.count)
+                } catch {
+                    // Nothing consumes the stream after this, so frames sent from here on stay
+                    // counted and the footprint line shows the pile-up.
+                    backlog.written(data.count)
+                    let line = "relay socket writer stopped: \(Self.describe(error)); "
+                        + "buffered \(backlog.bytes) bytes"
+                    relaySocketLog.notice("\(line, privacy: .public)")
+                    break
+                }
             }
         }
         receiveTask = Task { [weak self, task] in
@@ -288,6 +315,11 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
                     @unknown default: break
                     }
                 } catch {
+                    if !Task.isCancelled {
+                        let line = "relay socket receive ended: \(Self.describe(error)); "
+                            + "buffered \(self?.outboundBacklog.bytes ?? 0) bytes"
+                        relaySocketLog.notice("\(line, privacy: .public)")
+                    }
                     break
                 }
             }
@@ -354,7 +386,30 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public func messages() -> AsyncStream<Message> { inbound }
 
     /// Enqueue one binary message (ordered, non-blocking).
-    public func send(_ data: Data) { outboundContinuation.yield(data) }
+    public func send(_ data: Data) {
+        outboundBacklog.enqueued(data.count)
+        if case .terminated = outboundContinuation.yield(data) { outboundBacklog.written(data.count) }
+    }
+
+    /// Payload bytes handed to `send` and not yet written by the socket (diagnostics only).
+    public var outboundBufferedBytes: Int? { outboundBacklog.bytes }
+
+    /// `error` as `domain/code`, with the POSIX errno when the failure carries one (a refused,
+    /// reset or timed-out connection arrives as `NSPOSIXErrorDomain` or a wrapped POSIX error).
+    static func describe(_ error: Error) -> String {
+        let ns = error as NSError
+        var text = "\(ns.domain)/\(ns.code)"
+        if ns.domain == NSPOSIXErrorDomain {
+            text += " errno=\(ns.code)"
+        } else if let underlying = ns.userInfo[NSUnderlyingErrorKey] as? NSError,
+            underlying.domain == NSPOSIXErrorDomain
+        {
+            text += " errno=\(underlying.code)"
+        } else if let posix = error as? POSIXError {
+            text += " errno=\(posix.code.rawValue)"
+        }
+        return text
+    }
 
     /// Enqueue one text message (relay control plane — presence/register/wake, never E2EE
     /// payload). Ordering vs. binary sends is not guaranteed; control messages don't need it.
@@ -698,6 +753,8 @@ public final class RelayFrameChannel: FrameChannel, @unchecked Sendable {
     public func frames() -> AsyncStream<Data> { stream }
 
     public func send(_ frame: Data) { socket.send(WireFraming.frame(frame)) }
+
+    public var diagnosticBufferedBytes: Int? { socket.outboundBufferedBytes }
 
     public func close() {
         pumpTask?.cancel()

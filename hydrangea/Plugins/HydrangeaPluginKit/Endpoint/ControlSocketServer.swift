@@ -96,6 +96,9 @@ public final class ControlSocketServer: @unchecked Sendable {
         if callGeneration != lock.withLock({ tcpGeneration }) {
           throw ControlSocketServerError.startCancelled
         }
+        controlSocketLog.notice(
+          site: "tcp-bind-failed",
+          "control socket tcp bind failed on \(host):\(port): \(describeSocketError(error))")
         throw error
       }
 
@@ -123,6 +126,10 @@ public final class ControlSocketServer: @unchecked Sendable {
         }
         tcpBindAttempt = nil
         tcpChannel = channel
+        controlSocketLog.notice(
+          site: "tcp-open",
+          "control socket tcp listener open on port \(boundPort), generation \(tcpGeneration), "
+            + "admission limit \(policy.serviceConnections)")
         return .installed(UInt16(boundPort))
       }
       switch result {
@@ -185,6 +192,9 @@ public final class ControlSocketServer: @unchecked Sendable {
           if callGeneration != lock.withLock({ unixGeneration }) {
             throw ControlSocketServerError.startCancelled
           }
+          controlSocketLog.notice(
+            site: "unix-bind-failed",
+            "control socket unix bind failed at \(path): \(describeSocketError(error))")
           throw error
         }
 
@@ -210,6 +220,10 @@ public final class ControlSocketServer: @unchecked Sendable {
           unixBindAttempt = nil
           unixChannel = channel
           unixPath = attempt.path
+          controlSocketLog.notice(
+            site: "unix-open",
+            "control socket unix listener open at \(attempt.path ?? path), generation "
+              + "\(unixGeneration), admission limit \(policy.serviceConnections)")
           return attempt.path == path ? .installed : .rebind
         }
         switch result {
@@ -232,6 +246,12 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
     stopped.1?.cancel()
     stopped.0?.close(promise: nil)
+    if stopped.0 != nil {
+      controlSocketLog.notice(
+        site: "tcp-close",
+        "control socket tcp listener closed, generation \(lock.withLock { tcpGeneration }), "
+          + "\(admission.connectionCount) connections open")
+    }
   }
 
   public func stopUnix() {
@@ -246,6 +266,12 @@ public final class ControlSocketServer: @unchecked Sendable {
     stopped.2?.cancel()
     stopped.0?.close(promise: nil)
     if let path = stopped.1 { try? FileManager.default.removeItem(atPath: path) }
+    if stopped.0 != nil {
+      controlSocketLog.notice(
+        site: "unix-close",
+        "control socket unix listener closed at \(stopped.1 ?? "?"), generation "
+          + "\(lock.withLock { unixGeneration }), \(admission.connectionCount) connections open")
+    }
   }
 
   public func stop() {
@@ -266,6 +292,10 @@ public final class ControlSocketServer: @unchecked Sendable {
     ServerBootstrap(group: Self.eventLoopGroup)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .serverChannelOption(ChannelOptions.backlog, value: Int32(policy.serviceConnections))
+      // Pass-through: only notes an accept failure (EMFILE, ENFILE, ECONNABORTED…) with its errno.
+      .serverChannelInitializer { channel in
+        channel.pipeline.addHandler(ControlSocketAcceptErrorLogger())
+      }
       .childChannelOption(
         ChannelOptions.writeBufferWaterMark,
         value: ChannelOptions.Types.WriteBufferWaterMark(
@@ -274,8 +304,16 @@ public final class ControlSocketServer: @unchecked Sendable {
       .childChannelOption(ChannelOptions.autoRead, value: true)
       .childChannelInitializer { [admission, handler, policy, pressureHandler] channel in
         guard let connectionID = admission.adopt(channel: channel) else {
+          controlSocketLog.notice(
+            site: "accept-overflow",
+            "control socket connection refused with 503: \(admission.connectionCount) open at the "
+              + "admission limit of \(policy.serviceConnections)")
           return channel.pipeline.addHandler(ControlSocketOverflowHandler())
         }
+        controlSocketLog.notice(
+          site: "accept",
+          "control socket connection accepted: \(admission.connectionCount) open of "
+            + "\(policy.serviceConnections)")
         let state = ControlSocketChannelState(channel: channel, policy: policy)
         let httpHandler = ControlSocketHTTPHandler(
           connectionID: connectionID,
@@ -1090,6 +1128,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     retryAfter: Bool,
     channel: Channel
   ) {
+    noteRejected(status: status)
     channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { _ in
       Task {
         var headers = [("Content-Length", "0"), ("Connection", "close")]
@@ -1106,6 +1145,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     retryAfter: Bool,
     channel: Channel
   ) {
+    noteRejected(status: response.status)
     channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { _ in
       Task {
         var headers = [
@@ -1124,6 +1164,14 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     }
   }
 
+  /// One rate-limited line per refused request, with the depth the admission stood at.
+  private func noteRejected(status: Int) {
+    controlSocketLog.notice(
+      site: "reject-\(status)",
+      "control socket request refused with \(status): \(admission.connectionCount) connections "
+        + "open, service limit \(policy.serviceConnections), token limit \(policy.tokenConnections)")
+  }
+
   private func armIdle(
     _ error: ControlSocketTimeout, timeout: TimeAmount, channel: Channel
   ) {
@@ -1137,5 +1185,129 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   private func bearerToken(_ headers: [String: String]) -> String {
     let authorization = headers["authorization"] ?? ""
     return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
+  }
+}
+
+// MARK: - Lifecycle logging
+
+#if canImport(os)
+  import os
+#endif
+
+/// Rate-limited `.notice` lines for listener lifecycle and admission, public in the unified log
+/// (docs/INCIDENT_2026-10-23_CANARY_JETSAM.md, A3: the proxy path had no durable logging). Each
+/// call names a `site`; a site emits at most `burst` lines per `window` seconds, and the first line
+/// of the next window says how many the limit swallowed. Where there is no `os` module (Linux,
+/// Windows) the line goes to stderr, like the portable `Logger` shim. Diagnostics only: nothing
+/// reads a log line back or branches on one.
+public final class LifecycleLog: @unchecked Sendable {
+  private struct Window {
+    var start: TimeInterval
+    var emitted = 0
+    var suppressed = 0
+  }
+
+  private let category: String
+  private let burst: Int
+  private let window: TimeInterval
+  private let clock: @Sendable () -> TimeInterval
+  private let sink: (@Sendable (String) -> Void)?
+  private let lock = NSLock()
+  private var windows: [String: Window] = [:]
+
+  /// The unified-log subsystem of every line. The host sets it once at startup (a plugin names no
+  /// host); until then lines go out under `hydrangea`.
+  public static var subsystem: String {
+    get { subsystemBox.withLock { $0 } }
+    set { subsystemBox.withLock { $0 = newValue } }
+  }
+  private static let subsystemBox = LifecycleSubsystemBox()
+
+  /// - Parameters:
+  ///   - clock: monotonic seconds; tests drive it by hand.
+  ///   - sink: replaces the log (tests); receives the finished line.
+  public init(
+    category: String, burst: Int = 5, window: TimeInterval = 60,
+    clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+    sink: (@Sendable (String) -> Void)? = nil
+  ) {
+    self.category = category
+    self.burst = max(1, burst)
+    self.window = window
+    self.clock = clock
+    self.sink = sink
+  }
+
+  /// Logs `message` at notice level unless `site` has used its burst for this window.
+  public func notice(site: String, _ message: @autoclosure () -> String) {
+    guard let swallowed = admit(site: site) else { return }
+    var line = "[\(site)] \(message())"
+    if swallowed > 0 { line += " (+\(swallowed) similar suppressed in the previous \(Int(window))s)" }
+    emit(line)
+  }
+
+  /// The number of lines `site` swallowed in its previous window when this one may be logged, or
+  /// nil when the limit holds it back. Internal so tests can read the decision.
+  func admit(site: String) -> Int? {
+    let now = clock()
+    return lock.withLock {
+      var current = windows[site] ?? Window(start: now)
+      var swallowed = 0
+      if now - current.start >= window {
+        swallowed = current.suppressed
+        current = Window(start: now)
+      }
+      guard current.emitted < burst else {
+        current.suppressed += 1
+        windows[site] = current
+        return nil
+      }
+      current.emitted += 1
+      windows[site] = current
+      return swallowed
+    }
+  }
+
+  private func emit(_ line: String) {
+    if let sink {
+      sink(line)
+      return
+    }
+    #if canImport(os)
+      Logger(subsystem: Self.subsystem, category: category).notice("\(line, privacy: .public)")
+    #else
+      FileHandle.standardError.write(Data("[\(Self.subsystem).\(category)] notice: \(line)\n".utf8))
+    #endif
+  }
+}
+
+private final class LifecycleSubsystemBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = "hydrangea"
+
+  func withLock<T>(_ body: (inout String) -> T) -> T { lock.withLock { body(&value) } }
+}
+
+/// The control sockets' lifecycle and admission lines.
+let controlSocketLog = LifecycleLog(category: "control-socket")
+
+/// A socket error as `errno=N` when it carries one (NIO's `IOError` does), else its description.
+public func describeSocketError(_ error: Error) -> String {
+  if let io = error as? IOError { return "errno=\(io.errnoCode) (\(io.description))" }
+  let ns = error as NSError
+  if ns.domain == NSPOSIXErrorDomain { return "errno=\(ns.code) (\(ns.localizedDescription))" }
+  return String(describing: error)
+}
+
+/// Sits first in a listener's pipeline and notes an accept failure with its errno before handing
+/// it on unchanged, so descriptor exhaustion (EMFILE/ENFILE) shows up in the log instead of as
+/// a silently refusing listener.
+private final class ControlSocketAcceptErrorLogger: ChannelInboundHandler, @unchecked Sendable {
+  typealias InboundIn = Channel
+
+  func errorCaught(context: ChannelHandlerContext, error: Error) {
+    controlSocketLog.notice(
+      site: "accept-error", "control socket accept failed: \(describeSocketError(error))")
+    context.fireErrorCaught(error)
   }
 }

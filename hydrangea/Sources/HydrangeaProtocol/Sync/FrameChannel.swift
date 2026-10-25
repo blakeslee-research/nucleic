@@ -24,6 +24,11 @@ public protocol FrameChannel: AnyObject, Sendable {
     /// slower than the host writes grows this without bound; `ConnectionHandler` reads it to defer
     /// wholesale snapshots and to drop a connection that falls too far behind.
     var outboundBacklogBytes: Int? { get }
+    /// Bytes the transport holds for this channel that `outboundBacklogBytes` does not report
+    /// (nil when it cannot tell). Diagnostics only: nothing gates, defers or sheds on it, so a
+    /// channel that reports here (the relay WebSocket) is counted in the queue totals without
+    /// engaging back-pressure. A channel that reports `outboundBacklogBytes` need not report here.
+    var diagnosticBufferedBytes: Int? { get }
 }
 
 extension FrameChannel {
@@ -31,6 +36,8 @@ extension FrameChannel {
     public var transport: SyncTransportHint? { nil }
     /// Default: a channel doesn't track its write queue. Host-accepted channels override this.
     public var outboundBacklogBytes: Int? { nil }
+    /// Default: no diagnostic-only byte count. The relay channel overrides this.
+    public var diagnosticBufferedBytes: Int? { nil }
 }
 
 /// The write-queue byte count behind `FrameChannel.outboundBacklogBytes`: `enqueued` when a frame

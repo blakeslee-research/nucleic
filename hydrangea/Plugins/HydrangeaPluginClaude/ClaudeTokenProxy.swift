@@ -5,6 +5,11 @@ import HydrangeaRuntime
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+
+/// Listener lifecycle and the orphaned-handler path, at notice level and public in the unified log
+/// (the proxy's own sink is the host's auth log, which does not persist what it logs at info).
+private let claudeTokenProxyLifecycleLog = LifecycleLog(category: "claude-token-proxy")
+
 /// A loopback token-injecting reverse proxy for Claude's API traffic.
 ///
 /// The problem it solves: the host keeps the rotating refresh token broker-only and hands a session
@@ -182,6 +187,9 @@ public actor ClaudeTokenProxy {
     /// The upload pump's queue label for a host that names none of its own.
     public static let defaultUploadPumpQueueLabel = "claude-token-proxy.upload-pump"
     private var controlTransport: ControlSocketServer?
+    /// Names this proxy in the lifecycle lines, so a handler that fires after its proxy is gone
+    /// can be matched with the start and stop that came before it.
+    private let lifecycleTag = String(UUID().uuidString.prefix(8))
     private static let bufferedInputBudget = ProxyBufferedInputBudget()
 
     /// Proxy-specific Phase-1 limits. `maximumRequestBytes` includes the HTTP head in the shared
@@ -689,6 +697,7 @@ public actor ClaudeTokenProxy {
     private func transportServer() -> ControlSocketServer {
         if let controlTransport { return controlTransport }
         let log = self.log
+        let tag = lifecycleTag
         let transport = ControlSocketServer(
             policy: limitPolicy.transport,
             onPressure: {
@@ -697,6 +706,12 @@ public actor ClaudeTokenProxy {
             }
         ) { [weak self] request, writer in
             guard let self else {
+                // The listener outlived its proxy: every request it admits ends here with the
+                // connection closed and no HTTP status (the client sees an EOF).
+                claudeTokenProxyLifecycleLog.notice(
+                    site: "orphaned-handler",
+                    "claude token proxy \(tag) was released while its listener still served a request; "
+                        + "closing the connection with no response")
                 await writer.finish(close: true)
                 return
             }
@@ -710,7 +725,18 @@ public actor ClaudeTokenProxy {
     /// at `http://127.0.0.1:<port>` via `ANTHROPIC_BASE_URL`.
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        try await transportServer().startTCP(host: host)
+        do {
+            let port = try await transportServer().startTCP(host: host)
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start", "claude token proxy \(lifecycleTag) listening on \(host):\(port)")
+            return port
+        } catch {
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start-failed",
+                "claude token proxy \(lifecycleTag) failed to listen on \(host): "
+                    + describeSocketError(error))
+            throw error
+        }
     }
 
     /// Start an `AF_UNIX` listener at `path` (the host end of a container's relayed proxy socket).
@@ -718,12 +744,26 @@ public actor ClaudeTokenProxy {
         #if os(Windows)
         throw ProxyError.listenerFailed("the unix-socket token proxy does not exist on Windows")
         #else
-        _ = try await transportServer().startUnix(path: path)
+        do {
+            _ = try await transportServer().startUnix(path: path)
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start", "claude token proxy \(lifecycleTag) listening at \(path)")
+        } catch {
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start-failed",
+                "claude token proxy \(lifecycleTag) failed to listen at \(path): "
+                    + describeSocketError(error))
+            throw error
+        }
         #endif
     }
 
     /// Tear down every listener and every admitted proxy request. Idempotent.
     public func stop() {
+        claudeTokenProxyLifecycleLog.notice(
+            site: "stop",
+            "claude token proxy \(lifecycleTag) stopping; listener "
+                + (controlTransport == nil ? "was already gone" : "closed"))
         controlTransport?.stop()
         controlTransport = nil
     }

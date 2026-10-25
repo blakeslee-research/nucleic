@@ -1,0 +1,259 @@
+import Foundation
+import HydrangeaNode
+#if canImport(os)
+import os
+#endif
+#if canImport(Darwin)
+import Darwin
+#endif
+
+// MARK: - Sample
+
+/// One reading of the process, every field optional because each platform exposes a different
+/// subset (and a read can fail).
+public struct ProcessFootprintSample: Sendable, Equatable {
+    /// Darwin: `task_vm_info.phys_footprint`, the figure jetsam and Activity Monitor count.
+    /// Linux: the resident set from `/proc/self/statm`, which has no separate footprint.
+    public var footprintBytes: UInt64?
+    public var residentBytes: UInt64?
+    public var threadCount: Int?
+    public var openDescriptors: Int?
+
+    public init(
+        footprintBytes: UInt64? = nil, residentBytes: UInt64? = nil, threadCount: Int? = nil,
+        openDescriptors: Int? = nil
+    ) {
+        self.footprintBytes = footprintBytes
+        self.residentBytes = residentBytes
+        self.threadCount = threadCount
+        self.openDescriptors = openDescriptors
+    }
+}
+
+/// The process reads, behind a protocol so a test can script them.
+public protocol ProcessFootprintSampling: Sendable {
+    func sample() -> ProcessFootprintSample
+}
+
+// MARK: - High-water marks
+
+/// The largest value of each figure seen since the reporter started. Cumulative: a mark never
+/// falls, so a spike between two 60 s samples that left a queue counter behind still shows.
+public struct ProcessFootprintHighWater: Sendable, Equatable {
+    public var footprintBytes: UInt64 = 0
+    public var residentBytes: UInt64 = 0
+    public var threadCount = 0
+    public var openDescriptors = 0
+    public var queuedBytes = 0
+    public var laneOutboxBytes = 0
+    public var connectionBacklogBytes = 0
+    public var transportBufferedBytes = 0
+
+    public init() {}
+
+    mutating func absorb(_ sample: ProcessFootprintSample, _ queues: HydrangeaQueueDiagnostics?) {
+        footprintBytes = max(footprintBytes, sample.footprintBytes ?? 0)
+        residentBytes = max(residentBytes, sample.residentBytes ?? 0)
+        threadCount = max(threadCount, sample.threadCount ?? 0)
+        openDescriptors = max(openDescriptors, sample.openDescriptors ?? 0)
+        guard let queues else { return }
+        queuedBytes = max(queuedBytes, queues.totalQueuedBytes)
+        // The outbox's own peak counts too: it was reached between two samples.
+        laneOutboxBytes = max(laneOutboxBytes, queues.laneOutboxPendingBytes, queues.laneOutboxPeakBytes)
+        connectionBacklogBytes = max(connectionBacklogBytes, queues.connectionBacklogBytes)
+        transportBufferedBytes = max(transportBufferedBytes, queues.transportBufferedBytes)
+    }
+}
+
+// MARK: - Line format
+
+public enum ProcessFootprintLineFormat {
+    /// The one line logged per sample. Sizes are bytes, an unreadable figure is `n/a`, and the
+    /// queue fields are `queues=unavailable` until the Hydrangea node has started.
+    ///
+    ///     process footprint: footprintBytes=… rssBytes=… threads=… fds=… | outboxes=… outboxFrames=…
+    ///     outboxBytes=… outboxPeakBytes=… conns=… connBacklogBytes=… transportBufferedBytes=…
+    ///     shed=… paused=… queuedBytes=… topLanes=[lane>peer:BYTESB/FRAMESf,…] topPeers=[peer:BYTESB,…]
+    ///     kinds=[kind=BYTES,…] | highWater footprintBytes=… rssBytes=… threads=… fds=… queuedBytes=…
+    ///     outboxBytes=… connBacklogBytes=… transportBufferedBytes=…
+    public static func render(
+        sample: ProcessFootprintSample, queues: HydrangeaQueueDiagnostics?,
+        highWater: ProcessFootprintHighWater
+    ) -> String {
+        func value<T>(_ number: T?) -> String { number.map { "\($0)" } ?? "n/a" }
+        let process = "footprintBytes=\(value(sample.footprintBytes)) rssBytes=\(value(sample.residentBytes)) "
+            + "threads=\(value(sample.threadCount)) fds=\(value(sample.openDescriptors))"
+        let queueFields = queues?.summary ?? "queues=unavailable"
+        let marks = "footprintBytes=\(highWater.footprintBytes) rssBytes=\(highWater.residentBytes) "
+            + "threads=\(highWater.threadCount) fds=\(highWater.openDescriptors) "
+            + "queuedBytes=\(highWater.queuedBytes) outboxBytes=\(highWater.laneOutboxBytes) "
+            + "connBacklogBytes=\(highWater.connectionBacklogBytes) "
+            + "transportBufferedBytes=\(highWater.transportBufferedBytes)"
+        return "process footprint: \(process) | \(queueFields) | highWater \(marks)"
+    }
+}
+
+// MARK: - System sampler
+
+/// Reads the real process. Darwin: `task_vm_info` (footprint and resident size), `task_threads`,
+/// and the `/dev/fd` listing. Linux: `/proc/self/statm`, `/proc/self/status` and `/proc/self/fd`.
+public struct SystemProcessFootprintSampler: ProcessFootprintSampling {
+    public init() {}
+
+    public func sample() -> ProcessFootprintSample {
+        var result = Self.memory()
+        result.threadCount = Self.threadCount()
+        result.openDescriptors = FileDescriptorLimit.openDescriptorCount()
+        return result
+    }
+
+    #if canImport(Darwin)
+    private static func memory() -> ProcessFootprintSample {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let status = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return ProcessFootprintSample() }
+        return ProcessFootprintSample(
+            footprintBytes: UInt64(info.phys_footprint), residentBytes: UInt64(info.resident_size))
+    }
+
+    private static func threadCount() -> Int? {
+        var threads: thread_act_array_t?
+        var count = mach_msg_type_number_t(0)
+        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS, let threads else {
+            return nil
+        }
+        // The call hands back one send right per thread plus the array itself.
+        for index in 0..<Int(count) { mach_port_deallocate(mach_task_self_, threads[index]) }
+        vm_deallocate(
+            mach_task_self_, vm_address_t(UInt(bitPattern: threads)),
+            vm_size_t(count) * vm_size_t(MemoryLayout<thread_t>.size))
+        return Int(count)
+    }
+    #else
+    private static func memory() -> ProcessFootprintSample {
+        guard let statm = try? String(contentsOfFile: "/proc/self/statm", encoding: .utf8) else {
+            return ProcessFootprintSample()
+        }
+        let fields = statm.split(separator: " ")
+        guard fields.count > 1, let pages = UInt64(fields[1]) else { return ProcessFootprintSample() }
+        let bytes = pages * UInt64(getpagesize())
+        return ProcessFootprintSample(footprintBytes: bytes, residentBytes: bytes)
+    }
+
+    private static func threadCount() -> Int? {
+        guard let status = try? String(contentsOfFile: "/proc/self/status", encoding: .utf8) else {
+            return nil
+        }
+        for line in status.split(separator: "\n") where line.hasPrefix("Threads:") {
+            return Int(line.dropFirst("Threads:".count).trimmingCharacters(in: .whitespaces))
+        }
+        return nil
+    }
+    #endif
+}
+
+// MARK: - Reporter
+
+/// Logs one public line a minute with the process footprint and the Hydrangea node's queue
+/// totals, so the next growth is visible while it is happening (WS7 of
+/// docs/INCIDENT_2026-10-23_CANARY_JETSAM.md: the jetsam at 91–93 GB left no in-app memory
+/// telemetry). Always on and lightweight: a handful of syscalls and an actor hop per minute, and
+/// nothing it reads is changed. Threshold-triggered captures (vmmap, memgraph) are a separate,
+/// opt-in follow-up.
+public final class ProcessFootprintReporter: @unchecked Sendable {
+    public static let shared = ProcessFootprintReporter()
+    public static let defaultInterval: TimeInterval = 60
+
+    /// The queue totals source: nil result while the node is not running.
+    public typealias QueuesProvider = @Sendable () async -> HydrangeaQueueDiagnostics?
+
+    #if canImport(os)
+    private let osLog = Logger(subsystem: "com.nucleic", category: "footprint")
+    private func logLine(_ line: String) { osLog.notice("\(line, privacy: .public)") }
+    #else
+    private func logLine(_ line: String) {
+        FileHandle.standardError.write(Data("[com.nucleic:footprint] \(line)\n".utf8))
+    }
+    #endif
+
+    private let sampler: any ProcessFootprintSampling
+    private let emit: (@Sendable (String) -> Void)?
+    private let queue = DispatchQueue(label: "nucleic.process-footprint", qos: .utility)
+    private var timer: DispatchSourceTimer?
+
+    private let lock = NSLock()
+    private var highWater = ProcessFootprintHighWater()
+
+    /// - Parameters:
+    ///   - sampler: the process reads; the system one by default.
+    ///   - emit: replaces the log (tests); receives the finished line.
+    public init(
+        sampler: any ProcessFootprintSampling = SystemProcessFootprintSampler(),
+        emit: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.sampler = sampler
+        self.emit = emit
+    }
+
+    /// Starts the timer on a background queue; idempotent. The first line comes one `interval`
+    /// after the start, so launch is not slowed by it.
+    public func start(interval: TimeInterval = defaultInterval, queues: @escaping QueuesProvider) {
+        // The plugins' lifecycle lines (control sockets, token proxy) name no host: this is the
+        // first startup call that can give them the app's subsystem.
+        LifecycleLog.subsystem = "com.nucleic"
+        queue.async { [self] in
+            guard timer == nil else { return }
+            let source = DispatchSource.makeTimerSource(queue: queue)
+            source.schedule(deadline: .now() + interval, repeating: interval)
+            source.setEventHandler { [weak self] in
+                Task.detached(priority: .utility) { [weak self] in
+                    let diagnostics = await queues()
+                    self?.report(queues: diagnostics)
+                }
+            }
+            source.resume()
+            timer = source
+        }
+    }
+
+    public func stop() {
+        queue.async { [self] in
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    /// The marks reached so far. Read by tests.
+    var currentHighWater: ProcessFootprintHighWater { lock.withLock { highWater } }
+
+    /// Takes one sample, folds it into the high-water marks, logs the line, and returns it.
+    /// Internal so tests drive it with a fake sampler instead of a timer.
+    @discardableResult
+    func report(queues: HydrangeaQueueDiagnostics?) -> String {
+        let sample = sampler.sample()
+        let line = lock.withLock { () -> String in
+            highWater.absorb(sample, queues)
+            return ProcessFootprintLineFormat.render(
+                sample: sample, queues: queues, highWater: highWater)
+        }
+        if let emit { emit(line) } else { logLine(line) }
+        return line
+    }
+}
+
+// MARK: - App wiring
+
+extension AppStore {
+    /// The Hydrangea node's queue totals for the footprint line, or nil while no node is running.
+    /// Hops to the main actor only to read the node reference; the aggregation runs on the node.
+    public func hydrangeaQueueDiagnostics() async -> HydrangeaQueueDiagnostics? {
+        guard let node = hydrangeaNode else { return nil }
+        return await node.queueDiagnostics()
+    }
+}

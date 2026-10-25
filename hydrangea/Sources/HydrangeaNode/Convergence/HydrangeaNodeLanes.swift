@@ -208,6 +208,13 @@ actor HydrangeaNodeLanes {
         /// Frames queued and handed to the sink, for `waitForOutbox` (C5 P8).
         var queued = 0
         var sent = 0
+        // Diagnostics only (`outboxDiagnostics`): nothing paces or sheds on these. Bytes are the
+        // frames' sealed payload (`sealedOps` + `traceTail`); a frame of events counts as a frame
+        // with no bytes, since sizing it would mean encoding it.
+        var queuedBytes = 0
+        var sentBytes = 0
+        var peakPendingBytes = 0
+        var peakPendingFrames = 0
     }
 
     /// Callers waiting for an outbox (by token) to hand off its frames up to a count.
@@ -1630,7 +1637,42 @@ actor HydrangeaNodeLanes {
         let key = OutboxKey(subject: subject, peer: peer)
         guard let outbox = outboxes[key] else { return }
         outboxes[key]?.queued += frames.count
+        noteOutboxEnqueued(key, frames)
         for frame in frames { outbox.continuation.yield(frame) }
+    }
+
+    /// The payload bytes a frame holds in memory while it waits in an outbox.
+    private static func outboxPayloadBytes(_ frame: LaneFrame) -> Int {
+        (frame.sealedOps?.count ?? 0) + (frame.traceTail?.count ?? 0)
+    }
+
+    private func noteOutboxEnqueued(_ key: OutboxKey, _ frames: [LaneFrame]) {
+        guard var outbox = outboxes[key] else { return }
+        outbox.queuedBytes += frames.reduce(0) { $0 + Self.outboxPayloadBytes($1) }
+        outbox.peakPendingBytes = max(outbox.peakPendingBytes, outbox.queuedBytes - outbox.sentBytes)
+        outbox.peakPendingFrames = max(outbox.peakPendingFrames, outbox.queued - outbox.sent)
+        outboxes[key] = outbox
+    }
+
+    /// Every open outbox's depth and high-water marks, for the process footprint line.
+    func outboxDiagnostics() -> [HydrangeaLaneOutboxSnapshot] {
+        outboxes.map { key, outbox in
+            HydrangeaLaneOutboxSnapshot(
+                lane: Self.outboxLaneLabel(key.subject), peer: String(key.peer.prefix(16)),
+                pendingFrames: outbox.queued - outbox.sent,
+                pendingBytes: outbox.queuedBytes - outbox.sentBytes,
+                queuedBytes: outbox.queuedBytes, sentBytes: outbox.sentBytes,
+                peakPendingFrames: outbox.peakPendingFrames,
+                peakPendingBytes: outbox.peakPendingBytes)
+        }
+    }
+
+    private static func outboxLaneLabel(_ subject: LaneSubject) -> String {
+        switch subject {
+        case .projectRoot(let projectUUID, _): "root:\(projectUUID.uuidString.prefix(8))"
+        case .session(let sessionID): "session:\(sessionID.rawValue.prefix(8))"
+        case .lease(let leaseID): "lease:\(leaseID.uuidString.prefix(8))"
+        }
     }
 
     /// Frames queued for `peer`'s outbox on `subject` and not yet taken by its sink.
@@ -1666,7 +1708,7 @@ actor HydrangeaNodeLanes {
         Task { [weak self] in
             for await frame in stream {
                 if await sink(frame) {
-                    await self?.outboxSent(key, token: token)
+                    await self?.outboxSent(key, token: token, bytes: Self.outboxPayloadBytes(frame))
                     continue
                 }
                 await self?.sinkClosed(key, token: token)
@@ -1676,11 +1718,12 @@ actor HydrangeaNodeLanes {
         }
     }
 
-    private func outboxSent(_ key: OutboxKey, token: UUID) {
+    private func outboxSent(_ key: OutboxKey, token: UUID, bytes: Int) {
         guard outboxes[key]?.token == token, let sent = outboxes[key].map({ $0.sent + 1 }) else {
             return
         }
         outboxes[key]?.sent = sent
+        outboxes[key]?.sentBytes += bytes
         resumePacedPump(key)
         guard var waiters = outboxWaiters[token] else { return }
         for waiter in waiters where waiter.count <= sent { waiter.continuation.resume() }

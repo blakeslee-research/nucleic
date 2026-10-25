@@ -2,6 +2,14 @@ import Foundation
 import HydrangeaToolServer
 import HydrangeaPluginClaude
 
+/// Lease and listener lifecycle for the shared token proxies, at notice level and public in the
+/// unified log (WS7 of docs/INCIDENT_2026-10-23_CANARY_JETSAM.md): a line per lease change and per
+/// listener open, reject and close, each carrying the listener's generation.
+private let approvalProxyLog: LifecycleLog = {
+    LifecycleLog.subsystem = "com.nucleic"
+    return LifecycleLog(category: "approval-proxy")
+}()
+
 /// Vends one shared ``MCPApprovalServer`` per **control container**.
 ///
 /// Nucleic Control runs every session as an `exec` inside a single shared container (the primary
@@ -33,8 +41,19 @@ public actor ApprovalServerRegistry {
         var leases: [TokenProxyRoute: Int]
         /// The sessions leasing the listener, whose traces each credential it serves reaches.
         let lessees: TokenProxyLessees
+        /// Which listener this is, for the lifecycle log lines: a lease line and the open or close
+        /// line of the listener it belongs to carry the same number.
+        let generation: UInt64
     }
     private var tokenProxies: [String: TokenProxyEntry] = [:]
+    private var tokenProxyGeneration: UInt64 = 0
+
+    private static func describe(_ route: TokenProxyRoute) -> String {
+        switch route {
+        case .anthropic: "anthropic"
+        case .translated(let target): "translated(\(String(describing: target)))"
+        }
+    }
     #endif
 
     public init() {}
@@ -86,6 +105,10 @@ public actor ApprovalServerRegistry {
             existing.leases[route, default: 0] += 1
             existing.lessees.add(session)
             tokenProxies[containerName] = existing
+            approvalProxyLog.notice(
+                site: "lease-acquired",
+                "token proxy lease acquired (re-lease) for \(containerName) route \(Self.describe(route)): "
+                    + "listener generation \(existing.generation), \(existing.leases.values.reduce(0, +)) leases")
             return true
         }
         // Always construct the physical proxy with the OAuth provider. A translated session may
@@ -108,12 +131,21 @@ public actor ApprovalServerRegistry {
         await proxy.setCredentialServedObserver(lessees.observer())
         do {
             try await proxy.start(unixSocketPath: socketPath)
+            tokenProxyGeneration &+= 1
             tokenProxies[containerName] = TokenProxyEntry(
-                proxy: proxy, leases: [route: 1], lessees: lessees)
+                proxy: proxy, leases: [route: 1], lessees: lessees, generation: tokenProxyGeneration)
+            approvalProxyLog.notice(
+                site: "listener-open",
+                "token proxy listener open for \(containerName) at \(socketPath): generation "
+                    + "\(tokenProxyGeneration), first lease route \(Self.describe(route))")
             return true
         } catch {
             claudeAuthLog.error(
                 "Claude token proxy (container) failed to start: \(String(describing: error), privacy: .public)")
+            approvalProxyLog.notice(
+                site: "listener-reject",
+                "token proxy listener rejected for \(containerName) at \(socketPath): lease refused, "
+                    + "\(String(describing: error))")
             return false
         }
         #else
@@ -129,9 +161,20 @@ public actor ApprovalServerRegistry {
         for containerName: String, target: TranslationTarget? = nil, session: SessionID? = nil
     ) async {
         #if canImport(Network)
-        guard var existing = tokenProxies[containerName] else { return }
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
-        guard let references = existing.leases[route] else { return }
+        guard var existing = tokenProxies[containerName] else {
+            approvalProxyLog.notice(
+                site: "release-unmatched",
+                "token proxy lease release for \(containerName) route \(Self.describe(route)) found no listener")
+            return
+        }
+        guard let references = existing.leases[route] else {
+            approvalProxyLog.notice(
+                site: "release-unmatched",
+                "token proxy lease release for \(containerName) route \(Self.describe(route)) found no lease: "
+                    + "listener generation \(existing.generation)")
+            return
+        }
         if references > 1 {
             existing.leases[route] = references - 1
         } else {
@@ -140,9 +183,17 @@ public actor ApprovalServerRegistry {
         existing.lessees.remove(session)
         guard existing.leases.isEmpty else {
             tokenProxies[containerName] = existing
+            approvalProxyLog.notice(
+                site: "lease-released",
+                "token proxy lease released for \(containerName) route \(Self.describe(route)): "
+                    + "listener generation \(existing.generation), \(existing.leases.values.reduce(0, +)) leases left")
             return
         }
         tokenProxies.removeValue(forKey: containerName)
+        approvalProxyLog.notice(
+            site: "listener-close",
+            "token proxy listener closing for \(containerName): generation \(existing.generation), "
+                + "last lease (route \(Self.describe(route))) released")
         await existing.proxy.stop()
         #else
         _ = (containerName, target, session)
@@ -196,8 +247,12 @@ public actor ApprovalServerRegistry {
             await server.stop()
         }
         #if canImport(Network)
-        if let proxy = tokenProxies.removeValue(forKey: containerName)?.proxy {
-            await proxy.stop()
+        if let entry = tokenProxies.removeValue(forKey: containerName) {
+            approvalProxyLog.notice(
+                site: "listener-close",
+                "token proxy listener closing for \(containerName): generation \(entry.generation), "
+                    + "teardown with \(entry.leases.values.reduce(0, +)) leases still held")
+            await entry.proxy.stop()
         }
         #endif
     }
@@ -209,6 +264,12 @@ public actor ApprovalServerRegistry {
         for server in all { await server.stop() }
         #if canImport(Network)
         let allProxies = tokenProxies.values.map(\.proxy)
+        for (containerName, entry) in tokenProxies {
+            approvalProxyLog.notice(
+                site: "listener-close",
+                "token proxy listener closing for \(containerName): generation \(entry.generation), "
+                    + "stopAll with \(entry.leases.values.reduce(0, +)) leases still held")
+        }
         tokenProxies.removeAll()
         for proxy in allProxies { await proxy.stop() }
         #endif

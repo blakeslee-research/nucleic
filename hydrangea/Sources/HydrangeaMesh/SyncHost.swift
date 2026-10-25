@@ -433,6 +433,14 @@ public actor SyncHost {
         return ids
     }
 
+    /// Every live connection's outbound queue, for the process footprint line. Read-only: it
+    /// samples accounting the connections already keep and changes none of it.
+    public func connectionBacklogDiagnostics() async -> [ConnectionBacklogSnapshot] {
+        var snapshots: [ConnectionBacklogSnapshot] = []
+        for handler in handlers { snapshots.append(await handler.backlogDiagnostics()) }
+        return snapshots
+    }
+
     /// A phone's APNS token arrived in its sync Hello — mirror it to the relay so the
     /// out-of-band wake path works even for LAN-only pairings. Best-effort, off-path.
     func didReceivePushToken(deviceID: String, token: String) {

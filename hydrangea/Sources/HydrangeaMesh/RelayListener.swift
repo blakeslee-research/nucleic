@@ -304,6 +304,13 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
         socket?.send(RelayEnvelope.wrap(framed, tag: tag))
     }
 
+    /// Bytes the shared room socket has not finished writing, for the queue diagnostics only.
+    fileprivate var socketBufferedBytes: Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return socket?.outboundBufferedBytes
+    }
+
     /// A `ConnectionHandler` closed its channel — drop the demux slot so a future frame from
     /// that tag opens a fresh channel (and a fresh handshake). Identity-checked: generations
     /// of the same device share one tag, so a *superseded* handler's deferred close (the
@@ -343,6 +350,10 @@ final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
     func send(_ frame: Data) {
         listener?.sendToPeer(tag: tag, framed: WireFraming.frame(frame))
     }
+
+    /// The room socket's unwritten bytes: one figure shared by every relay channel of the
+    /// listener, not this device's own share (diagnostics only; no back-pressure reads it).
+    var diagnosticBufferedBytes: Int? { listener?.socketBufferedBytes }
 
     func close() {
         listener?.channelClosed(tag: tag, channel: self)

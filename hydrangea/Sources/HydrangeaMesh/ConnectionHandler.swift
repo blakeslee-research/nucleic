@@ -1954,3 +1954,48 @@ extension ConnectionHandler: Equatable, Hashable {
     nonisolated static func == (lhs: ConnectionHandler, rhs: ConnectionHandler) -> Bool { lhs.id == rhs.id }
     nonisolated func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }
+
+/// One connection's outbound queue as the footprint line sees it: read-only, built from the
+/// accounting the back-pressure guards already keep, never fed back into them.
+public struct ConnectionBacklogSnapshot: Sendable, Equatable {
+    /// The peer's short device fingerprint and the transport's description, as the back-pressure
+    /// log lines name it.
+    public var peer: String
+    /// Bytes the transport reports unwritten (`outboundBacklogBytes`); nil when the channel
+    /// cannot tell and so has no back-pressure.
+    public var backlogBytes: Int?
+    /// Bytes the channel reports for diagnostics only (`diagnosticBufferedBytes`), e.g. the relay
+    /// socket's send buffer. For relay-room channels this is the shared room socket's figure.
+    public var diagnosticBufferedBytes: Int?
+    /// Bytes sent per message kind since the backlog last stood at the watch floor or below.
+    public var bytesByKind: [String: Int]
+    public var bulkPaused: Bool
+    public var shed: Bool
+    /// The channel's transport, when it names one.
+    public var transport: SyncTransportHint?
+
+    public init(
+        peer: String, backlogBytes: Int? = nil, diagnosticBufferedBytes: Int? = nil,
+        bytesByKind: [String: Int] = [:], bulkPaused: Bool = false, shed: Bool = false,
+        transport: SyncTransportHint? = nil
+    ) {
+        self.peer = peer
+        self.backlogBytes = backlogBytes
+        self.diagnosticBufferedBytes = diagnosticBufferedBytes
+        self.bytesByKind = bytesByKind
+        self.bulkPaused = bulkPaused
+        self.shed = shed
+        self.transport = transport
+    }
+}
+
+extension ConnectionHandler {
+    /// This connection's outbound queue right now (diagnostics only).
+    func backlogDiagnostics() -> ConnectionBacklogSnapshot {
+        ConnectionBacklogSnapshot(
+            peer: logPeer, backlogBytes: connection.outboundBacklogBytes,
+            diagnosticBufferedBytes: connection.diagnosticBufferedBytes,
+            bytesByKind: queuedBytesByKind, bulkPaused: bulkPaused, shed: shedForBacklog,
+            transport: connection.transport)
+    }
+}
