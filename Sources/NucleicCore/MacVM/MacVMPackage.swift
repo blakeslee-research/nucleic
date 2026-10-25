@@ -1,5 +1,5 @@
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspaces
 
 /// A **common package** the operator can opt into installing into the macOS VM base image (Settings →
 /// "macOS virtual machines" → "Common packages"), or push into a running / base guest after the fact.

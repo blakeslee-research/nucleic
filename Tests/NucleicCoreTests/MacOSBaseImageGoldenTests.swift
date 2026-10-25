@@ -1,7 +1,7 @@
 #if os(macOS)
 import CryptoKit
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
 import Testing
 
 @testable import NucleicCore
