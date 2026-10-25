@@ -1,7 +1,7 @@
 {
   "scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig" : "6800c53489ab2aebdb07ccc8b9819227a468947143d4b48c69c7cb73ca2a5255",
-  "scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" : "e0b9dea55508a3edee817c70d348b24dabadee58b849cd93ac859bac22c367d6",
-  "scripts/macvm-policy-grants.sh" : "c82cc37b60cc71461bf529e7b7aeaf7698735dfd2458166f08646ab03ac5affc",
+  "scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" : "736ed68af8727a08dadc8cb62370ac6face07d0ebdbe959358eb2dfb45d9d00e",
+  "scripts/macvm-policy-grants.sh" : "95f9ea4e6de6e92a09ecc367766ae1a307e6ff998abb81b6bf3ca63078c402a9",
   "scripts/macvm-quiet-notifications.sh" : "b9717a6e7ff3f6e5e30e2cddbfafcb8c0e3cf95b4d1a8a522d51c90bf3a22df4",
-  "scripts/provision-macos-guest.sh" : "32455082a8e91e222530a9710f5145800a49e6572dca4f6130f2852ac52542a5"
+  "scripts/provision-macos-guest.sh" : "b8dd3622bc51c6779aeea67c920a604f570d8055fff084042eaaa8cf4b36c8e5"
 }

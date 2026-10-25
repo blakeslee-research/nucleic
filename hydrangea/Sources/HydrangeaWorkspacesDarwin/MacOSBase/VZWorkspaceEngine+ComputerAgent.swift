@@ -4,7 +4,7 @@ import HydrangeaWorkspaces
 import HydrangeaProtocol
 
 /// Computer-use over the **native in-guest agent** (docs/MACOS_VM_NATIVE_AGENT.md): the preferred
-/// path when the guest runs `NucleicVMAgent` — ScreenCaptureKit capture, CGEvent input (with a REAL
+/// path when the guest runs `HydrangeaVMAgent` — ScreenCaptureKit capture, CGEvent input (with a REAL
 /// scroll wheel), and the AX-semantic ops that have no SSH/cliclick equivalent at all. The SSH path
 /// (`VZWorkspaceEngine+Computer`) remains the transparent fallback, so a base image without the agent
 /// loses nothing.

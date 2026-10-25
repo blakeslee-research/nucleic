@@ -34,7 +34,7 @@ The bootstrap enters through Apple's VirtioFS automount, then remounts the same 
 custom path and executes the full provisioner there. The custom mount is treated as a network
 volume, so the build touches a protected resource before any Network Volumes policy is installed.
 
-The later consent pass repairs only `NucleicVMAgent` access. It is exact-English OCR for `Allow`,
+The later consent pass repairs only `HydrangeaVMAgent` access. It is exact-English OCR for `Allow`,
 cannot establish which dialog owns that button, and is fragile when more than one sheet is visible.
 
 ### 3. GUI fallback handling is not a state machine
@@ -166,7 +166,7 @@ A base is releasable only when a clean macOS 27 build proves:
 ## Implementation checkpoint — production Mode A activation
 
 - Recipe v8 runs three ordered writable-base boots: (1) declarative account creation plus only hydrashell,
-  durable sudo, auto-login, and `NucleicVMAgent`; (2) mandatory MDM enrollment/policy verification;
+  durable sudo, auto-login, and `HydrangeaVMAgent`; (2) mandatory MDM enrollment/policy verification;
   (3) the complete toolchain, apps, packages, and optional SIP-off semantic-AX work. No protected
   custom mount or heavyweight provisioning occurs before policy exists.
 - The Mode A boot attaches only the `nucleic-provision` automount (`recreateHostPath: false`), so it

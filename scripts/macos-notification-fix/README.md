@@ -5,7 +5,7 @@ over the screenshotted desktop:
 
 | Banner | Real source | Notes |
 |---|---|---|
-| **Data Access Blocked** — "NucleicVMAgent tried to access your data from other apps and was blocked" | `NucleicVMAgent` lacks **Full Disk Access**; TCC blocks it and posts this | The default computer-use path is host-side, so this is cosmetic *unless* you use the in-guest native/ax path — but the block fires every time the agent runs. |
+| **Data Access Blocked** — "HydrangeaVMAgent tried to access your data from other apps and was blocked" | `HydrangeaVMAgent` lacks **Full Disk Access**; TCC blocks it and posts this | The default computer-use path is host-side, so this is cosmetic *unless* you use the in-guest native/ax path — but the block fires every time the agent runs. |
 | **Multiple Extensions Added** — "Xcode-beta added multiple extensions" | Background Task Management (`com.apple.BTMNotificationAgent`) | BTM already records Xcode-beta as `notified`, so it will **not** re-post — see "replay" below. |
 | **Tips** — "Learn how to take a screenshot" | Tips (`com.apple.tips` / `tipsd`) | `tipsd` runs and the Tips window auto-launches despite the Phase 5¾ `launchctl disable`. |
 
@@ -81,7 +81,7 @@ of **targeted settings applied once while building the golden base** — each
 scoped to a single source, each captured in the sealed snapshot, none touching
 the notification framework as a whole:
 
-1. **NucleicVMAgent → Full Disk Access.** Removes *Data Access Blocked* at the
+1. **HydrangeaVMAgent → Full Disk Access.** Removes *Data Access Blocked* at the
    source and unblocks the agent's native path. Only affects the agent.
 2. **Tips → notifications off** (and actually stop `tipsd`). Removes *Tips*.
    Per-app; every other app still notifies normally.
@@ -97,7 +97,7 @@ The provisioner already writes the agent's other TCC grants via `sqlite3` when
 SIP is disabled (Phase 7c/7d). In that same window:
 - **FDA:** add `kTCCServiceSystemPolicyAllFiles` for the agent bundle to the
   Phase 7d grant loop — one extra service, keyed by
-  `xyz.blakeslee.nucleic.vmagent` with the app's designated requirement.
+  `xyz.blakeslee.hydrangea.vmagent` with the app's designated requirement.
 - **Tips:** the per-app notification flag lives in `~/Library/Preferences/com.apple.ncprefs.plist`
   (user domain, not SIP-protected) — settable while building, but the format is
   opaque; the reliable path is the GUI toggle in Lane B, done once and snapshotted.
@@ -106,7 +106,7 @@ SIP is disabled (Phase 7c/7d). In that same window:
 The base build already drives a GUI session, and GUI settings persist into the
 snapshot. Do these once, before sealing:
 - **FDA:** System Settings ▸ Privacy & Security ▸ **Full Disk Access** ▸ add
-  `NucleicVMAgent`.
+  `HydrangeaVMAgent`.
 - **Tips:** System Settings ▸ Notifications ▸ **Tips** ▸ turn **Allow
   Notifications** off.
 - Then Notification Center ▸ **Clear All**, and shut down to seal.

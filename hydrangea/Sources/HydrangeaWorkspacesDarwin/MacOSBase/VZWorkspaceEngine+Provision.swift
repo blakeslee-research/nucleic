@@ -27,7 +27,7 @@ extension VZWorkspaceEngine {
     /// What the provisioning pass achieved, folded into the base's `bundle.json`.
     struct ProvisionResult: Sendable {
         var provisioned: Bool        // the toolchain script ran to completion (exec-ready)
-        var agentInstalled: Bool     // NucleicVMAgent.app + LaunchAgent present in the guest
+        var agentInstalled: Bool     // HydrangeaVMAgent.app + LaunchAgent present in the guest
         var sipDisabled: Bool        // SIP off (⇒ the AX agent's TCC grants could be written)
         var axAgentReady: Bool       // AX agent installed AND its TCC grants are in place
         // The user apps / common packages actually staged into the base this pass (settings ∪ any

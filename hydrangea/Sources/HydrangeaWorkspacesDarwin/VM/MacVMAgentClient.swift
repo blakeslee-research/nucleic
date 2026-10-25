@@ -144,7 +144,7 @@ enum MacVMAgentError: Error, CustomStringConvertible {
     }
 }
 
-/// One live NDJSON request/reply channel to the in-guest `NucleicVMAgent`, over the vsock
+/// One live NDJSON request/reply channel to the in-guest `HydrangeaVMAgent`, over the vsock
 /// connection ``MacVMInstance/connectAgent(port:)`` opened. The actor serializes requests (the
 /// protocol is strictly one-reply-per-request), owns the read buffer, and keeps the
 /// `VZVirtioSocketConnection` alive while I/O is in flight (its fd closes with it).

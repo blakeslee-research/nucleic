@@ -272,7 +272,9 @@ extension VZWorkspaceEngine {
 
     /// Produce a per-session clone of `base`: copy the small identity + NVRAM files, copy-on-write the
     /// large system disk (instant + space-efficient on APFS), and assign a fresh NAT MAC. Returns the
-    /// assigned MAC. The clone is what the session actually boots — the base stays pristine.
+    /// assigned MAC. The clone is what the session actually boots — the base stays pristine. The
+    /// clone's own `bundle.json` records the provisioning recipe it was cut under (the current one:
+    /// the base it reads passed the recipe gate), which ``cloneIsStale(_:os:)`` checks on reuse.
     func cloneBase(_ base: MacVMBundle, to dest: MacVMBundle, os: WorkspaceGuestOS = .macOS) throws -> String {
         let fm = FileManager.default
         do {
@@ -303,7 +305,22 @@ extension VZWorkspaceEngine {
         }
         let mac = Self.randomMAC()
         try? mac.write(to: dest.macAddressURL, atomically: true, encoding: .utf8)
+        let stamp = MacVMBaseStatus(os: os, provisioningRecipe: Self.provisioningRecipe(for: os))
+        if let data = try? JSONSerialization.data(withJSONObject: stamp.dictionary) {
+            try? data.write(to: dest.metadataURL)
+        }
         return mac
+    }
+
+    /// Whether a macOS clone must be re-cut rather than reused: it records an older provisioning
+    /// recipe than the current one, or none (clones predating the stamp). Such a clone was cut from a
+    /// base that installed an older guest agent identity (recipe 21 renamed it), so the engine would
+    /// no longer find its agent by label. Clones are disposable, so nothing is carried over. Linux
+    /// clones are never stale by recipe.
+    static func cloneIsStale(_ status: MacVMBaseStatus, os: WorkspaceGuestOS) -> Bool {
+        guard os == .macOS else { return false }
+        guard let recorded = status.provisioningRecipe else { return true }
+        return recorded < provisioningRecipe(for: .macOS)
     }
 
 }

@@ -74,16 +74,19 @@ extension VMGuestBranding {
     /// The strings every guest, share and marker the app has ever created uses. Each field is a
     /// literal the engine and the base pipeline wrote directly before D4; the shipped guest assets
     /// (`guest/NucleicVMAgent`, `guest/linux-base/provision/`, the provisioner scripts) name the same
-    /// bytes, so changing one here would break every existing base.
+    /// bytes, so changing one here would break every existing base. The one deliberate change since
+    /// is the macOS guest agent's identity (D4+M3, owner decision 2026-10-23): HydrangeaVMAgent,
+    /// `xyz.blakeslee.hydrangea.vmagent`, with its log beside it, shipped with provisioning recipe 21
+    /// so every base is rebuilt (and its TCC grants re-keyed) once, and older clones are re-cut.
     public static let nucleic = VMGuestBranding(
         productName: "Nucleic",
         logSubsystem: "com.nucleic",
         fileStem: "nucleic",
         markerPrefix: "NUCLEIC",
         agent: GuestAgent(
-            appName: "NucleicVMAgent",
-            bundleIdentifier: "xyz.blakeslee.nucleic.vmagent",
-            logPath: "/tmp/nucleic-vmagent.log",
+            appName: "HydrangeaVMAgent",
+            bundleIdentifier: "xyz.blakeslee.hydrangea.vmagent",
+            logPath: "/tmp/hydrangea-vmagent.log",
             accountFullName: "Nucleic Agent",
             sudoersFileName: "nucleic-agent"),
         guestPaths: GuestPaths(

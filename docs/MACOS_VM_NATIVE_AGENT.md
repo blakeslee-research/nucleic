@@ -84,7 +84,7 @@ all need WindowServer), so auto-login and a per-user **LaunchAgent** stay.
      ▼                                                                                            │
   (image + AX tree flow back up as MCP content the model sees)                                    ▼
                                                           ┌──── macOS guest (the clone) ──────────────┐
-                                                          │  NucleicVMAgent  (LaunchAgent, Aqua session)│
+                                                          │ HydrangeaVMAgent (LaunchAgent, Aqua session)│
                                                           │   AF_VSOCK listener :port                   │
                                                           │   • AXUIElement   (observe + control)       │
                                                           │   • ScreenCaptureKit (capture)              │
@@ -117,7 +117,7 @@ Apple's `Virtualization` framework gives the host a direct socket into the guest
   side (host CID is fixed at 2, guests at 3), but since Nucleic owns one device per VM instance, that's
   moot.
 
-### 3.2 Guest side (`NucleicVMAgent`)
+### 3.2 Guest side (`HydrangeaVMAgent`)
 
 Standard BSD vsock server (`#include <sys/vsock.h>`; `AF_VSOCK` is available *inside* a macOS guest —
 on the host `socket(AF_VSOCK, …)` fails `ENODEV`, which is why the host reaches it only via
@@ -209,7 +209,19 @@ v2 introduced streaming exec, and v3 introduced detached long-running exec with 
 
 ---
 
-## 5. The in-guest agent — `NucleicVMAgent`
+## 5. The in-guest agent — `HydrangeaVMAgent`
+
+**Identity (C1 D4+M3, owner decision 2026-10-23).** The agent is `HydrangeaVMAgent.app`, bundle
+identifier `xyz.blakeslee.hydrangea.vmagent`, installed at `/Applications/HydrangeaVMAgent.app` with
+its LaunchAgent at `/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist` and its log at
+`/tmp/hydrangea-vmagent.log`. Before the move it was `NucleicVMAgent.app` /
+`xyz.blakeslee.nucleic.vmagent`; the source package keeps its directory, `guest/NucleicVMAgent`. The
+engine reads every one of these names from the host's `VMGuestBranding.agent`, so the rename is the
+app's `VMGuestBranding.nucleic` value plus the shipped assets. Provisioning recipe 21 shipped it: every
+base is rebuilt once (its PPPC and TCC grants re-keyed to the new identifier), and a clone cut from an
+older recipe is re-cut on its next boot. Its Endpoint Security system extension, when it lands (platform
+plan C4), is `xyz.blakeslee.hydrangea.vmagent.es`; the MDM system-extension policy that pre-approves
+it (team `L7UDTQ6F5W`) is deferred to C4 with it.
 
 A small Swift program, packaged as a **signed `.app` bundle** (the correct TCC shape — §8), run as a
 per-user **LaunchAgent** under the `agent` account so it lives in the Aqua GUI session (AX, SCK and
@@ -355,16 +367,16 @@ present.
 - **Packaging:** a real signed **`.app` bundle** is mandatory-in-practice, not just tidy — TCC
   mis-handles bare (non-bundled) executables for Screen Recording (they may not appear in the Screen
   Recording settings list and can be declined even with a `auth_value=2` row), so a real bundle
-  attributed to the responsible process is the correct shape. So: ship `NucleicVMAgent.app` with a
+  attributed to the responsible process is the correct shape. So: ship `HydrangeaVMAgent.app` with a
   `CFBundleIdentifier`, an `NSScreenCaptureUsageDescription`,
   and **hardened runtime** (`codesign --options runtime`). **Sign with a stable identity** (Developer ID, or a
   self-signed cert baked into the image) — **not ad-hoc**: TCC keys the grant to the app's *designated
   requirement* (the `csreq` blob), and an ad-hoc signature changes identity every build, so a pre-inserted
   TCC row stops matching after a rebuild. **Notarization is not required** (the app is never quarantined
   inside the guest); strip any quarantine xattr (`xattr -dr com.apple.quarantine`) when baking it in.
-  Install to e.g. `/Applications/NucleicVMAgent.app` + a LaunchAgent at
-  `/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist` (`ProgramArguments` → the bundle's
-  `Contents/MacOS/NucleicVMAgent`, `RunAtLoad`, `KeepAlive`, `LimitLoadToSessionType=Aqua`,
+  Install to e.g. `/Applications/HydrangeaVMAgent.app` + a LaunchAgent at
+  `/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist` (`ProgramArguments` → the bundle's
+  `Contents/MacOS/HydrangeaVMAgent`, `RunAtLoad`, `KeepAlive`, `LimitLoadToSessionType=Aqua`,
   `AssociatedBundleIdentifiers`) so it runs in the auto-login Aqua session. This extends
   `scripts/provision-macos-guest.sh` Phase 7. The TCC pre-grant rows use `client_type=0` (bundle id),
   `auth_value=2`, and the app's `csreq` blob (`codesign -d -r- … | csreq -r- -b …`) in the **system**
@@ -383,7 +395,7 @@ present.
   platform floors. Both it and the main package floor at macOS 27. Targets: `CVsock` (C shim
   — Swift's Darwin
   overlay doesn't surface `sockaddr_vm`), `VMAgentCore` (pure wire/keymap logic, unit-tested), and
-  the `NucleicVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
+  the `HydrangeaVMAgent` executable (`ApplicationServices`, `ScreenCaptureKit`, `CoreGraphics`,
   `AppKit`). `scripts/build-vm-agent.sh` wraps it into the signed `.app` (+ the LaunchAgent plist).
 - **`MacVMEngine`** — `buildConfiguration` attaches one `VZVirtioSocketDeviceConfiguration`;
   `MacVMAgentClient.swift` holds the NDJSON client (an actor over the vsock fd), the wire constants
@@ -398,7 +410,7 @@ present.
 - **`scripts/provision-macos-guest.sh`** — Phase 7d installs the agent app + LaunchAgent + its three
   TCC grants (bundle-id-keyed rows), written automatically during the macOS 27 base build; it skips
   gracefully when the app isn't staged.
-- **Shipped embedded + auto-installed.** `scripts/package-app.sh` bakes the signed `NucleicVMAgent.app`
+- **Shipped embedded + auto-installed.** `scripts/package-app.sh` bakes the signed `HydrangeaVMAgent.app`
   (+ its LaunchAgent plist + the provisioner) into the host app under `Contents/Resources/macvm/`
   (signed inside-out, so its designated requirement is stable across builds — the TCC rows key on it).
   The one-click **Build base image** then stages it into the guest and runs Phase 7d over SSH
@@ -412,7 +424,7 @@ present.
 
 ## 13. Rollout plan (phased, each independently landable)
 
-1. ✅ **Transport core** — `NucleicVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
+1. ✅ **Transport core** — `HydrangeaVMAgent` skeleton with the vsock listener + `ping`/`screenshot`; host
    `VZVirtioSocketDevice` config + client. *Code landed; the real-guest round-trip that proves §3.2 is
    still owed (see 5).* SSH path stays the default until this is proven.
 2. ✅ **Input + capture over the agent** — `click`/`move`/`type`/`key`/`scroll` (real scroll) + SCK

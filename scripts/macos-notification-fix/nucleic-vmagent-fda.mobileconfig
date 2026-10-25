@@ -4,11 +4,11 @@
   Nucleic VM agent — Privacy Preferences Policy Control (PPPC) profile.
 
   Grants Full Disk Access (SystemPolicyAllFiles) and Network Volumes access to the in-guest agent
-  (xyz.blakeslee.nucleic.vmagent), which supersedes the per-folder "Files &
+  (xyz.blakeslee.hydrangea.vmagent), which supersedes the per-folder "Files &
   Folders" data-access checks and lets agent execs touch custom-mounted VirtioFS workspaces without
   a GUI consent sheet. This removes the recurring boot-time banner:
 
-      "Data Access Blocked — NucleicVMAgent tried to access your data from
+      "Data Access Blocked — HydrangeaVMAgent tried to access your data from
        other apps and was blocked."
 
   IMPORTANT — PPPC payloads are ONLY honored when the profile is delivered
@@ -58,11 +58,11 @@
                 <array>
                     <dict>
                         <key>Identifier</key>
-                        <string>xyz.blakeslee.nucleic.vmagent</string>
+                        <string>xyz.blakeslee.hydrangea.vmagent</string>
                         <key>IdentifierType</key>
                         <string>bundleID</string>
                         <key>CodeRequirement</key>
-                        <string>identifier "xyz.blakeslee.nucleic.vmagent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = L7UDTQ6F5W</string>
+                        <string>identifier "xyz.blakeslee.hydrangea.vmagent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = L7UDTQ6F5W</string>
                         <key>Authorization</key>
                         <string>Allow</string>
                         <key>StaticCode</key>
@@ -75,11 +75,11 @@
                 <array>
                     <dict>
                         <key>Identifier</key>
-                        <string>xyz.blakeslee.nucleic.vmagent</string>
+                        <string>xyz.blakeslee.hydrangea.vmagent</string>
                         <key>IdentifierType</key>
                         <string>bundleID</string>
                         <key>CodeRequirement</key>
-                        <string>identifier "xyz.blakeslee.nucleic.vmagent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = L7UDTQ6F5W</string>
+                        <string>identifier "xyz.blakeslee.hydrangea.vmagent" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = L7UDTQ6F5W</string>
                         <key>Authorization</key>
                         <string>Allow</string>
                         <key>StaticCode</key>

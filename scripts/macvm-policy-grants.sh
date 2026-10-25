@@ -33,7 +33,7 @@
 
 set -u
 
-BUNDLE_ID="xyz.blakeslee.nucleic.vmagent"
+BUNDLE_ID="xyz.blakeslee.hydrangea.vmagent"
 TCC_DB="/Library/Application Support/com.apple.TCC/TCC.db"
 AGENT_USER="${NUCLEIC_AGENT_USER:-agent}"
 CSREQ_HEX="${NUCLEIC_VMAGENT_CSREQ_HEX:-}"

@@ -3,16 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent</string>
+        <string>/Applications/HydrangeaVMAgent.app/Contents/MacOS/HydrangeaVMAgent</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>LimitLoadToSessionType</key><string>Aqua</string>
-    <key>AssociatedBundleIdentifiers</key><string>xyz.blakeslee.nucleic.vmagent</string>
-    <key>StandardOutPath</key><string>/tmp/nucleic-vmagent.log</string>
-    <key>StandardErrorPath</key><string>/tmp/nucleic-vmagent.log</string>
+    <key>AssociatedBundleIdentifiers</key><string>xyz.blakeslee.hydrangea.vmagent</string>
+    <key>StandardOutPath</key><string>/tmp/hydrangea-vmagent.log</string>
+    <key>StandardErrorPath</key><string>/tmp/hydrangea-vmagent.log</string>
 </dict>
 </plist>

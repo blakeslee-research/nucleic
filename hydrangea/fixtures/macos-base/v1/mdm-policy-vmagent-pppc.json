@@ -3,14 +3,14 @@
     {
       "authorization" : "Allow",
       "codeRequirement" : "identifier \"golden.agent\" and anchor apple generic",
-      "identifier" : "xyz.blakeslee.nucleic.vmagent",
+      "identifier" : "xyz.blakeslee.hydrangea.vmagent",
       "identifierType" : "bundleID",
       "service" : "SystemPolicyAllFiles"
     },
     {
       "authorization" : "Allow",
       "codeRequirement" : "identifier \"golden.agent\" and anchor apple generic",
-      "identifier" : "xyz.blakeslee.nucleic.vmagent",
+      "identifier" : "xyz.blakeslee.hydrangea.vmagent",
       "identifierType" : "bundleID",
       "service" : "SystemPolicyNetworkVolumes"
     }

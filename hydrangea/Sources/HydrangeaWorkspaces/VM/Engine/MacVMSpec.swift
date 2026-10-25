@@ -417,7 +417,7 @@ public struct MacVMBaseProgress: Sendable, Equatable {
         /// created unattended (`VZMacGuestProvisioningOptions`), then Nucleic's key is authorized.
         case firstBootSetup
         case provisioning
-        /// Baking the native `NucleicVMAgent.app` (+ LaunchAgent + TCC grants) into the base.
+        /// Baking the native `HydrangeaVMAgent.app` (+ LaunchAgent + TCC grants) into the base.
         case installingAgent
         // ── The base-policy / finalize sub-stages (docs/MACOS_VM_POLICY_ALTERNATIVE.md). These split
         //    what used to be one opaque "Finalizing the base image" step into the specific things that
@@ -503,7 +503,7 @@ public struct MacVMBaseStatus: Sendable, Equatable {
     /// The dev toolchain provisioning ran to completion (Xcode CLT, Homebrew, node/python, the
     /// `/etc/zshenv` PATH) — the base is exec-ready.
     public var provisioned: Bool
-    /// `NucleicVMAgent.app` + its LaunchAgent are installed in the guest (the optional AX add-on).
+    /// `HydrangeaVMAgent.app` + its LaunchAgent are installed in the guest (the optional AX add-on).
     public var agentInstalled: Bool
     /// SIP is disabled in the guest (required to write the AX agent's TCC grants).
     public var sipDisabled: Bool

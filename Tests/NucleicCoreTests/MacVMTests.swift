@@ -1641,7 +1641,7 @@ import UniformTypeIdentifiers
         }
         // Keyed by BUNDLE ID (client_type 0 = allowed by bundle id), ALLOWED (auth_value 2), into the
         // SYSTEM TCC.db, always with NAMED columns (the schema gains columns across OS releases).
-        #expect(script.contains("xyz.blakeslee.nucleic.vmagent"))
+        #expect(script.contains("xyz.blakeslee.hydrangea.vmagent"))
         #expect(script.contains("/Library/Application Support/com.apple.TCC/TCC.db"))
         #expect(script.contains("INSERT OR REPLACE INTO access"))
         #expect(script.contains(",0,2,3,1,"))  // client_type,auth_value,auth_reason,auth_version
@@ -1976,7 +1976,7 @@ import UniformTypeIdentifiers
         #expect(script.contains("ditto_preserves_symlinks_in()"))
         #expect(script.contains(#"/bin/ln -s nucleic-probe-target "$probe/link""#))
         #expect(script.contains(#"sudo /bin/cp -Rp "$src" "$dest""#))
-        #expect(script.contains(#"sudo /usr/bin/ditto "$AGENT_STAGE/NucleicVMAgent.app""#))
+        #expect(script.contains(#"sudo /usr/bin/ditto "$AGENT_STAGE/HydrangeaVMAgent.app""#))
 
         // A copier that silently dropped Xcode's links would leave an Xcode that looks installed and
         // fails much later, so a link-less required bundle is fatal — as is no agent bundle at all.
@@ -2385,7 +2385,7 @@ import UniformTypeIdentifiers
     @Test func minimalAgentBootstrapDoesOnlyPreMDMControlPlaneWork() throws {
         let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
         #expect(script.contains("/usr/local/bin/hydrashell"))
-        #expect(script.contains("/Applications/NucleicVMAgent.app"))
+        #expect(script.contains("/Applications/HydrangeaVMAgent.app"))
         #expect(script.contains("sysadminctl -autologin set"))
         #expect(!script.contains("run_required sudo /usr/sbin/sysadminctl"))
         #expect(script.contains("next-boot agent probe will verify it"))
@@ -2402,7 +2402,7 @@ import UniformTypeIdentifiers
         let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist(VMGuestBranding.nucleic.agent).utf8)
         let parsed = try PropertyListSerialization.propertyList(
             from: plist, options: [], format: nil) as? [String: Any]
-        #expect(parsed?["Label"] as? String == "xyz.blakeslee.nucleic.vmagent")
+        #expect(parsed?["Label"] as? String == "xyz.blakeslee.hydrangea.vmagent")
     }
 
     /// A reentrant run inherited umask 077 from the Terminal shell, so `cp -R` installed a root-only
@@ -2411,19 +2411,19 @@ import UniformTypeIdentifiers
     @Test func minimalAgentBootstrapInstallsAnExecutableRunningAgent() throws {
         let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
         let umask = try #require(script.range(of: "umask 022"))
-        let copy = try #require(script.range(of: "/bin/cp -R \"$SHARE/NucleicVMAgent.app\""))
+        let copy = try #require(script.range(of: "/bin/cp -R \"$SHARE/HydrangeaVMAgent.app\""))
         #expect(umask.lowerBound < copy.lowerBound)
 
         let bootout = try #require(script.range(of: "launchctl bootout"))
         #expect(bootout.lowerBound < copy.lowerBound)
 
         let chmod = try #require(
-            script.range(of: "chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app"))
+            script.range(of: "chmod -R u=rwX,go=rX /Applications/HydrangeaVMAgent.app"))
         #expect(copy.upperBound < chmod.lowerBound)
-        #expect(script.contains("chown -R root:wheel /Applications/NucleicVMAgent.app"))
+        #expect(script.contains("chown -R root:wheel /Applications/HydrangeaVMAgent.app"))
         #expect(script.contains(
-            "sudo -u \"agent\" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent"))
-        #expect(script.contains("codesign -v /Applications/NucleicVMAgent.app"))
+            "sudo -u \"agent\" /bin/test -x /Applications/HydrangeaVMAgent.app/Contents/MacOS/HydrangeaVMAgent"))
+        #expect(script.contains("codesign -v /Applications/HydrangeaVMAgent.app"))
 
         // Loaded is not running: the script waits for `state = running` and fails otherwise.
         let bootstrap = try #require(script.range(of: "launchctl bootstrap"))
@@ -3151,7 +3151,7 @@ import UniformTypeIdentifiers
         let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
             bundleResourceURL: nil, devRepoRoot: repoRoot))
         let original = try urls.map { try Data(contentsOf: $0) }
-        let requirement = #"identifier "xyz.blakeslee.nucleic.vmagent" and cdhash H"1234""#
+        let requirement = #"identifier "xyz.blakeslee.hydrangea.vmagent" and cdhash H"1234""#
         let rewritten = try MacVMEngine.policyProfiles(
             original, agentCodeRequirement: requirement)
         #expect(rewritten[1] == original[1]) // notification policy has no PPPC requirement
@@ -3320,7 +3320,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 20)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 21)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale
@@ -3458,6 +3458,44 @@ import UniformTypeIdentifiers
             #expect(!FileManager.default.fileExists(atPath: baseDir.path), "the bundle is gone")
             #expect(await engine.currentBaseProgress() == nil, "progress is cleared")
         }
+    }
+
+    /// Recipe 21 renamed the guest agent, so a macOS clone cut from an older base (or from before
+    /// clones recorded a recipe at all) still runs the old agent identity and must be re-cut on its
+    /// next boot. Linux clones are not keyed on the macOS recipe.
+    @Test func cloneFromAnOlderRecipeOrWithNoneIsStale() {
+        let current = MacVMEngine.macOSProvisioningRecipe
+        #expect(MacVMEngine.cloneIsStale(MacVMBaseStatus(), os: .macOS), "no recorded recipe")
+        #expect(MacVMEngine.cloneIsStale(
+            MacVMBaseStatus(provisioningRecipe: current - 1), os: .macOS))
+        #expect(MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: 20), os: .macOS))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: current), os: .macOS))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(), os: .linux))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: 1), os: .linux))
+    }
+
+    /// A fresh clone records the recipe it was cut under, so it is never re-cut for staleness on its
+    /// next boot.
+    @Test func aFreshCloneRecordsTheCurrentRecipe() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("macvm-clonestamp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let base = MacVMBundle(root: root.appendingPathComponent("base", isDirectory: true))
+        try fm.createDirectory(at: base.root, withIntermediateDirectories: true)
+        for url in [
+            base.hardwareModelURL, base.machineIdentifierURL, base.auxiliaryStorageURL,
+            base.diskImageURL,
+        ] {
+            try Data("x".utf8).write(to: url)
+        }
+        let engine = MacVMEngine(storageRoot: root)
+        let clone = MacVMBundle(root: root.appendingPathComponent("clone", isDirectory: true))
+        _ = try await engine.cloneBase(base, to: clone, os: .macOS)
+        let stamped = await engine.readBaseStatus(clone)
+        #expect(stamped.provisioningRecipe == MacVMEngine.macOSProvisioningRecipe)
+        #expect(stamped.os == .macOS)
+        #expect(!MacVMEngine.cloneIsStale(stamped, os: .macOS))
     }
 }
 

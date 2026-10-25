@@ -28,23 +28,23 @@ run_required sudo /usr/bin/dscl . -create "/Users/agent" UserShell /usr/local/bi
 
 AGENT_UID="$(/usr/bin/id -u "agent")"
 # A reentrant base has the previous agent running out of the bundle about to be replaced.
-sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
-run_required sudo /bin/rm -rf /Applications/NucleicVMAgent.app
-run_required sudo /bin/cp -R "$SHARE/NucleicVMAgent.app" /Applications/NucleicVMAgent.app
-sudo /usr/bin/xattr -dr com.apple.quarantine /Applications/NucleicVMAgent.app 2>/dev/null || true
+sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.hydrangea.vmagent" 2>/dev/null || true
+run_required sudo /bin/rm -rf /Applications/HydrangeaVMAgent.app
+run_required sudo /bin/cp -R "$SHARE/HydrangeaVMAgent.app" /Applications/HydrangeaVMAgent.app
+sudo /usr/bin/xattr -dr com.apple.quarantine /Applications/HydrangeaVMAgent.app 2>/dev/null || true
 # Modes are not covered by the code signature, so normalise them regardless of the umask the
 # copy ran under: the LaunchAgent executes this bundle as agent, not root.
-run_required sudo /usr/sbin/chown -R root:wheel /Applications/NucleicVMAgent.app
-run_required sudo /bin/chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app
-if ! sudo -u "agent" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent; then
+run_required sudo /usr/sbin/chown -R root:wheel /Applications/HydrangeaVMAgent.app
+run_required sudo /bin/chmod -R u=rwX,go=rX /Applications/HydrangeaVMAgent.app
+if ! sudo -u "agent" /bin/test -x /Applications/HydrangeaVMAgent.app/Contents/MacOS/HydrangeaVMAgent; then
   echo "✗ the installed agent is not executable by agent:" >&2
-  /bin/ls -le /Applications/NucleicVMAgent.app/Contents /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+  /bin/ls -le /Applications/HydrangeaVMAgent.app/Contents /Applications/HydrangeaVMAgent.app/Contents/MacOS >&2
   CODE=1
 fi
-run_required /usr/bin/codesign -v /Applications/NucleicVMAgent.app
-run_required sudo /bin/cp "$SHARE/xyz.blakeslee.nucleic.vmagent.plist" "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
-run_required sudo /usr/sbin/chown root:wheel "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
-run_required sudo /bin/chmod 0644 "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
+run_required /usr/bin/codesign -v /Applications/HydrangeaVMAgent.app
+run_required sudo /bin/cp "$SHARE/xyz.blakeslee.hydrangea.vmagent.plist" "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist"
+run_required sudo /usr/sbin/chown root:wheel "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist"
+run_required sudo /bin/chmod 0644 "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist"
 
 # Declarative first boot already requests auto-login. Reapplying it is useful for an older
 # re-provisioned base, but sysadminctl is not an authoritative readiness signal: it can return
@@ -55,27 +55,27 @@ if sudo /usr/sbin/sysadminctl -autologin set -userName "agent" -password "$PW" 2
 else
   echo "⚠ Auto-login refresh reported an error; the next-boot agent probe will verify it." >&2
 fi
-sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null || true
+sudo /bin/launchctl bootout "gui/$AGENT_UID/xyz.blakeslee.hydrangea.vmagent" 2>/dev/null || true
 # bootstrap may race launchd's automatic /Library/LaunchAgents load. Its exit status is not
 # authoritative; the final service lookup below is.
-sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist" 2>/dev/null || true
+sudo /bin/launchctl bootstrap "gui/$AGENT_UID" "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist" 2>/dev/null || true
 # A loaded service is not a running one: an agent launchd cannot spawn stays loaded in
 # "spawn scheduled" with "last exit code = 78: EX_CONFIG", and the only later symptom is the
 # next boot's vsock ping timing out. Wait for `state = running` and fail here instead.
 AGENT_RUNNING=0
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   /bin/sleep 2
-  if sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent" 2>/dev/null \
+  if sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.hydrangea.vmagent" 2>/dev/null \
     | /usr/bin/grep -q "state = running"; then
     AGENT_RUNNING=1
     break
   fi
 done
-run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.nucleic.vmagent"
+run_required sudo /bin/launchctl print "gui/$AGENT_UID/xyz.blakeslee.hydrangea.vmagent"
 if [ "$AGENT_RUNNING" -ne 1 ]; then
-  echo "✗ the NucleicVMAgent LaunchAgent is loaded but not running (see its state and last" >&2
+  echo "✗ the HydrangeaVMAgent LaunchAgent is loaded but not running (see its state and last" >&2
   echo "  exit code above; 78 = EX_CONFIG means launchd could not spawn the executable)." >&2
-  /bin/ls -le /Applications/NucleicVMAgent.app/Contents/MacOS >&2
+  /bin/ls -le /Applications/HydrangeaVMAgent.app/Contents/MacOS >&2
   CODE=1
 fi
 
@@ -213,11 +213,11 @@ elif [ -f "$CA_CERT" ]; then
 fi
 
 test -x /usr/local/bin/hydrashell || CODE=1
-test -d /Applications/NucleicVMAgent.app || CODE=1
-test -f "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist" || CODE=1
+test -d /Applications/HydrangeaVMAgent.app || CODE=1
+test -f "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist" || CODE=1
 SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
-APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
-LA=$(test -f "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist" && echo 1 || echo 0)
+APP=$(test -d /Applications/HydrangeaVMAgent.app && echo 1 || echo 0)
+LA=$(test -f "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist" && echo 1 || echo 0)
 TCC=$(sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
 printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s CA=%s CAFILE=%s\n' \
   "$CODE" "$SIP" "$APP" "$LA" "$TCC" "$CA" "$CAFILE" > "$SHARE/STATUS"

@@ -14,7 +14,7 @@ import Vision
 //
 // On a macOS guest the virtiofs workspace share counts as a **network volume**, so the first exec'd
 // child that touches it raises a per-user `kTCCServiceSystemPolicyNetworkVolumes` consent prompt
-// attributed to `NucleicVMAgent.app` (the responsible process behind every exec). Headless use never
+// attributed to `HydrangeaVMAgent.app` (the responsible process behind every exec). Headless use never
 // sees that dialog, so share-touching execs — including the boot-time host-path mount step — blocked
 // until their timeout: the "mac_vm_exec never returns" hang.
 //
@@ -492,7 +492,7 @@ extension VZWorkspaceEngine {
     ///  1. `screen-before-*.jpg` — the raw state (is it the login window? a stuck/blank desktop? a
     ///     dialog?), which alone disambiguates "auto-login broke" from "agent broke".
     ///  2. `screen-agentlog-*.jpg` — if a desktop is up, HID-drive Terminal to print the agent's own
-    ///     `/tmp/nucleic-vmagent.log` plus a little system state ON SCREEN, and capture that. This
+    ///     `/tmp/hydrangea-vmagent.log` plus a little system state ON SCREEN, and capture that. This
     ///     surfaces the guest-internal reason the vsock server never came up (a crash, a missing
     ///     launch, a bad signature) as an image on the host, with no share/network-volume write.
     ///
@@ -584,7 +584,7 @@ extension VZWorkspaceEngine {
     /// (still) blocking the child. Two properties this must preserve:
     ///
     /// * **Attribution** — it runs through the agent's exec surface, so the prompt (and the grant)
-    ///   belong to `xyz.blakeslee.nucleic.vmagent`, the responsible process behind every future
+    ///   belong to `xyz.blakeslee.hydrangea.vmagent`, the responsible process behind every future
     ///   `mac_vm_exec`.
     /// * **Shape fidelity** — probing anything easier (the automount) can pass while real sessions
     ///   still prompt, which is exactly how a stamped-but-broken base shipped once already.

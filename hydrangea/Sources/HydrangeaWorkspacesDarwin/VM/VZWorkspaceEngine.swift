@@ -618,7 +618,10 @@ public actor VZWorkspaceEngine {
         let base = try await ensureBaseBundle(for: spec.os)
         let bundle = instanceBundle(for: spec.name)
         let mac: String
-        if bundle.isComplete(for: spec.os) {
+        let complete = bundle.isComplete(for: spec.os)
+        let cloneStatus = complete ? readBaseStatus(bundle) : MacVMBaseStatus()
+        let stale = complete && Self.cloneIsStale(cloneStatus, os: spec.os)
+        if complete && !stale {
             // Reuse an existing clone (idle-restart / relaunch): its identity + MAC persist on disk.
             // This touches only the clone's own disk, so it's safe even while the base is busy.
             mac = (try? String(contentsOf: bundle.macAddressURL, encoding: .utf8))?
@@ -629,6 +632,14 @@ public actor VZWorkspaceEngine {
             guard !baseIsBusy else {
                 throw MacVMError.baseBusy(
                     "the base image is being provisioned or edited — retry once it's done")
+            }
+            if stale {
+                // An older recipe's clone: re-cut it (``cloneIsStale(_:os:)``). `cloneBase` replaces
+                // the whole bundle, saved state included.
+                let recorded = cloneStatus.provisioningRecipe.map(String.init) ?? "none"
+                let current = Self.provisioningRecipe(for: spec.os)
+                macvmLog.info(
+                    "re-cloning stale \(spec.name, privacy: .public): recorded recipe \(recorded, privacy: .public), current \(current, privacy: .public)")
             }
             mac = try cloneBase(base, to: bundle, os: spec.os)
         }

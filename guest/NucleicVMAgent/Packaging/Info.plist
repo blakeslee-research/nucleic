@@ -1,18 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<!-- Bundle metadata for NucleicVMAgent.app (docs/MACOS_VM_NATIVE_AGENT.md §11). A real signed
+<!-- Bundle metadata for HydrangeaVMAgent.app (docs/MACOS_VM_NATIVE_AGENT.md §11). A real signed
      .app bundle is mandatory-in-practice: TCC mis-handles bare executables — ScreenCaptureKit returns
      -3801 ("declined") for a non-bundled binary even with a TCC row. -->
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
     <key>CFBundleName</key>
-    <string>NucleicVMAgent</string>
+    <string>HydrangeaVMAgent</string>
     <key>CFBundleDisplayName</key>
-    <string>Nucleic VM Agent</string>
+    <string>Hydrangea VM Agent</string>
     <key>CFBundleExecutable</key>
-    <string>NucleicVMAgent</string>
+    <string>HydrangeaVMAgent</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -25,8 +25,8 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSScreenCaptureUsageDescription</key>
-    <string>Nucleic's in-guest agent captures this virtual machine's screen so the driving agent can see it.</string>
+    <string>Hydrangea's in-guest agent captures this virtual machine's screen so the driving agent can see it.</string>
     <key>NSAccessibilityUsageDescription</key>
-    <string>Nucleic's in-guest agent reads and drives app UIs in this virtual machine via accessibility.</string>
+    <string>Hydrangea's in-guest agent reads and drives app UIs in this virtual machine via accessibility.</string>
 </dict>
 </plist>

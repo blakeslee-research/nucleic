@@ -6,7 +6,7 @@ import HydrangeaWorkspaces
 ///
 /// A golden base bundle (macOS or Linux) is built once and reused across sessions. But the *recipe*
 /// that provisions it — the `provision-macos-guest.sh` / `provision-linux-guest.sh` scripts, the
-/// in-guest `NucleicVMAgent` / `nucleic-linux-agent`, the default packages — all ship **inside the
+/// in-guest `HydrangeaVMAgent` / `nucleic-linux-agent`, the default packages — all ship **inside the
 /// app**. When an app update changes that recipe, the on-disk base is silently out of date: its disk
 /// still holds the *old* toolchain/agent, yet `buildBaseImage` treats a complete base as done.
 ///
@@ -19,7 +19,7 @@ import HydrangeaWorkspaces
 extension VZWorkspaceEngine {
     /// The current macOS base **provisioning-recipe version**. Bump this whenever a change to the
     /// bundled macOS provisioning assets must re-provision every already-built base — e.g. a new step
-    /// in `scripts/provision-macos-guest.sh`, a new `NucleicVMAgent` capability, or a change to the
+    /// in `scripts/provision-macos-guest.sh`, a new `HydrangeaVMAgent` capability, or a change to the
     /// default packages/apps baked in. (Kept in lockstep with those assets exactly like the container
     /// image tag is kept in lockstep with `containers/nucleic-sandbox/Dockerfile`.)
     // v2: Phase 4 bakes the major dev toolchains into the base — Rust (rustc/cargo/rustup), Go, plus
@@ -117,7 +117,12 @@ extension VZWorkspaceEngine {
     //      third-party apps untouched) and empties usernoted's delivered store before the power-off.
     //      Earlier bases seal a persistent "Quick Look Previewer Extensions Added" alert that every
     //      clone re-presents at login.
-    public static let macOSProvisioningRecipe = 20
+    // v21: the guest agent's identity moves to HydrangeaVMAgent (`xyz.blakeslee.hydrangea.vmagent`,
+    //      its LaunchAgent plist and log renamed with it; the D4+M3 move). A base built earlier
+    //      installs the old app, label and TCC/PPPC grants, none of which the renamed engine addresses,
+    //      so every base rebuilds once and re-keys its grants; clones cut from an older recipe are
+    //      re-cut (``cloneIsStale(_:os:)``).
+    public static let macOSProvisioningRecipe = 21
 
     /// The current Linux base **provisioning-recipe version**. Bump when the bundled Linux provisioning
     /// assets change in a way that must re-provision an already-built base — a new step in
