@@ -169,9 +169,14 @@ public actor StorageRelocator {
         sourceRetirementForTesting: (@Sendable (URL) throws -> Void)? = nil
     ) {
         self.store = store
+        // The fallback opens the data root's database itself, so it must honour the same launch
+        // verdict as every other opener: a root a newer build advanced opens read-only (no
+        // migrations, no writes) instead of being migrated by this older build.
+        let dataRoot = store.fileURL.deletingLastPathComponent()
+        let readOnly = projectKeyAuthorityStore == nil
+            && DataRootFormatVersion.verdict(forDataRoot: dataRoot).isReadOnly
         self.projectKeyAuthorityStore = projectKeyAuthorityStore ?? (try? GRDBMetadataStore(
-            path: store.fileURL.deletingLastPathComponent()
-                .appendingPathComponent("nucleic.sqlite").path))
+            path: dataRoot.appendingPathComponent("nucleic.sqlite").path, readOnly: readOnly))
         self.fileManager = fileManager
         self.now = now
         self.sourceRetirementForTesting = sourceRetirementForTesting

@@ -29,6 +29,13 @@ import Glibc
 /// state). *Cross-process* exclusion is out of scope — the `AppStore` only compresses sessions
 /// with no live controller, no hydration in flight, and no active transfer, which is what keeps
 /// tar from ever running under a live reader (see `sweepCompressibleSessionStorage`).
+///
+/// **Archive mutations are switched off** (`SessionStorageSettings.archiveMutationsKey`, default
+/// off) until the data-loss paths in `docs/INCIDENT_2026-10-23_CANARY_JETSAM.md` (D1-D3) are fixed.
+/// ``compress``, ``slimArchive`` and ``pruneHistoricCodexRuntime`` keep their mechanics here, but
+/// `AppStore` no longer calls them while the switch is off, and archived chats are read through
+/// ``withStagedSession(sessionDir:members:_:)`` / ``restoreForHydration(sessionDir:)``, which
+/// extract into a staging directory and never delete or replace the archive.
 public enum SessionStorageArchiver {
 
     /// Codex-owned runtime caches that are regenerated on demand and are safe to remove from an
@@ -97,6 +104,9 @@ public enum SessionStorageArchiver {
         case missingDirectory(String)
         case tarFailed(status: Int32, stderr: String)
         case emptyArchive(String)
+        case missingArchive(String)
+        /// A staged extraction did not match the archive's own listing (members or sizes).
+        case validationFailed(String)
 
         public var errorDescription: String? {
             switch self {
@@ -108,6 +118,10 @@ public enum SessionStorageArchiver {
                 return "tar exited \(status): \(stderr)"
             case .emptyArchive(let path):
                 return "tar produced an empty archive at \(path)"
+            case .missingArchive(let path):
+                return "session archive missing: \(path)"
+            case .validationFailed(let detail):
+                return "staged extraction does not match the archive: \(detail)"
             }
         }
     }
@@ -486,6 +500,227 @@ public enum SessionStorageArchiver {
         return true
     }
 
+    // MARK: - Archive-preserving reads
+
+    /// A session extracted into a private staging directory. `sessionDir` is the extracted
+    /// `<id>/` (for a partial extraction, only the requested members exist inside it); the archive
+    /// it came from is untouched.
+    struct StagedSession {
+        let sessionDir: URL
+        let stagingRoot: URL
+    }
+
+    /// The seam tests use to make the tar step fail or stop partway. `members` is empty for a
+    /// full extraction, else archive member paths (`<id>/transcript.jsonl`).
+    typealias StagingExtractor = (_ archive: URL, _ stagingRoot: URL, _ members: [String]) throws -> Void
+
+    /// Run `body` against a validated, throwaway extraction of an archived session, leaving the
+    /// archive byte-identical. This is the read path while archive mutations are disabled
+    /// (``SessionStorageSettings``): nothing the archive or the canonical session directory holds
+    /// is deleted, replaced or written, so a crash, a kill or a failed tar at any point leaves the
+    /// archive exactly as it was and at worst a dot-prefixed staging directory beside it that the
+    /// next read of the same session reclaims.
+    ///
+    /// The extraction goes into `sessions/.<id>.read/` (never the canonical parent), is checked
+    /// against the archive's own listing before `body` sees it — every listed member present with
+    /// the listed type and, for regular files, the listed size, and (for a full extraction) no
+    /// more and no fewer entries than listed — and is removed when `body` returns. The per-session
+    /// lock is held throughout, so a read cannot race the compress/slim/restore of the same
+    /// session; `body` must not call back into this type for that session.
+    ///
+    /// - Parameter members: session-relative paths (`"transcript.jsonl"`) to extract instead of the
+    ///   whole archive; the agent home can be gigabytes and a mesh read wants one file. Each
+    ///   requested member (and, for a directory, everything under it) is validated the same way.
+    /// - Throws: ``ArchiveError`` when there is no archive, tar fails, or validation fails.
+    public static func withStagedSession<R>(
+        sessionDir dir: URL, members: [String]? = nil, _ body: (URL) throws -> R
+    ) throws -> R {
+        try withStagedSession(sessionDir: dir, members: members, extract: extractToStaging, body)
+    }
+
+    static func withStagedSession<R>(
+        sessionDir dir: URL, members: [String]? = nil, extract: StagingExtractor,
+        _ body: (URL) throws -> R
+    ) throws -> R {
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let staged = try stageLocked(
+            sessionDir: dir, label: "read", members: members, extract: extract)
+        defer { try? FileManager.default.removeItem(at: staged.stagingRoot) }
+        return try body(staged.sessionDir)
+    }
+
+    /// Hydration's restore. With archive mutations **on** this is exactly ``ensureUnpacked(sessionDir:)``
+    /// (extract into the canonical parent, delete the archive). With them **off** it extracts into
+    /// `sessions/.<id>.restore/`, validates against the listing, and renames the finished `<id>/`
+    /// into place — the archive stays, so the directory and the archive both exist afterwards, and
+    /// the directory wins as always. A directory that already exists is preferred and never
+    /// replaced or deleted, whatever it holds, and the archive beside it is left alone; a
+    /// directory that appears while the extraction runs is treated the same way and logged as an
+    /// ambiguity. Returns whether the directory exists afterwards.
+    @discardableResult
+    public static func restoreForHydration(sessionDir dir: URL) -> Bool {
+        restoreForHydration(
+            sessionDir: dir, mutationsEnabled: SessionStorageSettings.archiveMutationsEnabled(),
+            extract: extractToStaging)
+    }
+
+    @discardableResult
+    static func restoreForHydration(
+        sessionDir dir: URL, mutationsEnabled: Bool, extract: StagingExtractor = extractToStaging
+    ) -> Bool {
+        guard !DataRootFormatVersion.verdict(forSessionDirectory: dir).isReadOnly else {
+            return FileManager.default.fileExists(atPath: dir.path)
+        }
+        if mutationsEnabled { return ensureUnpacked(sessionDir: dir) }
+
+        let lock = lock(for: dir)
+        lock.lock()
+        defer { lock.unlock() }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dir.path) { return true }
+        guard fm.fileExists(atPath: archiveURL(forSessionDir: dir).path) else { return false }
+        guard let staged = try? stageLocked(
+            sessionDir: dir, label: "restore", members: nil, extract: extract)
+        else { return false }
+        defer { try? fm.removeItem(at: staged.stagingRoot) }
+        // Checked again, under the lock, immediately before the move: rename(2) would replace an
+        // empty directory, so never rely on the move itself to notice one.
+        if fm.fileExists(atPath: dir.path) {
+            NSLog("%@", "Session storage: \(dir.lastPathComponent) appeared during a staged "
+                + "restore; keeping the directory and leaving the archive in place")
+            return true
+        }
+        do {
+            try fm.moveItem(at: staged.sessionDir, to: dir)
+        } catch {
+            return fm.fileExists(atPath: dir.path)
+        }
+        return true
+    }
+
+    /// Extract (all of, or `members` of) the archive into a fresh `.<id>.<label>/` beside it and
+    /// prove the result against the archive's listing. On any failure the staging directory is
+    /// removed and the error thrown; the archive and the canonical directory are never touched.
+    private static func stageLocked(
+        sessionDir dir: URL, label: String, members: [String]?, extract: StagingExtractor
+    ) throws -> StagedSession {
+        let fm = FileManager.default
+        let archive = archiveURL(forSessionDir: dir)
+        guard fm.fileExists(atPath: archive.path) else {
+            throw ArchiveError.missingArchive(archive.path)
+        }
+        let name = dir.lastPathComponent
+        let stagingRoot = dir.deletingLastPathComponent()
+            .appendingPathComponent(".\(name).\(label)", isDirectory: true)
+        // A previous attempt that died leaves at most this one directory, which only ever held a
+        // copy: reclaiming it removes no data.
+        try? fm.removeItem(at: stagingRoot)
+        do {
+            try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: false)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagingRoot.path)
+            let listing = try tarListing(archive)
+            let sizes = try tarSizes(archive)
+            let wanted = members.map { $0.map { name + "/" + $0 } }
+            try extract(archive, stagingRoot, wanted ?? [])
+            try validateExtraction(
+                stagingRoot: stagingRoot, listing: listing, sizes: sizes, members: wanted)
+        } catch {
+            try? fm.removeItem(at: stagingRoot)
+            throw error
+        }
+        return StagedSession(
+            sessionDir: stagingRoot.appendingPathComponent(name, isDirectory: true),
+            stagingRoot: stagingRoot)
+    }
+
+    static func extractToStaging(archive: URL, stagingRoot: URL, members: [String]) throws {
+        try runTar(["-xpzf", archive.path, "-C", stagingRoot.path] + members)
+    }
+
+    /// Check the extraction in `stagingRoot` against the archive's listing. `members` (already
+    /// prefixed with the session name) narrows the expectation and skips the entry count.
+    private static func validateExtraction(
+        stagingRoot: URL, listing: [String], sizes: [Int?], members: [String]?
+    ) throws {
+        guard listing.count == sizes.count else {
+            throw ArchiveError.validationFailed(
+                "listing has \(listing.count) members but the detailed listing has \(sizes.count)")
+        }
+        let fm = FileManager.default
+        var expected: [(path: String, isDirectory: Bool, size: Int?)] = []
+        for (raw, size) in zip(listing, sizes) {
+            var path = raw
+            if path.hasPrefix("./") { path.removeFirst(2) }
+            let isDirectory = path.hasSuffix("/")
+            if isDirectory { path.removeLast() }
+            guard !path.isEmpty, !path.hasPrefix("/"),
+                  !path.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+            else { throw ArchiveError.validationFailed("unsafe member name \(raw)") }
+            if let members {
+                guard members.contains(where: { path == $0 || path.hasPrefix($0 + "/") }) else {
+                    continue
+                }
+            }
+            expected.append((path, isDirectory, size))
+        }
+        if members != nil, expected.isEmpty {
+            throw ArchiveError.validationFailed("none of the requested members are in the archive")
+        }
+        for entry in expected {
+            let url = stagingRoot.appendingPathComponent(entry.path)
+            guard let attributes = try? fm.attributesOfItem(atPath: url.path),
+                  let type = attributes[.type] as? FileAttributeType
+            else { throw ArchiveError.validationFailed("\(entry.path) was not extracted") }
+            if entry.isDirectory, type != .typeDirectory {
+                throw ArchiveError.validationFailed("\(entry.path) is not a directory")
+            }
+            if type == .typeRegular, let size = entry.size {
+                let actual = (attributes[.size] as? NSNumber)?.intValue ?? -1
+                guard actual == size else {
+                    throw ArchiveError.validationFailed(
+                        "\(entry.path) is \(actual) bytes, the archive lists \(size)")
+                }
+            }
+        }
+        guard members == nil else { return }
+        // Full extraction: the tree must hold exactly the listed members (a member listed twice
+        // extracts once, so compare against the distinct set).
+        var failure: String?
+        var found = 0
+        guard let walker = fm.enumerator(
+            at: stagingRoot, includingPropertiesForKeys: nil, options: [],
+            errorHandler: { url, error in
+                failure = "\(url.path): \(error.localizedDescription)"
+                return false
+            })
+        else { throw ArchiveError.validationFailed("cannot enumerate the staged tree") }
+        while walker.nextObject() != nil { found += 1 }
+        if let failure { throw ArchiveError.validationFailed("unreadable staged entry \(failure)") }
+        let distinct = Set(expected.map(\.path)).count
+        guard found == distinct else {
+            throw ArchiveError.validationFailed(
+                "staged tree has \(found) entries, the archive lists \(distinct)")
+        }
+    }
+
+    /// Per-member sizes, in listing order, from the verbose listing (`nil` for anything that is not
+    /// a regular file or whose line does not parse). The two tars disagree on the column layout —
+    /// GNU: `perms owner/group size date time name`, bsdtar: `perms links owner group size …` — so
+    /// the size column is picked by whether the second field looks like `owner/group`. An
+    /// unparseable size skips only that member's size comparison; its presence is still checked.
+    private static func tarSizes(_ archive: URL) throws -> [Int?] {
+        try tarOutput(["-tvzf", archive.path]).map { line in
+            let fields = line.split(separator: " ", omittingEmptySubsequences: true)
+            guard fields.count > 5, fields[0].first == "-" else { return nil }
+            let column = fields[1].contains("/") ? 2 : 4
+            return Int(fields[column])
+        }
+    }
+
     // MARK: - tar plumbing
 
     /// The system tar, resolved once. macOS and every mainstream Linux ship `/usr/bin/tar`
@@ -502,10 +737,15 @@ public enum SessionStorageArchiver {
     }()
 
     private static func tarListing(_ archive: URL) throws -> [String] {
+        try tarOutput(["-tzf", archive.path])
+    }
+
+    /// stdout lines of a read-only tar invocation.
+    private static func tarOutput(_ arguments: [String]) throws -> [String] {
         guard let tarURL else { throw ArchiveError.tarNotFound }
         let process = Process()
         process.executableURL = tarURL
-        process.arguments = ["-tzf", archive.path]
+        process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         // A shared pipe drains stdout and stderr together before waiting, avoiding either pipe's
         // bounded buffer stalling a large archive listing. Successful tar writes no stderr.

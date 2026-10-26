@@ -47,6 +47,13 @@ public actor TranscriptWriter {
     private let renderIndex: (any TranscriptRenderIndexPort)?
     private var renderIndexAppender: (any TranscriptRenderIndexAppending)?
     public private(set) var lastSeq: UInt64
+    /// Set by the read-only initializer only: consulted before every mutation, so the embedding
+    /// app (not this package) decides the refusal and its error type.
+    private var writeGate: (@Sendable () throws -> Void)?
+    private var isReadOnly = false
+    /// The header and events a read-only writer loaded; nil/empty for every writing writer.
+    public private(set) var loadedHeader: SessionHeader?
+    public private(set) var loadedHistory: [AgentEvent] = []
 
     /// Run this actor on its own dispatch queue instead of the shared Swift cooperative
     /// pool. Every method here does BLOCKING file I/O (`write(contentsOf:)`, and
@@ -117,9 +124,50 @@ public actor TranscriptWriter {
             initialHistory: initialHistory)
     }
 
+    /// Open an existing transcript **read-only**: no `FileHandle` for writing is ever created, no
+    /// render index is attached, and nothing on disk is touched. `append`, `appendVerbatim`,
+    /// `truncate` and `sync` run `writeGate` first and rethrow whatever it throws (the app supplies
+    /// its own typed refusal, so this package needs no dependency on it); should a gate ever
+    /// return, they still refuse with `CocoaError(.fileWriteNoPermission)`. `close()` is harmless.
+    ///
+    /// Header, history and `lastSeq` are read from the file so the writer is a faithful stand-in
+    /// for ``init(appendingTo:lastSeq:initialHistory:renderIndex:)`` when a controller is hydrated
+    /// from history. Pass `lastSeq` when the caller already holds the decoded events and wants to
+    /// skip the second read — then `loadedHeader`/`loadedHistory` stay empty.
+    public init(
+        readingFrom url: URL, lastSeq knownLastSeq: UInt64? = nil,
+        writeGate: @escaping @Sendable () throws -> Void
+    ) throws {
+        self.url = url
+        renderIndex = nil
+        renderIndexAppender = nil
+        encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        self.writeGate = writeGate
+        isReadOnly = true
+        // A read-only descriptor: opening also proves the file exists, like the appending init.
+        fileHandle = try FileHandle(forReadingFrom: url)
+        if let knownLastSeq {
+            lastSeq = knownLastSeq
+        } else {
+            let (header, events) = try TranscriptReader(url: url).read()
+            loadedHeader = header
+            loadedHistory = events
+            lastSeq = events.last?.seq ?? 0
+        }
+    }
+
+    /// Runs the injected gate, then refuses outright if this writer was opened read-only.
+    private func requireWritable() throws {
+        try writeGate?()
+        if isReadOnly { throw CocoaError(.fileWriteNoPermission) }
+    }
+
     /// Appends and returns the event re-stamped with its canonical seq.
     @discardableResult
     public func append(_ event: AgentEvent) throws -> AgentEvent {
+        try requireWritable()
         lastSeq += 1
         let canonical = event.withSeq(lastSeq)
         var line = try encoder.encode(canonical)
@@ -136,6 +184,7 @@ public actor TranscriptWriter {
     /// resumes correctly. This is the second deliberate verbatim-seq path alongside `truncate`;
     /// steady-state owned writing still goes through `append` (RUNTIME §2.1).
     public func appendVerbatim(_ event: AgentEvent) throws {
+        try requireWritable()
         var line = try encoder.encode(event)
         line.append(0x0A)
         try fileHandle.write(contentsOf: line)
@@ -151,6 +200,7 @@ public actor TranscriptWriter {
     /// the next turn continues numbering cleanly. Append-only is the steady state (RUNTIME
     /// §2.1); this is the one deliberate, user-initiated rewrite.
     public func truncate(to events: [AgentEvent], header: SessionHeader? = nil) throws {
+        try requireWritable()
         let headerLine: Data
         if let header {
             headerLine = try encoder.encode(header)
@@ -190,6 +240,7 @@ public actor TranscriptWriter {
     /// Durability point — called at turn boundaries and approval persistence
     /// (RUNTIME open-Q #2: batched fsync).
     public func sync() throws {
+        try requireWritable()
         try fileHandle.synchronize()
         do {
             try renderIndexAppender?.sync()

@@ -79,8 +79,10 @@ public enum NucleicHeadless {
         let locations = preflight.locations
         NucleicPaths.install(locations)
 
+        let dataRootVerdict = DataRootFormatVersion.verdict(forDataRoot: locations.dataRoot)
         let database = try GRDBMetadataStore(
-            path: support.appendingPathComponent("nucleic.sqlite").path)
+            path: support.appendingPathComponent("nucleic.sqlite").path,
+            readOnly: dataRootVerdict.isReadOnly)
         let worktrees = GitWorktreeManager()
         let transcriptsDir = locations.sessions
         let approvalServerRegistry = ApprovalServerRegistry()

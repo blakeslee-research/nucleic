@@ -3993,7 +3993,8 @@ struct SessionDetailView: View {
                     placeholder: isArchived ? "Unarchive to send messages…"
                         : remoteTyping.map { "\(typerName($0)) is typing…" } ?? "Message the agent…",
                     submitMode: submitMode,
-                    isEnabled: session != nil && !isArchived && remoteTyping == nil,
+                    isEnabled: session != nil && !isArchived && remoteTyping == nil
+                        && store.dataRootReadOnlyNotice == nil,
                     height: $composerHeight, onSend: { _ in send() },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
@@ -4005,6 +4006,7 @@ struct SessionDetailView: View {
                         ? { stepSessionIntelligence($0) } : nil,
                     modelOverride: composerModelOverride)
                     .frame(height: composerHeight)
+                    .help(store.dataRootReadOnlyNotice ?? "")
                     .padding(8)
                     .background(AppTheme.composerFill, in: .rect(cornerRadius: 8))
                     // Light up the field's border while a file/image drag hovers it.
@@ -4215,16 +4217,18 @@ struct SessionDetailView: View {
                         SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
-                    .help(routedRouteAvailable
+                    .help(store.dataRootReadOnlyNotice ?? (routedRouteAvailable
                         ? (isBusy
                             ? "Queue this message — it sends when the agent finishes its turn"
                             : isMonitoring
                                 ? "Send now — this chat is still watching in the background"
                                 : submitMode.detail)
-                        : quotaHoldNote)
+                        : quotaHoldNote))
                     // Locked while another device is typing here — the mesh-wide "one typer
-                    // per session" contract, matching the disabled field beside it.
-                    .disabled(!canSend || remoteTyping != nil)
+                    // per session" contract, matching the disabled field beside it. Also locked
+                    // in a data root a newer build advanced (the help text carries the notice).
+                    .disabled(!canSend || remoteTyping != nil
+                        || store.dataRootReadOnlyNotice != nil)
                 }
             }
             Divider()

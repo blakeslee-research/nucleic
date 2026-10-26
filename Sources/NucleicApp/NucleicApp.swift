@@ -86,8 +86,10 @@ struct NucleicApp: App {
         MainThreadHangReporter.shared.start()
 
         do {
+            let dataRootVerdict = DataRootFormatVersion.verdict(forDataRoot: locations.dataRoot)
             let database = try GRDBMetadataStore(
-                path: support.appendingPathComponent("nucleic.sqlite").path)
+                path: support.appendingPathComponent("nucleic.sqlite").path,
+                readOnly: dataRootVerdict.isReadOnly)
             let worktrees = GitWorktreeManager()
             let transcriptsDir = locations.sessions
             // Shared approval-server registry: sessions that share a Nucleic Control container share

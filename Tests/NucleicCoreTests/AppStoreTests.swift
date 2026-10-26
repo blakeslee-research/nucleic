@@ -2005,6 +2005,11 @@ struct AppStoreTests {
     /// off: a live controller (however idle the chat), and the nil-interval default the
     /// Optimized-storage role leaves in place.
     @Test func sessionStorageCompressionPacksIdleChatsAndOpenRestores() async throws {
+        // Archive mutations are off by default (SessionStorageContainmentTests); this test is
+        // the one that keeps the compress/unpack code itself covered, so it opts in. The
+        // process-wide domain, not a task-local: the open path hydrates on detached tasks.
+        UserDefaults.standard.set(true, forKey: SessionStorageSettings.archiveMutationsKey)
+        defer { UserDefaults.standard.removeObject(forKey: SessionStorageSettings.archiveMutationsKey) }
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
@@ -2111,6 +2116,8 @@ struct AppStoreTests {
     /// stopping at the per-sweep cap, so a backlog drains in one press instead of over hours. The
     /// chats themselves survive: every sidebar row is still there afterwards.
     @Test func manualReclamationDrainsCompressionBacklogTheBackgroundSweepSkips() async throws {
+        UserDefaults.standard.set(true, forKey: SessionStorageSettings.archiveMutationsKey)
+        defer { UserDefaults.standard.removeObject(forKey: SessionStorageSettings.archiveMutationsKey) }
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
@@ -2192,6 +2199,8 @@ struct AppStoreTests {
     }
 
     @Test func runtimePruneMigratesHistoricStorageAndSkipsUnsafeSessions() async throws {
+        UserDefaults.standard.set(true, forKey: SessionStorageSettings.archiveMutationsKey)
+        defer { UserDefaults.standard.removeObject(forKey: SessionStorageSettings.archiveMutationsKey) }
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let db = try GRDBMetadataStore(path: nil)
@@ -2272,6 +2281,8 @@ struct AppStoreTests {
     }
 
     @Test func archiveSlimSweepRewritesLegacyArchivesOnceAndWritesMarker() async throws {
+        UserDefaults.standard.set(true, forKey: SessionStorageSettings.archiveMutationsKey)
+        defer { UserDefaults.standard.removeObject(forKey: SessionStorageSettings.archiveMutationsKey) }
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let db = try GRDBMetadataStore(path: nil)
@@ -2411,6 +2422,9 @@ struct AppStoreTests {
     /// Retention on a full-storage ("All Copies") Mac: the same expired archived chat is
     /// compressed in place instead of deleted — the row survives, the data stays recoverable.
     @Test func retentionCompressesInsteadOfDeletingOnFullStorage() async throws {
+        // Archive mutations are off by default; opt in so the compress branch stays covered.
+        UserDefaults.standard.set(true, forKey: SessionStorageSettings.archiveMutationsKey)
+        defer { UserDefaults.standard.removeObject(forKey: SessionStorageSettings.archiveMutationsKey) }
         let repo = try await GitTestRepo()
         defer { repo.cleanup() }
         let dbPath = (repo.container as NSString).appendingPathComponent("nucleic.sqlite")
