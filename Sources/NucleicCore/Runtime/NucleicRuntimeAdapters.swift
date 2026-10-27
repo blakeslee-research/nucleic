@@ -111,4 +111,24 @@ public struct NucleicLogSink: HydrangeaLogSink {
         case .error: logger.error("\(message, privacy: .public)")
         }
     }
+
+    // MARK: Diagnostic routing (A3)
+
+    /// A typed health event, routed straight to the persistent ``ProxyHealthLog``. This is a
+    /// separate route from ``log(_:_:)``: prose is never parsed back into an event, and the event
+    /// carries only the log's typed, redacted fields. Never blocks; a failing log drops the event.
+    public func diagnostic(_ event: ProxyHealthEvent, to log: ProxyHealthLog = .shared) {
+        log.record(event)
+    }
+
+    /// A line a sandbox bridge wrote for its health probe (``ProxyHealthBridgeLine``), routed for
+    /// `container`. Returns false, recording nothing, for a line that is not a valid bridge line.
+    @discardableResult
+    public func diagnosticBridgeLine(
+        _ line: String, container: String, to log: ProxyHealthLog = .shared
+    ) -> Bool {
+        guard let event = ProxyHealthBridgeLine.parse(line, container: container) else { return false }
+        log.record(event)
+        return true
+    }
 }

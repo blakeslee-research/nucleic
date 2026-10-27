@@ -1566,6 +1566,9 @@ public actor PeerClient {
                         channel = wrapped
                         mux = wrapped
                     }
+                    // Every connection and transport to this device charges one shared outbound
+                    // allowance (256 MiB per peer, 1 GiB per process); the mux forwards to its legs.
+                    channel.bindOutboundAccount(OutboundByteBudget.process.account(peer: deviceID))
                     let client = SyncClient(
                         channel: channel, identity: identity,
                         hostStaticKey: record.staticPublicKey,

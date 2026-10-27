@@ -27,6 +27,8 @@ package final class UnixSocketRelay: Sendable {
     private let vm: any VirtualMachineInstance
     private let log: Logger?
     private let state: Mutex<State>
+    /// [Nucleic vendored patch] Bounded failure counters and latency histograms (A2).
+    package let telemetry = UnixSocketRelayTelemetry()
 
     private struct State {
         var activeRelays: [String: BidirectionalRelay] = [:]
@@ -185,8 +187,19 @@ extension UnixSocketRelay {
         vm: any VirtualMachineInstance,
         log: Logger?
     ) async throws {
+        let connectionID = String(UUID().uuidString.prefix(8))
+        let dialStarted = UnixSocketRelayTelemetry.nowNanos()
         do {
-            let guestConn = try await vm.dial(port)
+            let guestConn: FileHandle
+            do {
+                guestConn = try await vm.dial(port)
+            } catch {
+                noteFailure(
+                    "dial-failure", phase: "dial", connection: connectionID, error: error,
+                    since: dialStarted, log: log)
+                throw error
+            }
+            telemetry.connectSucceeded(ms: UnixSocketRelayTelemetry.elapsedMs(since: dialStarted))
             log?.debug(
                 "initiating connection from host to guest",
                 metadata: [
@@ -219,6 +232,8 @@ extension UnixSocketRelay {
         // a half-open socket it waits on forever), and the freshly-made host socket so its fd isn't
         // leaked (closeOnDeinit is false).
         let hostPath = hostConnectionPath.path
+        let connectionID = String(UUID().uuidString.prefix(8))
+        let setupStarted = UnixSocketRelayTelemetry.nowNanos()
         let hostSocket: Socket
         do {
             let socketType = try UnixType(path: hostPath)
@@ -227,6 +242,9 @@ extension UnixSocketRelay {
                 closeOnDeinit: false
             )
         } catch {
+            noteFailure(
+                "socket-create-failure", phase: "socket-create", connection: connectionID,
+                error: error, since: setupStarted, log: log)
             try? vsockConn.close()
             throw error
         }
@@ -237,9 +255,18 @@ extension UnixSocketRelay {
                 "hostFd": "\(hostSocket.fileDescriptor)",
                 "guestFd": "\(vsockConn.fileDescriptor)",
             ])
+        let connectStarted = UnixSocketRelayTelemetry.nowNanos()
         do {
             try hostSocket.connect()
+            telemetry.connectSucceeded(
+                ms: UnixSocketRelayTelemetry.elapsedMs(since: connectStarted))
         } catch {
+            // The errno travels in the error (captured by the socket layer at the failing connect);
+            // ENOENT / ECONNREFUSED name a host listener that is gone or rebinding, EMFILE this
+            // process out of descriptors.
+            noteFailure(
+                "connect-failure", phase: "connect", connection: connectionID, error: error,
+                since: connectStarted, log: log)
             try? hostSocket.close()
             try? vsockConn.close()
             throw error
@@ -274,16 +301,166 @@ extension UnixSocketRelay {
             $0.activeRelays[relayID] = relay
         }
 
+        let relayStarted = UnixSocketRelayTelemetry.nowNanos()
         do {
             try relay.start()
         } catch {
-            state.withLock { $0.activeRelays[relayID] = nil }
+            let active = state.withLock { s -> Int in
+                s.activeRelays[relayID] = nil
+                return s.activeRelays.count
+            }
+            noteFailure(
+                "relay-start-failure", phase: "relay-start", connection: String(relayID.prefix(8)),
+                error: error, since: relayStarted, log: log, active: active)
             throw error
         }
+        telemetry.relayStarted(active: state.withLock { $0.activeRelays.count })
 
         Task {
             await relay.waitForCompletion()
-            state.withLock { $0.activeRelays[relayID] = nil }
+            let active = state.withLock { s -> Int in
+                s.activeRelays[relayID] = nil
+                return s.activeRelays.count
+            }
+            telemetry.relayCompleted(
+                active: active, lifetimeMs: UnixSocketRelayTelemetry.elapsedMs(since: relayStarted))
+        }
+    }
+
+    /// [Nucleic vendored patch] Counts a failure and logs it (rate limited per kind) with the
+    /// phase, connection, errno, elapsed time and the relays active at that moment.
+    private func noteFailure(
+        _ kind: String, phase: String, connection: String, error: Error, since: UInt64,
+        log: Logger?, active: Int? = nil
+    ) {
+        let count = active ?? state.withLock { $0.activeRelays.count }
+        if let line = telemetry.failure(
+            kind: kind, phase: phase, connection: connection, port: port, error: error,
+            elapsedMs: UnixSocketRelayTelemetry.elapsedMs(since: since), activeRelays: count)
+        {
+            log?.warning("\(line)")
+        }
+    }
+}
+
+// MARK: - [Nucleic vendored patch] Pressure telemetry (A2)
+//
+// Observation only: nothing here changes what the relay accepts, dials or retries. The relay is the
+// host half of the guest -> host control and token-proxy path, so a connect that fails here is the
+// "Unix connect failure" the app-side admission counters never see. Everything is bounded: counters
+// are keyed by a closed set of kinds, errno values by a table capped at `errnoCapacity`, latencies
+// by a fixed histogram, and failure log lines by a per-kind window.
+
+package struct UnixSocketRelayTelemetrySnapshot: Sendable, Equatable {
+    package var started: UInt64 = 0
+    package var completed: UInt64 = 0
+    package var activeRelays: Int = 0
+    package var peakActiveRelays: Int = 0
+    /// kind -> count, e.g. "connect-failure", "dial-failure", "socket-create-failure", "relay-start-failure".
+    package var failures: [String: UInt64] = [:]
+    /// "kind:errno" -> count, at most `UnixSocketRelayTelemetry.errnoCapacity` keys plus "overflow".
+    package var errnos: [String: UInt64] = [:]
+    /// Connect latency bucket counts, bounds in `UnixSocketRelayTelemetry.boundsMs` plus overflow.
+    package var connectLatency: [UInt64] = []
+    /// Relay lifetime bucket counts, same bounds.
+    package var relayLifetime: [UInt64] = []
+}
+
+package final class UnixSocketRelayTelemetry: Sendable {
+    package static let errnoCapacity = 16
+    package static let boundsMs: [Double] = [1, 5, 10, 50, 100, 500, 1_000, 5_000, 30_000, 300_000]
+    private static let logBurst = 5
+    private static let logWindowSeconds: UInt64 = 60
+
+    private struct State {
+        var snapshot = UnixSocketRelayTelemetrySnapshot(
+            connectLatency: Array(repeating: 0, count: UnixSocketRelayTelemetry.boundsMs.count + 1),
+            relayLifetime: Array(repeating: 0, count: UnixSocketRelayTelemetry.boundsMs.count + 1))
+        var logWindows: [String: (start: UInt64, emitted: Int, suppressed: Int)] = [:]
+    }
+
+    private let state = Mutex<State>(.init())
+
+    package init() {}
+
+    package static func nowNanos() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
+
+    package static func elapsedMs(since start: UInt64) -> Double {
+        let end = nowNanos()
+        return end >= start ? Double(end - start) / 1_000_000 : 0
+    }
+
+    /// The errno an error carries, when it carries one. Taken from the error value (the socket
+    /// layer reads `errno` at the failing call), never from the thread's `errno` here.
+    package static func errno(of error: Error) -> Int32? {
+        if let socket = error as? SocketError, case .withErrno(_, let code) = socket { return code }
+        if let posix = error as? POSIXError { return posix.code.rawValue }
+        let ns = error as NSError
+        return ns.domain == NSPOSIXErrorDomain ? Int32(truncatingIfNeeded: ns.code) : nil
+    }
+
+    private static func bucket(_ ms: Double) -> Int {
+        for (i, bound) in boundsMs.enumerated() where ms <= bound { return i }
+        return boundsMs.count
+    }
+
+    package func relayStarted(active: Int) {
+        state.withLock {
+            $0.snapshot.started += 1
+            $0.snapshot.activeRelays = active
+            $0.snapshot.peakActiveRelays = max($0.snapshot.peakActiveRelays, active)
+        }
+    }
+
+    package func relayCompleted(active: Int, lifetimeMs: Double) {
+        state.withLock {
+            $0.snapshot.completed += 1
+            $0.snapshot.activeRelays = active
+            $0.snapshot.relayLifetime[Self.bucket(lifetimeMs)] += 1
+        }
+    }
+
+    package func connectSucceeded(ms: Double) {
+        state.withLock { $0.snapshot.connectLatency[Self.bucket(ms)] += 1 }
+    }
+
+    package func snapshot() -> UnixSocketRelayTelemetrySnapshot { state.withLock { $0.snapshot } }
+
+    /// Counts a failure and returns the line to log (nil when this kind's window is spent).
+    package func failure(
+        kind: String, phase: String, connection: String, port: UInt32, error: Error,
+        elapsedMs: Double, activeRelays: Int
+    ) -> String? {
+        let code = Self.errno(of: error)
+        let now = Self.nowNanos() / 1_000_000_000
+        return state.withLock { s -> String? in
+            s.snapshot.failures[kind, default: 0] += 1
+            let key = "\(kind):\(code.map(String.init) ?? "none")"
+            if s.snapshot.errnos[key] != nil || s.snapshot.errnos.count < Self.errnoCapacity {
+                s.snapshot.errnos[key, default: 0] += 1
+            } else {
+                s.snapshot.errnos["overflow", default: 0] += 1
+            }
+            var window = s.logWindows[kind] ?? (start: now, emitted: 0, suppressed: 0)
+            var swallowed = 0
+            if now &- window.start >= Self.logWindowSeconds {
+                swallowed = window.suppressed
+                window = (start: now, emitted: 0, suppressed: 0)
+            }
+            guard window.emitted < Self.logBurst else {
+                window.suppressed += 1
+                s.logWindows[kind] = window
+                return nil
+            }
+            window.emitted += 1
+            s.logWindows[kind] = window
+            let domain = (error as NSError).domain
+            var line =
+                "relay-telemetry kind=\(kind) phase=\(phase) conn=\(connection) vport=\(port)"
+                + " error_domain=\(domain) errno=\(code.map(String.init) ?? "none")"
+                + " elapsed_ms=\(Int(elapsedMs.rounded())) active_relays=\(activeRelays)"
+            if swallowed > 0 { line += " suppressed_before=\(swallowed)" }
+            return line
         }
     }
 }

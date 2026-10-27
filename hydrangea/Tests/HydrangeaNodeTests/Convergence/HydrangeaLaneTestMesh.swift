@@ -174,10 +174,21 @@ actor LaneTestLink {
 
     func setPartitioned(_ value: Bool) { partitioned = value }
 
+    /// What a test does to the wire: each frame the owner sends is replaced by the frames this
+    /// returns (none drops it, several re-cut it, an edited copy forges it). Nil: frames pass.
+    private var frameFilter: (@Sendable (LaneFrame) -> [LaneFrame])?
+    /// Every frame the standby was handed, after the filter, in order.
+    private(set) var delivered: [LaneFrame] = []
+
+    func setFrameFilter(_ filter: (@Sendable (LaneFrame) -> [LaneFrame])?) { frameFilter = filter }
+
     func deliver(_ frame: LaneFrame) async -> Bool {
         guard !partitioned, let standby else { return false }
-        framesDelivered += 1
-        await standby.receive(frame, from: LaneTestMesh.ownerID)
+        for frame in frameFilter?(frame) ?? [frame] {
+            framesDelivered += 1
+            delivered.append(frame)
+            await standby.receive(frame, from: LaneTestMesh.ownerID)
+        }
         return true
     }
 

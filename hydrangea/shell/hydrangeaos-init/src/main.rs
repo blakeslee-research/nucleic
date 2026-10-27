@@ -13,6 +13,8 @@
 //!
 //! In the VM desktop flavor systemd stays PID 1 and this binary runs as a role unit.
 
+mod inode_cap;
+
 use std::env;
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -106,6 +108,10 @@ fn main() {
             }
         }
     }
+
+    // Keeps the guest's cached-inode count under a cap so virtio-fs releases host descriptors
+    // (see inode_cap.rs); best-effort, never affects the primary command.
+    inode_cap::spawn();
 
     let want_bridge = env::var("HYDRANGEAOS_BRIDGE").ok().as_deref() == Some("1");
     let mut bridge = if want_bridge { spawn_bridge() } else { None };

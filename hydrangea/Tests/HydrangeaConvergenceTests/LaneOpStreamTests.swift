@@ -481,4 +481,29 @@ struct LaneOpStreamTests {
             #expect(LaneReplica.contained(bad, in: root) == nil, "\(bad)")
         }
     }
+
+    // MARK: - B5 (D14): a parked edit is not carried by the restart's reset
+
+    @Test func aRestartedOwnerResetsTheLanesVersionOfAParkedEditNotTheEdit() async throws {
+        var pair = try await Self.pair { repo in try repo.write("a.txt", "lane\n") }
+        defer { pair.repo.cleanup() }
+        Self.pump(pair.publisher.attach(peer: "standby", request: Self.request(cursor: nil), now: Self.at), &pair)
+        let laneEntry = try #require(pair.publisher.capturer.entries["a.txt"])
+        try pair.repo.write("a.txt", "an edit the lock holder must not see\n")
+        var restarted = LanePublisher(
+            subject: Self.subject, writerDeviceID: "owner", ownerGeneration: 1, sealer: Self.sealer,
+            capturer: LaneCapturer(root: pair.repo.root, key: Self.key),
+            log: LaneOpLog(epoch: 200))
+        var parked: [String: LaneEntry?] = [:]
+        parked.updateValue(laneEntry, forKey: "a.txt")
+        restarted.seed(await LaneCapturer.list(root: pair.repo.root), retaining: parked)
+        pair.publisher = restarted
+        #expect(pair.publisher.log.heldBytes == 0)
+        Self.pump(
+            pair.publisher.attach(
+                peer: "standby", request: Self.request(cursor: pair.replica.cursor), now: Self.at),
+            &pair)
+        #expect(pair.file("a.txt") == Data("lane\n".utf8))
+        #expect(pair.replica.treeID == pair.publisher.treeID)
+    }
 }

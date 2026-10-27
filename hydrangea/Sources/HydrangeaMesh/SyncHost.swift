@@ -65,6 +65,9 @@ public actor SyncHost {
     /// 16x under the limit, so paced bulk traffic alone can never reach the cutoff.
     public static let defaultBulkBacklogHighWater = 8 * 1024 * 1024
     private let outboundBacklogLimit: Int
+    /// The outbound byte allowances every accepted connection charges (per peer device, and for
+    /// the whole process). Tests inject their own.
+    private let budget: OutboundByteBudget
     private let outboundBacklogStallWindow: Duration
     private let bulkBacklogHighWater: Int
     /// An owning node supplies an explicit policy. Legacy callers omit it and retain the ambient
@@ -162,8 +165,10 @@ public actor SyncHost {
         refusesV2Offers: Bool? = nil,
         outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit,
         outboundBacklogStallWindow: Duration = SyncHost.defaultOutboundBacklogStallWindow,
-        bulkBacklogHighWater: Int = SyncHost.defaultBulkBacklogHighWater
+        bulkBacklogHighWater: Int = SyncHost.defaultBulkBacklogHighWater,
+        budget: OutboundByteBudget = .process
     ) {
+        self.budget = budget
         self.identity = identity
         self.bridge = bridge
         self.store = store
@@ -247,7 +252,7 @@ public actor SyncHost {
             refusesV2Offers: refusesV2Offers,
             outboundBacklogLimit: outboundBacklogLimit,
             outboundStallWindow: outboundBacklogStallWindow,
-            bulkHighWater: bulkBacklogHighWater)
+            bulkHighWater: bulkBacklogHighWater, budget: budget)
         Task { await handler.run() }
     }
 

@@ -29,9 +29,17 @@ public protocol FrameChannel: AnyObject, Sendable {
     /// channel that reports here (the relay WebSocket) is counted in the queue totals without
     /// engaging back-pressure. A channel that reports `outboundBacklogBytes` need not report here.
     var diagnosticBufferedBytes: Int? { get }
+    /// Charge this channel's write queue to `account` (the peer device's shared outbound byte
+    /// allowance) from now on: bytes already pending move onto it, and `send` / the transport's
+    /// completion keep it current. Channels that own an `OutboundBacklog` forward to
+    /// `OutboundBacklog.bind(_:)`; wrappers (Multipath) forward to the legs they hold.
+    func bindOutboundAccount(_ account: OutboundByteAccount)
 }
 
 extension FrameChannel {
+    /// Default: a channel has no write-queue accounting to bind. Leaf channels with a backlog
+    /// override this.
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {}
     /// Default: a channel doesn't know its transport. Host-accepted channels override this.
     public var transport: SyncTransportHint? { nil }
     /// Default: a channel doesn't track its write queue. Host-accepted channels override this.
@@ -42,13 +50,54 @@ extension FrameChannel {
 
 /// The write-queue byte count behind `FrameChannel.outboundBacklogBytes`: `enqueued` when a frame
 /// is handed to the transport, `written` from the transport's completion for that frame.
+///
+/// Once bound to an ``OutboundByteAccount`` every pending byte is also charged there as in-flight,
+/// so the peer/process budget sees what the transport still holds. `close()` releases whatever is
+/// still pending: a dead connection never reports its completions, and would leak budget otherwise.
 public final class OutboundBacklog: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = 0
+    private var account: OutboundByteAccount?
+    private var closed = false
 
     public init() {}
 
     public var bytes: Int { lock.withLock { pending } }
-    public func enqueued(_ count: Int) { lock.withLock { pending += count } }
-    public func written(_ count: Int) { lock.withLock { pending = max(0, pending - count) } }
+
+    public func enqueued(_ count: Int) {
+        lock.withLock {
+            // A closed backlog holds nothing: no completion will ever come for a late frame.
+            guard !closed else { return }
+            pending += count
+            account?.addInFlight(count)
+        }
+    }
+
+    public func written(_ count: Int) {
+        lock.withLock {
+            let released = min(max(0, count), pending)
+            pending -= released
+            account?.removeInFlight(released)
+        }
+    }
+
+    /// Charges this backlog to `account`, moving the bytes already pending off any previous one.
+    public func bind(_ account: OutboundByteAccount) {
+        lock.withLock {
+            guard !closed, self.account !== account else { return }
+            self.account?.removeInFlight(pending)
+            self.account = account
+            account.addInFlight(pending)
+        }
+    }
+
+    /// Releases everything still pending back to the bound account and stops charging. Idempotent.
+    public func close() {
+        lock.withLock {
+            guard !closed else { return }
+            closed = true
+            account?.removeInFlight(pending)
+            pending = 0
+        }
+    }
 }

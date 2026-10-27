@@ -180,6 +180,10 @@ final class OnceResult: @unchecked Sendable {
 public protocol RelayRoomSocket: AnyObject, Sendable {
     func messages() -> AsyncStream<RelayWebSocket.Message>
     func send(_ data: Data)
+    /// `send`, then `onWritten` exactly once when the socket is done with the message: written, or
+    /// abandoned because the socket failed or closed. Callers charge their outbound byte budget at
+    /// `send` and release it here, so every path — including a dead socket — must call it.
+    func send(_ data: Data, onWritten: (@Sendable () -> Void)?)
     func close()
     /// Bytes handed to `send` that the socket has not finished writing, or nil when it cannot
     /// tell. Diagnostics only (the queue totals); nothing gates on it.
@@ -188,6 +192,12 @@ public protocol RelayRoomSocket: AnyObject, Sendable {
 
 extension RelayRoomSocket {
     public var outboundBufferedBytes: Int? { nil }
+
+    /// Default for sockets with no write queue (test fakes): the message is "written" on return.
+    public func send(_ data: Data, onWritten: (@Sendable () -> Void)?) {
+        send(data)
+        onWritten?()
+    }
 }
 
 /// A connected relay WebSocket: ordered sends, an inbound message stream, and a keepalive
@@ -217,10 +227,16 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     private let task: URLSessionWebSocketTask
     private let inbound: AsyncStream<Message>
     private let inboundContinuation: AsyncStream<Message>.Continuation
-    private let outboundContinuation: AsyncStream<Data>.Continuation
-    /// Payload bytes in the unbounded outbound stream or in flight in `task.send`. Counts only:
-    /// nothing reads it to defer, gate or drop (relay back-pressure is M4's later work).
+    private let outboundContinuation: AsyncStream<OutboundWrite>.Continuation
+    /// Payload bytes in the outbound stream or in flight in `task.send` (diagnostics). The
+    /// callers' own byte budget is charged through each write's `onWritten`.
     private let outboundBacklog: OutboundBacklog
+
+    /// One queued binary message and the caller's completion for it.
+    private struct OutboundWrite: Sendable {
+        let data: Data
+        let onWritten: (@Sendable () -> Void)?
+    }
     private var writerTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -280,27 +296,30 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
         inbound = AsyncStream(bufferingPolicy: .unbounded) { inCont = $0 }
         inboundContinuation = inCont
 
-        var outCont: AsyncStream<Data>.Continuation!
-        let outbound = AsyncStream<Data>(bufferingPolicy: .unbounded) { outCont = $0 }
+        var outCont: AsyncStream<OutboundWrite>.Continuation!
+        let outbound = AsyncStream<OutboundWrite>(bufferingPolicy: .unbounded) { outCont = $0 }
         outboundContinuation = outCont
         let backlog = OutboundBacklog()
         outboundBacklog = backlog
 
-        // Single writer so wire order matches send order (the Noise nonce sequence).
+        // Single writer so wire order matches send order (the Noise nonce sequence). It is never
+        // cancelled: after a failure or `close()` it keeps draining and completes every remaining
+        // write without sending, because each `onWritten` releases bytes from the callers' budget.
         writerTask = Task { [task] in
-            for await data in outbound {
-                do {
-                    try await task.send(.data(data))
-                    backlog.written(data.count)
-                } catch {
-                    // Nothing consumes the stream after this, so frames sent from here on stay
-                    // counted and the footprint line shows the pile-up.
-                    backlog.written(data.count)
-                    let line = "relay socket writer stopped: \(Self.describe(error)); "
-                        + "buffered \(backlog.bytes) bytes"
-                    relaySocketLog.notice("\(line, privacy: .public)")
-                    break
+            var failed = false
+            for await write in outbound {
+                if !failed {
+                    do {
+                        try await task.send(.data(write.data))
+                    } catch {
+                        failed = true
+                        let line = "relay socket writer stopped: \(Self.describe(error)); "
+                            + "buffered \(backlog.bytes) bytes"
+                        relaySocketLog.notice("\(line, privacy: .public)")
+                    }
                 }
+                backlog.written(write.data.count)
+                write.onWritten?()
             }
         }
         receiveTask = Task { [weak self, task] in
@@ -386,9 +405,16 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public func messages() -> AsyncStream<Message> { inbound }
 
     /// Enqueue one binary message (ordered, non-blocking).
-    public func send(_ data: Data) {
+    public func send(_ data: Data) { send(data, onWritten: nil) }
+
+    /// Enqueue one binary message; `onWritten` runs once after `task.send` returns, or without a
+    /// send when the socket has failed or closed.
+    public func send(_ data: Data, onWritten: (@Sendable () -> Void)?) {
         outboundBacklog.enqueued(data.count)
-        if case .terminated = outboundContinuation.yield(data) { outboundBacklog.written(data.count) }
+        if case .terminated = outboundContinuation.yield(OutboundWrite(data: data, onWritten: onWritten)) {
+            outboundBacklog.written(data.count)
+            onWritten?()
+        }
     }
 
     /// Payload bytes handed to `send` and not yet written by the socket (diagnostics only).
@@ -420,7 +446,8 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public func close() {
         pingTask?.cancel()
         receiveTask?.cancel()
-        writerTask?.cancel()
+        // The writer is left running: it drains what is queued, completing each write unsent now
+        // that `task.cancel` below fails them.
         outboundContinuation.finish()
         inboundContinuation.finish()
         task.cancel(with: .goingAway, reason: nil)
@@ -565,11 +592,21 @@ public final class RelayWebSocket: RelayRoomSocket, @unchecked Sendable {
     public func messages() -> AsyncStream<Message> { inbound }
 
     /// Enqueue one binary message (ordered, non-blocking — NIO serializes channel writes).
-    public func send(_ data: Data) {
+    public func send(_ data: Data) { send(data, onWritten: nil) }
+
+    /// Enqueue one binary message; `onWritten` runs when NIO completes the write — on success and
+    /// on failure (a closed or errored channel fails the promise), so it always fires.
+    public func send(_ data: Data, onWritten: (@Sendable () -> Void)?) {
         let frame = WebSocketFrame(
             fin: true, opcode: .binary, maskKey: .random(),
             data: channel.allocator.buffer(bytes: data))
-        channel.writeAndFlush(frame, promise: nil)
+        guard let onWritten else {
+            channel.writeAndFlush(frame, promise: nil)
+            return
+        }
+        let promise = channel.eventLoop.makePromise(of: Void.self)
+        promise.futureResult.whenComplete { _ in onWritten() }
+        channel.writeAndFlush(frame, promise: promise)
     }
 
     /// Enqueue one text message (relay control plane — presence/register/wake, never E2EE
@@ -699,6 +736,8 @@ public final class RelayFrameChannel: FrameChannel, @unchecked Sendable {
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
     private var pumpTask: Task<Void, Never>?
+    /// Framed bytes handed to the socket and not yet written; charged to the bound peer account.
+    private let backlog = OutboundBacklog()
 
     /// Trade the membership token for a connection token and open the room WebSocket.
     public static func dial(
@@ -746,19 +785,31 @@ public final class RelayFrameChannel: FrameChannel, @unchecked Sendable {
                     }
                 }
             }
+            // The socket is gone: no completion will come for what it still held.
+            self?.backlog.close()
             self?.continuation.finish()
         }
     }
 
     public func frames() -> AsyncStream<Data> { stream }
 
-    public func send(_ frame: Data) { socket.send(WireFraming.frame(frame)) }
+    public func send(_ frame: Data) {
+        let framed = WireFraming.frame(frame)
+        let count = framed.count
+        backlog.enqueued(count)
+        socket.send(framed, onWritten: { [backlog] in backlog.written(count) })
+    }
+
+    public var outboundBacklogBytes: Int? { backlog.bytes }
 
     public var diagnosticBufferedBytes: Int? { socket.outboundBufferedBytes }
+
+    public func bindOutboundAccount(_ account: OutboundByteAccount) { backlog.bind(account) }
 
     public func close() {
         pumpTask?.cancel()
         socket.close()
+        backlog.close()
         continuation.finish()
     }
 }

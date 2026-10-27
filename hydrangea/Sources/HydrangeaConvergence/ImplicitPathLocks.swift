@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// What a lock authority answered a non-waiting acquire of one path (B5 phase 4).
 public enum ImplicitLockOutcome: Sendable, Equatable {
@@ -28,6 +33,112 @@ public protocol ImplicitLockPort: Sendable {
 
 public extension ImplicitLockPort {
     func holder(of path: String) async -> String? { nil }
+}
+
+/// What setting one newly parked path's local version aside found.
+public struct ParkedAside: Sendable, Equatable {
+    /// Where the verified copy is, relative to the aside root (`<directory>/<path>`); nil when
+    /// there is none: the edit deleted the path, or the copy failed (`failure`).
+    public var location: String?
+    /// SHA-256 of the local version when it was parked; nil when the path was gone or unreadable.
+    public var localDigest: String?
+    /// Why no verified copy was made. The edit stays parked (withholding destroys nothing on this
+    /// host) and the failure is surfaced with it.
+    public var failure: String?
+
+    public init(location: String? = nil, localDigest: String? = nil, failure: String? = nil) {
+        self.location = location
+        self.localDigest = localDigest
+        self.failure = failure
+    }
+}
+
+/// What the checkout holds at a path, as a restore compares it with the lane's version.
+public enum ParkedLocalVersion: Sendable, Equatable {
+    case absent
+    /// A file or symlink: the digest of its bytes (a symlink: of its target).
+    case present(digest: String, executable: Bool, symlink: Bool)
+    /// Anything else (a directory now, an unreadable file): not proof of a revert.
+    case unreadable
+}
+
+/// One parked edit as `parked.json` keeps it.
+public struct ParkedRecord: Codable, Sendable, Equatable {
+    public var path: String
+    public var since: Date
+    public var lastAsked: Date
+    public var holder: String?
+    /// The lane's entry for the path when it was parked, from the owner's shadow; nil for a file
+    /// only the edit created.
+    public var laneEntry: LaneEntry?
+    public var localDigest: String?
+    public var aside: String?
+    public var asideFailed: String?
+}
+
+/// The parked set on disk (`<durabilityStoreRoot>/convergence/parked/<namespace>/parked.json`),
+/// written whole and atomically on every park, grant, discard and unpark, so an owner that is
+/// killed with an edit parked still knows it is parked when it comes back (D14).
+public struct ParkedEditStore: Sendable {
+    public static let fileName = "parked.json"
+
+    private struct File: Codable {
+        var version = 1
+        var parked: [ParkedRecord]
+    }
+
+    public let directory: URL
+
+    public init(directory: URL) { self.directory = directory }
+
+    public var url: URL { directory.appendingPathComponent(Self.fileName) }
+
+    /// The records on disk. A missing file is none. A file that cannot be read or decoded is moved
+    /// aside (never deleted) and reported, and the set starts empty.
+    public func load() -> (records: [ParkedRecord], problem: String?) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return ([], nil) }
+        do {
+            let data = try Data(contentsOf: url)
+            return (try JSONDecoder().decode(File.self, from: data).parked, nil)
+        } catch {
+            let stamp = Int(Date().timeIntervalSince1970 * 1000)
+            let aside = directory.appendingPathComponent("\(Self.fileName).unreadable-\(stamp)")
+            try? FileManager.default.moveItem(at: url, to: aside)
+            return ([], "parked.json unreadable (\(error)); kept as \(aside.lastPathComponent)")
+        }
+    }
+
+    /// Replaces the file with `records`: temp file, fsync, rename, fsync of the directory.
+    public func save(_ records: [ParkedRecord]) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(File(parked: records.sorted { $0.path < $1.path }))
+        let temp = directory.appendingPathComponent(
+            ".\(Self.fileName).tmp-\(UUID().uuidString.prefix(8))")
+        guard FileManager.default.createFile(atPath: temp.path, contents: nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            let handle = try FileHandle(forWritingTo: temp)
+            defer { try? handle.close() }
+            try handle.write(contentsOf: data)
+            try handle.synchronize()
+        } catch {
+            try? FileManager.default.removeItem(at: temp)
+            throw error
+        }
+        guard rename(temp.path, url.path) == 0 else {
+            let code = errno
+            try? FileManager.default.removeItem(at: temp)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+        let fd = open(directory.path, O_RDONLY)
+        if fd >= 0 {
+            _ = fsync(fd)
+            _ = close(fd)
+        }
+    }
 }
 
 /// Phase 4's implicit device-user locks (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §3.3).
@@ -86,12 +197,22 @@ public actor ImplicitPathLocks {
         /// The device or session the denied answer named; nil when none was named (no authority
         /// answered, or the port cannot tell).
         public var holder: String?
+        /// Where the verified aside copy is, relative to the aside root; nil when there is none.
+        public var aside: String?
+        /// Why the aside copy could not be made, when it could not: the edit is still withheld,
+        /// but this host holds no verified copy of it.
+        public var asideFailed: String?
 
-        public init(path: String, since: Date, lastAsked: Date, holder: String? = nil) {
+        public init(
+            path: String, since: Date, lastAsked: Date, holder: String? = nil,
+            aside: String? = nil, asideFailed: String? = nil
+        ) {
             self.path = path
             self.since = since
             self.lastAsked = lastAsked
             self.holder = holder
+            self.aside = aside
+            self.asideFailed = asideFailed
         }
     }
 
@@ -113,12 +234,23 @@ public actor ImplicitPathLocks {
         var since: Date
         var lastAsked: Date
         var holder: String?
+        /// The lane's entry for the path when it was parked (nil: a file only the edit created).
+        var laneEntry: LaneEntry?
+        /// SHA-256 of the local version when it was parked.
+        var localDigest: String?
+        /// The verified aside copy, relative to the aside root.
+        var aside: String?
+        /// Why there is no verified aside copy.
+        var asideFailed: String?
     }
 
     private let port: any ImplicitLockPort
     private let now: @Sendable () -> Date
     private let park: @Sendable (Set<String>) async -> Void
     private let unpark: @Sendable (Set<String>) async -> Void
+    private let aside: @Sendable (Set<String>) async -> [String: ParkedAside]
+    private let localVersion: @Sendable (String) async -> ParkedLocalVersion
+    private let store: ParkedEditStore?
     private let configuration: Configuration
     private var held: [String: Date] = [:]
     private var parked: [String: Parking] = [:]
@@ -128,20 +260,98 @@ public actor ImplicitPathLocks {
     private(set) var released = 0
     private(set) var gateTimeouts = 0
 
-    /// `park` copies the local versions of newly parked paths aside; it is asked once per path
-    /// per parking. `unpark` removes those copies again, once the path is granted (the edit
-    /// streams) or discarded.
+    private var restoreTask: Task<Void, Never>?
+    /// Writes of `parked.json` that failed; the set in memory is still right.
+    public private(set) var storeFailures = 0
+    /// What the last `restoredParked` could not do (an unreadable store), for the node's log.
+    public private(set) var restoreProblem: String?
+    /// Parked paths a restore found reverted to the lane's version, and so un-parked.
+    public private(set) var restoredReverted: Set<String> = []
+
+    /// `park` is told of newly parked paths once per path per parking (the node logs it). `aside`
+    /// sets each one's local version aside (verified) and answers what it found; the parking
+    /// stands whether or not it could. `unpark` removes those copies again, once the path is
+    /// granted (the edit streams) or discarded. `store` keeps the parked set across a restart
+    /// (`restoredParked`), judged against `localVersion` when it is read back.
     public init(
         port: any ImplicitLockPort, now: @escaping @Sendable () -> Date,
         configuration: Configuration = .init(),
         park: @escaping @Sendable (Set<String>) async -> Void = { _ in },
-        unpark: @escaping @Sendable (Set<String>) async -> Void = { _ in }
+        unpark: @escaping @Sendable (Set<String>) async -> Void = { _ in },
+        aside: @escaping @Sendable (Set<String>) async -> [String: ParkedAside] = { _ in [:] },
+        localVersion: @escaping @Sendable (String) async -> ParkedLocalVersion = { _ in .unreadable },
+        store: ParkedEditStore? = nil
     ) {
         self.port = port
         self.now = now
         self.configuration = configuration
         self.park = park
         self.unpark = unpark
+        self.aside = aside
+        self.localVersion = localVersion
+        self.store = store
+    }
+
+    /// The parked set a restart must keep out of the lane's seed: each parked path with the lane's
+    /// entry for it when it was parked (nil: a file only the edit created, left out of the seed).
+    /// The first call reads `parked.json` back; a path whose checkout now equals the lane's
+    /// version (the user reverted it) is un-parked there and not returned. Later calls answer
+    /// from memory, which is then the truth.
+    public func restoredParked() async -> [String: LaneEntry?] {
+        if restoreTask == nil { restoreTask = Task { await self.restore() } }
+        await restoreTask?.value
+        var result: [String: LaneEntry?] = [:]
+        for (path, parking) in parked { result.updateValue(parking.laneEntry, forKey: path) }
+        return result
+    }
+
+    private func restore() async {
+        guard let store else { return }
+        let loaded = store.load()
+        restoreProblem = loaded.problem
+        var reverted = Set<String>()
+        for record in loaded.records where parked[record.path] == nil {
+            let local = await localVersion(record.path)
+            if Self.matches(local, laneEntry: record.laneEntry) {
+                reverted.insert(record.path)
+                continue
+            }
+            parked[record.path] = Parking(
+                since: record.since, lastAsked: record.lastAsked, holder: record.holder,
+                laneEntry: record.laneEntry, localDigest: record.localDigest,
+                aside: record.aside, asideFailed: record.asideFailed)
+        }
+        // The aside copies of a reverted edit are left where they are: the user's revert is not
+        // a reason to destroy the only copy of what they had.
+        restoredReverted = reverted
+        if !reverted.isEmpty || loaded.problem != nil { persist() }
+    }
+
+    /// Whether the checkout holds the lane's version of a path (nothing, for a path it lacks).
+    private static func matches(_ local: ParkedLocalVersion, laneEntry: LaneEntry?) -> Bool {
+        switch local {
+        case .absent: return laneEntry == nil
+        case .unreadable: return false
+        case .present(let digest, let executable, let symlink):
+            guard let laneEntry, laneEntry.digest == digest,
+                (laneEntry.kind == .symlink) == symlink
+            else { return false }
+            return symlink || laneEntry.executable == executable
+        }
+    }
+
+    /// Writes the parked set to `parked.json`. A failed write is counted, never fatal: the set in
+    /// memory is still what withholds the edits.
+    private func persist() {
+        guard let store else { return }
+        let records = parked.map { path, parking in
+            ParkedRecord(
+                path: path, since: parking.since, lastAsked: parking.lastAsked,
+                holder: parking.holder, laneEntry: parking.laneEntry,
+                localDigest: parking.localDigest, aside: parking.aside,
+                asideFailed: parking.asideFailed)
+        }
+        do { try store.save(records) } catch { storeFailures += 1 }
     }
 
     /// The paths with an edit waiting on someone else's lock, oldest parking first.
@@ -149,12 +359,16 @@ public actor ImplicitPathLocks {
         parked.map {
             ParkedEditState(
                 path: $0.key, since: $0.value.since, lastAsked: $0.value.lastAsked,
-                holder: $0.value.holder)
+                holder: $0.value.holder, aside: $0.value.aside,
+                asideFailed: $0.value.asideFailed)
         }.sorted { $0.since != $1.since ? $0.since < $1.since : $0.path < $1.path }
     }
 
     /// Whether `path` is parked now.
     public func isParked(_ path: String) -> Bool { parked[path] != nil }
+
+    /// Every path parked now, restored ones included: what a capture must leave out of the lane.
+    public func parkedPaths() -> Set<String> { Set(parked.keys) }
 
     /// Stops withholding `path` and removes its aside copies. The caller has already put the
     /// lane's version back (the node's re-seat), so the next capture finds nothing to stream.
@@ -162,6 +376,7 @@ public actor ImplicitPathLocks {
     @discardableResult
     public func discard(_ path: String) async -> Bool {
         guard parked.removeValue(forKey: path) != nil else { return false }
+        persist()
         await unpark([path])
         return true
     }
@@ -183,7 +398,13 @@ public actor ImplicitPathLocks {
     }
 
     /// The lane captured these changed paths: which of them may it stream.
-    public func authorize(_ changed: Set<String>) async -> Authorization {
+    /// `laneEntries` is asked once per call, for the paths this call newly parks, and answers the
+    /// lane's entry for each (the owner's shadow still holds it: a withheld edit leaves it as it
+    /// was); a path it omits is one the lane lacks, an edit that created the file.
+    public func authorize(
+        _ changed: Set<String>,
+        laneEntries: @Sendable (Set<String>) -> [String: LaneEntry] = { _ in [:] }
+    ) async -> Authorization {
         var result = Authorization()
         let at = now()
         var wanted: [String] = []
@@ -222,8 +443,35 @@ public actor ImplicitPathLocks {
                 result.parked.insert(path)
             }
         }
-        if !newlyParked.isEmpty { await park(newlyParked) }
-        if !granted.isEmpty { await unpark(granted) }
+        if !newlyParked.isEmpty {
+            // Durable before the copy is made: a copy of a large file takes a while, and an owner
+            // killed meanwhile must still find the edit parked.
+            let entries = laneEntries(newlyParked)
+            for path in newlyParked { parked[path]?.laneEntry = entries[path] }
+            persist()
+            let asides = await aside(newlyParked)
+            var gone = Set<String>()
+            for path in newlyParked {
+                guard var parking = parked[path] else {
+                    gone.insert(path)
+                    continue
+                }
+                if let found = asides[path] {
+                    parking.aside = found.location
+                    parking.localDigest = found.localDigest
+                    parking.asideFailed = found.failure
+                    parked[path] = parking
+                }
+            }
+            persist()
+            // Granted or discarded while the copy was made: nothing waits on it any more.
+            if !gone.isEmpty { await unpark(gone) }
+            await park(newlyParked)
+        }
+        if !granted.isEmpty {
+            persist()
+            await unpark(granted)
+        }
         return result
     }
 
@@ -277,7 +525,10 @@ public actor ImplicitPathLocks {
                 parked[path] = state
             }
         }
-        if !granted.isEmpty { await unpark(granted) }
+        if !granted.isEmpty {
+            persist()
+            await unpark(granted)
+        }
         return granted
     }
 
@@ -286,6 +537,8 @@ public actor ImplicitPathLocks {
         let paths = held.keys.sorted()
         held.removeAll()
         releasing.removeAll()
+        // The parked set leaves memory but stays in `parked.json`: the edits are still on disk
+        // and still not the lane's, so whoever serves the root next must find them parked.
         parked.removeAll()
         guard !paths.isEmpty else { return }
         released += paths.count

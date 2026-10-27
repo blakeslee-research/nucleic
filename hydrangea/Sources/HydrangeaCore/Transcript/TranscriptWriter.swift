@@ -42,7 +42,7 @@ public protocol TranscriptRenderIndexPort: Sendable {
 /// numbering too.
 public actor TranscriptWriter {
     private let url: URL
-    private let fileHandle: FileHandle
+    private var fileHandle: FileHandle
     private let encoder: JSONEncoder
     private let renderIndex: (any TranscriptRenderIndexPort)?
     private var renderIndexAppender: (any TranscriptRenderIndexAppending)?
@@ -116,8 +116,23 @@ public actor TranscriptWriter {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         renderIndexAppender = nil
+        // Settle the append boundary first (incident S1, D7): a torn final line gets its missing
+        // LF or is moved aside, so the next event never glues onto it and the render index below
+        // validates against the repaired size. A repair that could not save the torn bytes left
+        // them in place; one LF then closes them off as a single corrupt line readers skip.
+        var terminateTornLine = false
+        do {
+            TranscriptTailRepair.notice(try TranscriptTailRepair.repair(url: url), for: url)
+        } catch {
+            terminateTornLine = FileManager.default.fileExists(atPath: url.path)
+            let path = url.path
+            let reason = String(describing: error)
+            transcriptLog.error(
+                "Transcript tail repair failed \(path, privacy: .public): \(reason, privacy: .public); closing the torn line in place")
+        }
         fileHandle = try FileHandle(forWritingTo: url)
         try fileHandle.seekToEnd()
+        if terminateTornLine { try? fileHandle.write(contentsOf: Data([0x0A])) }
         self.lastSeq = lastSeq
         renderIndexAppender = renderIndex?.makeAppender(
             appendingTo: url, expectedLastSequence: lastSeq,
@@ -192,49 +207,151 @@ public actor TranscriptWriter {
         lastSeq = event.seq
     }
 
-    /// Rewrite the transcript so it ends at `events` (the session header on line 0 is
-    /// preserved verbatim, or replaced by `header` when provided — the revert path stamps the
-    /// bumped `revertEpoch` there in the same rewrite), discarding everything after — used when
-    /// the user reverts the conversation to an earlier point. Events keep their existing
-    /// canonical seqs; the append cursor is repositioned to the new end and `lastSeq` reset, so
-    /// the next turn continues numbering cleanly. Append-only is the steady state (RUNTIME
-    /// §2.1); this is the one deliberate, user-initiated rewrite.
-    public func truncate(to events: [AgentEvent], header: SessionHeader? = nil) throws {
+    /// How ``replace(keepingThroughSeq:header:boundary:refuseToDropEvents:expectedRetainedEvents:)``
+    /// treats `keepingThroughSeq`.
+    public enum ReplaceBoundary: Sendable, Equatable {
+        /// An event line with exactly that seq must exist (seq 0 keeps only line 0); the revert
+        /// path names a seq it just read, so a miss means the file is not what the caller thinks.
+        case exact
+        /// Keep every line through the last event whose seq is at or below it, however sparse the
+        /// seqs are (a mirror may hold a gap).
+        case atOrBelow
+    }
+
+    public enum ReplaceError: Error, Equatable, CustomStringConvertible {
+        /// The file has no line 0 and the caller supplied no header.
+        case missingHeader
+        /// `boundary == .exact` and no retained event line carries `seq`.
+        case boundaryNotFound(seq: UInt64, lastRetained: UInt64?)
+        /// `refuseToDropEvents` and the rewrite would discard event lines.
+        case wouldDropEvents
+
+        public var description: String {
+            switch self {
+            case .missingHeader:
+                "transcript has no header line to keep"
+            case .boundaryNotFound(let seq, let lastRetained):
+                "no event with seq \(seq) in the transcript (last retained: \(lastRetained.map(String.init) ?? "none"))"
+            case .wouldDropEvents:
+                "the transcript holds event lines the rewrite would discard"
+            }
+        }
+    }
+
+    /// Rewrite the transcript so it ends after the event line whose seq is `throughSeq`, discarding
+    /// every line after it — used when the user reverts the conversation to an earlier point. The
+    /// session header on line 0 is preserved verbatim, or replaced by `header` when provided (the
+    /// revert path stamps the bumped `revertEpoch` there in the same rewrite). Events keep their
+    /// canonical seqs; the append cursor is repositioned to the new end and `lastSeq` reset, so the
+    /// next turn continues numbering cleanly. Append-only is the steady state (RUNTIME §2.1); this
+    /// is the one deliberate, user-initiated rewrite.
+    ///
+    /// The retained range is described in **bytes** (incident S1, D10): the header line, then the
+    /// existing bytes after it through the end of the boundary line, streamed into a staged file
+    /// that ``DurableFileReplace`` renames over the transcript. Nothing is re-encoded from memory,
+    /// so a line no reader could decode that sits inside the prefix survives byte for byte, and an
+    /// empty in-memory history can never wipe the file. A failure at any point leaves the
+    /// transcript holding the old bytes or the new bytes; this writer is reattached to whichever it
+    /// is. `seq` 0 keeps only line 0. `refuseToDropEvents` makes the rewrite fail, touching
+    /// nothing, when an event line would be discarded. `expectedRetainedEvents`, when the caller
+    /// holds the decoded prefix, is checked against the events the scan retains.
+    public func replace(
+        keepingThroughSeq throughSeq: UInt64, header: SessionHeader? = nil,
+        boundary: ReplaceBoundary = .exact, refuseToDropEvents: Bool = false,
+        expectedRetainedEvents: Int? = nil
+    ) throws {
         try requireWritable()
+        let scan = try TranscriptPrefixScan.scan(
+            url: url, throughSeq: throughSeq, collectEvents: renderIndex != nil)
+        if refuseToDropEvents, scan.eventsDropped {
+            let path = url.path
+            transcriptLog.error(
+                "Transcript rewrite refused \(path, privacy: .public): it would discard event lines")
+            throw ReplaceError.wouldDropEvents
+        }
+        if boundary == .exact, throughSeq > 0, scan.lastRetainedSeq != throughSeq {
+            throw ReplaceError.boundaryNotFound(seq: throughSeq, lastRetained: scan.lastRetainedSeq)
+        }
         let headerLine: Data
         if let header {
             headerLine = try encoder.encode(header)
         } else {
-            let existing = try Data(contentsOf: url)
-            headerLine =
-                existing.firstIndex(of: 0x0A).map { existing.subdata(in: existing.startIndex..<$0) }
-                ?? existing
+            guard scan.hasHeader else { throw ReplaceError.missingHeader }
+            headerLine = scan.headerLine
         }
-        var out = headerLine
-        out.append(0x0A)
-        for event in events {
-            out.append(try encoder.encode(event))
-            out.append(0x0A)
+        if let expectedRetainedEvents, expectedRetainedEvents != scan.retainedEventCount {
+            let path = url.path
+            let retained = scan.retainedEventCount
+            transcriptLog.error(
+                "Transcript rewrite \(path, privacy: .public): the caller's history holds \(expectedRetainedEvents) event(s) but the file's prefix through seq \(throughSeq) holds \(retained); the file's bytes win")
+            assertionFailure("rewrite prefix does not match the caller's decoded events")
         }
-        try fileHandle.seek(toOffset: 0)
-        try fileHandle.write(contentsOf: out)
-        try fileHandle.truncate(atOffset: UInt64(out.count))
-        try fileHandle.synchronize()
-        lastSeq = events.last?.seq ?? 0
+
+        let source = try FileHandle(forReadingFrom: url)
+        defer { try? source.close() }
+        // Windows cannot rename over an open file; elsewhere nothing appends during the rewrite.
+        try? fileHandle.close()
+        var failure: (any Error)?
+        do {
+            try DurableFileReplace.replace(at: url) { staged in
+                var line = headerLine
+                line.append(0x0A)
+                try staged.write(contentsOf: line)
+                try DurableFileReplace.copyBytes(
+                    from: source, offset: UInt64(scan.line0End),
+                    length: UInt64(scan.prefixEnd - scan.line0End), to: staged)
+                if scan.prefixNeedsLF { try staged.write(contentsOf: Data([0x0A])) }
+            }
+        } catch let error as DurableFileReplace.PublishedWithError {
+            // The new bytes are the transcript; only the directory entry's durability is unproven.
+            let path = url.path
+            let reason = String(describing: error.underlying)
+            transcriptLog.error(
+                "Transcript rewrite \(path, privacy: .public) published; durability not confirmed: \(reason, privacy: .public)")
+        } catch {
+            failure = error
+        }
+        // Reattach to whatever the transcript is now (old bytes after a failure, new after a
+        // publish): the old descriptor may point at a replaced inode.
+        do {
+            let reopened = try FileHandle(forWritingTo: url)
+            try reopened.seekToEnd()
+            fileHandle = reopened
+        } catch {
+            throw failure ?? error
+        }
+        if let failure { throw failure }
+
+        lastSeq = scan.lastRetainedSeq ?? 0
         // Revert replaces the epoch/sequence namespace and every canonical offset after line 0.
-        // Install a fresh derived index from the already-decoded retained events.
+        // Install a fresh derived index from the retained events — unless the prefix holds a line
+        // that is not exactly one event (corrupt, glued), which the events alone cannot describe.
         try? renderIndexAppender?.close()
         renderIndexAppender = nil
         if let renderIndex {
-            do {
-                try renderIndex.rebuild(transcriptURL: url, events: events)
-                renderIndexAppender = renderIndex.makeAppender(
-                    appendingTo: url, expectedLastSequence: lastSeq,
-                    initialHistory: events)
-            } catch {
+            if scan.indexRebuildSafe {
+                do {
+                    try renderIndex.rebuild(transcriptURL: url, events: scan.retainedEvents)
+                    renderIndexAppender = renderIndex.makeAppender(
+                        appendingTo: url, expectedLastSequence: lastSeq,
+                        initialHistory: scan.retainedEvents)
+                } catch {
+                    try? renderIndex.invalidate(for: url)
+                }
+            } else {
                 try? renderIndex.invalidate(for: url)
             }
         }
+    }
+
+    /// Rewrite the transcript so it ends at `events` — the decoded prefix of the file, as the
+    /// revert path holds it. A thin wrapper over ``replace(keepingThroughSeq:header:boundary:refuseToDropEvents:expectedRetainedEvents:)``:
+    /// the boundary is `events.last?.seq ?? 0` and the retained bytes come from the file, not from
+    /// `events`.
+    public func truncate(to events: [AgentEvent], header: SessionHeader? = nil) throws {
+        try replace(
+            keepingThroughSeq: events.last?.seq ?? 0, header: header,
+            expectedRetainedEvents: events.count)
     }
 
     /// Durability point — called at turn boundaries and approval persistence

@@ -54,6 +54,8 @@ import HydrangeaProtocol
         #expect(snapshot.topPeers.map(\.peer) == ["aa11 (lan)", "bb22 (tailnet)"])
         #expect(snapshot.topPeers.map(\.bytes) == [3_000, 1_000])
         #expect(snapshot.topPeers.map(\.transport) == ["lan", "tailnet"])
+        #expect(snapshot.laneOutboxReservedBytes == 0)
+        #expect(snapshot.laneOutboxesParked == 0)
         #expect(snapshot.bytesByKind == [
             .init(kind: "laneFrame", bytes: 3_400), .init(kind: "events", bytes: 500),
         ])
@@ -86,6 +88,27 @@ import HydrangeaProtocol
         #expect(snapshot.connectionBacklogBytes == 40)
         #expect(snapshot.totalQueuedBytes == 6_290)
         #expect(snapshot.connectionsReportingBacklog == 1)
+        // A channel that reports only the diagnostic figure is charged it per peer.
+        #expect(snapshot.topPeers.first(where: { $0.peer == "r1" })?.bytes == 6_000)
+        #expect(snapshot.topPeers.first(where: { $0.peer == "own" })?.bytes == 250)
+    }
+
+    @Test func aRelayChannelThatReportsBothFiguresIsChargedItsOwnShareOnly() {
+        // Relay-room channels report their own share as the backlog and the shared room
+        // socket's total as the diagnostic figure; the peer is charged the share, and the
+        // shared total still lands in the transport total once.
+        let connections = [
+            ConnectionBacklogSnapshot(
+                peer: "r1", backlogBytes: 1_000, diagnosticBufferedBytes: 6_000, transport: .relay),
+            ConnectionBacklogSnapshot(
+                peer: "r2", backlogBytes: 2_000, diagnosticBufferedBytes: 6_000, transport: .relay),
+        ]
+        let snapshot = HydrangeaQueueDiagnostics.make(outboxes: [], connections: connections)
+        #expect(snapshot.topPeers.first(where: { $0.peer == "r1" })?.bytes == 1_000)
+        #expect(snapshot.topPeers.first(where: { $0.peer == "r2" })?.bytes == 2_000)
+        #expect(snapshot.connectionBacklogBytes == 3_000)
+        #expect(snapshot.transportBufferedBytes == 6_000)
+        #expect(snapshot.totalQueuedBytes == 9_000)
     }
 
     @Test func theSummaryLineNamesTheTotalsAndTheTopEntries() {
@@ -101,7 +124,7 @@ import HydrangeaProtocol
                 == "outboxes=1 outboxFrames=4 outboxBytes=4000 outboxPeakBytes=4000 conns=1 "
                 + "connBacklogBytes=3000 transportBufferedBytes=0 shed=0 paused=0 queuedBytes=7000 "
                 + "topLanes=[session:AAAAAAAA>follower:4000B/4f] topPeers=[aa11 (lan):3000B] "
-                + "kinds=[laneFrame=3000]")
+                + "kinds=[laneFrame=3000] outboxReservedBytes=0 outboxesParked=0")
     }
 
     @Test func anIdleNodeReportsEmptyTotals() async {
@@ -159,6 +182,8 @@ import HydrangeaProtocol
         #expect(held.peakPendingFrames >= held.pendingFrames)
         #expect(held.lane.hasPrefix("session:"))
         #expect(held.peer == String(LaneTestMesh.standbyID.prefix(16)))
+        // Every admitted frame holds its bytes on the follower's budget until the sink takes it.
+        #expect(held.reservedBytes > 0)
 
         await sink.setOpen()
         var drained = held
@@ -170,6 +195,7 @@ import HydrangeaProtocol
         #expect(drained.pendingFrames == 0)
         #expect(drained.pendingBytes == 0)
         #expect(drained.sentBytes == drained.queuedBytes)
+        #expect(drained.reservedBytes == 0)
         #expect(drained.queuedBytes >= held.queuedBytes)
         // The high-water mark outlives the drain.
         #expect(drained.peakPendingBytes >= held.pendingBytes)

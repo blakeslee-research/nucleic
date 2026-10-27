@@ -68,6 +68,9 @@ public struct HydrangeaWriterEpochRecord: Hashable, Codable, Sendable {
 ///                                     the same kind of plaintext bookkeeping as heads.json —
 ///                                     manifest IDs and seqs only, never content
 ///
+///     <root>/.shard-maintenance/    stale-temp ownership sidecar (lock + owners/), see
+///                                   `HydrangeaShardTempMaintenance.swift`; not a project directory
+///
 /// Writes are atomic: temp file in the destination directory, `fsync`, then `rename(2)`.
 /// A `put` of an existing ID is a no-op success (idempotent). Eviction of a project is a
 /// directory drop, mirroring `TranscriptMirrorStore.removeSource`.
@@ -98,6 +101,9 @@ public actor HydrangeaShardStore {
     /// Strict head loads that actually read and decoded `heads.json`. Test observability for
     /// the memo; never consulted by production logic.
     private(set) var strictHeadsDecodeCount = 0
+    /// Reads, encodes, and bytes of the two metadata files (`HydrangeaShardMetadataStore.swift`).
+    /// Test and benchmark observability; never consulted by production logic.
+    private(set) var metadataCounters = HydrangeaShardMetadataCounters()
     /// Exact per-project usage: measured by one directory walk, then kept current by every
     /// mutation this actor makes (see ``accounted(_:body:)``). Absent means "not measured yet" —
     /// the next query walks. Re-measured after ``usageReconcileInterval`` regardless, so an edit
@@ -125,7 +131,7 @@ public actor HydrangeaShardStore {
         self.root = root
         self.keyProvider = keyProvider
         self.removeItem = { try FileManager.default.removeItem(at: $0) }
-        self.writeHeads = { try Self.atomicWrite($0, to: $1) }
+        self.writeHeads = { [root] in try Self.atomicWrite($0, to: $1, root: root) }
     }
 
     /// Deterministic deletion seam for collector failure tests. Production uses the public init.
@@ -137,7 +143,7 @@ public actor HydrangeaShardStore {
         self.root = root
         self.keyProvider = keyProvider
         self.removeItem = removeItem
-        self.writeHeads = { try Self.atomicWrite($0, to: $1) }
+        self.writeHeads = { [root] in try Self.atomicWrite($0, to: $1, root: root) }
     }
 
     /// Deterministic heads persistence seam for cache-publication failure tests.
@@ -158,7 +164,7 @@ public actor HydrangeaShardStore {
     /// touches disk; rejects on mismatch (spec §7.2). Idempotent for an already-held ID.
     public func putShard(ciphertext: Data, expectedID: String, projectUUID: UUID) throws {
         try refuseWhileEvicting(projectUUID)
-        try put(ciphertext, expectedID: expectedID, in: objectsDir(projectUUID))
+        try put(ciphertext, expectedID: expectedID, in: objectsDir(projectUUID), kind: .blob)
     }
 
     /// A verified shard blob, or nil when absent — including when the on-disk copy fails
@@ -179,7 +185,7 @@ public actor HydrangeaShardStore {
 
     public func putManifest(ciphertext: Data, expectedID: String, projectUUID: UUID) throws {
         try refuseWhileEvicting(projectUUID)
-        try put(ciphertext, expectedID: expectedID, in: manifestsDir(projectUUID))
+        try put(ciphertext, expectedID: expectedID, in: manifestsDir(projectUUID), kind: .metadata)
     }
 
     /// The verified ciphertext of a manifest (what a mirror serves to a peer — no key needed).
@@ -269,65 +275,258 @@ public actor HydrangeaShardStore {
     /// only to a strictly higher `(ownerGeneration, snapshotSeq)`. A stale-generation manifest
     /// may be *stored* (as a chain ancestor) but can never become a head.
     public func advanceHead(_ head: HydrangeaHead) throws {
-        try refuseWhileEvicting(head.key.projectUUID)
-        try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
-        // The lane is decided before the key is taken, never after: see
-        // ``laneResolvedHead(_:)``.
-        let head = try laneResolvedHead(head)
-        // Mutations always start from the durable map. A convenience-read cache entry must never
-        // authorize replacing a heads file that is currently unreadable or malformed.
-        var heads = try loadHeadsStrict(head.key.projectUUID, prospectiveHead: head)
-        try Self.refuseUnprovableUnknownLane(head, in: heads)
-        let storedKey = HydrangeaStoredHeadKey(head: head)
-        let previous = heads[storedKey]
-        if let current = previous {
-            let advances =
-                head.ownerGeneration > current.ownerGeneration
-                || (head.ownerGeneration == current.ownerGeneration
-                    && head.snapshotSeq > current.snapshotSeq)
-            guard advances else {
-                throw HydrangeaStoreError.staleHead(current: current, attempted: head)
+        try publishOne(.advance(head))
+    }
+
+    /// Publish several heads the caller already holds, in order, with the semantics of calling
+    /// the matching single-call entry point for each one (see `HydrangeaShardMetadataStore.swift`).
+    ///
+    /// Consecutive publications to one project share a transaction of at most
+    /// ``HydrangeaShardMetadataBatching/maximumPublicationsPerTransaction``: one strict snapshot,
+    /// each publication validated against the state the earlier ones produced, and one write per
+    /// changed file. A rejected publication changes nothing and does not stop the batch. A failed
+    /// commit fails every publication it carried and leaves the rest `.notAttempted`. Every
+    /// `.published` result is durable when this returns.
+    ///
+    /// A project whose metadata still needs the legacy writer-lane migration is published one
+    /// publication per transaction, exactly as the single-call entry points would do it.
+    public func publishHeads(
+        _ publications: [HydrangeaHeadPublication]
+    ) -> [HydrangeaHeadPublicationResult] {
+        var results = [HydrangeaHeadPublicationResult](
+            repeating: .notAttempted, count: publications.count)
+        var open: (transaction: HydrangeaShardMetadataTransaction, accepted: [Int])?
+        func commitOpen() -> Bool {
+            guard let batch = open else { return true }
+            open = nil
+            do {
+                try commitMetadataTransaction(batch.transaction)
+                for index in batch.accepted { results[index] = .published }
+                return true
+            } catch {
+                for index in batch.accepted { results[index] = .failed(error) }
+                return false
             }
         }
-        heads[storedKey] = head
+        for (index, publication) in publications.enumerated() {
+            if let batch = open,
+                batch.transaction.projectUUID != publication.projectUUID
+                    || batch.transaction.publicationCount
+                        >= HydrangeaShardMetadataBatching.maximumPublicationsPerTransaction
+            {
+                guard commitOpen() else { return results }
+            }
+            let prepared: PreparedPublication
+            do {
+                prepared = try preparePublication(publication)
+            } catch {
+                results[index] = .rejected(error)
+                continue
+            }
+            if open == nil {
+                let opened: HydrangeaShardMetadataTransaction?
+                do {
+                    opened = try openBatchTransaction(
+                        publication.projectUUID, prospectiveHead: prepared.prospectiveHead)
+                } catch {
+                    results[index] = .rejected(error)
+                    continue
+                }
+                guard let opened else {
+                    // Legacy metadata: the single-call path migrates (and writes) inside its own
+                    // load, which a shared snapshot cannot reproduce. Publish this one alone.
+                    results[index] = publishSequentially(prepared)
+                    if case .failed = results[index] { return results }
+                    continue
+                }
+                open = (opened, [])
+            }
+            // Taken out of `open` while it is mutated, so the heads map is never shared (and so
+            // never copied) by the write below.
+            guard var batch = open else { continue }
+            open = nil
+            let mark = batch.transaction.mark(touching: prepared.touchedKeys)
+            do {
+                try revalidateLoad(for: prepared, in: batch.transaction)
+                _ = try apply(prepared, to: &batch.transaction)
+                batch.accepted.append(index)
+            } catch {
+                batch.transaction.rollback(to: mark)
+                results[index] = .rejected(error)
+            }
+            let createdLegacyPage = prepared.touchedKeys.contains {
+                batch.transaction.touchedLegacyPage($0)
+            }
+            open = batch
+            // A keyless page on a writer-discriminated stream is migrated by the next load. Close
+            // here so the next publication's load is a real one, as it would be sequentially.
+            if createdLegacyPage { guard commitOpen() else { return results } }
+        }
+        _ = commitOpen()
+        return results
+    }
+
+    /// One publication, validated exactly as its public entry point validates it before any
+    /// metadata is read: eviction fence, field validation, and lane resolution.
+    private enum PreparedPublication {
+        case advance(HydrangeaHead)
+        case checkpoint(HydrangeaHead, HydrangeaHeadRetention)
+        case projectContentPair(history: HydrangeaHead, root: HydrangeaHead)
+
+        /// The head the strict load may migrate against (see ``loadStrictMetadata``).
+        var prospectiveHead: HydrangeaHead? {
+            switch self {
+            case .advance(let head), .checkpoint(let head, _): head
+            case .projectContentPair: nil
+            }
+        }
+
+        var touchedKeys: [HydrangeaStoredHeadKey] {
+            switch self {
+            case .advance(let head), .checkpoint(let head, _):
+                [HydrangeaStoredHeadKey(head: head)]
+            case .projectContentPair(let history, let root):
+                [HydrangeaStoredHeadKey(head: history), HydrangeaStoredHeadKey(head: root)]
+            }
+        }
+    }
+
+    private func preparePublication(
+        _ publication: HydrangeaHeadPublication
+    ) throws -> PreparedPublication {
+        switch publication {
+        case .advance(let head):
+            try refuseWhileEvicting(head.key.projectUUID)
+            try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
+            // The lane is decided before the key is taken, never after: see
+            // ``laneResolvedHead(_:)``.
+            return .advance(try laneResolvedHead(head))
+        case .checkpoint(let head):
+            try refuseWhileEvicting(head.key.projectUUID)
+            try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
+            guard let declared = Self.recognisedRetention(head) else {
+                throw HydrangeaStoreError.retentionRequired(key: head.key)
+            }
+            // Same lane resolution as ``advanceHead``: a checkpoint that severs a chain must sever
+            // it in the writer's own lane, not in a second keyless one beside it.
+            return .checkpoint(try laneResolvedHead(head), declared)
+        case .projectContentPair(let history, let root):
+            try refuseWhileEvicting(history.key.projectUUID)
+            try Self.validateProjectContentHeadPair(history: history, root: root)
+            try Self.validateStoredHeadFields(history)
+            try Self.validateStoredHeadFields(root)
+            return .projectContentPair(history: history, root: root)
+        }
+    }
+
+    /// The single-call path: one snapshot, one publication, one commit.
+    @discardableResult
+    private func publishOne(
+        _ publication: HydrangeaHeadPublication
+    ) throws -> HydrangeaRetentionStreamLedger? {
+        let prepared = try preparePublication(publication)
+        // Mutations always start from the durable map. A convenience-read cache entry must never
+        // authorize replacing a heads file that is currently unreadable or malformed.
+        var transaction = try openMetadataTransaction(
+            publication.projectUUID, prospectiveHead: prepared.prospectiveHead)
+        let page = try apply(prepared, to: &transaction)
+        try commitMetadataTransaction(transaction)
+        return page
+    }
+
+    /// ``publishOne(_:)`` for an already-prepared publication, classified for a batch result.
+    private func publishSequentially(
+        _ prepared: PreparedPublication
+    ) -> HydrangeaHeadPublicationResult {
+        var transaction: HydrangeaShardMetadataTransaction
+        do {
+            transaction = try openMetadataTransaction(
+                prepared.touchedKeys[0].streamKey.projectUUID,
+                prospectiveHead: prepared.prospectiveHead)
+            _ = try apply(prepared, to: &transaction)
+        } catch {
+            return .rejected(error)
+        }
+        do {
+            try commitMetadataTransaction(transaction)
+            return .published
+        } catch {
+            return .failed(error)
+        }
+    }
+
+    private func apply(
+        _ prepared: PreparedPublication, to transaction: inout HydrangeaShardMetadataTransaction
+    ) throws -> HydrangeaRetentionStreamLedger? {
+        switch prepared {
+        case .advance(let head):
+            try applyAdvance(head, to: &transaction)
+            return nil
+        case .checkpoint(let head, let declared):
+            return try applyCheckpoint(head, declared: declared, to: &transaction)
+        case .projectContentPair(let history, let root):
+            try applyProjectContentPair(history: history, root: root, to: &transaction)
+            return nil
+        }
+    }
+
+    private func applyAdvance(
+        _ head: HydrangeaHead, to transaction: inout HydrangeaShardMetadataTransaction
+    ) throws {
+        try Self.refuseUnprovableUnknownLane(head, in: transaction.heads)
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let previous = transaction.heads[storedKey]
+        try Self.validateMonotonicAdvance(head, over: previous)
+        transaction.setHead(head, for: storedKey)
         // Stage 2a: fold the advance into the retention shadow ledger in the same transaction,
         // so a retention-bearing head can never be durable while the roots it names are not. A
         // recognised assertion into a ledger-less store must propagate an adoption failure: no
         // head is safer than a durable claim with no ledger. Only an already-unreadable ledger is
         // left byte-for-byte alone (GC blocks on it), while a retention-nil legacy head keeps the
         // old best-effort path so replication can never be stalled by ledger trouble.
+        let state = transaction.ledger
         let ledger: HydrangeaRetentionLedger?
         if Self.recognisedRetention(head) == nil {
             ledger = try? foldedRetentionLedger(
-                advancing: &heads, head: head, previous: previous, checkpoint: false)
+                advancing: &transaction.heads, head: head, previous: previous, checkpoint: false,
+                ledgerState: state)
         } else {
-            switch retentionLedgerState(head.key.projectUUID) {
+            switch state {
             case .absent, .present:
                 ledger = try foldedRetentionLedger(
-                    advancing: &heads, head: head, previous: previous, checkpoint: false)
+                    advancing: &transaction.heads, head: head, previous: previous,
+                    checkpoint: false, ledgerState: state)
             case .unreadable:
                 ledger = try? foldedRetentionLedger(
-                    advancing: &heads, head: head, previous: previous, checkpoint: false)
+                    advancing: &transaction.heads, head: head, previous: previous,
+                    checkpoint: false, ledgerState: state)
             }
         }
-        try commitRetentionTransaction(
-            heads: heads, ledger: ledger, projectUUID: head.key.projectUUID)
+        if let ledger { transaction.ledger = .present(ledger) }
     }
 
     public func advanceProjectContentHeads(
         history: HydrangeaHead,
         root: HydrangeaHead
     ) throws {
-        let projectUUID = history.key.projectUUID
-        try refuseWhileEvicting(projectUUID)
-        try Self.validateProjectContentHeadPair(history: history, root: root)
-        try Self.validateStoredHeadFields(history)
-        try Self.validateStoredHeadFields(root)
+        try publishOne(.projectContentPair(history: history, root: root))
+    }
 
-        // Both durable sources are read before either candidate is installed. Nothing below may
-        // re-load and reinterpret one of them after a write has made the other newer.
-        let oldHeads = try loadHeadsStrict(projectUUID)
-        let oldLedger = try loadRetentionLedgerStrict(projectUUID)
+    private func applyProjectContentPair(
+        history: HydrangeaHead, root: HydrangeaHead,
+        to transaction: inout HydrangeaShardMetadataTransaction
+    ) throws {
+        let projectUUID = history.key.projectUUID
+        // Both durable sources come from the transaction's one snapshot, read before either
+        // candidate is installed. Nothing below may re-load and reinterpret one of them after a
+        // write has made the other newer.
+        let oldHeads = transaction.heads
+        let oldLedger: HydrangeaRetentionLedger?
+        switch transaction.ledger {
+        case .absent: oldLedger = nil
+        case .present(let ledger): oldLedger = ledger
+        case .unreadable(let error): throw error
+        }
         let historyKey = HydrangeaStoredHeadKey(head: history)
         let rootKey = HydrangeaStoredHeadKey(head: root)
         let oldHistory = oldHeads[historyKey]
@@ -368,9 +567,10 @@ public actor HydrangeaShardStore {
                 declared, head: root, previous: oldRoot, page: oldLedger?[rootKey])
         }
 
-        var newHeads = oldHeads
-        newHeads[historyKey] = history
+        // Adoption audits the pre-advance map, so it runs before either candidate is installed.
+        // The ledger is left unnormalized here: the commit normalizes it only if it changed.
         var newLedger = oldLedger
+        var persistedRoot = root
         if Self.recognisedRetention(root) != nil || newLedger != nil {
             if newLedger == nil {
                 newLedger = try adoptedRetentionLedger(
@@ -380,17 +580,15 @@ public actor HydrangeaShardStore {
             guard var ledger = newLedger else {
                 throw HydrangeaStoreError.retentionLedgerUnavailable(projectUUID)
             }
-            let persistedRoot = Self.fold(
+            persistedRoot = Self.fold(
                 head: root, previous: oldRoot, checkpoint: rootManifest.parentManifest == nil,
                 into: &ledger)
-            newHeads[rootKey] = persistedRoot
-            newLedger = ledger.normalized()
-        } else {
-            newHeads[rootKey] = root
+            newLedger = ledger
         }
-
-        try commitProjectContentHeadPair(
-            heads: newHeads, ledger: newLedger, projectUUID: projectUUID)
+        // Exactly one encoded map and one atomic replacement publishes both candidates.
+        transaction.setHead(history, for: historyKey)
+        transaction.setHead(persistedRoot, for: rootKey)
+        if let newLedger { transaction.ledger = .present(newLedger) }
     }
 
     private static func validateProjectContentHeadPair(
@@ -516,30 +714,6 @@ public actor HydrangeaShardStore {
         return (first, seen)
     }
 
-    private func commitProjectContentHeadPair(
-        heads: [HydrangeaStoredHeadKey: HydrangeaHead],
-        ledger: HydrangeaRetentionLedger?,
-        projectUUID: UUID
-    ) throws {
-        let normalized = ledger?.normalized()
-        do {
-            if let normalized {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                try accountedAtomicWrite(
-                    try encoder.encode(normalized), to: retentionLedgerURL(projectUUID))
-            }
-            // Exactly one encoded map and one atomic replacement publishes both candidates.
-            try persistHeads(heads, projectUUID: projectUUID)
-        } catch {
-            headsCache[projectUUID] = nil
-            retentionLedgerCache[projectUUID] = nil
-            throw error
-        }
-        headsCache[projectUUID] = heads
-        if let normalized { retentionLedgerCache[projectUUID] = normalized }
-    }
-
     // MARK: - Retention roots (spec §10 — the Stage-2a shadow ledger)
 
     /// This store's retained-restore-root bookkeeping for a project, or nil when the project has
@@ -579,46 +753,43 @@ public actor HydrangeaShardStore {
     public func advanceHeadWithRetention(
         _ head: HydrangeaHead
     ) throws -> HydrangeaRetentionStreamLedger {
-        try refuseWhileEvicting(head.key.projectUUID)
-        try Self.validateStoredHeadFields(head, allowDuplicateRetentionRoots: true)
-        guard let declared = Self.recognisedRetention(head) else {
-            throw HydrangeaStoreError.retentionRequired(key: head.key)
-        }
-        // Same lane resolution as ``advanceHead``: a checkpoint that severs a chain must sever it
-        // in the writer's own lane, not in a second keyless one beside it.
-        let head = try laneResolvedHead(head)
-        var heads = try loadHeadsStrict(head.key.projectUUID, prospectiveHead: head)
-        try Self.refuseUnprovableUnknownLane(head, in: heads)
         let storedKey = HydrangeaStoredHeadKey(head: head)
-        let previous = heads[storedKey]
-        if let current = previous {
-            let advances =
-                head.ownerGeneration > current.ownerGeneration
-                || (head.ownerGeneration == current.ownerGeneration
-                    && head.snapshotSeq > current.snapshotSeq)
-            guard advances else {
-                throw HydrangeaStoreError.staleHead(current: current, attempted: head)
-            }
-        }
+        return try publishOne(.checkpoint(head))
+            ?? HydrangeaRetentionStreamLedger(
+                key: head.key, writerDeviceID: storedKey.writerDeviceID)
+    }
+
+    private func applyCheckpoint(
+        _ head: HydrangeaHead, declared: HydrangeaHeadRetention,
+        to transaction: inout HydrangeaShardMetadataTransaction
+    ) throws -> HydrangeaRetentionStreamLedger {
+        try Self.refuseUnprovableUnknownLane(head, in: transaction.heads)
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let previous = transaction.heads[storedKey]
+        try Self.validateMonotonicAdvance(head, over: previous)
         // Validated against the ledger *as it stands*: the fold below inserts the declared roots,
         // so checking after it would check its own output.
+        let state = transaction.ledger
         let page: HydrangeaRetentionStreamLedger?
-        switch retentionLedgerState(head.key.projectUUID) {
+        switch state {
         case .present(let existing): page = existing[storedKey]
         case .absent: page = nil
         case .unreadable(let error): throw error
         }
         try Self.validateCheckpointRetention(
             declared, head: head, previous: previous, page: page)
-        heads[storedKey] = head
+        transaction.setHead(head, for: storedKey)
         guard let ledger = try foldedRetentionLedger(
-            advancing: &heads, head: head, previous: previous, checkpoint: true)
+            advancing: &transaction.heads, head: head, previous: previous, checkpoint: true,
+            ledgerState: state)
         else { throw HydrangeaStoreError.retentionLedgerUnavailable(head.key.projectUUID) }
-        try commitRetentionTransaction(
-            heads: heads, ledger: ledger, projectUUID: head.key.projectUUID)
-        return ledger.streams.first { $0.storedHeadKey == storedKey }
+        transaction.ledger = .present(ledger)
+        // The page in canonical order — what the normalized ledger the commit writes holds —
+        // without normalizing every other stream to find it.
+        let folded = ledger[storedKey]
             ?? HydrangeaRetentionStreamLedger(
                 key: head.key, writerDeviceID: storedKey.writerDeviceID)
+        return HydrangeaRetentionLedger(v: ledger.v, streams: [folded]).normalized().streams[0]
     }
 
     /// Create the ledger for a project that has none, adopting whatever a pre-Stage-2a store
@@ -635,9 +806,12 @@ public actor HydrangeaShardStore {
         case .unreadable(let error):
             throw error
         case .absent:
-            let heads = try loadHeadsStrict(project)
-            let ledger = try adoptedRetentionLedger(project: project, heads: heads)
-            try commitRetentionTransaction(heads: heads, ledger: ledger, projectUUID: project)
+            // The absence just read *is* the snapshot's ledger; the heads are read once more,
+            // strictly. Adoption leaves the heads unchanged, so only the ledger is written.
+            var transaction = try openMetadataTransaction(project, knownLedger: .absent)
+            let ledger = try adoptedRetentionLedger(project: project, heads: transaction.heads)
+            transaction.ledger = .present(ledger)
+            try commitMetadataTransaction(transaction)
             return ledger
         }
     }
@@ -656,19 +830,22 @@ public actor HydrangeaShardStore {
         case .unreadable(let error): throw error
         case .present(let ledger): existing = ledger
         }
-        var heads = try loadHeadsStrict(project)
+        var transaction = try openMetadataTransaction(project, knownLedger: .present(existing))
         var ledger = existing
-        let originalHeads = heads
-        for (storedKey, head) in heads.sorted(by: Self.headEntrySort) {
-            heads[storedKey] = Self.fold(
-                head: head, previous: nil, checkpoint: false, into: &ledger)
+        let originalHeads = transaction.heads
+        for (storedKey, head) in originalHeads.sorted(by: Self.headEntrySort) {
+            transaction.setHead(
+                Self.fold(head: head, previous: nil, checkpoint: false, into: &ledger),
+                for: storedKey)
         }
         let normalized = ledger.normalized()
-        guard normalized != existing || heads != originalHeads else {
+        guard normalized != existing || transaction.heads != originalHeads else {
             retentionLedgerCache[project] = existing
             return existing
         }
-        try commitRetentionTransaction(heads: heads, ledger: normalized, projectUUID: project)
+        // Only the file that actually changed is written (see the write plan).
+        transaction.ledger = .present(normalized)
+        try commitMetadataTransaction(transaction)
         return normalized
     }
 
@@ -2035,8 +2212,10 @@ public actor HydrangeaShardStore {
         return try body()
     }
 
-    private func accountedAtomicWrite(_ data: Data, to url: URL) throws {
-        try accounted(url) { try Self.atomicWrite(data, to: url) }
+    private func accountedAtomicWrite(
+        _ data: Data, to url: URL, kind: HydrangeaShardTempWriteKind = .metadata
+    ) throws {
+        try accounted(url) { try Self.atomicWrite(data, to: url, root: root, kind: kind) }
     }
 
     private func accountedWriteHeads(_ data: Data, to url: URL) throws {
@@ -2111,14 +2290,16 @@ public actor HydrangeaShardStore {
 
     // MARK: - Verified blob IO
 
-    private func put(_ ciphertext: Data, expectedID: String, in dir: URL) throws {
+    private func put(
+        _ ciphertext: Data, expectedID: String, in dir: URL, kind: HydrangeaShardTempWriteKind
+    ) throws {
         let actual = HydrangeaCrypto.blobID(ciphertext)
         guard actual == expectedID else {
             throw HydrangeaStoreError.idMismatch(expected: expectedID, actual: actual)
         }
         let dst = blobURL(expectedID, in: dir)
         if FileManager.default.fileExists(atPath: dst.path) { return }  // idempotent
-        try accountedAtomicWrite(ciphertext, to: dst)
+        try accountedAtomicWrite(ciphertext, to: dst, kind: kind)
     }
 
     private func verifiedRead(id: String, in dir: URL) -> Data? {
@@ -2141,37 +2322,46 @@ public actor HydrangeaShardStore {
         }
     }
 
-    /// Temp-in-destination-directory + fsync + `rename(2)`: a crash leaves either the old
-    /// state or the new file, never a partial blob under its content address.
-    private static func atomicWrite(_ data: Data, to url: URL) throws {
-        let dir = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString)")
-        try data.write(to: tmp)
-        #if os(Windows)
-        // Windows cannot use the POSIX recipe: there is no `fsync` (durability rides
-        // `MOVEFILE_WRITE_THROUGH`), and the CRT's `rename` **fails** when the destination exists
-        // rather than replacing it — which for a content-addressed store would turn every
-        // idempotent re-write of an already-present blob into an error. `MoveFileExW` with
-        // REPLACE_EXISTING is the atomic-replace primitive, and `Data.write` has already flushed
-        // the file's own contents.
-        do {
-            try WindowsAtomicMove.replace(from: tmp.path, to: url.path)
-        } catch {
-            try? FileManager.default.removeItem(at: tmp)
-            throw HydrangeaStoreError.io("\(error)")
-        }
-        #else
-        let fd = open(tmp.path, O_RDONLY)
-        if fd >= 0 {
-            fsync(fd)
-            close(fd)
-        }
-        guard rename(tmp.path, url.path) == 0 else {
-            try? FileManager.default.removeItem(at: tmp)
-            throw HydrangeaStoreError.io(String(cString: strerror(errno)))
-        }
-        #endif
+    /// Checked temp + fsync + `rename(2)` + parent fsync via `HydrangeaDurableFileWriter` (its
+    /// header documents the process-death vs power-loss guarantees and the Windows contract).
+    ///
+    /// Throws `HydrangeaDurableFileWriter.Failure` unwrapped: its `outcome` is the caller's
+    /// reconcile signal. `.destinationUnchanged` means the previous file is intact;
+    /// `.publishedDurabilityUncertain` means the rename happened, so the new bytes ARE the
+    /// destination — a caller holding a cached view of `url` must drop it, never assume nothing
+    /// changed (`accounted` re-reads the on-disk size after the write for the same reason).
+    ///
+    /// O2: the write holds the shared maintenance lock and records the temp's owner
+    /// (`HydrangeaShardTempWriteScope`), so ``sweepStaleTemps(policy:now:)`` can prove a stranded
+    /// temp is nobody's work in progress. The writer and the `.tmp-` shape are unchanged.
+    private static func atomicWrite(
+        _ data: Data, to url: URL, root: URL, kind: HydrangeaShardTempWriteKind = .metadata
+    ) throws {
+        let scope = HydrangeaShardTempWriteScope(root: root, kind: kind)
+        defer { scope.finish() }
+        try HydrangeaDurableFileWriter.write(data, to: url, io: scope.instrumented(.system))
+    }
+
+    /// Bounded, ownership-safe removal of `.tmp-*` files stranded by a writer killed between
+    /// creating its temp and the `rename(2)` (incident S4, brief O2). Never run implicitly: the
+    /// caller picks when. Removes only recognised temps that are older than the policy's age and
+    /// provably unowned — see `HydrangeaShardTempMaintenance.swift` for the protocol and the
+    /// residual race. Returns what it reclaimed and why it kept the rest; a `truncated` report
+    /// means a bound was hit and another pass continues the work.
+    public func sweepStaleTemps(
+        policy: HydrangeaShardTempSweepPolicy = HydrangeaShardTempSweepPolicy(),
+        now: Date = Date()
+    ) -> HydrangeaShardTempSweepReport {
+        sweepStaleTemps(policy: policy, hooks: HydrangeaShardTempMaintenance.Hooks(now: { now }))
+    }
+
+    func sweepStaleTemps(
+        policy: HydrangeaShardTempSweepPolicy, hooks: HydrangeaShardTempMaintenance.Hooks
+    ) -> HydrangeaShardTempSweepReport {
+        let report = HydrangeaShardTempMaintenance.sweep(root: root, policy: policy, hooks: hooks)
+        // Removed temps were counted in the project's total bytes; re-measure rather than guess.
+        for project in report.projectsAffected { forgetUsage(project) }
+        return report
     }
 
     // MARK: - Layout
@@ -2326,28 +2516,111 @@ public actor HydrangeaShardStore {
     private func loadHeadsStrict(
         _ uuid: UUID, prospectiveHead: HydrangeaHead? = nil
     ) throws -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+        try loadStrictMetadata(uuid, prospectiveHead: prospectiveHead, consultMemo: true).heads
+    }
+
+    /// One strict metadata snapshot: `heads.json` read once, and `retention-roots.json` read at
+    /// most once — by the migration when it needs the ledger, otherwise lazily by the caller.
+    private struct StrictMetadataRead {
+        var heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+        /// nil when this read did not need the ledger (and so did not read it).
+        var ledger: RetentionLedgerState?
+        var projectKey: HydrangeaCrypto.ProjectKey?
+        /// The legacy writer-lane migration is due but was not performed (`migrate: false`).
+        var migrationPending = false
+    }
+
+    /// The single-call transaction snapshot. Never answered from the memo: a fingerprint is not
+    /// a single-writer proof, so mutation authority is always a fresh strict read.
+    ///
+    /// - Parameter knownLedger: A strict ledger read the caller has just made, used instead of a
+    ///   second read of the same file.
+    private func openMetadataTransaction(
+        _ uuid: UUID, prospectiveHead: HydrangeaHead? = nil,
+        knownLedger: RetentionLedgerState? = nil
+    ) throws -> HydrangeaShardMetadataTransaction {
+        let read = try loadStrictMetadata(
+            uuid, prospectiveHead: prospectiveHead, consultMemo: false, knownLedger: knownLedger)
+        return HydrangeaShardMetadataTransaction(
+            projectUUID: uuid, projectKey: read.projectKey, heads: read.heads,
+            ledger: read.ledger ?? knownLedger ?? retentionLedgerState(uuid))
+    }
+
+    /// A batch snapshot, or nil when the project's metadata still needs the legacy migration —
+    /// which the single-call path performs (and writes) inside its own load, so a batch must not
+    /// fold anything on top of it.
+    private func openBatchTransaction(
+        _ uuid: UUID, prospectiveHead: HydrangeaHead?
+    ) throws -> HydrangeaShardMetadataTransaction? {
+        let read = try loadStrictMetadata(
+            uuid, prospectiveHead: prospectiveHead, consultMemo: false, migrate: false)
+        guard !read.migrationPending else { return nil }
+        let ledger = read.ledger ?? retentionLedgerState(uuid)
+        guard !HydrangeaShardMetadataTransaction.requiresLegacyMigration(ledger.ledger) else {
+            return nil
+        }
+        return HydrangeaShardMetadataTransaction(
+            projectUUID: uuid, projectKey: read.projectKey, heads: read.heads, ledger: ledger)
+    }
+
+    /// What a fresh strict load would check for this publication, run against the batch's
+    /// working state instead of the files: an unreadable ledger fails a load that needs it, and
+    /// the migration's lane-link check runs over the working heads plus the prospective head.
+    /// `openBatchTransaction` and the batch's legacy-page close guarantee the migration itself
+    /// has nothing to rewrite, so only its refusals matter here.
+    private func revalidateLoad(
+        for prepared: PreparedPublication, in transaction: HydrangeaShardMetadataTransaction
+    ) throws {
+        var prospectiveDiscriminated = false
+        if let prospective = prepared.prospectiveHead {
+            prospectiveDiscriminated = HydrangeaStoredHeadKey.isWriterDiscriminated(prospective.key)
+        }
+        guard transaction.hasWriterDiscriminatedHeads || prospectiveDiscriminated else { return }
+        switch transaction.ledger {
+        case .absent:
+            return
+        case .unreadable(let error):
+            throw error
+        case .present(let ledger):
+            // The prospective head is overlaid rather than inserted, so the working map is never
+            // copied per publication.
+            var overlay: (key: HydrangeaStoredHeadKey, value: HydrangeaHead)?
+            if prospectiveDiscriminated, let prospective = prepared.prospectiveHead {
+                overlay = (HydrangeaStoredHeadKey(head: prospective), prospective)
+            }
+            _ = try migratedRetentionLedger(
+                ledger, heads: transaction.heads, overlaying: overlay,
+                project: transaction.projectUUID, projectKey: transaction.projectKey)
+        }
+    }
+
+    private func loadStrictMetadata(
+        _ uuid: UUID, prospectiveHead: HydrangeaHead?, consultMemo: Bool,
+        knownLedger: RetentionLedgerState? = nil, migrate: Bool = true
+    ) throws -> StrictMetadataRead {
         // Statted before reading, so a file that changes mid-load leaves a memo that no longer
         // matches and the next call reloads. A prospective head feeds the migration, so a load
         // that carries one is neither answered from nor recorded in the memo.
         let projectKey = keyProvider(uuid)
         let headsFile = fileFingerprint(headsURL(uuid))
         let ledgerFile = fileFingerprint(retentionLedgerURL(uuid))
-        if prospectiveHead == nil, let memo = strictHeadsMemo[uuid],
+        if consultMemo, prospectiveHead == nil, let memo = strictHeadsMemo[uuid],
            let headsFile, let ledgerFile,
            memo.headsFile == headsFile, memo.ledgerFile == ledgerFile,
            memo.projectKey == projectKey
         {
-            return memo.heads
+            return StrictMetadataRead(heads: memo.heads, ledger: nil, projectKey: projectKey)
         }
         func remembered(
-            _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
-        ) -> [HydrangeaStoredHeadKey: HydrangeaHead] {
+            _ heads: [HydrangeaStoredHeadKey: HydrangeaHead],
+            ledger: RetentionLedgerState? = nil
+        ) -> StrictMetadataRead {
             if prospectiveHead == nil, let headsFile, let ledgerFile {
                 strictHeadsMemo[uuid] = StrictHeadsMemo(
                     heads: heads, headsFile: headsFile, ledgerFile: ledgerFile,
                     projectKey: projectKey)
             }
-            return heads
+            return StrictMetadataRead(heads: heads, ledger: ledger, projectKey: projectKey)
         }
 
         let data: Data
@@ -2357,6 +2630,7 @@ public actor HydrangeaShardStore {
             if isMissingFileError(error) { return remembered([:]) }
             throw error
         }
+        metadataCounters.strictHeadsReads += 1
         strictHeadsDecodeCount += 1
         let decoded = try decodeHeadsResult(data, project: uuid, projectKey: projectKey)
         // The ledger migration is allowed to read the head the caller is *about* to make durable,
@@ -2366,34 +2640,55 @@ public actor HydrangeaShardStore {
         // That is the safe direction and it converges — the named page pins the same roots the
         // unknown one did, and the next load re-derives the migration from whatever heads.json
         // actually holds. See `failedLegacyMigrationHeadWriteLeavesOnlyTheWriterLedgerAhead`.
-        var migrationHeads = decoded.heads
+        // The prospective head is overlaid on the decoded map rather than inserted into a copy of
+        // it: a copy of a large map per publication is exactly the churn this load must not add.
+        var overlay: (key: HydrangeaStoredHeadKey, value: HydrangeaHead)?
         if let prospectiveHead,
            HydrangeaStoredHeadKey.isWriterDiscriminated(prospectiveHead.key)
         {
-            migrationHeads[HydrangeaStoredHeadKey(head: prospectiveHead)] = prospectiveHead
+            overlay = (HydrangeaStoredHeadKey(head: prospectiveHead), prospectiveHead)
         }
-        let hasWriterDiscriminatedHeads = migrationHeads.keys.contains {
-            HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
-        }
+        let hasWriterDiscriminatedHeads = overlay != nil
+            || decoded.heads.keys.contains {
+                HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
+            }
         guard hasWriterDiscriminatedHeads else { return remembered(decoded.heads) }
-        let existingLedger = try loadRetentionLedgerStrict(uuid)
+        let existingLedger: HydrangeaRetentionLedger?
+        switch knownLedger {
+        case .some(.absent): existingLedger = nil
+        case .some(.present(let ledger)): existingLedger = ledger
+        case .some(.unreadable(let error)): throw error
+        case nil: existingLedger = try loadRetentionLedgerStrict(uuid)
+        }
+        let existingState: RetentionLedgerState = existingLedger.map { .present($0) } ?? .absent
         let migratedLedger = try migratedRetentionLedger(
-            existingLedger, heads: migrationHeads, project: uuid, projectKey: projectKey)
-        let needsRewrite = decoded.needsRewrite || migratedLedger != existingLedger
-        guard needsRewrite else { return remembered(decoded.heads) }
+            existingLedger, heads: decoded.heads, overlaying: overlay, project: uuid,
+            projectKey: projectKey)
+        let ledgerMigrated = migratedLedger != existingLedger
+        guard decoded.needsRewrite || ledgerMigrated else {
+            return remembered(decoded.heads, ledger: existingState)
+        }
+        guard migrate else {
+            return StrictMetadataRead(
+                heads: decoded.heads, ledger: existingState, projectKey: projectKey,
+                migrationPending: true)
+        }
 
         do {
             // Ledger first, heads second — Stage 2a's additive order. A tear here can only leave
             // the ledger ahead of the heads, which over-pins; the reverse would leave a migrated
-            // head whose roots are still filed under the unknown lane, which under-pins.
-            if let migratedLedger {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                try accountedAtomicWrite(
-                    try encoder.encode(migratedLedger.normalized()),
-                    to: retentionLedgerURL(uuid))
+            // head whose roots are still filed under the unknown lane, which under-pins. Each file
+            // is written only when the migration actually changed it.
+            if ledgerMigrated, let migratedLedger {
+                try persistRetentionLedger(migratedLedger.normalized(), projectUUID: uuid)
+            } else if existingLedger != nil {
+                metadataCounters.skippedLedgerWrites += 1
             }
-            try persistHeads(decoded.heads, projectUUID: uuid)
+            if decoded.needsRewrite {
+                try persistHeads(decoded.heads, projectUUID: uuid)
+            } else {
+                metadataCounters.skippedHeadsWrites += 1
+            }
         } catch {
             headsCache[uuid] = nil
             retentionLedgerCache[uuid] = nil
@@ -2401,7 +2696,12 @@ public actor HydrangeaShardStore {
         }
         headsCache[uuid] = decoded.heads
         if let migratedLedger { retentionLedgerCache[uuid] = migratedLedger.normalized() }
-        return decoded.heads
+        // The snapshot is what is now on disk: the migrated canonical bytes, or the untouched
+        // file when only the heads needed rewriting.
+        let durableLedger = ledgerMigrated ? migratedLedger?.normalized() : existingLedger
+        return StrictMetadataRead(
+            heads: decoded.heads, ledger: durableLedger.map { .present($0) } ?? .absent,
+            projectKey: projectKey)
     }
 
     private struct DecodedHeadsResult {
@@ -2625,7 +2925,10 @@ public actor HydrangeaShardStore {
     private func persistHeads(
         _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
     ) throws {
-        try accountedWriteHeads(try encodedHeads(heads), to: headsURL(projectUUID))
+        let data = try encodedHeads(heads)
+        metadataCounters.headsEncodes += 1
+        metadataCounters.headsBytesWritten += UInt64(data.count)
+        try accountedWriteHeads(data, to: headsURL(projectUUID))
     }
 
     fileprivate static func storedKeyPrecedes(
@@ -2820,12 +3123,9 @@ public actor HydrangeaShardStore {
 
     /// The three answers a ledger read can have. Collapsing `unreadable` into `absent` is the one
     /// mistake that would turn a corrupt file into a licence to delete every pinned root, so the
-    /// distinction is carried in the type rather than in a comment.
-    private enum RetentionLedgerState {
-        case absent
-        case present(HydrangeaRetentionLedger)
-        case unreadable(Error)
-    }
+    /// distinction is carried in the type rather than in a comment. Shared with the metadata
+    /// transaction, which carries one such read as its ledger snapshot.
+    private typealias RetentionLedgerState = HydrangeaShardMetadataLedgerState
 
     private func retentionLedgerState(_ uuid: UUID) -> RetentionLedgerState {
         do {
@@ -2851,6 +3151,7 @@ public actor HydrangeaShardStore {
             if isMissingFileError(error) { return nil }
             throw error
         }
+        metadataCounters.strictLedgerReads += 1
         let ledger = try JSONDecoder().decode(HydrangeaRetentionLedger.self, from: data)
         guard ledger.v == HydrangeaRetentionLedger.version else {
             throw HydrangeaStoreError.io(
@@ -2889,9 +3190,13 @@ public actor HydrangeaShardStore {
     /// Maps every legacy retention page to the lane proven by the already-migrated head map. A
     /// page that cannot be tied to exactly one lane remains an unknown lane only when it is not
     /// linked to a named current head; ambiguity is never resolved by ordering.
+    ///
+    /// - Parameter overlay: A head to read as if it were in `heads` (replacing any entry under its
+    ///   key) — the prospective head of a publication, without copying the map to insert it.
     private func migratedRetentionLedger(
         _ ledger: HydrangeaRetentionLedger?,
         heads: [HydrangeaStoredHeadKey: HydrangeaHead],
+        overlaying overlay: (key: HydrangeaStoredHeadKey, value: HydrangeaHead)? = nil,
         project: UUID, projectKey: HydrangeaCrypto.ProjectKey?
     ) throws -> HydrangeaRetentionLedger? {
         guard let ledger else { return nil }
@@ -2904,9 +3209,10 @@ public actor HydrangeaShardStore {
         // every strict load. Buckets keep the map's iteration order, so `first` picks the same
         // head the full scan did.
         var lanesByStream: [HydrangeaStreamKey: [(key: HydrangeaStoredHeadKey, value: HydrangeaHead)]] = [:]
-        for lane in heads {
+        for lane in heads where lane.key != overlay?.key {
             lanesByStream[lane.key.streamKey, default: []].append(lane)
         }
+        if let overlay { lanesByStream[overlay.key.streamKey, default: []].append(overlay) }
 
         for original in ledger.streams {
             var page = original
@@ -3028,6 +3334,10 @@ public actor HydrangeaShardStore {
     /// ledger-first order, so a tear can only over-pin. Retirement reverses the writes: the head
     /// withdraws its assertion before the ledger marks those roots retired, so its tear can also
     /// only over-pin. Caches publish only after both writes and are dropped after every failure.
+    ///
+    /// This form has no snapshot to compare against, so it re-reads the ledger and always writes
+    /// the heads; every publication goes through ``commitMetadataTransaction(_:direction:)``
+    /// instead. It remains for full-mode retirement, which plans from its own strict reads.
     private func commitRetentionTransaction(
         heads: [HydrangeaStoredHeadKey: HydrangeaHead],
         ledger: HydrangeaRetentionLedger?,
@@ -3039,10 +3349,7 @@ public actor HydrangeaShardStore {
             if let normalizedLedger,
                try loadRetentionLedgerStrict(projectUUID) != normalizedLedger
             {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.sortedKeys]
-                try accountedAtomicWrite(
-                    try encoder.encode(normalizedLedger), to: retentionLedgerURL(projectUUID))
+                try persistRetentionLedger(normalizedLedger, projectUUID: projectUUID)
             }
         }
         do {
@@ -3062,6 +3369,72 @@ public actor HydrangeaShardStore {
         // Publish only committed state.
         headsCache[projectUUID] = heads
         if let normalizedLedger { retentionLedgerCache[projectUUID] = normalizedLedger }
+    }
+
+    /// Commit one snapshot-based metadata transaction: the same direction-aware order as
+    /// ``commitRetentionTransaction(heads:ledger:projectUUID:direction:)``, but each file is
+    /// encoded and written only when the transaction changed it (see
+    /// ``HydrangeaShardMetadataTransaction/writePlan()``). A transaction that changed nothing
+    /// writes nothing — after every validation has already run. Caches publish only once every
+    /// needed write has landed, and both are dropped after any failure, including one after the
+    /// first file was replaced (a `publishedDurabilityUncertain` rename included).
+    private func commitMetadataTransaction(
+        _ transaction: HydrangeaShardMetadataTransaction,
+        direction: RetentionTransactionDirection = .additive
+    ) throws {
+        let projectUUID = transaction.projectUUID
+        metadataCounters.transactions += 1
+        let plan: HydrangeaShardMetadataWritePlan
+        do {
+            plan = try transaction.writePlan()
+        } catch {
+            headsCache[projectUUID] = nil
+            retentionLedgerCache[projectUUID] = nil
+            throw error
+        }
+        if plan.isNoOp { metadataCounters.noOpTransactions += 1 }
+        func persistLedger() throws {
+            if let ledger = plan.ledgerToWrite {
+                try persistRetentionLedger(ledger, projectUUID: projectUUID)
+            } else if plan.committedLedger != nil {
+                metadataCounters.skippedLedgerWrites += 1
+            }
+        }
+        func persistHeadsIfChanged() throws {
+            if plan.writesHeads {
+                try persistHeads(transaction.heads, projectUUID: projectUUID)
+            } else {
+                metadataCounters.skippedHeadsWrites += 1
+            }
+        }
+        do {
+            switch direction {
+            case .additive:
+                try persistLedger()
+                try persistHeadsIfChanged()
+            case .retirement:
+                try persistHeadsIfChanged()
+                try persistLedger()
+            }
+        } catch {
+            headsCache[projectUUID] = nil
+            retentionLedgerCache[projectUUID] = nil
+            throw error
+        }
+        headsCache[projectUUID] = transaction.heads
+        if let ledger = plan.committedLedger { retentionLedgerCache[projectUUID] = ledger }
+    }
+
+    /// The one encoder of `retention-roots.json`. Callers pass an already-normalized ledger.
+    private func persistRetentionLedger(
+        _ normalized: HydrangeaRetentionLedger, projectUUID: UUID
+    ) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(normalized)
+        metadataCounters.ledgerEncodes += 1
+        metadataCounters.ledgerBytesWritten += UInt64(data.count)
+        try accountedAtomicWrite(data, to: retentionLedgerURL(projectUUID))
     }
 
     /// A retention assertion this build understands. An unrecognised `v` is *unknown*, which is
@@ -3120,14 +3493,19 @@ public actor HydrangeaShardStore {
     /// has never had one. Throws when the ledger exists but cannot be read, or when adoption
     /// cannot complete its audit; `advanceHead` propagates adoption failure for a recognised claim
     /// but preserves the legacy best-effort path, while the checkpoint seam always throws.
+    ///
+    /// `ledgerState` is the transaction's working ledger (its snapshot, plus whatever earlier
+    /// publications of the same transaction folded), never a fresh read. The result is left
+    /// unnormalized: the commit normalizes only a ledger that actually changed.
     private func foldedRetentionLedger(
         advancing heads: inout [HydrangeaStoredHeadKey: HydrangeaHead],
         head: HydrangeaHead,
         previous: HydrangeaHead?,
-        checkpoint: Bool
+        checkpoint: Bool,
+        ledgerState: RetentionLedgerState
     ) throws -> HydrangeaRetentionLedger? {
         var ledger: HydrangeaRetentionLedger
-        switch retentionLedgerState(head.key.projectUUID) {
+        switch ledgerState {
         case .present(let existing):
             ledger = existing
         case .unreadable(let error):
@@ -3149,7 +3527,7 @@ public actor HydrangeaShardStore {
         }
         heads[HydrangeaStoredHeadKey(head: head)] = Self.fold(
             head: head, previous: previous, checkpoint: checkpoint, into: &ledger)
-        return ledger.normalized()
+        return ledger
     }
 
     /// The whole old-writer/new-writer decision for one stream, in one place. Returns the head to

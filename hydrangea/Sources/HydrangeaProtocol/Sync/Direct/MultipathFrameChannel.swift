@@ -121,7 +121,13 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     private var retransmit: [(seq: UInt64, frame: Data)] = []
     private var retransmitBytes = 0
     private var pendingDuringFailback: [Data] = []
+    private var pendingDuringFailbackBytes = 0
     private var lastAckProgress = ContinuousClock().now
+    /// The mux's own copies: retransmit entries (until the peer's ack or the failback flush hands
+    /// them to the relay leg) and sends parked mid-failback (until flushed). Frames the legs
+    /// themselves hold are their backlogs' business; `outboundBacklogBytes` adds them up.
+    private let backlog = OutboundBacklog()
+    private var outboundAccount: OutboundByteAccount?
 
     // Inbound direct bookkeeping (peer's frames → us).
     private var lastDirectSeqReceived: UInt64 = 0
@@ -189,11 +195,14 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
                 primary.send(frame)
             case .failingBack:
                 pendingDuringFailback.append(frame)
+                pendingDuringFailbackBytes += frame.count
+                backlog.enqueued(frame.count)
             case .direct:
                 let seq = nextDirectSeq
                 nextDirectSeq += 1
                 retransmit.append((seq, frame))
                 retransmitBytes += frame.count
+                backlog.enqueued(frame.count)
                 overCap = retransmitBytes > retransmitCap
                 direct?.send(Self.sequenced(seq: seq, frame: frame))
             }
@@ -201,10 +210,33 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
         if overCap { scheduleFailback() }
     }
 
+    /// Own copies plus whatever each leg still holds — real bytes at every layer.
+    public var outboundBacklogBytes: Int? {
+        let (own, primary, direct) = (backlog.bytes, self.primary, lock.withLock { self.direct })
+        return own + (primary.outboundBacklogBytes ?? 0) + (direct?.outboundBacklogBytes ?? 0)
+    }
+
+    /// Binds the mux's own backlog and both legs to `account`; a direct leg attached later is
+    /// bound on adoption.
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        let leg: (any FrameChannel)? = lock.withLock {
+            outboundAccount = account
+            return direct
+        }
+        backlog.bind(account)
+        primary.bindOutboundAccount(account)
+        leg?.bindOutboundAccount(account)
+    }
+
     public func close() {
         let teardown: ((any FrameChannel)?, Task<Void, Never>?, Task<Void, Never>?)? = lock.withLock {
             guard !closed else { return nil }
             closed = true
+            retransmit.removeAll()
+            retransmitBytes = 0
+            pendingDuringFailback.removeAll()
+            pendingDuringFailbackBytes = 0
+            backlog.close()
             return (direct, directPump, watchdog)
         }
         guard let (directChannel, pump, wd) = teardown else { return }
@@ -241,16 +273,17 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
     /// until the peer's `SWITCH` marker arrives on the relay leg; our own outbound flips
     /// only after `verifyAndSwitch()`.
     public func attachDirect(_ channel: any FrameChannel) {
-        let accepted: Bool = lock.withLock {
-            guard bindingKey != nil, !closed, direct == nil, outbound == .relay else { return false }
+        let (accepted, account): (Bool, OutboundByteAccount?) = lock.withLock {
+            guard bindingKey != nil, !closed, direct == nil, outbound == .relay else { return (false, nil) }
             direct = channel
             generation += 1
-            return true
+            return (true, outboundAccount)
         }
         guard accepted else {
             channel.close()
             return
         }
+        if let account { channel.bindOutboundAccount(account) }
         watchdog?.cancel()
         startDirectPump(channel)
         startWatchdog()
@@ -418,10 +451,16 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
 
         case .ack:
             lock.withLock {
-                while let first = retransmit.first, first.seq <= control.value {
-                    retransmitBytes -= first.frame.count
-                    retransmit.removeFirst()
+                // One removal for the whole acked prefix: removing from the front per entry
+                // shifts the rest each time, quadratic at the cap with small frames.
+                var acked = 0
+                while acked < retransmit.count, retransmit[acked].seq <= control.value {
+                    let count = retransmit[acked].frame.count
+                    retransmitBytes -= count
+                    backlog.written(count)
+                    acked += 1
                 }
+                if acked > 0 { retransmit.removeFirst(acked) }
                 lastAckProgress = ContinuousClock().now
             }
 
@@ -551,10 +590,14 @@ public final class MultipathFrameChannel: FrameChannel, @unchecked Sendable {
             for entry in retransmit where entry.seq > peerCount {
                 primary.send(entry.frame)
             }
+            // The relay leg now owns these copies (and charges them to its own backlog); ours go.
+            backlog.written(retransmitBytes)
             retransmit.removeAll()
             retransmitBytes = 0
             for frame in pendingDuringFailback { primary.send(frame) }
+            backlog.written(pendingDuringFailbackBytes)
             pendingDuringFailback.removeAll()
+            pendingDuringFailbackBytes = 0
             direct = nil
             directPump = nil
             inboundDirectActive = false

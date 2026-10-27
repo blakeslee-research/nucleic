@@ -297,11 +297,17 @@ public final class RelayListener: SyncListener, @unchecked Sendable {
 
     /// host → client: envelope the framed bytes with the target tag; the DO strips the
     /// envelope and forwards the raw payload to exactly that device.
-    fileprivate func sendToPeer(tag: Data, framed: Data) {
+    fileprivate func sendToPeer(tag: Data, framed: Data, onWritten: (@Sendable () -> Void)? = nil) {
         lock.lock()
         let socket = self.socket
         lock.unlock()
-        socket?.send(RelayEnvelope.wrap(framed, tag: tag))
+        guard let socket else {
+            // No room socket: the bytes are dropped here, so they are done as far as the caller's
+            // backlog is concerned.
+            onWritten?()
+            return
+        }
+        socket.send(RelayEnvelope.wrap(framed, tag: tag), onWritten: onWritten)
     }
 
     /// Bytes the shared room socket has not finished writing, for the queue diagnostics only.
@@ -335,6 +341,9 @@ final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
     private let continuation: AsyncStream<Data>.Continuation
     private let lock = NSLock()
     private var finished = false
+    /// Framed bytes handed to the shared room socket for this device and not yet written; charged
+    /// to the device's outbound account once `ConnectionHandler` binds it.
+    private let backlog = OutboundBacklog()
 
     init(tag: Data, listener: RelayListener) {
         self.tag = tag
@@ -348,12 +357,24 @@ final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
     func frames() -> AsyncStream<Data> { stream }
 
     func send(_ frame: Data) {
-        listener?.sendToPeer(tag: tag, framed: WireFraming.frame(frame))
+        let framed = WireFraming.frame(frame)
+        let count = framed.count
+        backlog.enqueued(count)
+        guard let listener else {
+            backlog.written(count)
+            return
+        }
+        listener.sendToPeer(tag: tag, framed: framed, onWritten: { [backlog] in backlog.written(count) })
     }
+
+    /// This device's own unwritten bytes — what `ConnectionHandler` defers snapshots and sheds on.
+    var outboundBacklogBytes: Int? { backlog.bytes }
 
     /// The room socket's unwritten bytes: one figure shared by every relay channel of the
     /// listener, not this device's own share (diagnostics only; no back-pressure reads it).
     var diagnosticBufferedBytes: Int? { listener?.socketBufferedBytes }
+
+    func bindOutboundAccount(_ account: OutboundByteAccount) { backlog.bind(account) }
 
     func close() {
         listener?.channelClosed(tag: tag, channel: self)
@@ -376,5 +397,7 @@ final class RelayRoomChannel: FrameChannel, @unchecked Sendable {
         finished = true
         lock.unlock()
         if !wasFinished { continuation.finish() }
+        // The channel is done: release whatever the room socket still holds for it.
+        backlog.close()
     }
 }

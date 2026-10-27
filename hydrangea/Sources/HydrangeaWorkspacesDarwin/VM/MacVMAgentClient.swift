@@ -2,6 +2,10 @@
 import Foundation
 import HydrangeaWorkspaces
 import HydrangeaProtocol
+// Scoped: only the host file-table probe (vendored containerization patch #23); the rest of
+// Containerization stays out of this file's namespace.
+import enum Containerization.HostFileTableCapacity
+import struct Containerization.HostFileTableExhausted
 // Unconditional: `VZVirtioSocketConnection` (unlike the arm64-only `VZMac*` guest APIs) exists on
 // both architectures, and the client actor must be a real type wherever the engine compiles.
 import Virtualization
@@ -253,6 +257,16 @@ extension MacVMInstance {
                     cont.resume(throwing: MacVMAgentError.noSocketDevice)
                     return
                 }
+                // Virtualization traps the whole process when it cannot create the connection's
+                // socket pair (file table full). Refuse with the retryable HostFileTableExhausted
+                // (same probe and error as the vendored VZVirtualMachineInstance.connect); the
+                // probe fails open on a sysctl error.
+                do {
+                    try HostFileTableCapacity.checkDialCapacity()
+                } catch {
+                    cont.resume(throwing: error)
+                    return
+                }
                 device.connect(toPort: port) { result in
                     switch result {
                     case .success(let connection):
@@ -299,7 +313,9 @@ extension VZWorkspaceEngine {
             live[name]?.agent = .available(client)
             return client
         } catch {
-            live[name]?.agent = .unavailable
+            // A refused dial (host file table nearly full) says nothing about the guest agent:
+            // stay `.unprobed` so a later call retries instead of caching "no agent".
+            if !(error is HostFileTableExhausted) { live[name]?.agent = .unavailable }
             return nil
         }
         #else
@@ -334,7 +350,8 @@ extension VZWorkspaceEngine {
             live[name]?.a11yAgent = .available(client)
             return client
         } catch {
-            live[name]?.a11yAgent = .unavailable
+            // As in agentClient(name:): a refused dial leaves the state `.unprobed` for a retry.
+            if !(error is HostFileTableExhausted) { live[name]?.a11yAgent = .unavailable }
             return nil
         }
         #else

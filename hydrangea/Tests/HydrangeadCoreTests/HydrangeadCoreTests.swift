@@ -342,7 +342,12 @@ import Testing
         var lines: [String] = []
         for try await line in handle.stdoutLines { lines.append(String(decoding: line, as: UTF8.self)) }
         #expect(await handle.wait() == 0)
-        let realWorkdir = URL(fileURLWithPath: configuration.workdir).resolvingSymlinksInPath().path
+        // `resolvingSymlinksInPath` strips Darwin's `/private` prefix (`/tmp/x` stays `/tmp/x`),
+        // while `pwd` prints the physical `/private/tmp/x`; `realpath(3)` is the physical spelling.
+        var physical = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let realWorkdir = realpath(configuration.workdir, &physical) != nil
+            ? String(cString: physical)
+            : URL(fileURLWithPath: configuration.workdir).resolvingSymlinksInPath().path
         #expect(lines.count == 3)
         #expect(lines.first.map { $0 == configuration.workdir || $0 == realWorkdir } == true)
         #expect(Array(lines.dropFirst()) == ["hello", "tail"])

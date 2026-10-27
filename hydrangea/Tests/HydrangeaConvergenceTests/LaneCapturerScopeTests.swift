@@ -331,6 +331,70 @@ struct LaneCapturerScopeTests {
         let listing = await LaneCapturer.list(root: root, scope: ["a", "c"], git: git)
         #expect(listing.paths == ["a/1", "a/2", "c"])
         #expect(listing.base == nil)
+        #expect(listing.completeness == .notRepository)
+    }
+
+    @Test("Inside a repository a listing git cannot give is degraded, never walked")
+    func repositoryFailureNeverWalks() async throws {
+        let (repo, files) = try await Self.repo(files: 40)
+        defer { repo.cleanup() }
+        // Every ls-files fails, scoped or not; rev-parse is git, so the root is a repository.
+        let git = try Self.fakeGit(
+            in: repo.container,
+            failing: #"[ "$1" = "ls-files" ] && { echo "fatal: index file corrupt" >&2; exit 128; }"#)
+        for scope: Set<String>? in [nil, ["src/d1", "ignored.log"]] {
+            let listing = await LaneCapturer.list(root: repo.root, scope: scope, git: git)
+            #expect(listing.degradedReason?.contains("index file corrupt") == true)
+            #expect(listing.paths.isEmpty)
+            #expect(listing.scope == scope)
+        }
+        // The same tree through git proper lists, and leaves the ignored file out.
+        let listing = await LaneCapturer.list(root: repo.root, scope: ["src/d1", "ignored.log"])
+        #expect(listing.completeness == .complete)
+        #expect(listing.paths == Set(files.filter { $0.hasPrefix("src/d1/") }))
+    }
+
+    @Test("A scoped listing git warns on falls back to the unscoped one, and a warning there degrades it")
+    func scopedWarningDegrades() async throws {
+        let (repo, files) = try await Self.repo(files: 30)
+        defer { repo.cleanup() }
+        let scope: Set<String> = ["src/d2", "ignored.log"]
+        // Only the scoped listing warns: the unscoped one answers, filtered by the scope.
+        let scopedOnly = try Self.fakeGit(
+            in: repo.container,
+            failing: #"for a in "$@"; do [ "$a" = "--" ] && { git "$@"; echo "warning: unable to access 'src/d2/.gitignore': Permission denied" >&2; exit 0; }; done"#)
+        let fallback = await LaneCapturer.list(root: repo.root, scope: scope, git: scopedOnly)
+        #expect(fallback.completeness == .complete)
+        #expect(fallback.paths == Set(files.filter { $0.hasPrefix("src/d2/") }))
+        // Both warn: degraded, with the warning as the reason.
+        let always = try Self.fakeGit(
+            in: repo.container,
+            failing: #"[ "$1" = "ls-files" ] && { git "$@"; echo "warning: could not open directory 'src/': Permission denied" >&2; exit 0; }"#)
+        let degraded = await LaneCapturer.list(root: repo.root, scope: scope, git: always)
+        #expect(degraded.degradedReason?.contains("could not open directory") == true)
+        #expect(degraded.paths.isEmpty)
+        let whole = await LaneCapturer.list(root: repo.root, git: always)
+        #expect(whole.degradedReason != nil)
+        #expect(whole.paths.isEmpty)
+    }
+
+    @Test("A walk with a scope reports an ancestor it cannot open, and leaves out-of-scope ones alone")
+    func scopedWalkErrors() throws {
+        let root = try Self.tempDirectory()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        for path in ["in/a", "out/locked/b", "toward/target/c"] { try Self.touch(root, path) }
+        var probed: [String] = []
+        let result = LaneCapturer.walkListing(
+            root, scope: ["in", "toward/target/c"],
+            openDirectory: { path in
+                probed.append(path)
+                return path.hasSuffix("/locked") ? EACCES : LaneCapturer.openDirectory(path)
+            })
+        #expect((try? result.get()) == ["in/a", "toward/target/c"])
+        let prefix = root + "/"
+        // The root, the scope directory, and the ancestors on the way to a scope path.
+        #expect(Set(probed.map { $0 == root ? "" : String($0.dropFirst(prefix.count)) })
+            == ["", "in", "toward", "toward/target"])
     }
 
     // MARK: - Capture bound

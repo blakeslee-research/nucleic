@@ -35,6 +35,8 @@ public final class ControlSocketServer: @unchecked Sendable {
   private let handler: Handler
   private let pressureHandler: PressureHandler?
   private let admission: ControlSocketAdmission
+  /// Pressure evidence (A2): counters, histograms and attributed failures. Observation only.
+  public let telemetry: ControlSocketTelemetry
   private let lock = NSLock()
   private var tcpChannel: Channel?
   private var tcpGeneration: UInt64 = 0
@@ -43,13 +45,21 @@ public final class ControlSocketServer: @unchecked Sendable {
   private var unixPath: String?
   private var unixGeneration: UInt64 = 0
   private var unixBindAttempt: ControlSocketBindAttempt?
+  #if !os(Windows)
+    /// The installed Unix listener's path lock and bound-socket identity.
+    private var unixClaim: ControlSocketUnixClaim?
+  #endif
+  /// Unix stops still finishing: a closing channel, or a bind that lands after its stop.
+  private var unixDrains: [UUID: Task<Void, Never>] = [:]
 
   public init(
     policy: ControlSocketLimitPolicy = .approval,
     onPressure: PressureHandler? = nil,
+    telemetry: ControlSocketTelemetry = ControlSocketTelemetry(),
     handler: @escaping Handler
   ) {
     self.policy = policy
+    self.telemetry = telemetry
     self.handler = handler
     self.pressureHandler = onPressure
     self.admission = ControlSocketAdmission(policy: policy)
@@ -59,12 +69,53 @@ public final class ControlSocketServer: @unchecked Sendable {
     lock.withLock { tcpChannel?.isActive == true }
   }
 
+  /// Listening means an open channel bound at `path` whose socket is still the file at `path`
+  /// (same device and inode), not merely that some file exists there.
   public func isUnixListening(at path: String) -> Bool {
-    lock.withLock {
-      unixChannel?.isActive == true && unixPath == path
-        && FileManager.default.fileExists(atPath: path)
+    lock.withLock { () -> Bool in
+      #if os(Windows)
+        return unixChannel?.isActive == true && unixPath == path
+          && FileManager.default.fileExists(atPath: path)
+      #else
+        return unixChannel?.isActive == true && unixPath == path && unixClaimOwnsPathLocked()
+      #endif
     }
   }
+
+  /// The installed Unix listener, with the identity it bound and what is at its path now; nil when
+  /// none is installed.
+  public func unixListenerState() -> ControlSocketUnixListenerState? {
+    #if os(Windows)
+      return nil
+    #else
+      return lock.withLock {
+        guard let path = unixPath else { return nil }
+        return ControlSocketUnixListenerState(
+          path: path, generation: unixGeneration, isActive: unixChannel?.isActive == true,
+          boundIdentity: unixClaim?.boundIdentity,
+          pathIdentity: ControlSocketUnixClaim.identity(atPath: path))
+      }
+    #endif
+  }
+
+  /// Waits until every stopped Unix listener has closed and released its path, including a bind
+  /// that was still in flight when it was stopped. A replacement listener at the same path starts
+  /// only after this, so no old owner's cleanup can race it.
+  public func unixListenerStopped() async {
+    while true {
+      let pending = lock.withLock { Array(unixDrains.values) }
+      if pending.isEmpty { return }
+      for drain in pending { await drain.value }
+    }
+  }
+
+  #if !os(Windows)
+    /// Caller holds `lock`.
+    private func unixClaimOwnsPathLocked() -> Bool {
+      guard let path = unixPath, let bound = unixClaim?.boundIdentity else { return false }
+      return ControlSocketUnixClaim.identity(atPath: path) == bound
+    }
+  #endif
 
   public func startTCP(host: String, port: Int = 0) async throws -> UInt16 {
     let callGeneration = lock.withLock { tcpGeneration }
@@ -99,6 +150,9 @@ public final class ControlSocketServer: @unchecked Sendable {
         controlSocketLog.notice(
           site: "tcp-bind-failed",
           "control socket tcp bind failed on \(host):\(port): \(describeSocketError(error))")
+        telemetry.record(
+          error: error, phase: .bootstrap, transport: .tcp,
+          generation: lock.withLock { tcpGeneration }, activeConnections: admission.connectionCount)
         throw error
       }
 
@@ -146,12 +200,12 @@ public final class ControlSocketServer: @unchecked Sendable {
 
   #if !os(Windows)
     public func startUnix(path: String) async throws -> String {
-      if lock.withLock({
-        unixChannel != nil
-          && (unixPath != path || !FileManager.default.fileExists(atPath: path))
-      }) {
+      if lock.withLock({ unixChannel != nil && (unixPath != path || !unixClaimOwnsPathLocked()) }) {
         stopUnix()
       }
+      // A replacement waits for the previous listener's close and cleanup (including a bind that
+      // lands after its stop), so it never binds while an old owner can still unlink the path.
+      await unixListenerStopped()
       var callGeneration = lock.withLock { unixGeneration }
       while true {
         guard callGeneration == lock.withLock({ unixGeneration }) else {
@@ -163,18 +217,31 @@ public final class ControlSocketServer: @unchecked Sendable {
               generation: unixGeneration, path: unixPath, task: Task { existing })
           }
           if let existing = unixBindAttempt { return existing }
+          let claim = ControlSocketUnixClaimSlot()
           let task = Task {
             let fm = FileManager.default
             try? fm.createDirectory(
               atPath: (path as NSString).deletingLastPathComponent,
               withIntermediateDirectories: true)
-            try? fm.removeItem(atPath: path)
-            let channel = try await self.makeBootstrap().bind(unixDomainSocketPath: path).get()
-            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
-            return channel
+            // Ownership before the bind: the path lock excludes every cooperating listener, in this
+            // process or another, and a socket file left at the path is unlinked only once a
+            // connect proves nothing answers it. Anything uncertain refuses the bind.
+            let owned = try ControlSocketUnixClaim.acquire(path: path)
+            claim.store(owned)
+            do {
+              try owned.clearStaleSocket()
+              // NIO adopts a socket this claim bound: a server channel NIO binds by path unlinks
+              // whatever socket is at that path when it closes, which could be a replacement's.
+              let descriptor = try owned.bindListeningSocket(
+                backlog: Int32(clamping: self.policy.serviceConnections))
+              return try await self.makeBootstrap().withBoundSocket(descriptor).get()
+            } catch {
+              claim.relinquish()
+              throw error
+            }
           }
           let created = ControlSocketBindAttempt(
-            generation: unixGeneration, path: path, task: task)
+            generation: unixGeneration, path: path, task: task, claim: claim)
           unixBindAttempt = created
           return created
         }
@@ -195,6 +262,10 @@ public final class ControlSocketServer: @unchecked Sendable {
           controlSocketLog.notice(
             site: "unix-bind-failed",
             "control socket unix bind failed at \(path): \(describeSocketError(error))")
+          telemetry.record(
+            error: error, phase: .bootstrap, transport: .unix,
+            generation: lock.withLock { unixGeneration },
+            activeConnections: admission.connectionCount)
           throw error
         }
 
@@ -214,16 +285,24 @@ public final class ControlSocketServer: @unchecked Sendable {
           guard attempt.generation == unixGeneration, callGeneration == unixGeneration else {
             unixBindAttempt = nil
             channel.close(promise: nil)
-            try? FileManager.default.removeItem(atPath: attempt.path ?? path)
+            // A stale bind gives its path back only if the socket there is still the one it bound.
+            let cleanup = attempt.claim?.relinquish()
+            controlSocketLog.notice(
+              site: "unix-stale-bind",
+              "control socket unix bind at \(attempt.path ?? path) landed after its stop: "
+                + "generation \(attempt.generation) of \(unixGeneration), cleanup "
+                + "\(cleanup.map(String.init(describing:)) ?? "none")")
             return callGeneration == unixGeneration ? .retry : .cancelled
           }
           unixBindAttempt = nil
           unixChannel = channel
           unixPath = attempt.path
+          unixClaim = attempt.claim?.take()
           controlSocketLog.notice(
             site: "unix-open",
             "control socket unix listener open at \(attempt.path ?? path), generation "
-              + "\(unixGeneration), admission limit \(policy.serviceConnections)")
+              + "\(unixGeneration), admission limit \(policy.serviceConnections), socket "
+              + "\(unixClaim?.boundIdentity.map(String.init(describing:)) ?? "unknown")")
           return attempt.path == path ? .installed : .rebind
         }
         switch result {
@@ -254,23 +333,74 @@ public final class ControlSocketServer: @unchecked Sendable {
     }
   }
 
+  /// Close the Unix listener and give its path back. The socket file is unlinked only while it is
+  /// still the one this listener bound (same device and inode, checked and unlinked under the path
+  /// lock), so a replacement bound there in the meantime survives. A bind still in flight finishes
+  /// in the background and is closed and cleaned up the same way; ``unixListenerStopped()`` waits
+  /// for that.
   public func stopUnix() {
-    let stopped = lock.withLock { () -> (Channel?, String?, Task<Channel, Error>?) in
-      unixGeneration &+= 1
-      defer {
-        unixChannel = nil
-        unixPath = nil
+    #if os(Windows)
+      let stopped = lock.withLock { () -> (Channel?, String?, ControlSocketBindAttempt?) in
+        unixGeneration &+= 1
+        defer {
+          unixChannel = nil
+          unixPath = nil
+        }
+        return (unixChannel, unixPath, unixBindAttempt)
       }
-      return (unixChannel, unixPath, unixBindAttempt?.task)
+      let cleanup: String? = nil
+    #else
+      let stopped = lock.withLock {
+        () -> (Channel?, String?, ControlSocketBindAttempt?, ControlSocketUnixClaim?) in
+        unixGeneration &+= 1
+        defer {
+          unixChannel = nil
+          unixPath = nil
+          unixClaim = nil
+        }
+        return (unixChannel, unixPath, unixBindAttempt, unixClaim)
+      }
+      let outcome = stopped.3?.relinquish()
+      let cleanup = outcome?.description
+      if case .replaced(let found)? = outcome {
+        controlSocketLog.notice(
+          site: "unix-cleanup-refused",
+          "control socket unix cleanup at \(stopped.1 ?? "?") left the path alone: it holds "
+            + "\(found), not the bound "
+            + "\(stopped.3?.boundIdentity.map(String.init(describing:)) ?? "socket")")
+      }
+    #endif
+    let channel = stopped.0
+    let pending = stopped.2
+    pending?.task.cancel()
+    channel?.close(promise: nil)
+    if channel != nil || pending != nil {
+      lock.withLock {
+        let id = UUID()
+        unixDrains[id] = Task {
+          if let channel { try? await channel.closeFuture.get() }
+          if let pending, let late = try? await pending.task.value, late !== channel {
+            // Never installed: its generation ended with this stop.
+            late.close(promise: nil)
+            try? await late.closeFuture.get()
+            #if !os(Windows)
+              pending.claim?.relinquish()
+            #endif
+          }
+          self.lock.withLock {
+            if let pending, self.unixBindAttempt?.id == pending.id { self.unixBindAttempt = nil }
+            self.unixDrains.removeValue(forKey: id)
+          }
+        }
+      }
     }
-    stopped.2?.cancel()
-    stopped.0?.close(promise: nil)
-    if let path = stopped.1 { try? FileManager.default.removeItem(atPath: path) }
-    if stopped.0 != nil {
+    if channel != nil {
       controlSocketLog.notice(
         site: "unix-close",
         "control socket unix listener closed at \(stopped.1 ?? "?"), generation "
-          + "\(lock.withLock { unixGeneration }), \(admission.connectionCount) connections open")
+          + "\(lock.withLock { unixGeneration }), \(admission.connectionCount) connections open, "
+          + "cleanup \(cleanup ?? "none")"
+          + (pending == nil ? "" : ", a bind still in flight"))
     }
   }
 
@@ -288,13 +418,31 @@ public final class ControlSocketServer: @unchecked Sendable {
   var debugConnectionCount: Int { admission.connectionCount }
   func debugConnectionCount(token: String) -> Int { admission.connectionCount(token: token) }
 
+  /// Which listener an accepted channel came from and that listener's current generation, read when
+  /// the connection arrives (the bootstrap is built before the generation is known to the accept).
+  private func listenerContext(isUnix: Bool) -> (ControlSocketTransport, UInt64) {
+    lock.withLock { isUnix ? (.unix, unixGeneration) : (.tcp, tcpGeneration) }
+  }
+
+  private static func isUnixListener(_ address: SocketAddress?) -> Bool {
+    if case .unixDomainSocket? = address { return true }
+    return false
+  }
+
   private func makeBootstrap() -> ServerBootstrap {
     ServerBootstrap(group: Self.eventLoopGroup)
       .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
       .serverChannelOption(ChannelOptions.backlog, value: Int32(policy.serviceConnections))
       // Pass-through: only notes an accept failure (EMFILE, ENFILE, ECONNABORTED…) with its errno.
-      .serverChannelInitializer { channel in
-        channel.pipeline.addHandler(ControlSocketAcceptErrorLogger())
+      .serverChannelInitializer { [telemetry, admission] channel in
+        let isUnix = Self.isUnixListener(channel.localAddress)
+        return channel.pipeline.addHandler(
+          ControlSocketAcceptErrorLogger(
+            telemetry: telemetry,
+            context: { [weak self] in
+              self?.listenerContext(isUnix: isUnix) ?? (isUnix ? .unix : .tcp, 0)
+            },
+            active: { admission.connectionCount }))
       }
       .childChannelOption(
         ChannelOptions.writeBufferWaterMark,
@@ -302,18 +450,29 @@ public final class ControlSocketServer: @unchecked Sendable {
           low: policy.outputLowWatermark, high: policy.outputHighWatermark)
       )
       .childChannelOption(ChannelOptions.autoRead, value: true)
-      .childChannelInitializer { [admission, handler, policy, pressureHandler] channel in
+      .childChannelInitializer {
+        [weak self, admission, handler, policy, pressureHandler, telemetry] channel in
+        let (transport, generation) =
+          self?.listenerContext(
+            isUnix: Self.isUnixListener(channel.parent?.localAddress ?? channel.localAddress))
+          ?? (.tcp, 0)
         guard let connectionID = admission.adopt(channel: channel) else {
           controlSocketLog.notice(
             site: "accept-overflow",
             "control socket connection refused with 503: \(admission.connectionCount) open at the "
               + "admission limit of \(policy.serviceConnections)")
+          telemetry.record(
+            kind: .admissionRejection, phase: .accept, transport: transport,
+            generation: generation, activeConnections: admission.connectionCount,
+            activeHandlers: admission.handlerCount, rejection: .serviceConnectionLimit,
+            detail: "limit_\(policy.serviceConnections)")
           return channel.pipeline.addHandler(ControlSocketOverflowHandler())
         }
         controlSocketLog.notice(
           site: "accept",
           "control socket connection accepted: \(admission.connectionCount) open of "
             + "\(policy.serviceConnections)")
+        telemetry.connectionOpened(active: admission.connectionCount)
         let state = ControlSocketChannelState(channel: channel, policy: policy)
         let httpHandler = ControlSocketHTTPHandler(
           connectionID: connectionID,
@@ -321,7 +480,10 @@ public final class ControlSocketServer: @unchecked Sendable {
           state: state,
           policy: policy,
           pressureHandler: pressureHandler,
-          handler: handler)
+          handler: handler,
+          telemetry: telemetry,
+          transport: transport,
+          generation: generation)
         var decoderLimits = NIOHTTPDecoderLimitConfiguration()
         decoderLimits.maxHeaderFieldSize = policy.maximumHeaderBytes
         decoderLimits.maxHeaderListSize = policy.maximumHeaderBytes
@@ -435,13 +597,333 @@ private final class ControlSocketBindAttempt: @unchecked Sendable {
   let generation: UInt64
   let path: String?
   let task: Task<Channel, Error>
+  /// A Unix bind's path claim, once its task has taken it.
+  let claim: ControlSocketUnixClaimSlot?
 
-  init(generation: UInt64, path: String? = nil, task: Task<Channel, Error>) {
+  init(
+    generation: UInt64, path: String? = nil, task: Task<Channel, Error>,
+    claim: ControlSocketUnixClaimSlot? = nil
+  ) {
     self.generation = generation
     self.path = path
     self.task = task
+    self.claim = claim
   }
 }
+
+/// The device and inode of a file, as `stat` reports them, with its status-change time in
+/// nanoseconds: a filesystem may hand a freed inode number straight to the next file created, so
+/// the time tells a replacement apart from the file that was unlinked.
+public struct ControlSocketFileIdentity: Hashable, Sendable, CustomStringConvertible {
+  public let device: UInt64
+  public let inode: UInt64
+  public let changeTime: Int64
+
+  public init(device: UInt64, inode: UInt64, changeTime: Int64 = 0) {
+    self.device = device
+    self.inode = inode
+    self.changeTime = changeTime
+  }
+
+  public var description: String { "dev \(device) ino \(inode)" }
+}
+
+/// An installed Unix listener as its owner can verify it: the socket it bound and what is at its
+/// path now.
+public struct ControlSocketUnixListenerState: Sendable, Equatable {
+  public let path: String
+  /// The server's Unix generation (bumped by every stop).
+  public let generation: UInt64
+  public let isActive: Bool
+  /// Recorded right after the bind.
+  public let boundIdentity: ControlSocketFileIdentity?
+  /// At the path now; nil when nothing is there.
+  public let pathIdentity: ControlSocketFileIdentity?
+
+  /// The file at the path is still the socket this listener bound.
+  public var ownsPath: Bool { boundIdentity != nil && boundIdentity == pathIdentity }
+}
+
+/// Why a Unix bind refused a path it could not prove it may own.
+public enum ControlSocketOwnershipError: Error, Equatable, Sendable, CustomStringConvertible {
+  /// Another listener, in this process or another, holds the path's lock.
+  case heldElsewhere(path: String)
+  /// Something that does not take the lock answers connections at the path.
+  case liveListener(path: String)
+  /// The path holds something other than a socket.
+  case pathOccupied(path: String)
+  /// The bound socket's identity could not be read.
+  case identityUnavailable(path: String)
+  /// A syscall failed in a way that leaves ownership unknown.
+  case uncertain(path: String, errno: Int32)
+
+  public var description: String {
+    switch self {
+    case .heldElsewhere(let path): "another listener holds the lock for \(path)"
+    case .liveListener(let path): "a listener outside the lock answers at \(path)"
+    case .pathOccupied(let path): "\(path) is not a socket"
+    case .identityUnavailable(let path): "the socket bound at \(path) has no readable identity"
+    case .uncertain(let path, let code): "ownership of \(path) is uncertain: errno=\(code)"
+    }
+  }
+}
+
+/// Holds a Unix bind's claim from the moment its task takes it, so whichever of the waiter, the
+/// stop's drain or the bind's own failure path gets there first releases it exactly once.
+final class ControlSocketUnixClaimSlot: @unchecked Sendable {
+  #if !os(Windows)
+    private let lock = NSLock()
+    private var claim: ControlSocketUnixClaim?
+
+    func store(_ claim: ControlSocketUnixClaim) { lock.withLock { self.claim = claim } }
+
+    func take() -> ControlSocketUnixClaim? {
+      lock.withLock {
+        defer { claim = nil }
+        return claim
+      }
+    }
+
+    @discardableResult
+    func relinquish() -> ControlSocketUnixClaim.Cleanup? { take()?.relinquish() }
+  #endif
+}
+
+#if !os(Windows)
+  /// A Unix listener's claim on its path: an exclusive `flock` on `<path>.lock`, held from before
+  /// the bind until after the cleanup, plus the bound socket's device and inode. Two cooperating
+  /// listeners (in this process or another) never hold one path at once, and the cleanup unlinks
+  /// the socket only while the file at the path is still the one this claim bound, deciding and
+  /// unlinking while the lock is still held. The lock file is unlinked on release too; an acquirer
+  /// re-checks that the file it locked is still the one at the path, which makes that safe.
+  final class ControlSocketUnixClaim: @unchecked Sendable {
+    enum Cleanup: Equatable, Sendable, CustomStringConvertible {
+      /// The bound socket was unlinked.
+      case unlinked
+      /// Nothing was at the path.
+      case absent
+      /// Another file is at the path now; it was left alone.
+      case replaced(ControlSocketFileIdentity)
+      /// The claim never bound a socket.
+      case unbound
+      case alreadyReleased
+
+      var description: String {
+        switch self {
+        case .unlinked: "unlinked"
+        case .absent: "absent"
+        case .replaced(let identity): "refused (path holds \(identity))"
+        case .unbound: "nothing bound"
+        case .alreadyReleased: "already released"
+        }
+      }
+    }
+
+    let path: String
+    let lockPath: String
+    private let lock = NSLock()
+    private let descriptor: Int32
+    private let lockIdentity: ControlSocketFileIdentity
+    private var bound: ControlSocketFileIdentity?
+    private var released = false
+
+    private init(
+      path: String, lockPath: String, descriptor: Int32, lockIdentity: ControlSocketFileIdentity
+    ) {
+      self.path = path
+      self.lockPath = lockPath
+      self.descriptor = descriptor
+      self.lockIdentity = lockIdentity
+    }
+
+    var boundIdentity: ControlSocketFileIdentity? { lock.withLock { bound } }
+
+    /// Take `path`'s lock without waiting; throws when another listener holds it.
+    static func acquire(path: String) throws -> ControlSocketUnixClaim {
+      let lockPath = path + ".lock"
+      for _ in 0..<8 {
+        let descriptor = open(lockPath, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else {
+          throw ControlSocketOwnershipError.uncertain(path: path, errno: errno)
+        }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+          let code = errno
+          close(descriptor)
+          if code == EWOULDBLOCK { throw ControlSocketOwnershipError.heldElsewhere(path: path) }
+          throw ControlSocketOwnershipError.uncertain(path: path, errno: code)
+        }
+        // A previous owner unlinks the lock file on release; a lock on an unlinked file excludes
+        // no one, so it counts only while it is still the file at the path.
+        var info = stat()
+        if fstat(descriptor, &info) == 0, let current = identity(atPath: lockPath),
+          current == ControlSocketFileIdentity(info)
+        {
+          return ControlSocketUnixClaim(
+            path: path, lockPath: lockPath, descriptor: descriptor, lockIdentity: current)
+        }
+        close(descriptor)
+      }
+      throw ControlSocketOwnershipError.uncertain(path: path, errno: EAGAIN)
+    }
+
+    /// Clear what a dead listener left at the path. A socket nothing answers is unlinked; a socket
+    /// that answers, or anything that is not a socket, refuses the bind.
+    func clearStaleSocket() throws {
+      var info = stat()
+      guard lstat(path, &info) == 0 else {
+        let code = errno
+        if code == ENOENT { return }
+        throw ControlSocketOwnershipError.uncertain(path: path, errno: code)
+      }
+      guard (info.st_mode & S_IFMT) == S_IFSOCK else {
+        throw ControlSocketOwnershipError.pathOccupied(path: path)
+      }
+      switch Self.probe(path) {
+      case .answered:
+        throw ControlSocketOwnershipError.liveListener(path: path)
+      case .refused:
+        if unlink(path) != 0, errno != ENOENT {
+          throw ControlSocketOwnershipError.uncertain(path: path, errno: errno)
+        }
+      case .unknown(let code):
+        throw ControlSocketOwnershipError.uncertain(path: path, errno: code)
+      }
+    }
+
+    /// Bind and listen a stream socket at the path (mode 0600) and record its identity. The caller
+    /// hands the descriptor to NIO (`withBoundSocket`), whose channel then never unlinks the path
+    /// on close: the path's cleanup is ``relinquish()``'s alone.
+    func bindListeningSocket(backlog: Int32) throws -> Int32 {
+      #if canImport(Glibc)
+        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+      #else
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      #endif
+      guard fd >= 0 else { throw Self.posixError(errno) }
+      _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+      let result = Self.withAddress(path) { address, length in bind(fd, address, length) }
+      guard result == 0 else {
+        let code = result == nil ? ENAMETOOLONG : errno
+        _ = close(fd)
+        throw Self.posixError(code)
+      }
+      _ = chmod(path, 0o600)
+      guard listen(fd, backlog) == 0 else {
+        let code = errno
+        _ = close(fd)
+        throw Self.posixError(code)
+      }
+      do {
+        try recordBinding()
+      } catch {
+        _ = close(fd)
+        throw error
+      }
+      return fd
+    }
+
+    /// Record the identity of the socket just bound at the path.
+    @discardableResult
+    func recordBinding() throws -> ControlSocketFileIdentity {
+      guard let identity = Self.identity(atPath: path) else {
+        throw ControlSocketOwnershipError.identityUnavailable(path: path)
+      }
+      lock.withLock { bound = identity }
+      return identity
+    }
+
+    private static func posixError(_ code: Int32) -> NSError {
+      NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+    }
+
+    /// Calls `body` with `path` as a `sockaddr_un`; nil when the path does not fit.
+    private static func withAddress<T>(
+      _ path: String, _ body: (UnsafePointer<sockaddr>, socklen_t) -> T
+    ) -> T? {
+      var address = sockaddr_un()
+      address.sun_family = sa_family_t(AF_UNIX)
+      let bytes = Array(path.utf8)
+      guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+      withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        for (index, byte) in bytes.enumerated() { raw[index] = byte }
+        raw[bytes.count] = 0
+      }
+      return withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          body($0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+      }
+    }
+
+    /// Unlink the socket if the path still holds the one this claim bound, then drop the lock.
+    /// Idempotent.
+    @discardableResult
+    func relinquish() -> Cleanup {
+      lock.withLock {
+        guard !released else { return .alreadyReleased }
+        released = true
+        defer {
+          if Self.identity(atPath: lockPath) == lockIdentity { _ = unlink(lockPath) }
+          _ = close(descriptor)
+        }
+        guard let bound else { return .unbound }
+        guard let current = Self.identity(atPath: path) else { return .absent }
+        guard current == bound else { return .replaced(current) }
+        return unlink(path) == 0 ? .unlinked : .absent
+      }
+    }
+
+    /// The identity of the file at `path` itself (a symlink is not followed); nil when absent.
+    static func identity(atPath path: String) -> ControlSocketFileIdentity? {
+      var info = stat()
+      guard lstat(path, &info) == 0 else { return nil }
+      return ControlSocketFileIdentity(info)
+    }
+
+    private enum Probe {
+      case answered
+      case refused
+      case unknown(Int32)
+    }
+
+    /// Whether a listener answers at `path`, without blocking: a full backlog still counts as an
+    /// answer on Linux. (Darwin reports a full backlog as a refusal; the lock is what keeps a
+    /// cooperating listener's path from reaching this point.)
+    private static func probe(_ path: String) -> Probe {
+      #if canImport(Glibc)
+        let fd = socket(AF_UNIX, Int32(SOCK_STREAM.rawValue), 0)
+      #else
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      #endif
+      guard fd >= 0 else { return .unknown(errno) }
+      defer { _ = close(fd) }
+      _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK)
+      guard let result = withAddress(path, { address, length in connect(fd, address, length) })
+      else { return .unknown(ENAMETOOLONG) }
+      if result == 0 { return .answered }
+      let code = errno
+      switch code {
+      case EINPROGRESS, EAGAIN: return .answered
+      case ECONNREFUSED, ENOENT: return .refused
+      default: return .unknown(code)
+      }
+    }
+  }
+
+  extension ControlSocketFileIdentity {
+    init(_ info: stat) {
+      #if canImport(Darwin)
+        let changed = info.st_ctimespec
+      #else
+        let changed = info.st_ctim
+      #endif
+      self.init(
+        device: UInt64(truncatingIfNeeded: info.st_dev),
+        inode: UInt64(truncatingIfNeeded: info.st_ino),
+        changeTime: Int64(changed.tv_sec) &* 1_000_000_000 &+ Int64(changed.tv_nsec))
+    }
+  }
+#endif
 
 public struct ControlSocketRequest: Sendable {
   public let method: String
@@ -591,6 +1073,7 @@ public final class ControlSocketResponseWriter: @unchecked Sendable {
     headers: [(String, String)]
   ) async throws {
     try await waitForTurn()
+    state.noteResponse(status: status)
     var nioHeaders = HTTPHeaders()
     for (name, value) in headers { nioHeaders.add(name: name, value: value) }
     let head = HTTPResponseHead(
@@ -641,7 +1124,10 @@ public final class ControlSocketResponseWriter: @unchecked Sendable {
       closeImmediatelyWhenTokenCancelled = true
       return tokenCancellationRequested
     }
-    if shouldClose { channel.close(promise: nil) }
+    if shouldClose {
+      state.markServerClose()
+      channel.close(promise: nil)
+    }
   }
 
   public func finish(close: Bool = false) async {
@@ -655,7 +1141,10 @@ public final class ControlSocketResponseWriter: @unchecked Sendable {
       try await waitForTurn()
       try await channel.writeAndFlush(HTTPServerResponsePart.end(nil)).get()
       completion.succeed(())
-      if close { channel.close(promise: nil) }
+      if close {
+        state.markServerClose()
+        channel.close(promise: nil)
+      }
     } catch {
       completion.fail(error)
       channel.close(promise: nil)
@@ -674,7 +1163,10 @@ public final class ControlSocketResponseWriter: @unchecked Sendable {
       tokenCancellationRequested = true
       return closeImmediatelyWhenTokenCancelled
     }
-    if shouldClose { channel.close(promise: nil) }
+    if shouldClose {
+      state.markServerClose()
+      channel.close(promise: nil)
+    }
   }
 
   private func waitForTurn() async throws {
@@ -708,10 +1200,55 @@ private final class ControlSocketChannelState: @unchecked Sendable {
   private let lock = NSLock()
   private var writableWaiters: [EventLoopPromise<Void>] = []
   private var outputTimeout: Scheduled<Void>?
+  private var telemetry: ControlSocketTelemetry?
+  private var connectionID: String?
+  private var transport: ControlSocketTransport?
+  private var generation: UInt64?
+  private var admission: ControlSocketAdmission?
+  private var serverClosed = false
+
+  /// The response side is closing the channel on purpose, so the close that follows is not the
+  /// peer's.
+  func markServerClose() { lock.withLock { serverClosed = true } }
+  var isServerClose: Bool { lock.withLock { serverClosed } }
 
   init(channel: Channel, policy: ControlSocketLimitPolicy) {
     self.channel = channel
     self.policy = policy
+  }
+
+  /// Gives the response side what it needs to attribute an output deadline or an upstream-failure
+  /// status to this connection. Telemetry only.
+  func attach(
+    telemetry: ControlSocketTelemetry, connectionID: String, transport: ControlSocketTransport,
+    generation: UInt64, admission: ControlSocketAdmission
+  ) {
+    lock.withLock {
+      self.telemetry = telemetry
+      self.connectionID = connectionID
+      self.transport = transport
+      self.generation = generation
+      self.admission = admission
+    }
+  }
+
+  /// A handler wrote a response head: a 502/503/504/529 is counted as an upstream HTTP failure.
+  func noteResponse(status: Int) {
+    guard ControlSocketTelemetry.isUpstreamFailureStatus(status) else { return }
+    let context = lock.withLock { (telemetry, connectionID, transport, generation, admission) }
+    context.0?.record(
+      kind: .upstreamHTTPFailure, phase: .handler, connectionID: context.1,
+      transport: context.2, generation: context.3, activeConnections: context.4?.connectionCount,
+      activeHandlers: context.4?.handlerCount, detail: "status_\(status)")
+  }
+
+  func noteOutputTimeout() {
+    let context = lock.withLock { (telemetry, connectionID, transport, generation, admission) }
+    context.0?.record(
+      kind: .requestTimeout, phase: .output, connectionID: context.1, transport: context.2,
+      generation: context.3, errorDomain: "ControlSocketTimeout",
+      activeConnections: context.4?.connectionCount, activeHandlers: context.4?.handlerCount,
+      detail: "output_idle")
   }
 
   var canEmitKeepalive: Bool { channel.isActive && channel.isWritable }
@@ -723,6 +1260,7 @@ private final class ControlSocketChannelState: @unchecked Sendable {
       writableWaiters.append(promise)
       if outputTimeout == nil {
         outputTimeout = channel.eventLoop.scheduleTask(in: policy.outputIdleTimeout) {
+          self.noteOutputTimeout()
           self.failOutputWaiters(ControlSocketTimeout.outputIdle)
           self.channel.close(promise: nil)
         }
@@ -812,6 +1350,9 @@ private final class ControlSocketAdmission: @unchecked Sendable {
   init(policy: ControlSocketLimitPolicy) { self.policy = policy }
 
   var connectionCount: Int { lock.withLock { connections.count } }
+
+  /// Handlers this service has reserved (admitted and not yet released).
+  var handlerCount: Int { lock.withLock { reservations.count } }
 
   func connectionCount(token: String) -> Int {
     lock.withLock { tokenConnections[token]?.count ?? 0 }
@@ -956,6 +1497,15 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   private let policy: ControlSocketLimitPolicy
   private let pressureHandler: ControlSocketServer.PressureHandler?
   private let handler: ControlSocketServer.Handler
+  private let telemetry: ControlSocketTelemetry
+  private let transport: ControlSocketTransport
+  private let generation: UInt64
+  private let shortID: String
+  private let openedAt: UInt64
+  /// Why this handler closed the channel itself (a timeout, a refusal); nil when the peer or the
+  /// server's stop closed it. Event-loop confined.
+  private var closeCause: ControlSocketFailureKind?
+  private var sawBytes = false
   private var currentBody: ControlSocketRequestBody?
   private var currentRejected = false
   private var outstanding = 0
@@ -968,8 +1518,20 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     state: ControlSocketChannelState,
     policy: ControlSocketLimitPolicy,
     pressureHandler: ControlSocketServer.PressureHandler?,
-    handler: @escaping ControlSocketServer.Handler
+    handler: @escaping ControlSocketServer.Handler,
+    telemetry: ControlSocketTelemetry,
+    transport: ControlSocketTransport,
+    generation: UInt64
   ) {
+    self.telemetry = telemetry
+    self.transport = transport
+    self.generation = generation
+    let short = String(connectionID.uuidString.prefix(8))
+    self.shortID = short
+    self.openedAt = telemetry.now()
+    state.attach(
+      telemetry: telemetry, connectionID: short, transport: transport,
+      generation: generation, admission: admission)
     self.connectionID = connectionID
     self.admission = admission
     self.state = state
@@ -999,6 +1561,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         headerBytes <= policy.maximumRequestBytes,
         declaredBodyBytes >= 0
       else {
+        noteRejection(.requestTooLarge, phase: .header, detail: "header_bytes_\(headerBytes)")
         context.close(promise: nil)
         return
       }
@@ -1017,13 +1580,14 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
           channel: context.channel)
         return
       }
+      sawBytes = true
       let token = bearerToken(headers)
 
       guard admission.register(token: token, on: connectionID) else {
         currentRejected = true
         reject(
           writer: writer, status: 429, reason: "Too Many Requests",
-          retryAfter: true, channel: context.channel)
+          retryAfter: true, channel: context.channel, because: .tokenConnectionLimit)
         return
       }
       switch admission.reserveHandler(token: token, connectionID: connectionID) {
@@ -1031,16 +1595,18 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         currentRejected = true
         reject(
           writer: writer, status: 429, reason: "Too Many Requests",
-          retryAfter: true, channel: context.channel)
+          retryAfter: true, channel: context.channel, because: .tokenHandlerLimit)
         return
       case .globallyLimited:
         currentRejected = true
         pressureHandler?()
         reject(
           writer: writer, status: 503, reason: "Service Unavailable",
-          retryAfter: true, channel: context.channel)
+          retryAfter: true, channel: context.channel, because: .globalHandlerLimit)
         return
       case .admitted(let reservationID):
+        let handlerStartedAt = telemetry.now()
+        telemetry.handlerStarted(active: admission.handlerCount)
         let body = ControlSocketRequestBody(
           maximumBytes: policy.maximumRequestBytes - headerBytes)
         currentBody = body
@@ -1048,10 +1614,12 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         let request = ControlSocketRequest(
           method: head.method.rawValue, path: head.uri, headers: headers, body: body)
         let channel = context.channel
-        let task = Task { [handler, admission, owner = self, channel] in
+        let task = Task { [handler, admission, owner = self, channel, telemetry] in
           await handler(request, writer)
           await writer.finishIfNeeded()
           admission.release(reservationID: reservationID)
+          telemetry.handlerFinished(
+            active: admission.handlerCount, elapsedMs: telemetry.elapsedMs(since: handlerStartedAt))
           channel.eventLoop.execute {
             owner.outstanding -= 1
             if owner.outstanding < owner.policy.pipelinedRequests {
@@ -1078,6 +1646,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
       let data = Data(buffer.readBytes(length: buffer.readableBytes) ?? [])
       guard currentBody?.offer(data) == true else {
         currentBody?.finish(ControlSocketServerError.requestTooLarge)
+        noteRejection(.requestTooLarge, phase: .body, detail: "body_limit")
         context.close(promise: nil)
         return
       }
@@ -1110,15 +1679,48 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
 
   func channelInactive(context: ChannelHandlerContext) {
     idleTimer?.cancel()
+    // A close this handler did not cause, with a request or response still open, is the peer's.
+    if closeCause == nil && !state.isServerClose && (currentBody != nil || outstanding > 0) {
+      telemetry.record(
+        kind: .peerEOF, phase: currentBody != nil ? .body : .handler, connectionID: shortID,
+        transport: transport, generation: generation, activeConnections: admission.connectionCount,
+        activeHandlers: admission.handlerCount,
+        elapsedMs: telemetry.elapsedMs(since: openedAt),
+        detail: "mid_request")
+    }
     currentBody?.finish(ControlSocketServerError.connectionClosed)
     state.failOutputWaiters(ControlSocketServerError.connectionClosed)
     admission.close(connectionID: connectionID)
+    telemetry.connectionClosed(
+      active: admission.connectionCount, lifetimeMs: telemetry.elapsedMs(since: openedAt))
     context.fireChannelInactive()
   }
 
   func errorCaught(context: ChannelHandlerContext, error: Error) {
+    // The decoder reports a close mid-message as a parse error; `channelInactive` and the deadline
+    // timer already record that close, so it is not also a malformed request.
+    if !ControlSocketTelemetry.isTruncatedByClose(error) {
+      let attribution = ControlSocketTelemetry.attribute(error, phase: .handler)
+      if closeCause == nil { closeCause = attribution.kind }
+      telemetry.record(
+        error: error, phase: currentBody != nil ? .body : .handler, connectionID: shortID,
+        transport: transport, generation: generation, activeConnections: admission.connectionCount,
+        activeHandlers: admission.handlerCount, elapsedMs: telemetry.elapsedMs(since: openedAt))
+    }
     currentBody?.finish(error)
     context.close(promise: nil)
+  }
+
+  /// Telemetry for a refusal that does not go through `reject` (the connection is just closed).
+  private func noteRejection(
+    _ reason: ControlSocketRejectionReason, phase: ControlSocketPhase, detail: String
+  ) {
+    closeCause = .admissionRejection
+    telemetry.record(
+      kind: .admissionRejection, phase: phase, connectionID: shortID, transport: transport,
+      generation: generation, activeConnections: admission.connectionCount,
+      activeHandlers: admission.handlerCount, rejection: reason,
+      elapsedMs: telemetry.elapsedMs(since: openedAt), detail: detail)
   }
 
   private func reject(
@@ -1126,9 +1728,11 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     status: Int,
     reason: String,
     retryAfter: Bool,
-    channel: Channel
+    channel: Channel,
+    because rejection: ControlSocketRejectionReason
   ) {
     noteRejected(status: status)
+    noteRejection(rejection, phase: .admission, detail: "status_\(status)")
     channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { _ in
       Task {
         var headers = [("Content-Length", "0"), ("Connection", "close")]
@@ -1146,6 +1750,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     channel: Channel
   ) {
     noteRejected(status: response.status)
+    noteRejection(.requestTooLarge, phase: .admission, detail: "status_\(response.status)")
     channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { _ in
       Task {
         var headers = [
@@ -1177,6 +1782,14 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   ) {
     idleTimer?.cancel()
     idleTimer = channel.eventLoop.scheduleTask(in: timeout) {
+      self.closeCause = .requestTimeout
+      self.telemetry.record(
+        kind: .requestTimeout, phase: error == .headerIdle ? .header : .body,
+        connectionID: self.shortID, transport: self.transport, generation: self.generation,
+        errorDomain: "ControlSocketTimeout", activeConnections: self.admission.connectionCount,
+        activeHandlers: self.admission.handlerCount,
+        elapsedMs: self.telemetry.elapsedMs(since: self.openedAt),
+        detail: self.sawBytes ? "\(error)" : "\(error)_no_request")
       self.currentBody?.finish(error)
       channel.close(promise: nil)
     }
@@ -1305,9 +1918,40 @@ public func describeSocketError(_ error: Error) -> String {
 private final class ControlSocketAcceptErrorLogger: ChannelInboundHandler, @unchecked Sendable {
   typealias InboundIn = Channel
 
+  private let telemetry: ControlSocketTelemetry
+  private let context: @Sendable () -> (ControlSocketTransport, UInt64)
+  private let active: @Sendable () -> Int
+
+  init(
+    telemetry: ControlSocketTelemetry,
+    context: @escaping @Sendable () -> (ControlSocketTransport, UInt64),
+    active: @escaping @Sendable () -> Int
+  ) {
+    self.telemetry = telemetry
+    self.context = context
+    self.active = active
+  }
+
   func errorCaught(context: ChannelHandlerContext, error: Error) {
+    if error is NIOFcntlFailedError {
+      // Darwin refuses `fcntl` on an accepted socket whose peer already closed (EINVAL), and NIO
+      // reports that as an accept error before the channel exists. It is a connection that
+      // arrived and was gone by the time it was accepted, not a listener fault: count it as
+      // accepted-then-closed (the lifetime is below the accept latency) and record no failure.
+      controlSocketLog.notice(
+        site: "accept-peer-gone", "control socket connection closed by its peer before accept")
+      let open = active()
+      telemetry.connectionOpened(active: open)
+      telemetry.connectionClosed(active: open, lifetimeMs: 0)
+      return
+    }
     controlSocketLog.notice(
       site: "accept-error", "control socket accept failed: \(describeSocketError(error))")
+    // The errno is the one NIO recorded at the failing accept, carried by the error.
+    let (transport, generation) = self.context()
+    telemetry.record(
+      error: error, phase: .accept, transport: transport, generation: generation,
+      activeConnections: active())
     context.fireErrorCaught(error)
   }
 }

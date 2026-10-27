@@ -28,6 +28,8 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
     /// (1280 IPv6 minimum − headers) without IP fragmentation.
     static let maxPayload = 1100
     static let windowSize = 256
+    /// Consumed bytes `outBuffer` carries before compaction is worth a copy.
+    static let compactionFloor = 64 * 1024
     static let retransmitInterval = Duration.milliseconds(200)
     static let keepaliveInterval = Duration.seconds(15)
     /// No progress for this long ⇒ the path is dead; end the stream so the mux fails back.
@@ -61,7 +63,14 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
     private var closed = false
 
     // Send state (our bytes → peer).
-    private var outBuffer = Data()               // unframed bytes awaiting chunking
+    private var outBuffer = Data()               // framed bytes awaiting chunking, from `outOffset`
+    /// Read position in `outBuffer`: consumed bytes are skipped, not removed, so chunking a large
+    /// backlog stays linear (`Data.removeFirst` shifts the whole tail every time). The consumed
+    /// prefix is dropped by `compactOutBufferLocked` once it is at least half the buffer.
+    private var outOffset = 0
+    /// Write-queue accounting: `outBuffer` plus the window's payload bytes. Charged on `send`,
+    /// released as cumulative acks retire datagrams, and entirely on `close`.
+    private let backlog = OutboundBacklog()
     private var nextSeq: UInt64 = 0
     private var sendBase: UInt64 = 0             // oldest unacked seq
     private var window: [(seq: UInt64, datagram: Data)] = []
@@ -96,10 +105,16 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
 
     public func frames() -> AsyncStream<Data> { outStream }
 
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
+    public func bindOutboundAccount(_ account: OutboundByteAccount) { backlog.bind(account) }
+
     public func send(_ frame: Data) {
         lock.lock()
         guard !closed else { lock.unlock(); return }
-        outBuffer.append(WireFraming.frame(frame))
+        let framed = WireFraming.frame(frame)
+        backlog.enqueued(framed.count)
+        outBuffer.append(framed)
         let datagrams = fillWindowLocked()
         let dest = remote
         lock.unlock()
@@ -112,6 +127,10 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
         closed = true
         let cont = outContinuation
         outContinuation = nil
+        outBuffer = Data()
+        outOffset = 0
+        window.removeAll()
+        backlog.close()
         lock.unlock()
         pumpTask?.cancel()
         timerTask?.cancel()
@@ -124,17 +143,31 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
     /// to send. Caller holds `lock`.
     private func fillWindowLocked() -> [Data] {
         var out: [Data] = []
-        while window.count < Self.windowSize, !outBuffer.isEmpty {
-            let take = min(Self.maxPayload, outBuffer.count)
-            let chunk = outBuffer.prefix(take)
-            outBuffer.removeFirst(take)
+        while window.count < Self.windowSize, outOffset < outBuffer.count {
+            let take = min(Self.maxPayload, outBuffer.count - outOffset)
+            let chunk = outBuffer.subdata(in: outOffset ..< outOffset + take)
+            outOffset += take
             let seq = nextSeq
             nextSeq += 1
-            let datagram = Self.encode(.data, token: sendToken, seq: seq, payload: Data(chunk))
+            let datagram = Self.encode(.data, token: sendToken, seq: seq, payload: chunk)
             window.append((seq, datagram))
             out.append(datagram)
         }
+        compactOutBufferLocked()
         return out
+    }
+
+    /// Drops the consumed prefix of `outBuffer`: all of it once drained, otherwise only when it is
+    /// at least half the buffer, so each byte is moved a bounded number of times. Caller holds `lock`.
+    private func compactOutBufferLocked() {
+        guard outOffset > 0 else { return }
+        if outOffset >= outBuffer.count {
+            outBuffer = Data()
+            outOffset = 0
+        } else if outOffset >= Self.compactionFloor, outOffset * 2 >= outBuffer.count {
+            outBuffer = outBuffer.subdata(in: outOffset ..< outBuffer.count)
+            outOffset = 0
+        }
     }
 
     private func timerLoop() async {
@@ -204,8 +237,15 @@ public final class RUDPFrameChannel: FrameChannel, @unchecked Sendable {
             if closed { lock.unlock(); return }
             // `seq` is the peer's next-expected — everything below it is acked.
             let before = sendBase
-            while let first = window.first, first.seq < seq {
-                window.removeFirst()
+            var acked = 0
+            var retired = 0
+            while retired < window.count, window[retired].seq < seq {
+                acked += window[retired].datagram.count - Self.headerLength
+                retired += 1
+            }
+            if retired > 0 {
+                window.removeFirst(retired)
+                backlog.written(acked)
             }
             sendBase = max(sendBase, seq)
             if sendBase > before { lastAckAdvance = clock.now }

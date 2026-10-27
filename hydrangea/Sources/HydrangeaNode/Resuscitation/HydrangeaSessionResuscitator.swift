@@ -570,8 +570,15 @@ public actor HydrangeaSessionResuscitator {
             }
             placed = destination.deletingLastPathComponent()
                 .appendingPathComponent("\(restoredID).jsonl")
-            try? FileManager.default.removeItem(at: placed)
-            try FileManager.default.moveItem(at: destination, to: placed)
+            // One atomic rename over `placed` (incident S1, D11), never remove-then-move: a
+            // different file already there is kept as `.<name>.pre-restore-<UTC>`.
+            do {
+                try DurableFileReplace.moveOver(
+                    from: destination, to: placed, backup: DurableFileReplace.Backup())
+            } catch is DurableFileReplace.PublishedWithError {
+                // `placed` holds the restored bytes; only the directory entry's durability is
+                // unproven, which a resume does not depend on.
+            }
         }
         return NativeRestore(
             backendSessionID: restoredID, path: placed.path,

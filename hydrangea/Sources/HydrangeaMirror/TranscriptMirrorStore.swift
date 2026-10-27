@@ -134,22 +134,28 @@ public actor TranscriptMirrorStore {
         guard let entry = map[id] else { return 0 }
         let needsEpochStamp = revertEpoch != nil && entry.revertEpoch != revertEpoch
         guard entry.heldSeq > throughSeq || needsEpochStamp else { return entry.heldSeq }
-        let (readHeader, events) = try TranscriptReader(url: entry.url).read()
-        var header = readHeader
-        if let revertEpoch { header.revertEpoch = revertEpoch }
-        let retained = events.filter { $0.seq <= throughSeq }
-        // Rewrite from scratch: `TranscriptWriter(url:header:)` recreates the file with the header
-        // as line 0, then the retained events are re-appended verbatim (their canonical seqs stand).
-        let writer = try TranscriptWriter(url: entry.url, header: header)
-        var held: UInt64 = 0
-        for event in retained.sorted(by: { $0.seq < $1.seq }) {
-            try await writer.appendVerbatim(event)
-            held = event.seq
+        var header: SessionHeader?
+        if let revertEpoch {
+            var stamped = try TranscriptReader(url: entry.url).readHeader()
+            stamped.revertEpoch = revertEpoch
+            header = stamped
+        }
+        // Keep a byte prefix of the mirror (incident S1, D11): the retained lines are streamed into
+        // a staged file that is renamed over the mirror, so a failure at any point (ENOSPC, a
+        // crash) leaves the mirror as it was or as it will be, never recreated empty in place.
+        let writer = try TranscriptWriter(appendingTo: entry.url, lastSeq: entry.heldSeq)
+        let held: UInt64
+        do {
+            try await writer.replace(keepingThroughSeq: throughSeq, header: header, boundary: .atOrBelow)
+            held = await writer.lastSeq
+        } catch {
+            try? await writer.close()
+            throw error
         }
         try await writer.close()
         var updated = entry
         updated.heldSeq = held
-        updated.revertEpoch = header.revertEpoch
+        updated.revertEpoch = revertEpoch ?? entry.revertEpoch
         map[id] = updated
         index = map
         return held

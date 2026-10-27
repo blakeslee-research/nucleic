@@ -374,18 +374,36 @@ public struct HydrangeaRestore: Sendable {
         // A rebase manifest restarts the chain (`parentManifest = nil`, offset 0), so walking
         // to the chain start naturally lands on the newest rebase.
         let segments = try await chain(from: head.manifestID, projectUUID: projectUUID)
-        var file = Data()
-        for entry in segments {
-            let payload = try await HydrangeaPayload.assemble(
-                entry.manifest.shards, projectUUID: projectUUID, crypto: crypto, store: store)
-            let offset = Int(entry.manifest.segmentOffset ?? 0)
-            // Segments are contiguous by construction; tolerate overlap by truncating back.
-            if offset < file.count { file = file.prefix(offset) }
-            file.append(payload)
-        }
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try file.write(to: fileURL)
+        // Stream the chain into a staged file (incident S1, D11): one segment's payload is in
+        // memory at a time, never the whole transcript, and the destination is replaced by one
+        // atomic rename after the staged size is verified. A differing file already at the
+        // destination is kept as `.<name>.pre-restore-<UTC>` (the latest only).
+        try await DurableFileReplace.replaceAsync(
+            at: fileURL, backup: DurableFileReplace.Backup()
+        ) { staged in
+            var size: UInt64 = 0
+            var expected: UInt64 = 0
+            for entry in segments {
+                let payload = try await HydrangeaPayload.assemble(
+                    entry.manifest.shards, projectUUID: projectUUID, crypto: crypto, store: store)
+                let offset = entry.manifest.segmentOffset ?? 0
+                // Segments are contiguous by construction; tolerate overlap by truncating back.
+                if offset < size {
+                    try staged.truncate(atOffset: offset)
+                    size = offset
+                }
+                try staged.seek(toOffset: size)
+                try staged.write(contentsOf: payload)
+                size += UInt64(payload.count)
+                expected = offset + UInt64(payload.count)
+            }
+            let actual = try staged.seekToEnd()
+            guard actual == expected, actual == size else {
+                throw DurableFileReplace.SizeMismatch(expected: expected, actual: actual)
+            }
+        }
         return segments.last?.manifest.backendSessionID
     }
 

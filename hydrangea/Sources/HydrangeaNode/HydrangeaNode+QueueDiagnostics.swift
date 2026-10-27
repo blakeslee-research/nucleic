@@ -20,10 +20,19 @@ public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
     public var sentBytes: Int
     public var peakPendingFrames: Int
     public var peakPendingBytes: Int
+    /// Bytes reserved on the follower's outbound budget for this outbox's frames (memory brief
+    /// F): the frames waiting, the one in the sink, and an unspent budget grant.
+    public var reservedBytes: Int
+    /// The follower has frames left to produce that admission refused: its window was full or
+    /// its budget spent. It is caught up once either frees.
+    public var parked: Bool
+    /// Productions for this follower that admission refused, since the outbox opened.
+    public var admissionsRefused: Int
 
     public init(
         lane: String, peer: String, pendingFrames: Int, pendingBytes: Int, queuedBytes: Int = 0,
-        sentBytes: Int = 0, peakPendingFrames: Int = 0, peakPendingBytes: Int = 0
+        sentBytes: Int = 0, peakPendingFrames: Int = 0, peakPendingBytes: Int = 0,
+        reservedBytes: Int = 0, parked: Bool = false, admissionsRefused: Int = 0
     ) {
         self.lane = lane
         self.peer = peer
@@ -33,6 +42,9 @@ public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
         self.sentBytes = sentBytes
         self.peakPendingFrames = peakPendingFrames
         self.peakPendingBytes = peakPendingBytes
+        self.reservedBytes = reservedBytes
+        self.parked = parked
+        self.admissionsRefused = admissionsRefused
     }
 }
 
@@ -61,6 +73,10 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     public var bytesByKind: [KindBytes] = []
     public var topLanes: [HydrangeaLaneOutboxSnapshot] = []
     public var topPeers: [PeerBytes] = []
+    /// Σ bytes the lane outboxes hold reserved on the outbound budget, and the outboxes whose
+    /// follower is parked on a refused admission (memory brief F).
+    public var laneOutboxReservedBytes = 0
+    public var laneOutboxesParked = 0
 
     public struct KindBytes: Sendable, Equatable {
         public var kind: String
@@ -100,6 +116,8 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
             result.laneOutboxPendingFrames += outbox.pendingFrames
             result.laneOutboxPendingBytes += outbox.pendingBytes
             result.laneOutboxPeakBytes = max(result.laneOutboxPeakBytes, outbox.peakPendingBytes)
+            result.laneOutboxReservedBytes += outbox.reservedBytes
+            if outbox.parked { result.laneOutboxesParked += 1 }
         }
         // Ties break by name so the line is stable between samples.
         result.topLanes = Array(
@@ -125,7 +143,10 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
                 } else {
                     result.transportBufferedBytes += buffered
                 }
-                own += buffered
+                // A channel that reports its own backlog (a relay room's per-peer share) is
+                // charged that; the diagnostic figure is the shared socket total, which only
+                // stands in for it when the channel cannot tell.
+                if connection.backlogBytes == nil { own += buffered }
             }
             if connection.shed { result.shedConnections += 1 }
             if connection.bulkPaused { result.pausedConnections += 1 }
@@ -159,7 +180,8 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
             + "conns=\(connectionCount) connBacklogBytes=\(connectionBacklogBytes) "
             + "transportBufferedBytes=\(transportBufferedBytes) shed=\(shedConnections) "
             + "paused=\(pausedConnections) queuedBytes=\(totalQueuedBytes) "
-            + "topLanes=[\(lanes)] topPeers=[\(peers)] kinds=[\(kinds)]"
+            + "topLanes=[\(lanes)] topPeers=[\(peers)] kinds=[\(kinds)] "
+            + "outboxReservedBytes=\(laneOutboxReservedBytes) outboxesParked=\(laneOutboxesParked)"
     }
 }
 

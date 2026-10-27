@@ -545,3 +545,150 @@ extension LaneReplicaNonDestructiveTests {
         #expect(try JSONDecoder().decode(PendingReconcile.self, from: json).cause == nil)
     }
 }
+
+/// A path the lane never wrote stays somebody's edit for every later op, not only at the reset that
+/// found it: the replica remembers (`LaneReplicaState.unwrittenPaths`, persisted) that its
+/// `entries` pre-image came off the disk, until the lane writes the path or the disk holds the
+/// lane's newest version again.
+extension LaneReplicaNonDestructiveTests {
+    /// A follower tree whose `localFiles` differ from the owner's `ownerFiles`, seeded the way a
+    /// root lane does, opened over a backup root.
+    static func seededBackedRig(
+        ownerFiles: [String: String], localFiles: [String: String]
+    ) async throws -> (rig: Rig, backup: URL) {
+        var rig = try await Self.rig(
+            policy: .nonDestructive, ownerFiles: ownerFiles, localFiles: localFiles)
+        let backup = rig.tree.deletingLastPathComponent().appendingPathComponent("backup")
+        rig.replica = LaneReplica(
+            subject: Self.subject, treeRoot: rig.tree, stateRoot: rig.state,
+            cache: LaneChunkCache(directory: rig.chunks),
+            options: LaneReplicaOptions(backupRoot: backup, followerPolicy: .nonDestructive))
+        var capturer = LaneCapturer(root: rig.tree.path, key: Stream.key)
+        capturer.seed(await LaneCapturer.list(root: rig.tree.path))
+        rig.replica.seed(capturer.entries)
+        return (rig, backup)
+    }
+
+    static func digest(_ text: String) -> String { HydrangeaLaneKey.digest(Data(text.utf8)) }
+
+    @Test func aSeededLocalEditStaysHeldWhenTheOwnerEditsThePathLater() async throws {
+        var (rig, backup) = try await Self.seededBackedRig(
+            ownerFiles: ["doc.txt": "lane v1\n"], localFiles: ["doc.txt": "my edit\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        #expect(rig.local("doc.txt") == "my edit\n")
+        #expect(rig.replica.pendingReconciles.first?.cause == .localEdit)
+        #expect(rig.replica.state.unwrittenPaths == ["doc.txt"])
+
+        try rig.repo.write("doc.txt", "lane v2\n")
+        let receipts = await rig.publish()
+        #expect(rig.local("doc.txt") == "my edit\n")
+        let held = try #require(rig.replica.pendingReconciles.first)
+        #expect(held.path == "doc.txt" && held.operation == .overwrite && held.cause == .localEdit)
+        #expect(held.intendedDigest == Self.digest("lane v2\n"))
+        #expect(receipts.flatMap(\.reconciles) == [held])
+        #expect(receipts.allSatisfy { $0.backedUp.isEmpty })
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+        #expect(rig.replica.cursor?.opSeq == rig.publisher.cursor.opSeq)
+
+        // And a third version is held too: the path is still the follower's.
+        try rig.repo.write("doc.txt", "lane v3\n")
+        await rig.publish()
+        #expect(rig.local("doc.txt") == "my edit\n")
+        #expect(rig.replica.pendingReconciles.first?.intendedDigest == Self.digest("lane v3\n"))
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func aFollowerThatRevertsItsEditToTheLanesVersionGetsTheNextWriteApplied() async throws {
+        var (rig, backup) = try await Self.seededBackedRig(
+            ownerFiles: ["doc.txt": "lane v1\n"], localFiles: ["doc.txt": "my edit\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        #expect(rig.local("doc.txt") == "my edit\n")
+
+        // The follower puts the lane's version (what the reset wanted there) back.
+        try rig.writeLocal("doc.txt", "lane v1\n")
+        try rig.repo.write("doc.txt", "lane v2\n")
+        let receipts = await rig.publish()
+        #expect(rig.local("doc.txt") == "lane v2\n")
+        #expect(rig.replica.pendingReconcileStatus.isEmpty)
+        #expect(rig.replica.state.unwrittenPaths == nil)
+        // The pre-image is backed up (twice: `entries` still holds the seed's pre-image, so the
+        // write's own `prepare` sees a difference too; both copies are the lane's version).
+        #expect(Set(receipts.flatMap(\.backedUp)) == ["doc.txt"])
+        #expect(Set(Self.backups(of: "doc.txt", in: backup)) == ["lane v1\n"])
+
+        // The lane wrote it now, so the next op is the ordinary unmodified-copy overwrite.
+        try rig.repo.write("doc.txt", "lane v3\n")
+        await rig.publish()
+        #expect(rig.local("doc.txt") == "lane v3\n")
+        #expect(rig.replica.pendingReconcileStatus.isEmpty)
+    }
+
+    @Test func theLanesWriteOfAnAlreadyEqualFileClearsTheProvenanceAndTheRecord() async throws {
+        var (rig, _) = try await Self.seededBackedRig(
+            ownerFiles: ["doc.txt": "lane v1\n"], localFiles: ["doc.txt": "my edit\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        #expect(rig.replica.state.unwrittenPaths == ["doc.txt"])
+        // The follower adopts the owner's next version before it is sent: a no-op write.
+        try rig.writeLocal("doc.txt", "lane v2\n")
+        try rig.repo.write("doc.txt", "lane v2\n")
+        await rig.publish()
+        #expect(rig.local("doc.txt") == "lane v2\n")
+        #expect(rig.replica.pendingReconcileStatus.isEmpty)
+        #expect(rig.replica.state.unwrittenPaths == nil)
+    }
+
+    @Test func theProvenanceSurvivesAReplicaRestartAndStillHolds() async throws {
+        var (rig, backup) = try await Self.seededBackedRig(
+            ownerFiles: ["doc.txt": "lane v1\n"], localFiles: ["doc.txt": "my edit\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        let json = try Data(contentsOf: rig.state.appendingPathComponent("lane.json"))
+        #expect(String(decoding: json, as: UTF8.self).contains("unwrittenPaths"))
+
+        rig.replica = LaneReplica(
+            subject: Self.subject, treeRoot: rig.tree, stateRoot: rig.state,
+            cache: LaneChunkCache(directory: rig.chunks),
+            options: LaneReplicaOptions(backupRoot: backup, followerPolicy: .nonDestructive))
+        #expect(rig.replica.state.unwrittenPaths == ["doc.txt"])
+        // The restarted replica resumes from its cursor.
+        rig.attach()
+        try rig.repo.write("doc.txt", "lane v2\n")
+        await rig.publish()
+        #expect(rig.local("doc.txt") == "my edit\n")
+        #expect(rig.replica.pendingReconciles.first?.cause == .localEdit)
+        #expect(rig.replica.pendingReconciles.first?.intendedDigest == Self.digest("lane v2\n"))
+        #expect(!FileManager.default.fileExists(atPath: backup.path))
+    }
+
+    @Test func aPathTheLaneWroteAndTheUserNeverTouchedIsStillOverwrittenWithABackup() async throws {
+        // Regression guard: the provenance set must not make ordinary lane-written files local edits.
+        var (rig, backup) = try await Self.seededBackedRig(
+            ownerFiles: ["a.txt": "one\n", "doc.txt": "lane v1\n"], localFiles: ["doc.txt": "my edit\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        #expect(rig.local("a.txt") == "one\n")
+        #expect(rig.replica.state.unwrittenPaths == ["doc.txt"])
+
+        try rig.repo.write("a.txt", "two\n")
+        let receipts = await rig.publish()
+        #expect(rig.local("a.txt") == "two\n")
+        #expect(receipts.flatMap(\.backedUp) == ["a.txt"])
+        #expect(Self.backups(of: "a.txt", in: backup) == ["one\n"])
+        #expect(rig.replica.pendingReconciles.map(\.path) == ["doc.txt"])
+        #expect(rig.replica.state.unwrittenPaths == ["doc.txt"])
+    }
+
+    @Test func aReplicaThatParkedNothingWritesNoProvenance() async throws {
+        var (rig, _) = try await Self.backedRig(ownerFiles: ["a.txt": "one\n"])
+        defer { rig.repo.cleanup() }
+        rig.attach()
+        try rig.repo.write("a.txt", "two\n")
+        await rig.publish()
+        let json = try Data(contentsOf: rig.state.appendingPathComponent("lane.json"))
+        #expect(!String(decoding: json, as: UTF8.self).contains("unwrittenPaths"))
+        #expect(rig.replica.state.unwrittenPaths == nil)
+    }
+}

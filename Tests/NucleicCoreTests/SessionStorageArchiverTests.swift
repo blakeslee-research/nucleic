@@ -1,6 +1,12 @@
 import Foundation
 import Testing
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
+
 @testable import NucleicCore
 
 /// The tar-backed session-storage compressor in isolation: round-trip fidelity, the
@@ -188,15 +194,298 @@ struct SessionStorageArchiverTests {
     @Test func directoryWinsOverAStaleArchive() throws {
         let (root, dir) = try makeSessionDir()
         defer { try? FileManager.default.removeItem(at: root) }
-        // An archive beside a live directory is an interrupted compress's leftover — the
-        // directory is authoritative, so ensureUnpacked keeps it and clears the archive
-        // (never letting stale bytes shadow newer writes).
+        // An archive beside a live directory may be stale: a read keeps the directory and deletes
+        // nothing; the full reconcile (here at the start of compress) moves the unreadable archive
+        // to quarantine — never deletes it — and the directory is then packed normally.
         let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
         try Data("stale".utf8).write(to: archive)
         #expect(!SessionStorageArchiver.isArchived(sessionDir: dir))
-        #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+        try SessionStorageArchiver.$mutationsOverride.withValue(true) { () throws in
+            #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+            #expect(FileManager.default.fileExists(atPath: dir.path))
+            #expect(try Data(contentsOf: archive) == Data("stale".utf8))
+
+            // Compress refuses to start beside a copy reconcile could not prove redundant…
+            #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+                try SessionStorageArchiver.compress(sessionDir: dir)
+            }
+        }
+        let quarantine = try #require(try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .first { $0.hasPrefix(".\(dir.lastPathComponent).quarantine-") })
+        #expect(try Data(contentsOf: root.appendingPathComponent(quarantine)
+            .appendingPathComponent(archive.lastPathComponent)) == Data("stale".utf8))
+        // …and the session is quarantined, so the directory stays where it is.
         #expect(FileManager.default.fileExists(atPath: dir.path))
         #expect(!FileManager.default.fileExists(atPath: archive.path))
+        #expect(SessionStorageQuarantineIndex.contains(
+            sessionID: dir.lastPathComponent, sessionsRoot: root))
+    }
+
+    // MARK: - Complete validation (D3)
+
+    private func withMutations<R>(
+        hook: SessionStorageArchiver.FaultHook? = nil, _ body: () throws -> R
+    ) rethrows -> R {
+        try SessionStorageArchiver.$mutationsOverride.withValue(true) {
+            try SessionStorageArchiver.$faultHook.withValue(hook) { try body() }
+        }
+    }
+
+    /// No archive, partial, verification tree or member list beside the session.
+    private func expectNoArchiveArtifacts(_ root: URL, _ dir: URL) throws {
+        let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(names == [dir.lastPathComponent], "leftovers: \(names)")
+    }
+
+    @Test func anUnreadableEntryFailsTheWalkBeforeAnythingIsWritten() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFiles(["projects/cwd/backend-session.jsonl"], under: dir.appendingPathComponent("claude-home"))
+        let before = try SessionStorageArchiver.archiveMemberList(of: dir)
+        // The walk's error path, injected (an EACCES/EIO on one subdirectory).
+        let hook: SessionStorageArchiver.FaultHook = { point in
+            if case .walkEntry("claude-home/projects") = point {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES))
+            }
+        }
+        let error = #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+            try withMutations(hook: hook) { try SessionStorageArchiver.compress(sessionDir: dir) }
+        }
+        guard case .incompleteEnumeration(let detail)? = error else {
+            Issue.record("expected incompleteEnumeration, got \(String(describing: error))")
+            return
+        }
+        #expect(detail.contains("claude-home/projects"))
+        try expectNoArchiveArtifacts(root, dir)
+        #expect(try SessionStorageArchiver.archiveMemberList(of: dir) == before)
+    }
+
+    /// The same, for real, where permissions bind (not as root).
+    @Test(.enabled(if: getuid() != 0))
+    func aSubdirectoryWithoutPermissionFailsTheWalk() throws {
+        let (root, dir) = try makeSessionDir()
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700], ofItemAtPath: dir.appendingPathComponent("claude-home/locked").path)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try writeFiles(["locked/secret.txt"], under: dir.appendingPathComponent("claude-home"))
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: dir.appendingPathComponent("claude-home/locked").path)
+        #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+            try withMutations { try SessionStorageArchiver.compress(sessionDir: dir) }
+        }
+        try expectNoArchiveArtifacts(root, dir)
+    }
+
+    @Test func aMemberRemovedBetweenTheWalkAndTarFailsTheCompress() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let doomed = dir.appendingPathComponent("claude-home/.claude.json")
+        let hook: SessionStorageArchiver.FaultHook = { point in
+            if point == .afterMemberWalk { try FileManager.default.removeItem(at: doomed) }
+        }
+        #expect(throws: (any Error).self) {
+            try withMutations(hook: hook) { try SessionStorageArchiver.compress(sessionDir: dir) }
+        }
+        try expectNoArchiveArtifacts(root, dir)
+        #expect(try String(contentsOf: dir.appendingPathComponent("transcript.jsonl"), encoding: .utf8)
+            == "{\"header\":true}\n{\"seq\":1}\n")
+    }
+
+    @Test func aTarThatDropsAMemberFailsVerification() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scripts = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-fake-tar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scripts, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scripts) }
+        // Passes everything through to the real tar, except that a create drops the transcript
+        // from its member list — and still exits 0.
+        let fakeTar = scripts.appendingPathComponent("tar")
+        try """
+        #!/bin/sh
+        REAL=/usr/bin/tar; [ -x "$REAL" ] || REAL=/bin/tar
+        case " $* " in
+          *" -czf "*)
+            prev=""; for a in "$@"; do [ "$prev" = "-T" ] && LIST="$a"; prev="$a"; done
+            tr '\\000' '\\n' < "$LIST" | grep -v '/transcript.jsonl$' | tr '\\n' '\\000' > "$LIST.x"
+            mv "$LIST.x" "$LIST" ;;
+        esac
+        exec "$REAL" "$@"
+
+        """.write(to: fakeTar, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeTar.path)
+
+        let error = #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+            try SessionStorageArchiver.$tarExecutableOverride.withValue(fakeTar) {
+                try withMutations { try SessionStorageArchiver.compress(sessionDir: dir) }
+            }
+        }
+        guard case .verificationMismatch(let detail)? = error else {
+            Issue.record("expected verificationMismatch, got \(String(describing: error))")
+            return
+        }
+        #expect(detail.contains("transcript.jsonl"))
+        try expectNoArchiveArtifacts(root, dir)
+    }
+
+    @Test func compressRequiresTheTranscriptWhenTheSessionHasEvents() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("transcript.jsonl"))
+        #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+            try withMutations {
+                try SessionStorageArchiver.compress(sessionDir: dir, requiredMembers: ["transcript.jsonl"])
+            }
+        }
+        try expectNoArchiveArtifacts(root, dir)
+    }
+
+    /// The seven September archives: agent home only, no canonical transcript. A slim must not
+    /// rewrite them, and the original stays byte-identical.
+    @Test func slimOfAnArchiveMissingTheTranscriptKeepsTheOriginal() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFiles(excludedHomePaths, under: dir.appendingPathComponent("claude-home"))
+        try FileManager.default.removeItem(at: dir.appendingPathComponent("transcript.jsonl"))
+        try packLegacyArchive(dir)
+        let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
+        let original = try Data(contentsOf: archive)
+        #expect(SessionStorageArchiver.containsSlimmableContent(sessionDir: dir))
+
+        #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+            try withMutations {
+                try SessionStorageArchiver.slimArchive(sessionDir: dir, requiredMembers: ["transcript.jsonl"])
+            }
+        }
+        #expect(try Data(contentsOf: archive) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: root.path) == [archive.lastPathComponent])
+    }
+
+    @Test func aQuarantinedSessionIsLeftAloneByEveryAutomaticPass() throws {
+        let (root, dir) = try makeSessionDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try writeFiles(excludedHomePaths, under: dir.appendingPathComponent("claude-home"))
+        try packLegacyArchive(dir)
+        let archive = SessionStorageArchiver.archiveURL(forSessionDir: dir)
+        let original = try Data(contentsOf: archive)
+        try SessionStorageQuarantineIndex.add(
+            SessionStorageQuarantineRecord(
+                sessionID: dir.lastPathComponent, reason: "missingTranscript", detectedAt: Date()),
+            sessionsRoot: root)
+
+        try withMutations { () throws in
+            #expect(try SessionStorageArchiver.slimArchive(sessionDir: dir) == false)
+            #expect(try Data(contentsOf: archive) == original)
+            // A read still unpacks it, but never consumes the archive.
+            #expect(SessionStorageArchiver.ensureUnpacked(sessionDir: dir))
+            #expect(try Data(contentsOf: archive) == original)
+            #expect(throws: SessionStorageArchiver.ArchiveError.self) {
+                try SessionStorageArchiver.compress(sessionDir: dir)
+            }
+        }
+        #expect(try Data(contentsOf: archive) == original)
+    }
+
+    // MARK: - DB-aware integrity scan
+
+    private func session(
+        _ id: String, root: URL, lastSeq: UInt64, project: String = "p", movedTo: String? = nil
+    ) -> Session {
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        return Session(
+            id: SessionID(rawValue: id), projectID: ProjectID(rawValue: project), backend: .claudeCode,
+            title: id, lastSeq: lastSeq,
+            transcriptPath: root.appendingPathComponent("\(id)/transcript.jsonl").path,
+            movedToDeviceID: movedTo, createdAt: t0, updatedAt: t0)
+    }
+
+    @Test func integrityScanQuarantinesArchivesWithoutTheirTranscriptAndCachesListings() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nucleic-integrity-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        func makeID(_ n: Int) -> String { String(format: "%08X-0000-4000-8000-%012X", n, n) }
+        func pack(_ id: String, transcript: Bool) throws {
+            let dir = root.appendingPathComponent(id, isDirectory: true)
+            try writeFiles(["claude-home/projects/cwd/native.jsonl", "claude-home/.claude.json"], under: dir)
+            if transcript { try writeFiles(["transcript.jsonl"], under: dir) }
+            try packLegacyArchive(dir)
+        }
+
+        // The seven: archived with claude-home only, while the DB counts 35-2,934 events.
+        let lost = (1...7).map(makeID)
+        let seqs: [UInt64] = [35, 120, 400, 812, 1_500, 2_200, 2_934]
+        for id in lost { try pack(id, transcript: false) }
+        let healthyArchived = makeID(8)
+        try pack(healthyArchived, transcript: true)
+        let healthyDir = makeID(9)
+        try writeFiles(["\(healthyDir)/transcript.jsonl"], under: root)
+        let neverStarted = makeID(10)  // last_seq 0: nothing to lose
+        let scratch = makeID(11)  // an ephemeral chat
+        let moved = makeID(12)  // moved to another Mac
+        let orphan = makeID(13)  // a directory with no row
+        try writeFiles(["\(orphan)/transcript.jsonl"], under: root)
+
+        var sessions = zip(lost, seqs).map { session($0, root: root, lastSeq: $1) }
+        sessions += [
+            session(healthyArchived, root: root, lastSeq: 10),
+            session(healthyDir, root: root, lastSeq: 3),
+            session(neverStarted, root: root, lastSeq: 0),
+            session(scratch, root: root, lastSeq: 5, project: "nucleic.ephemeral"),
+            session(moved, root: root, lastSeq: 5, movedTo: "other-mac"),
+        ]
+        let candidates = SessionStorageIntegrityScanner.candidates(
+            from: sessions, ephemeralProjectID: ProjectID(rawValue: "nucleic.ephemeral"))
+        #expect(Set(candidates.map(\.id)) == Set(lost + [healthyArchived, healthyDir]))
+        let knownIDs = Set(sessions.map(\.id.rawValue))
+
+        let first = SessionStorageIntegrityScanner.run(
+            roots: [root], candidates: candidates, knownIDs: knownIDs, scopes: [:], writable: true,
+            now: Date())
+        #expect(first.quarantined == Set(lost))
+        #expect(first.newFindings.count == 7)
+        #expect(first.listingsComputed == 8)
+        #expect(first.orphans == [orphan])
+        let records = SessionStorageQuarantineIndex.load(sessionsRoot: root)
+        #expect(Set(records.keys) == Set(lost))
+        let record = try #require(records[lost[6]])
+        #expect(record.lastSeq == 2_934)
+        #expect(record.reason.hasPrefix("missingTranscript"))
+        #expect(record.members?.contains("\(lost[6])/claude-home/.claude.json") == true)
+        #expect(record.archiveSHA256 == (try SessionStorageArchiver.sha256Hex(ofFileAtPath:
+            SessionStorageArchiver.archiveURL(forSessionDir: root.appendingPathComponent(lost[6])).path)))
+        #expect(FileManager.default.fileExists(
+            atPath: root.appendingPathComponent(SessionStorageIntegrityScanner.cacheName).path))
+
+        // Second launch: the healthy archive's listing comes from the cache (no tar at all), and
+        // the seven are already recorded.
+        let failingTar = URL(fileURLWithPath: FileManager.default.isExecutableFile(
+            atPath: "/usr/bin/false") ? "/usr/bin/false" : "/bin/false")
+        let second = SessionStorageArchiver.$tarExecutableOverride.withValue(failingTar) {
+            SessionStorageIntegrityScanner.run(
+                roots: [root], candidates: candidates, knownIDs: knownIDs, scopes: [:],
+                writable: true, now: Date())
+        }
+        #expect(second.quarantined == Set(lost))
+        #expect(second.newFindings.isEmpty)
+        #expect(second.listingsComputed == 0)
+        #expect(second.cacheHits == 1)
+
+        // A rewritten archive (new size/mtime/inode) is listed again.
+        let healthyArchive = SessionStorageArchiver.archiveURL(
+            forSessionDir: root.appendingPathComponent(healthyArchived))
+        let bytes = try Data(contentsOf: healthyArchive)
+        try FileManager.default.removeItem(at: healthyArchive)
+        try bytes.write(to: healthyArchive)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_800_000_000)], ofItemAtPath: healthyArchive.path)
+        let third = SessionStorageIntegrityScanner.run(
+            roots: [root], candidates: candidates, knownIDs: knownIDs, scopes: [:], writable: true,
+            now: Date())
+        #expect(third.listingsComputed == 1)
+        #expect(third.quarantined == Set(lost))
     }
 
     @Test func unpackWithNothingToRestoreReportsFalse() throws {

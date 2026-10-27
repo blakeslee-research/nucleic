@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 #if canImport(Darwin)
 import Darwin
@@ -16,13 +21,14 @@ import Glibc
 ///
 /// Mechanics are deliberately boring: the system `tar` (present on macOS, Linux, and modern
 /// Windows — macOS has no system zstd, and the vendored libarchive module is not linked into
-/// NucleicCore) writes a `.partial` temp in the same directory, which is renamed into place
-/// only after tar exits cleanly, and only then is the directory removed. Every step degrades
-/// safely: a crash mid-compress leaves the directory authoritative (the stale temp/archive is
-/// swept on the next attempt), and a failed extraction leaves the archive in place for the next
-/// try. The invariant readers rely on: **whenever a directory and an archive both exist, the
-/// directory wins** — `compress` deletes the directory last, so its presence proves the archive
-/// may be stale.
+/// NucleicCore) writes a `.partial` temp in the same directory. Compress and extract are each one
+/// storage transaction (`SessionStorageArchiver+Transaction.swift`): the partial is verified
+/// member for member against the directory before it is renamed into place, the directory is
+/// then *renamed* away (the commit point) rather than deleted in place, and an extraction is
+/// staged beside the session and published by rename. Whatever a crash leaves behind is settled
+/// by `reconcileLocked` at the next entry point, which never discards a copy it has not proven
+/// redundant. Readers still rely on: **whenever a directory and an archive both exist, the
+/// directory wins** for reads — reconcile decides what happens to the other copy.
 ///
 /// Callers serialize through a per-directory lock, so a compress racing an unpack of the same
 /// session converges instead of corrupting (the loser blocks, then observes the winner's end
@@ -107,6 +113,17 @@ public enum SessionStorageArchiver {
         case missingArchive(String)
         /// A staged extraction did not match the archive's own listing (members or sizes).
         case validationFailed(String)
+        /// The member walk could not read every entry, so the member list would be partial.
+        case incompleteEnumeration(String)
+        /// A socket, FIFO or device node: tar cannot archive it faithfully.
+        case unsupportedMember(String)
+        /// A member the caller requires (`transcript.jsonl` for a session with events) is absent
+        /// from the source, so nothing was written.
+        case missingRequiredMember(String)
+        /// A written archive does not hold exactly the source's members with the same contents.
+        case verificationMismatch(String)
+        /// The session is in the quarantine index; automatic maintenance leaves it alone.
+        case quarantined(String)
 
         public var errorDescription: String? {
             switch self {
@@ -122,6 +139,16 @@ public enum SessionStorageArchiver {
                 return "session archive missing: \(path)"
             case .validationFailed(let detail):
                 return "staged extraction does not match the archive: \(detail)"
+            case .incompleteEnumeration(let detail):
+                return "session storage could not be listed completely: \(detail)"
+            case .unsupportedMember(let path):
+                return "session storage holds an entry tar cannot archive: \(path)"
+            case .missingRequiredMember(let member):
+                return "session storage is missing \(member); nothing was archived"
+            case .verificationMismatch(let detail):
+                return "archive verification failed: \(detail)"
+            case .quarantined(let id):
+                return "session \(id) is quarantined; automatic storage maintenance skips it"
             }
         }
     }
@@ -134,7 +161,7 @@ public enum SessionStorageArchiver {
     private static let stateLock = NSLock()
     nonisolated(unsafe) private static var dirLocks: [String: NSLock] = [:]
 
-    private static func lock(for dir: URL) -> NSLock {
+    static func lock(for dir: URL) -> NSLock {
         stateLock.lock()
         defer { stateLock.unlock() }
         if let existing = dirLocks[dir.path] { return existing }
@@ -148,15 +175,6 @@ public enum SessionStorageArchiver {
     /// shows exactly which chats are packed away.
     public static func archiveURL(forSessionDir dir: URL) -> URL {
         URL(fileURLWithPath: dir.path + ".tar.gz", isDirectory: false)
-    }
-
-    /// The temp the archive is assembled in before the atomic rename — dot-prefixed and
-    /// deterministic, so a crash leaves at most one stale partial per session and the next
-    /// attempt reclaims it.
-    private static func partialURL(forSessionDir dir: URL) -> URL {
-        let name = dir.lastPathComponent
-        return dir.deletingLastPathComponent()
-            .appendingPathComponent(".\(name).tar.gz.partial", isDirectory: false)
     }
 
     /// Whether this session's storage currently lives as a compressed archive (and only as
@@ -194,34 +212,41 @@ public enum SessionStorageArchiver {
     /// returning, so existing installations retain their current storage representation while
     /// shedding the caches seeded by older Nucleic versions.
     ///
-    /// The original archive remains beside the temporary extracted directory until the replacement
-    /// archive has been fully written and validated. If rewriting fails before replacement, the
-    /// extraction is discarded and the original archive stays authoritative; if failure happens
-    /// after replacement, the complete directory stays authoritative under the normal archive
-    /// invariant. Native provider sessions and Nucleic transcript files are never targets.
+    /// The original archive remains beside the staged, published extraction until the replacement
+    /// archive has been fully written and verified against the pruned directory; it is then
+    /// replaced by one `rename(2)` and the directory retired. If anything fails before that, the
+    /// directory is retired only once reconcile proves the original archive holds everything it
+    /// does (plus nothing but prune paths); otherwise both stay and the directory wins for reads.
+    /// Nothing here deletes an archive. Native provider sessions and Nucleic transcript files are
+    /// never targets. A quarantined session is skipped.
     @discardableResult
     public static func pruneHistoricCodexRuntime(sessionDir dir: URL) throws -> Bool {
         let lock = lock(for: dir)
         lock.lock()
         defer { lock.unlock() }
 
+        let names = TransactionNames(sessionDir: dir)
+        guard !isQuarantined(names) else { return false }
         guard containsPrunableCodexRuntimeUnlocked(sessionDir: dir) else { return false }
         let wasArchived = isArchived(sessionDir: dir)
+        var required: Set<String> = []
         if wasArchived {
+            // The rewrite must keep the canonical transcript whenever the original had one.
+            if (try? normalizedListing(names.archive))?.contains(names.id + "/transcript.jsonl") == true {
+                required = ["transcript.jsonl"]
+            }
             guard ensureUnpackedLocked(sessionDir: dir, consumeArchive: false) else { return false }
         }
         pruneCodexRuntimeLocked(sessionDir: dir)
         guard wasArchived else { return true }
 
         do {
-            try compressLocked(sessionDir: dir)
+            try compressLocked(sessionDir: dir, requiredMembers: required, replacingPrunedArchive: true)
         } catch {
-            // Before archive replacement the original is still complete, so return to the exact
-            // packed state we started from. If no archive remains, compression failed at its final
-            // directory-removal edge and the directory is the only authoritative copy — keep it.
-            if FileManager.default.fileExists(atPath: archiveURL(forSessionDir: dir).path) {
-                try? FileManager.default.removeItem(at: dir)
-            }
+            // The retire primitive, only where reconcile shows the archive authoritative: the
+            // pruned directory ⊂ the original archive with prune paths as the only difference
+            // (`retireDirInsideArchive`), or equal to a replacement that was already published.
+            reconcileLocked(names, scope: .full)
             throw error
         }
         return true
@@ -287,81 +312,138 @@ public enum SessionStorageArchiver {
         return type == .typeDirectory
     }
 
-    /// Compress `sessions/<id>/` into `sessions/<id>.tar.gz` and remove the directory.
-    /// A no-op when the directory is already compressed away. Throws without touching the
-    /// directory on any failure, so the worst outcome of a bad pass is a stale partial the
-    /// next pass reclaims.
-    public static func compress(sessionDir dir: URL) throws {
+    /// Compress `sessions/<id>/` into `sessions/<id>.tar.gz` and retire the directory, as one
+    /// storage transaction:
+    ///   1. reconcile; continue only when the directory is the only copy;
+    ///   2. write `.<id>.tar.gz.partial` and verify it completely against the directory
+    ///      (``writeValidatedArchive(of:to:expected:requiredMembers:verifyRoot:)``), fsync it and
+    ///      the parent;
+    ///   3. rename it to `<id>.tar.gz`, fsync the parent;
+    ///   4. rename `<id>/` to `.<id>.retired`, fsync the parent — **the commit point**;
+    ///   5. rename to `.<id>.deleting` and delete it with the transaction's own walker.
+    /// A failure before 4 leaves the directory authoritative and removes only the partial; after
+    /// 4 the archive is authoritative and the next reconcile collects the rest. No path deletes
+    /// the archive. A no-op when the session is already packed (or reconcile kept both copies);
+    /// a quarantined session throws ``ArchiveError/quarantined(_:)``.
+    ///
+    /// - Parameter requiredMembers: session-relative paths that must exist in the directory
+    ///   (`transcript.jsonl` for a session with events); absence throws before anything is written.
+    public static func compress(sessionDir dir: URL, requiredMembers: Set<String> = []) throws {
         let lock = lock(for: dir)
         lock.lock()
         defer { lock.unlock() }
 
-        try compressLocked(sessionDir: dir)
+        try compressLocked(sessionDir: dir, requiredMembers: requiredMembers)
     }
 
-    private static func compressLocked(sessionDir dir: URL) throws {
+    /// `replacingPrunedArchive`: the runtime-prune rewrite, which holds the lock across its
+    /// extract → prune → compress and knows the archive beside the directory is the original it
+    /// just extracted; step 1 is skipped and step 3 replaces that archive atomically.
+    private static func compressLocked(
+        sessionDir dir: URL, requiredMembers: Set<String> = [], replacingPrunedArchive: Bool = false
+    ) throws {
         let fm = FileManager.default
-        let archive = archiveURL(forSessionDir: dir)
-        guard fm.fileExists(atPath: dir.path) else {
-            // Already packed (a concurrent pass won the race) — done. Neither present is a
-            // caller error: the sweep decided on state that no longer holds.
-            if fm.fileExists(atPath: archive.path) { return }
-            throw ArchiveError.missingDirectory(dir.path)
+        let names = TransactionNames(sessionDir: dir)
+        guard !isQuarantined(names) else { throw ArchiveError.quarantined(names.id) }
+        if replacingPrunedArchive {
+            guard fm.fileExists(atPath: dir.path) else { throw ArchiveError.missingDirectory(dir.path) }
+        } else {
+            switch reconcileLocked(names, scope: .full).state {
+            case .directoryOnly: break
+            // Already packed (a concurrent pass won the race), or reconcile kept both copies.
+            case .archiveOnly, .both: return
+            // The sweep decided on state that no longer holds.
+            case .neither: throw ArchiveError.missingDirectory(dir.path)
+            }
+            // Reconcile may just have quarantined a copy it could not prove redundant.
+            guard !isQuarantined(names) else { throw ArchiveError.quarantined(names.id) }
         }
 
-        let partial = partialURL(forSessionDir: dir)
-        try writeValidatedArchive(of: dir, to: partial)
-
-        // A stale archive here means an earlier pass died between rename and directory
-        // removal — the directory stayed authoritative, so replace the archive wholesale.
-        try? fm.removeItem(at: archive)
-        try fm.moveItem(at: partial, to: archive)
+        // 2. Write and verify. On failure the partial and verification tree are gone and the
+        // directory was never touched.
+        try writeValidatedArchive(
+            of: dir, to: names.partial, requiredMembers: requiredMembers, verifyRoot: names.verify)
         do {
-            try fm.removeItem(at: dir)
+            try syncPath(names.partial)
+            try syncPath(names.root)
+            // 3. Publish.
+            try renameDurably(names.partial, to: names.archive, replacing: replacingPrunedArchive)
         } catch {
-            // Couldn't clear the directory → it must stay authoritative. Drop the archive so
-            // no reader ever prefers it over the (complete) directory, and let the next
-            // sweep retry the whole pass.
-            try? fm.removeItem(at: archive)
+            removeCopy(names.partial)
             throw error
         }
+        try fault(.afterPublishArchive)
+        // 4. Commit. A failure here leaves directory + equal archive; reconcile retires it later.
+        try renameDurably(dir, to: names.retired)
+        try fault(.afterRetireRename)
+        // 5. Garbage collection only: the archive is authoritative whatever happens from here.
+        do {
+            try finishRetireLocked(names)
+        } catch {
+            NSLog("%@", "Session storage: \(names.id) is packed; removing the retired directory "
+                + "failed (\(error)) and is retried by the next reconcile")
+        }
     }
 
-    /// Write `dir` (minus ``archiveHomeExclusions``) as a gzip tarball at `partial`, then prove
-    /// it listable and restrict it to the owner. Throws — with `partial` removed — on any
-    /// failure; never touches `dir`.
-    private static func writeValidatedArchive(of dir: URL, to partial: URL) throws {
+    /// Write `dir` (minus ``archiveHomeExclusions``) as a gzip tarball at `partial` and prove it
+    /// complete: `tar -tzf` must list exactly the walked members (set equality), and an extraction
+    /// into `verifyRoot` must match every member's type, size, SHA-256 and link target. Restricts
+    /// the result to the owner. Throws — with `partial`, `verifyRoot` and the member list removed —
+    /// on any failure; never touches `dir`.
+    ///
+    /// - Parameters:
+    ///   - expected: when given, the walked source must equal it (the slim rewrite passes the kept
+    ///     members of the original).
+    ///   - requiredMembers: session-relative paths whose absence in the source throws
+    ///     ``ArchiveError/missingRequiredMember(_:)`` before anything is written.
+    private static func writeValidatedArchive(
+        of dir: URL, to partial: URL, expected: MemberManifest? = nil,
+        requiredMembers: Set<String> = [], verifyRoot: URL
+    ) throws {
         let fm = FileManager.default
-        try? fm.removeItem(at: partial)
+        let name = dir.lastPathComponent
+        let parent = dir.deletingLastPathComponent()
         // The member list is walked here rather than expressed as `--exclude` patterns, whose
         // anchoring and wildcard rules differ between bsdtar (macOS, Windows) and GNU tar.
         // Relative member paths (tar runs in `<parent>`) so the archive re-roots wherever the
         // sessions tree lives — a support-dir move or a test fixture both extract cleanly.
-        let parent = dir.deletingLastPathComponent()
-        let list = parent.appendingPathComponent(".\(dir.lastPathComponent).members", isDirectory: false)
+        let manifest = try archiveMemberList(of: dir)
+        for member in requiredMembers.sorted() where manifest.members[name + "/" + member] == nil {
+            throw ArchiveError.missingRequiredMember(member)
+        }
+        if let expected, expected != manifest {
+            throw ArchiveError.verificationMismatch(
+                "the source does not hold the expected members: "
+                    + describeDifference(listed: expected.names, found: manifest.names))
+        }
+        let list = parent.appendingPathComponent(".\(name).members", isDirectory: false)
         defer { try? fm.removeItem(at: list) }
-        try archiveMemberList(of: dir).write(to: list)
         do {
+            removeCopy(partial)
+            try manifest.nulList.write(to: list)
+            try fault(.afterMemberWalk)
             // `--null`/`--no-recursion` precede `-T`: GNU tar applies them positionally.
             try runTar(
                 ["--null", "--no-recursion", "-czf", partial.path, "-T", list.path],
                 in: parent)
+            let size = ((try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int) ?? 0
+            guard size > 0 else { throw ArchiveError.emptyArchive(partial.path) }
+            try fault(.afterPartialWrite)
+            // Data-integrity gate: the directory is only retired after this if the just-written
+            // archive holds exactly the walked members with the walked contents — a truncated
+            // stream, a member tar skipped or one that changed underneath fail here rather than
+            // at restore time, when the directory is long gone.
+            let extracted = try manifestOfArchive(partial, verifyRoot: verifyRoot, sessionName: name)
+            guard extracted == manifest else {
+                let differing = manifest.members.keys.filter { extracted.members[$0] != manifest.members[$0] }
+                throw ArchiveError.verificationMismatch(
+                    "the written archive differs from the source at "
+                        + differing.sorted().prefix(5).joined(separator: ", "))
+            }
+            try fault(.afterVerify)
         } catch {
-            try? fm.removeItem(at: partial)
-            throw error
-        }
-        let size = ((try? fm.attributesOfItem(atPath: partial.path))?[.size] as? Int) ?? 0
-        guard size > 0 else {
-            try? fm.removeItem(at: partial)
-            throw ArchiveError.emptyArchive(partial.path)
-        }
-        // Data-integrity gate: the directory is only removed after this if the just-written
-        // archive proves *listable* — a truncated or corrupt gzip stream fails `tar -tzf` here
-        // rather than being discovered at restore time, when the directory is long gone.
-        do {
-            try runTar(["-tzf", partial.path])
-        } catch {
-            try? fm.removeItem(at: partial)
+            removeCopy(partial)
+            removeCopy(verifyRoot)
             throw error
         }
         // The agent home inside can carry credential material (`.nucleic-git-credentials`),
@@ -369,28 +451,115 @@ public enum SessionStorageArchiver {
         try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partial.path)
     }
 
-    /// The NUL-separated, parent-relative member list for `dir`: every entry except the
-    /// excluded agent-home paths. The enumerator does not descend through symlinks (they are
-    /// archived as links, exactly as a recursive tar would), and an excluded directory is
-    /// skipped whole rather than walked.
-    private static func archiveMemberList(of dir: URL) throws -> Data {
+    /// One session's storage, member by member: the parent-relative names tar uses (`<id>` and
+    /// `<id>/<path>`, without `./` or a trailing `/`) mapped to what each holds.
+    struct MemberManifest: Sendable, Equatable {
+        enum Kind: String, Sendable, Codable {
+            case directory, regular, symlink
+            /// Sockets, FIFOs, devices. Never part of a manifest (``ArchiveError/unsupportedMember(_:)``).
+            case other
+        }
+
+        struct Member: Sendable, Equatable, Codable {
+            var kind: Kind
+            /// Bytes, for regular files; 0 otherwise.
+            var size: UInt64 = 0
+            /// Lowercase hex SHA-256, for regular files.
+            var sha256: String?
+            /// For symlinks.
+            var linkTarget: String?
+        }
+
+        var members: [String: Member] = [:]
+
+        var names: Set<String> { Set(members.keys) }
+
+        /// The NUL-separated `-T` list, sorted so every directory precedes its contents.
+        var nulList: Data {
+            var data = Data()
+            for name in members.keys.sorted() {
+                data.append(contentsOf: Array(name.utf8))
+                data.append(0)
+            }
+            return data
+        }
+    }
+
+    /// The complete manifest of `dir`: every entry except, with `applyingExclusions`, the excluded
+    /// agent-home paths (an excluded directory is skipped whole rather than walked). Symlinks are
+    /// recorded as links, never followed — exactly as tar archives them. The walk is complete or
+    /// it throws: an entry that cannot be listed, stat'ed or read throws
+    /// ``ArchiveError/incompleteEnumeration(_:)`` (naming every such entry), and a socket, FIFO or
+    /// device throws ``ArchiveError/unsupportedMember(_:)``.
+    static func archiveMemberList(of dir: URL, applyingExclusions: Bool = true) throws -> MemberManifest {
+        let fm = FileManager.default
         let name = dir.lastPathComponent
-        guard let walker = FileManager.default.enumerator(atPath: dir.path) else {
+        guard memberKind(atPath: dir.path) == .directory else {
             throw ArchiveError.missingDirectory(dir.path)
         }
-        var list = Data(name.utf8)
-        list.append(0)
-        while let relative = walker.nextObject() as? String {
-            if relative == "claude-home" || relative.hasPrefix("claude-home/"),
-               isExcludedFromArchive(homeRelativePath: String(relative.dropFirst("claude-home".count + 1)))
-            {
-                walker.skipDescendants()
+        var manifest = MemberManifest()
+        manifest.members[name] = .init(kind: .directory)
+        var unreadable: [String] = []
+        var pending: [String] = [""]
+        while let relative = pending.popLast() {
+            let path = relative.isEmpty ? dir.path : dir.path + "/" + relative
+            let children: [String]
+            do {
+                children = try fm.contentsOfDirectory(atPath: path)
+            } catch {
+                unreadable.append("\(relative.isEmpty ? "." : relative) (\(error.localizedDescription))")
                 continue
             }
-            list.append(contentsOf: Array("\(name)/\(relative)".utf8))
-            list.append(0)
+            for child in children.sorted() {
+                let childRelative = relative.isEmpty ? child : relative + "/" + child
+                if applyingExclusions, childRelative.hasPrefix("claude-home/"),
+                   isExcludedFromArchive(homeRelativePath: String(childRelative.dropFirst("claude-home/".count)))
+                { continue }
+                do {
+                    try fault(.walkEntry(childRelative))
+                    let member = try memberAttributes(atPath: path + "/" + child, relative: childRelative)
+                    manifest.members[name + "/" + childRelative] = member
+                    if member.kind == .directory { pending.append(childRelative) }
+                } catch let error as ArchiveError {
+                    if case .unsupportedMember = error { throw error }
+                    unreadable.append("\(childRelative) (\(error.localizedDescription))")
+                } catch {
+                    unreadable.append("\(childRelative) (\(error.localizedDescription))")
+                }
+            }
         }
-        return list
+        guard unreadable.isEmpty else {
+            throw ArchiveError.incompleteEnumeration(unreadable.prefix(10).joined(separator: ", "))
+        }
+        return manifest
+    }
+
+    private static func memberAttributes(atPath path: String, relative: String) throws -> MemberManifest.Member {
+        let fm = FileManager.default
+        let attributes = try fm.attributesOfItem(atPath: path)
+        switch attributes[.type] as? FileAttributeType {
+        case .typeDirectory?:
+            return .init(kind: .directory)
+        case .typeSymbolicLink?:
+            return .init(kind: .symlink, linkTarget: try fm.destinationOfSymbolicLink(atPath: path))
+        case .typeRegular?:
+            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            return .init(kind: .regular, size: size, sha256: try sha256Hex(ofFileAtPath: path))
+        default:
+            throw ArchiveError.unsupportedMember(relative)
+        }
+    }
+
+    static func sha256Hex(ofFileAtPath path: String) throws -> String {
+        guard let handle = FileHandle(forReadingAtPath: path) else {
+            throw CocoaError(.fileReadNoPermission, userInfo: [NSFilePathErrorKey: path])
+        }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1 << 20), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// Rewrite an existing archive without its ``archiveHomeExclusions`` — the one-time slim of
@@ -398,52 +567,67 @@ public enum SessionStorageArchiver {
     /// rewritten; `false` (nothing excluded inside, not archived, unreadable) leaves it
     /// untouched, which is what makes repeated passes idempotent.
     ///
-    /// The original stays authoritative until the replacement is fully written and validated:
-    /// the archive is extracted into a dot-prefixed staging directory beside it (never as
-    /// `<id>/`, so no reader can mistake the staging copy for the live session), the filtered
-    /// tarball is written to the usual `.partial`, and a single `rename(2)` swaps it in. A
-    /// failure at any earlier step leaves the original byte-identical; the staging copy is
-    /// always removed. Nothing else in the archive changes — every kept member is re-archived
-    /// from an extraction that preserved its bytes, mode and mtime.
+    /// The original stays authoritative until the replacement is fully written and verified:
+    /// the kept set is the original's own listing minus its excluded members; the archive is
+    /// extracted into `.<id>.slim/` (never as `<id>/`, so no reader can mistake the staging copy
+    /// for the live session) and checked against that listing; the extraction must hold exactly
+    /// kept + excluded; the filtered tarball is written to the usual `.partial` with the kept
+    /// members' manifest as its expectation and verified member for member; the transcript is
+    /// required whenever the original had one; and only then does a single `rename(2)` swap it in.
+    /// A failure at any step leaves the original byte-identical; the staging copy is always
+    /// removed. A quarantined session is skipped.
+    ///
+    /// - Parameter requiredMembers: session-relative paths that must be in the original (the
+    ///   caller passes `transcript.jsonl` for a session with events); a missing one throws.
     @discardableResult
-    public static func slimArchive(sessionDir dir: URL) throws -> Bool {
+    public static func slimArchive(sessionDir dir: URL, requiredMembers: Set<String> = []) throws -> Bool {
         let lock = lock(for: dir)
         lock.lock()
         defer { lock.unlock() }
 
+        let names = TransactionNames(sessionDir: dir)
+        reconcileLocked(names, scope: .full)
+        guard !isQuarantined(names) else { return false }
         guard containsSlimmableContentUnlocked(sessionDir: dir) else { return false }
-        let fm = FileManager.default
-        let parent = dir.deletingLastPathComponent()
-        let archive = archiveURL(forSessionDir: dir)
-        let staging = parent.appendingPathComponent(".\(dir.lastPathComponent).slim", isDirectory: true)
-        try? fm.removeItem(at: staging)
-        defer { try? fm.removeItem(at: staging) }
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false)
-        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: staging.path)
-        try runTar(["-xpzf", archive.path, "-C", staging.path])
-        let extracted = staging.appendingPathComponent(dir.lastPathComponent, isDirectory: true)
-        guard isPlainDirectory(extracted) else { return false }
+        let archive = names.archive
+        let original = try normalizedListing(archive)
+        let excluded = original.filter { isExcludedArchiveMember($0, sessionName: names.id) }
+        let kept = original.subtracting(excluded)
+        var required = requiredMembers
+        if original.contains(names.id + "/transcript.jsonl") { required.insert("transcript.jsonl") }
+        for member in required.sorted() where !original.contains(names.id + "/" + member) {
+            throw ArchiveError.missingRequiredMember(member)
+        }
 
-        let partial = partialURL(forSessionDir: dir)
-        try writeValidatedArchive(of: extracted, to: partial)
+        let extracted = try stageExtraction(
+            archive: archive, into: names.slim, sessionName: names.id, members: nil,
+            extract: extractToStaging)
+        defer { removeCopy(names.slim) }
+        let full = try archiveMemberList(of: extracted, applyingExclusions: false)
+        guard full.names == kept.union(excluded) else {
+            throw ArchiveError.verificationMismatch(
+                "the staged extraction does not hold the archive's members: "
+                    + describeDifference(listed: kept.union(excluded), found: full.names))
+        }
+        let keptManifest = MemberManifest(members: full.members.filter { kept.contains($0.key) })
+
+        try writeValidatedArchive(
+            of: extracted, to: names.partial, expected: keptManifest, requiredMembers: required,
+            verifyRoot: names.verify)
         // A concurrent unpack is excluded by the lock, but a directory that appeared anyway is
         // authoritative — never replace the archive under it.
         guard isArchived(sessionDir: dir) else {
-            try? fm.removeItem(at: partial)
+            removeCopy(names.partial)
             return false
         }
-        #if os(Windows)
-        _ = try fm.replaceItemAt(archive, withItemAt: partial)
-        #else
-        guard rename(partial.path, archive.path) == 0 else {
-            let code = errno
-            try? fm.removeItem(at: partial)
-            throw CocoaError(.fileWriteUnknown, userInfo: [
-                NSFilePathErrorKey: archive.path,
-                NSUnderlyingErrorKey: NSError(domain: NSPOSIXErrorDomain, code: Int(code)),
-            ])
+        do {
+            try syncPath(names.partial)
+            try renameDurably(names.partial, to: archive, replacing: true)
+        } catch {
+            removeCopy(names.partial)
+            throw error
         }
-        #endif
+        try fault(.afterPublishArchive)
         return true
     }
 
@@ -469,8 +653,14 @@ public enum SessionStorageArchiver {
     /// gone. Returns whether the directory exists once this returns: `true` means callers can
     /// read the session's files as if compression never happened; `false` means there was
     /// neither a directory nor a restorable archive (the same "transcript gone" state those
-    /// callers already tolerate). A failed extraction leaves the archive in place for the
-    /// next attempt rather than destroying the only copy.
+    /// callers already tolerate).
+    ///
+    /// One storage transaction: reconcile leftovers; extract into `.<id>.unpack/` (never the
+    /// canonical parent); validate the staged tree against the archive's listing and fsync it;
+    /// publish it by renaming `.<id>.unpack/<id>` to `<id>`; and only then unlink the archive. A
+    /// failure before the publish deletes only `.<id>.unpack/`. A directory beside the archive is
+    /// preferred and nothing is deleted (reconcile, not a read, decides about the archive); a
+    /// quarantined session's archive is never consumed.
     @discardableResult
     public static func ensureUnpacked(sessionDir dir: URL) -> Bool {
         let lock = lock(for: dir)
@@ -480,23 +670,47 @@ public enum SessionStorageArchiver {
         return ensureUnpackedLocked(sessionDir: dir, consumeArchive: true)
     }
 
-    private static func ensureUnpackedLocked(sessionDir dir: URL, consumeArchive: Bool) -> Bool {
+    static func ensureUnpackedLocked(
+        sessionDir dir: URL, consumeArchive: Bool, extract: StagingExtractor = extractToStaging
+    ) -> Bool {
         let fm = FileManager.default
-        let archive = archiveURL(forSessionDir: dir)
-        if fm.fileExists(atPath: dir.path) {
-            // Directory wins (see the invariant above): any archive alongside it is a
-            // leftover from an interrupted compress and must not shadow newer writes.
-            if consumeArchive { try? fm.removeItem(at: archive) }
-            return true
-        }
-        guard fm.fileExists(atPath: archive.path) else { return false }
+        let names = TransactionNames(sessionDir: dir)
+        reconcileLocked(names, scope: .leftovers)
+        // Directory wins for reads (see the invariant above).
+        if fm.fileExists(atPath: dir.path) { return true }
+        guard fm.fileExists(atPath: names.archive.path) else { return false }
+        let staged: URL
         do {
-            try runTar(["-xzf", archive.path, "-C", dir.deletingLastPathComponent().path])
+            staged = try stageExtraction(
+                archive: names.archive, into: names.unpack, sessionName: names.id, members: nil,
+                extract: extract, durable: true)
         } catch {
+            NSLog("%@", "Session storage: extracting \(names.id) failed (\(error)); the archive is kept")
             return false
         }
-        guard fm.fileExists(atPath: dir.path) else { return false }
-        if consumeArchive { try? fm.removeItem(at: archive) }
+        // Checked again immediately before the publish: rename(2) would replace an empty
+        // directory, so never rely on the rename itself to notice one.
+        guard !fm.fileExists(atPath: dir.path) else {
+            removeCopy(names.unpack)
+            return true
+        }
+        do {
+            try renameDurably(staged, to: dir)
+            try fault(.afterPublishDir)
+        } catch {
+            if !fm.fileExists(atPath: dir.path) { removeCopy(names.unpack) }
+            return fm.fileExists(atPath: dir.path)
+        }
+        removeCopy(names.unpack)
+        guard consumeArchive, !isQuarantined(names) else { return true }
+        do {
+            try fault(.beforeConsumeArchive)
+            try fm.removeItem(at: names.archive)
+            try syncPath(names.root)
+        } catch {
+            // Both copies remain and are equal; the next full reconcile settles them.
+            NSLog("%@", "Session storage: \(names.id) is unpacked; consuming its archive failed (\(error))")
+        }
         return true
     }
 
@@ -546,6 +760,7 @@ public enum SessionStorageArchiver {
         lock.lock()
         defer { lock.unlock() }
 
+        reconcileLocked(TransactionNames(sessionDir: dir), scope: .leftovers)
         let staged = try stageLocked(
             sessionDir: dir, label: "read", members: members, extract: extract)
         defer { try? FileManager.default.removeItem(at: staged.stagingRoot) }
@@ -581,6 +796,7 @@ public enum SessionStorageArchiver {
         defer { lock.unlock() }
 
         let fm = FileManager.default
+        reconcileLocked(TransactionNames(sessionDir: dir), scope: .leftovers)
         if fm.fileExists(atPath: dir.path) { return true }
         guard fm.fileExists(atPath: archiveURL(forSessionDir: dir).path) else { return false }
         guard let staged = try? stageLocked(
@@ -608,17 +824,35 @@ public enum SessionStorageArchiver {
     private static func stageLocked(
         sessionDir dir: URL, label: String, members: [String]?, extract: StagingExtractor
     ) throws -> StagedSession {
-        let fm = FileManager.default
         let archive = archiveURL(forSessionDir: dir)
-        guard fm.fileExists(atPath: archive.path) else {
+        guard FileManager.default.fileExists(atPath: archive.path) else {
             throw ArchiveError.missingArchive(archive.path)
         }
         let name = dir.lastPathComponent
         let stagingRoot = dir.deletingLastPathComponent()
             .appendingPathComponent(".\(name).\(label)", isDirectory: true)
+        let sessionDir = try stageExtraction(
+            archive: archive, into: stagingRoot, sessionName: name, members: members,
+            extract: extract)
+        return StagedSession(sessionDir: sessionDir, stagingRoot: stagingRoot)
+    }
+
+    /// The one staged-extraction primitive: the staged reads (`.<id>.read/`, `.<id>.restore/`),
+    /// the transactional unpack (`.<id>.unpack/`) and the slim rewrite (`.<id>.slim/`) all extract
+    /// through here. Creates `stagingRoot` fresh (owner-only), extracts (all of, or the
+    /// session-relative `members` of) `archive` into it, and validates the result against the
+    /// archive's own listing (every listed member present with the listed type and size; for a
+    /// full extraction, nothing more). `durable` fsyncs the staged tree before returning (for a
+    /// tree about to be published). Returns the staged `<id>/`. On any failure `stagingRoot` is
+    /// removed and the error thrown; the archive is never touched.
+    static func stageExtraction(
+        archive: URL, into stagingRoot: URL, sessionName name: String, members: [String]?,
+        extract: StagingExtractor, durable: Bool = false
+    ) throws -> URL {
+        let fm = FileManager.default
         // A previous attempt that died leaves at most this one directory, which only ever held a
-        // copy: reclaiming it removes no data.
-        try? fm.removeItem(at: stagingRoot)
+        // copy of an archive that is still here: reclaiming it removes no data.
+        removeCopy(stagingRoot)
         do {
             try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: false)
             try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stagingRoot.path)
@@ -626,19 +860,22 @@ public enum SessionStorageArchiver {
             let sizes = try tarSizes(archive)
             let wanted = members.map { $0.map { name + "/" + $0 } }
             try extract(archive, stagingRoot, wanted ?? [])
+            try fault(.afterStageExtract)
             try validateExtraction(
                 stagingRoot: stagingRoot, listing: listing, sizes: sizes, members: wanted)
+            if durable { try syncTree(stagingRoot) }
+            try fault(.afterStagedValidate)
         } catch {
-            try? fm.removeItem(at: stagingRoot)
+            removeCopy(stagingRoot)
             throw error
         }
-        return StagedSession(
-            sessionDir: stagingRoot.appendingPathComponent(name, isDirectory: true),
-            stagingRoot: stagingRoot)
+        return stagingRoot.appendingPathComponent(name, isDirectory: true)
     }
 
     static func extractToStaging(archive: URL, stagingRoot: URL, members: [String]) throws {
-        try runTar(["-xpzf", archive.path, "-C", stagingRoot.path] + members)
+        try runTar(["-xpzf", archive.path, "-C", stagingRoot.path] + members) { pid in
+            try fault(.tarStarted(pid: pid))
+        }
     }
 
     /// Check the extraction in `stagingRoot` against the archive's listing. `members` (already
@@ -740,9 +977,60 @@ public enum SessionStorageArchiver {
         try tarOutput(["-tzf", archive.path])
     }
 
+    /// The archive's member names as a set, normalized the way ``MemberManifest`` keys are: no
+    /// `./` prefix, no trailing `/`, and tar's backslash escapes (`\\`, `\ooo`, `\n`, `\t`)
+    /// decoded, so a name with a space, a newline or non-ASCII bytes compares equal to the walked
+    /// path. An unsafe name (absolute, `..`) throws.
+    static func normalizedListing(_ archive: URL) throws -> Set<String> {
+        var names = Set<String>()
+        for raw in try tarListing(archive) {
+            var name = unescapeTarName(raw)
+            while name.hasPrefix("./") { name.removeFirst(2) }
+            while name.hasSuffix("/") { name.removeLast() }
+            guard !name.isEmpty, !name.hasPrefix("/"),
+                  !name.split(separator: "/", omittingEmptySubsequences: false).contains("..")
+            else { throw ArchiveError.verificationMismatch("unsafe member name \(raw)") }
+            names.insert(name)
+        }
+        return names
+    }
+
+    private static func unescapeTarName(_ raw: String) -> String {
+        guard raw.contains("\\") else { return raw }
+        var bytes: [UInt8] = []
+        let input = Array(raw.utf8)
+        var index = 0
+        while index < input.count {
+            let byte = input[index]
+            guard byte == UInt8(ascii: "\\"), index + 1 < input.count else {
+                bytes.append(byte)
+                index += 1
+                continue
+            }
+            let next = input[index + 1]
+            let octal = input[(index + 1)...].prefix(3)
+            if octal.count == 3, octal.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "7")).contains($0) }) {
+                bytes.append(octal.reduce(0) { $0 &* 8 &+ ($1 - UInt8(ascii: "0")) })
+                index += 4
+                continue
+            }
+            switch next {
+            case UInt8(ascii: "\\"): bytes.append(UInt8(ascii: "\\"))
+            case UInt8(ascii: "n"): bytes.append(UInt8(ascii: "\n"))
+            case UInt8(ascii: "t"): bytes.append(UInt8(ascii: "\t"))
+            case UInt8(ascii: "r"): bytes.append(UInt8(ascii: "\r"))
+            default:
+                bytes.append(byte)
+                bytes.append(next)
+            }
+            index += 2
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
     /// stdout lines of a read-only tar invocation.
     private static func tarOutput(_ arguments: [String]) throws -> [String] {
-        guard let tarURL else { throw ArchiveError.tarNotFound }
+        guard let tarURL = tarExecutableOverride ?? Self.tarURL else { throw ArchiveError.tarNotFound }
         let process = Process()
         process.executableURL = tarURL
         process.arguments = arguments
@@ -766,8 +1054,13 @@ public enum SessionStorageArchiver {
             .map(String.init)
     }
 
-    private static func runTar(_ arguments: [String], in directory: URL? = nil) throws {
-        guard let tarURL else { throw ArchiveError.tarNotFound }
+    /// `onLaunch` runs with tar's pid once it is running (the extraction fault seam); if it
+    /// throws, tar is terminated and the error rethrown.
+    static func runTar(
+        _ arguments: [String], in directory: URL? = nil,
+        onLaunch: ((Int32) throws -> Void)? = nil
+    ) throws {
+        guard let tarURL = tarExecutableOverride ?? Self.tarURL else { throw ArchiveError.tarNotFound }
         let process = Process()
         process.executableURL = tarURL
         process.arguments = arguments
@@ -777,6 +1070,14 @@ public enum SessionStorageArchiver {
         let stderrPipe = Pipe()
         process.standardError = stderrPipe
         try process.run()
+        do {
+            try onLaunch?(process.processIdentifier)
+        } catch {
+            process.terminate()
+            _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            throw error
+        }
         // Drain stderr *before* waiting so a chatty tar can't deadlock on a full pipe.
         let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()

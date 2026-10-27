@@ -74,9 +74,14 @@ public final class FDFrameChannel: FrameChannel, @unchecked Sendable {
         }
     }
 
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        backlog.bind(account)
+    }
+
     public func close() { teardown() }
 
     private func teardown() {
+        backlog.close()
         io.close(flags: .stop)
         continuation.finish()
     }

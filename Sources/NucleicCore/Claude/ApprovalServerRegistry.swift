@@ -36,22 +36,185 @@ public actor ApprovalServerRegistry {
     /// A container has one physical relayed token-proxy socket. Logical leases are target-keyed,
     /// while the listener dispatches each body by model so Anthropic, OpenAI, and xAI sessions can
     /// safely coexist behind that one fixed guest relay.
-    private struct TokenProxyEntry {
+    ///
+    /// The entry is the physical listener ``TokenProxyLifecycle`` owns for one canonical socket path
+    /// (A1 of docs/INCIDENT_2026-10-23_CANARY_JETSAM.md): the lifecycle holds it strongly until its
+    /// stop has finished, so the proxy's handler can never outlive the proxy it calls.
+    private final class TokenProxyEntry: TokenProxyLifecycleListener {
         let proxy: ClaudeTokenProxy
-        var leases: [TokenProxyRoute: Int]
         /// The sessions leasing the listener, whose traces each credential it serves reaches.
         let lessees: TokenProxyLessees
-        /// Which listener this is, for the lifecycle log lines: a lease line and the open or close
-        /// line of the listener it belongs to carry the same number.
-        let generation: UInt64
+
+        init(proxy: ClaudeTokenProxy, lessees: TokenProxyLessees) {
+            self.proxy = proxy
+            self.lessees = lessees
+        }
+
+        func startListening(at path: String) async throws -> TokenProxySocketIdentity {
+            // The listener is shared, so its serves are attributed by lease, not by its first
+            // lessee; the observer is in place before the first request can arrive.
+            await proxy.setCredentialServedObserver(lessees.observer())
+            let state = try await proxy.start(unixSocketPath: path)
+            guard let bound = state.boundIdentity else {
+                throw ClaudeTokenProxy.ProxyError.listenerFailed("no bound socket identity at \(path)")
+            }
+            return Self.identity(bound)
+        }
+
+        func stopListening() async { await proxy.stopAndWait() }
+
+        func probeListener() async -> TokenProxyListenerProbe {
+            guard let state = await proxy.unixListenerState() else {
+                return TokenProxyListenerProbe(channelActive: false)
+            }
+            return TokenProxyListenerProbe(
+                channelActive: state.isActive, boundIdentity: state.boundIdentity.map(Self.identity),
+                pathIdentity: state.pathIdentity.map(Self.identity))
+        }
+
+        private static func identity(_ file: ControlSocketFileIdentity) -> TokenProxySocketIdentity {
+            TokenProxySocketIdentity(device: file.device, inode: file.inode, changeTime: file.changeTime)
+        }
     }
-    private var tokenProxies: [String: TokenProxyEntry] = [:]
-    private var tokenProxyGeneration: UInt64 = 0
+    private let tokenProxies = TokenProxyLifecycle<TokenProxyEntry, TokenProxyRoute, SessionID>(
+        onEvent: ApprovalServerRegistry.logTokenProxyEvent)
 
     private static func describe(_ route: TokenProxyRoute) -> String {
         switch route {
         case .anthropic: "anthropic"
         case .translated(let target): "translated(\(String(describing: target)))"
+        }
+    }
+
+    /// The lifecycle's transitions as the approval-proxy lines (the sites are the diagnostics
+    /// commit's; generation, phase, socket identity and lease counts ride along).
+    private static func logTokenProxyEvent(_ event: TokenProxyLifecycleEvent<TokenProxyRoute>) {
+        routeTokenProxyHealth(event)
+        switch event {
+        case .leaseAcquired(let container, let route, let generation, let leases, let kind):
+            approvalProxyLog.notice(
+                site: "lease-acquired",
+                "token proxy lease acquired (\(kind.rawValue)) for \(container) route \(describe(route)): "
+                    + "listener generation \(generation), \(leases) leases")
+        case .leaseReleased(let container, let route, let generation, let leasesLeft):
+            approvalProxyLog.notice(
+                site: "lease-released",
+                "token proxy lease released for \(container) route \(describe(route)): "
+                    + "listener generation \(generation), \(leasesLeft) leases left")
+        case .releaseUnmatched(let container, let route, let generation):
+            approvalProxyLog.notice(
+                site: "release-unmatched",
+                "token proxy lease release for \(container) route \(describe(route)) found "
+                    + (generation.map { "no lease: listener generation \($0)" } ?? "no listener"))
+        case .listenerOpen(let container, let path, let generation, let identity, let route):
+            approvalProxyLog.notice(
+                site: "listener-open",
+                "token proxy listener open for \(container) at \(path): generation \(generation), "
+                    + "socket \(identity), first lease route \(route.map(describe) ?? "none")")
+        case .listenerReject(let container, let path, let generation, let error):
+            claudeAuthLog.error(
+                "Claude token proxy (container) failed to start: \(error, privacy: .public)")
+            approvalProxyLog.notice(
+                site: "listener-reject",
+                "token proxy listener rejected for \(container) at \(path): generation \(generation), "
+                    + "lease refused, \(error)")
+        case .listenerUnhealthy(let container, let path, let generation, let probe, let leases):
+            approvalProxyLog.notice(
+                site: "listener-unhealthy",
+                "token proxy listener for \(container) at \(path) is not serving: generation "
+                    + "\(generation), \(probe), \(leases) leases kept for its repair")
+        case .listenerClose(
+            let container, let path, let generation, let reason, let phase, let leases, let route):
+            approvalProxyLog.notice(
+                site: "listener-close",
+                "token proxy listener closing for \(container) at \(path): generation \(generation), "
+                    + "\(reason.rawValue) from \(phase.rawValue)"
+                    + (route.map { " (route \(describe($0)))" } ?? "")
+                    + ", \(leases) leases still held")
+        case .acquireInvalidated(let container, let path, let route):
+            approvalProxyLog.notice(
+                site: "acquire-invalidated",
+                "token proxy lease for \(container) route \(describe(route)) at \(path) refused: "
+                    + "the container was torn down while it waited")
+        case .aliasRejected(let container, let path, let detail):
+            approvalProxyLog.notice(
+                site: "alias-rejected",
+                "token proxy lease for \(container) at \(path) refused: \(detail)")
+        }
+    }
+
+    /// The same transitions as typed events for the persistent ``ProxyHealthLog`` (A3). Each case
+    /// names its fields explicitly; nothing is parsed from the prose above. A listener opening or
+    /// closing also starts or stops the host-local probe of its socket.
+    private static func routeTokenProxyHealth(_ event: TokenProxyLifecycleEvent<TokenProxyRoute>) {
+        let sink = NucleicLogSink.claudeAuth
+        func socket(_ path: String) -> String { URL(fileURLWithPath: path).lastPathComponent }
+        switch event {
+        case .leaseAcquired(let container, let route, let generation, let leases, let kind):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .registry, event: "lease-acquired", stream: "lease", outcome: .info,
+                    container: container, generation: generation, phase: "lifecycle",
+                    numbers: ["leases": Int64(leases)],
+                    detail: "kind=\(kind.rawValue) route=\(describe(route))", recordClass: .counter))
+        case .leaseReleased(let container, let route, let generation, let leasesLeft):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .registry, event: "lease-released", stream: "lease", outcome: .info,
+                    container: container, generation: generation, phase: "lifecycle",
+                    numbers: ["leases": Int64(leasesLeft)], detail: "route=\(describe(route))",
+                    recordClass: .counter))
+        case .releaseUnmatched(let container, let route, let generation):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .registry, event: "release-unmatched", stream: "lease", outcome: .info,
+                    container: container, generation: generation, phase: "lifecycle",
+                    detail: "route=\(describe(route))", recordClass: .counter))
+        case .listenerOpen(let container, let path, let generation, let identity, _):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .listener, event: "listener-open", stream: "listener", outcome: .ok,
+                    container: container, generation: generation, phase: "lifecycle",
+                    numbers: [
+                        "socket_dev": Int64(clamping: identity.device),
+                        "socket_ino": Int64(clamping: identity.inode),
+                    ], detail: "socket=\(socket(path))"))
+            ProxyHealthLog.sharedHostProbes.start(
+                container: container, socketPath: path, generation: generation)
+        case .listenerReject(let container, let path, let generation, let error):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .listener, event: "listener-reject", stream: "listener", outcome: .failure,
+                    container: container, generation: generation, phase: "lifecycle",
+                    detail: "socket=\(socket(path)) error=\(error)"))
+        case .listenerUnhealthy(let container, let path, let generation, let probe, let leases):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .listener, event: "listener-unhealthy", stream: "listener",
+                    outcome: .failure, container: container, generation: generation,
+                    phase: "lifecycle", numbers: ["leases": Int64(leases)],
+                    detail: "socket=\(socket(path)) \(probe)"))
+        case .listenerClose(
+            let container, let path, let generation, let reason, let phase, let leases, _):
+            ProxyHealthLog.sharedHostProbes.stop(container: container, generation: generation)
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .listener, event: "listener-close", stream: "listener", outcome: .info,
+                    container: container, generation: generation, phase: "lifecycle",
+                    numbers: ["leases": Int64(leases)],
+                    detail: "socket=\(socket(path)) reason=\(reason.rawValue) from=\(phase.rawValue)"))
+        case .acquireInvalidated(let container, let path, let route):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .registry, event: "acquire-invalidated", stream: "lease", outcome: .info,
+                    container: container, phase: "lifecycle",
+                    detail: "socket=\(socket(path)) route=\(describe(route))"))
+        case .aliasRejected(let container, let path, let detail):
+            sink.diagnostic(
+                ProxyHealthEvent(
+                    source: .registry, event: "alias-rejected", stream: "alias", outcome: .failure,
+                    container: container, phase: "lifecycle",
+                    detail: "socket=\(socket(path)) \(detail)"))
         }
     }
     #endif
@@ -86,6 +249,12 @@ public actor ApprovalServerRegistry {
     /// `session` is the lessee (C3 A6): every credential the shared listener serves is reported to
     /// each session leasing it at that moment, because the listener cannot tell which lessee's
     /// request a token went to. A lease without a session is never attributed.
+    ///
+    /// Acquisitions racing the first start join it; one arriving while the previous listener is
+    /// still stopping waits for that stop and its cleanup. A listener that stopped serving is
+    /// repaired here with its leases kept, and a holder re-acquiring after ``tokenProxyIsActive``
+    /// said no reuses its lease. A container already bound to another socket path, or a path owned
+    /// by another container, is refused.
     public func acquireTokenProxy(
         for containerName: String,
         socketPath: String,
@@ -96,58 +265,33 @@ public actor ApprovalServerRegistry {
     ) async -> Bool {
         #if canImport(Network)
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
-        if var existing = tokenProxies[containerName] {
-            // Swift closures have no comparable identity, so the incoming tokenProvider cannot be
-            // asserted equal to the provider captured by the physical proxy. Log every re-lease at
-            // debug level instead; today all production callers use the same process-wide broker.
-            claudeAuthLog.debug(
-                "Claude token proxy (container) re-leased; tokenProvider identity is not comparable for \(containerName, privacy: .public)")
-            existing.leases[route, default: 0] += 1
-            existing.lessees.add(session)
-            tokenProxies[containerName] = existing
-            approvalProxyLog.notice(
-                site: "lease-acquired",
-                "token proxy lease acquired (re-lease) for \(containerName) route \(Self.describe(route)): "
-                    + "listener generation \(existing.generation), \(existing.leases.values.reduce(0, +)) leases")
-            return true
-        }
+        // Swift closures have no comparable identity, so the incoming tokenProvider cannot be
+        // asserted equal to the provider captured by the physical proxy. Log every lease at debug
+        // level instead; today all production callers use the same process-wide broker.
+        claudeAuthLog.debug(
+            "Claude token proxy (container) leasing; tokenProvider identity is not comparable for \(containerName, privacy: .public)")
         // Always construct the physical proxy with the OAuth provider. A translated session may
         // create the shared listener first, then a genuine Anthropic session can lease it later.
         let credentialSources = credentialPort.map { TranslationCredentials.Sources.port($0) }
             ?? .live
-        let proxy = ClaudeTokenProxy(
-            tokenProvider: tokenProvider,
-            upstream: TranslatingUpstream.makeDispatching(
-                activeTranslationTargets: { [weak self] in
-                    guard let self else { return [] }
-                    return await self.activeTranslationTargets(for: containerName)
-                },
-                credentials: {
-                    await TranslationCredentials.resolve(provider: $0, sources: credentialSources)
-                }))
-        // The listener is shared, so its serves are attributed by lease, not by its first lessee.
-        let lessees = TokenProxyLessees()
-        lessees.add(session)
-        await proxy.setCredentialServedObserver(lessees.observer())
-        do {
-            try await proxy.start(unixSocketPath: socketPath)
-            tokenProxyGeneration &+= 1
-            tokenProxies[containerName] = TokenProxyEntry(
-                proxy: proxy, leases: [route: 1], lessees: lessees, generation: tokenProxyGeneration)
-            approvalProxyLog.notice(
-                site: "listener-open",
-                "token proxy listener open for \(containerName) at \(socketPath): generation "
-                    + "\(tokenProxyGeneration), first lease route \(Self.describe(route))")
-            return true
-        } catch {
-            claudeAuthLog.error(
-                "Claude token proxy (container) failed to start: \(String(describing: error), privacy: .public)")
-            approvalProxyLog.notice(
-                site: "listener-reject",
-                "token proxy listener rejected for \(containerName) at \(socketPath): lease refused, "
-                    + "\(String(describing: error))")
-            return false
+        let makeEntry: @Sendable () -> TokenProxyEntry = {
+            let proxy = ClaudeTokenProxy(
+                tokenProvider: tokenProvider,
+                upstream: TranslatingUpstream.makeDispatching(
+                    activeTranslationTargets: { [weak self] in
+                        guard let self else { return [] }
+                        return await self.activeTranslationTargets(for: containerName)
+                    },
+                    credentials: {
+                        await TranslationCredentials.resolve(provider: $0, sources: credentialSources)
+                    }))
+            return TokenProxyEntry(proxy: proxy, lessees: TokenProxyLessees())
         }
+        return await tokenProxies.acquire(
+            container: containerName, path: socketPath, route: route, session: session,
+            makeListener: makeEntry,
+            onLease: { entry in entry.lessees.add(session) }
+        ).isLeased
         #else
         _ = (containerName, socketPath, target, session, tokenProvider)
         return false
@@ -162,76 +306,59 @@ public actor ApprovalServerRegistry {
     ) async {
         #if canImport(Network)
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
-        guard var existing = tokenProxies[containerName] else {
-            approvalProxyLog.notice(
-                site: "release-unmatched",
-                "token proxy lease release for \(containerName) route \(Self.describe(route)) found no listener")
-            return
-        }
-        guard let references = existing.leases[route] else {
-            approvalProxyLog.notice(
-                site: "release-unmatched",
-                "token proxy lease release for \(containerName) route \(Self.describe(route)) found no lease: "
-                    + "listener generation \(existing.generation)")
-            return
-        }
-        if references > 1 {
-            existing.leases[route] = references - 1
-        } else {
-            existing.leases.removeValue(forKey: route)
-        }
-        existing.lessees.remove(session)
-        guard existing.leases.isEmpty else {
-            tokenProxies[containerName] = existing
-            approvalProxyLog.notice(
-                site: "lease-released",
-                "token proxy lease released for \(containerName) route \(Self.describe(route)): "
-                    + "listener generation \(existing.generation), \(existing.leases.values.reduce(0, +)) leases left")
-            return
-        }
-        tokenProxies.removeValue(forKey: containerName)
-        approvalProxyLog.notice(
-            site: "listener-close",
-            "token proxy listener closing for \(containerName): generation \(existing.generation), "
-                + "last lease (route \(Self.describe(route))) released")
-        await existing.proxy.stop()
+        // The last release waits for the listener's stop and its socket cleanup.
+        await tokenProxies.release(
+            container: containerName, route: route, session: session,
+            onRelease: { entry in entry.lessees.remove(session) })
         #else
         _ = (containerName, target, session)
         #endif
     }
 
     /// The sessions a credential served by `containerName`'s shared listener is attributed to now.
-    func tokenProxyLessees(for containerName: String) -> Set<SessionID> {
+    func tokenProxyLessees(for containerName: String) async -> Set<SessionID> {
         #if canImport(Network)
-        return tokenProxies[containerName]?.lessees.sessions ?? []
+        return await tokenProxies.listener(for: containerName)?.lessees.sessions ?? []
         #else
         _ = containerName
         return []
         #endif
     }
 
-    /// Whether this container still owns a live proxy entry. A backend keeps its lease across turns,
-    /// but a container deletion tears registry services down; checking before reuse lets the next
-    /// turn reacquire the listener instead of trusting stale backend-local lease state.
+    /// Whether this container holds a lease for `target` AND its listener is serving now: an open
+    /// channel for the current generation whose bound socket is still the file at the path. A lease
+    /// alone is not liveness. A backend keeps its lease across turns and asks this before reuse; a
+    /// "no" for a lease it holds means it acquires again, and that acquisition repairs the listener
+    /// while reusing the lease (the count does not grow).
     public func tokenProxyIsActive(
         for containerName: String, target: TranslationTarget? = nil
-    ) -> Bool {
+    ) async -> Bool {
         #if canImport(Network)
         let route = target.map(TokenProxyRoute.translated) ?? .anthropic
-        return tokenProxies[containerName]?.leases[route] != nil
+        return await tokenProxies.isActive(container: containerName, route: route)
         #else
         _ = (containerName, target)
         return false
         #endif
     }
 
+    /// The listener's ownership state for `containerName` (phase, generation, socket identity,
+    /// lease counts), for diagnostics.
+    func tokenProxySnapshot(for containerName: String) async -> TokenProxyLifecycleSnapshot? {
+        #if canImport(Network)
+        return await tokenProxies.snapshot(for: containerName)
+        #else
+        _ = containerName
+        return nil
+        #endif
+    }
+
     /// Snapshot the translated routes currently leased behind a container's one physical socket.
     /// The dispatching upstream calls this for every request so acquiring or releasing a logical
     /// lease changes routing immediately without replacing the listener.
-    public func activeTranslationTargets(for containerName: String) -> Set<TranslationTarget> {
+    public func activeTranslationTargets(for containerName: String) async -> Set<TranslationTarget> {
         #if canImport(Network)
-        guard let entry = tokenProxies[containerName] else { return [] }
-        return Set(entry.leases.keys.compactMap { route in
+        return Set(await tokenProxies.leasedRoutes(for: containerName).compactMap { route in
             guard case .translated(let target) = route else { return nil }
             return target
         })
@@ -247,13 +374,9 @@ public actor ApprovalServerRegistry {
             await server.stop()
         }
         #if canImport(Network)
-        if let entry = tokenProxies.removeValue(forKey: containerName) {
-            approvalProxyLog.notice(
-                site: "listener-close",
-                "token proxy listener closing for \(containerName): generation \(entry.generation), "
-                    + "teardown with \(entry.leases.values.reduce(0, +)) leases still held")
-            await entry.proxy.stop()
-        }
+        // Invalidates acquisitions still waiting (a late bind cannot re-create the entry) and
+        // returns once the listener, including a bind in flight, has stopped and cleaned up.
+        await tokenProxies.teardown(container: containerName)
         #endif
     }
 
@@ -263,15 +386,7 @@ public actor ApprovalServerRegistry {
         servers.removeAll()
         for server in all { await server.stop() }
         #if canImport(Network)
-        let allProxies = tokenProxies.values.map(\.proxy)
-        for (containerName, entry) in tokenProxies {
-            approvalProxyLog.notice(
-                site: "listener-close",
-                "token proxy listener closing for \(containerName): generation \(entry.generation), "
-                    + "stopAll with \(entry.leases.values.reduce(0, +)) leases still held")
-        }
-        tokenProxies.removeAll()
-        for proxy in allProxies { await proxy.stop() }
+        await tokenProxies.stopAll()
         #endif
     }
 

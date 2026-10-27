@@ -30,10 +30,51 @@ public struct HydrangeaRootLanePendingReconcile: Sendable, Equatable, Identifiab
     }
 }
 
+/// One followed lane stopped at an apply it would not make (D6, owner decision 2026-10-26): the
+/// pre-image of `path` could not be backed up, or the change itself failed. Nothing at the path
+/// changed; the lane holds its cursor and retries with every frame. A persistent, actionable
+/// error: it stays until the apply goes through or an operator discards it.
+public struct HydrangeaLaneApplyBlock: Sendable, Equatable, Identifiable {
+    public var id: String { lane }
+    /// The lane, as the node's logs name it ("root <uuid>@<device>", "session <id>").
+    public let lane: String
+    public let projectUUID: UUID
+    /// A root lane's writer device; nil for a session or lease lane.
+    public let writerDeviceID: String?
+    public let path: String
+    public let opSeq: UInt64
+    public let reason: String
+    public let errno: Int32?
+    public let since: Date
+    /// Blocked inside a reset rather than at one op.
+    public let duringReset: Bool
+
+    public init(
+        lane: String, projectUUID: UUID, writerDeviceID: String?, path: String, opSeq: UInt64,
+        reason: String, errno: Int32?, since: Date, duringReset: Bool
+    ) {
+        self.lane = lane
+        self.projectUUID = projectUUID
+        self.writerDeviceID = writerDeviceID
+        self.path = path
+        self.opSeq = opSeq
+        self.reason = reason
+        self.errno = errno
+        self.since = since
+        self.duringReset = duringReset
+    }
+}
+
 extension HydrangeaNode {
     /// The root lanes this node follows that hold operations back, for the Mesh Viewer. Empty
     /// before the lane service exists, and when nothing is parked.
     public func rootLanePendingReconciles() async -> [HydrangeaRootLanePendingReconcile] {
         await laneService?.rootLanePendingReconciles() ?? []
+    }
+
+    /// The lanes this node follows that are stopped at a blocked apply, beside the pending
+    /// reconciles. Empty before the lane service exists, and when nothing is blocked.
+    public func laneApplyBlocks() async -> [HydrangeaLaneApplyBlock] {
+        await laneService?.laneApplyBlocks() ?? []
     }
 }
