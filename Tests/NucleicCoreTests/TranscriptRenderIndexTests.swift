@@ -976,23 +976,171 @@ import HydrangeaCore
   }
 
   /// A running chat's writer appends to the canonical file ahead of its sidecar: the index then
-  /// no longer ends where the file does. Today that is an `invalid` seed (the validation rule is
-  /// unchanged); the outcome is what lets a soak see how often it happens.
-  @Test func aCanonicalFileAheadOfItsIndexIsInvalidStale() async throws {
+  /// no longer ends where the file does. The covered prefix is intact (the file only grew), so it
+  /// still seeds — partially, and the outcome says why. This was `invalid` before the
+  /// covered-prefix rule, which is how a running chat ended up projecting from event 0.
+  @Test func aCanonicalFileAheadOfItsIndexSeedsItsCoveredPrefix() async throws {
     let (url, header) = fixture()
     defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     let events = try await writeSettledTranscript(to: url, header: header)
+    let exact = try #require(
+      TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events).history)
     let handle = try FileHandle(forWritingTo: url)
     try handle.seekToEnd()
     try handle.write(contentsOf: Data("\n".utf8))
     try handle.close()
+    let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    let history = try #require(load.history)
+    #expect(history == exact)
+    #expect(
+      load.outcome
+        == .used(
+          settledEvents: history.events.count,
+          partial: TranscriptRenderIndex.partialCanonicalGrewReason))
+  }
+
+  /// A file *shorter* than its index is a rewrite inside the covered range: never seeded.
+  @Test func aCanonicalFileShorterThanItsIndexIsInvalidStale() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let bytes = try Data(contentsOf: url)
+    try bytes.prefix(bytes.count - 3).write(to: url)
     let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
     #expect(load.history == nil)
     guard case .invalid(let reason) = load.outcome else {
       Issue.record("expected invalid, got \(load.outcome)")
       return
     }
-    #expect(reason.contains("canonical file size changed"))
+    #expect(reason.contains("shorter than the render index"))
+  }
+
+  /// A revert stamps a bumped epoch into line 0. Even once the rewritten file has grown back past
+  /// the old index (so size alone could not tell), the old sidecar is never trusted.
+  @Test func aRevertedFileThatRegrewIsInvalidStale() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let bytes = try Data(contentsOf: url)
+    let firstLF = try #require(bytes.firstIndex(of: 0x0A))
+    var reverted = header
+    reverted.revertEpoch = 1
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    encoder.dateEncodingStrategy = .iso8601
+    var rewritten = try encoder.encode(reverted)
+    rewritten.append(bytes[firstLF...])
+    rewritten.append(Data(repeating: 0x0A, count: 64))
+    try rewritten.write(to: url)
+    let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    #expect(load.history == nil)
+    guard case .invalid(let reason) = load.outcome else {
+      Issue.record("expected invalid, got \(load.outcome)")
+      return
+    }
+    #expect(reason.contains("revert epoch changed"))
+  }
+
+  /// The settled stream's chunk lines (header excluded), as written.
+  private func settledChunkLines(for url: URL) throws -> (header: Data, chunks: [Data]) {
+    let data = try Data(contentsOf: TranscriptRenderIndex.settledHistoryURL(for: url))
+    let lines = data.split(separator: 0x0A, omittingEmptySubsequences: true).map { Data($0) }
+    return (lines[0], Array(lines.dropFirst()))
+  }
+
+  private func writeSettledLines(_ lines: [Data], for url: URL, unterminatedTail: Data? = nil)
+    throws
+  {
+    var data = Data()
+    for line in lines {
+      data.append(line)
+      data.append(0x0A)
+    }
+    if let unterminatedTail { data.append(unterminatedTail) }
+    try data.write(to: TranscriptRenderIndex.settledHistoryURL(for: url))
+  }
+
+  /// A second writer (the launch backfill rebuilding the stream under a live appender) leaves a
+  /// chunk that does not continue the watermark. The continuous prefix before it still seeds.
+  @Test func aDiscontinuousLaterChunkSeedsTheContinuousPrefix() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let exact = try #require(reader.loadSettledSeed(coveredBy: events).history)
+    let (settledHeader, chunks) = try settledChunkLines(for: url)
+    #expect(chunks.count == 2)
+    // The first chunk again, after the second: its lower sequence (1) does not continue it.
+    try writeSettledLines([settledHeader] + chunks + [chunks[0]], for: url)
+
+    let load = reader.loadSettledSeed(coveredBy: events)
+    let history = try #require(load.history)
+    #expect(history == exact)
+    #expect(
+      load.outcome
+        == .used(
+          settledEvents: history.events.count,
+          partial: TranscriptRenderIndex.partialChunkDiscontinuousReason))
+    // The exact rule the appender and cold preview use still refuses such a stream.
+    #expect(throws: TranscriptRenderIndex.IndexError.self) {
+      _ = try reader.readSettledHistory(validation: try reader.validate())
+    }
+
+    // A stream whose very first chunk is discontinuous has no intact prefix at all.
+    try writeSettledLines([settledHeader, chunks[1]], for: url)
+    guard case .invalid(let reason) = reader.loadSettledSeed(coveredBy: events).outcome else {
+      Issue.record("expected invalid")
+      return
+    }
+    #expect(reason.contains(TranscriptRenderIndex.partialChunkDiscontinuousReason))
+  }
+
+  /// An unterminated final chunk line is one the writer is still appending: the read stops before
+  /// it. The same bytes with their LF are a corrupt chunk, still `invalid`.
+  @Test func aChunkStillBeingWrittenIsLeftForTheProjector() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let (settledHeader, chunks) = try settledChunkLines(for: url)
+    let torn = chunks[1].prefix(chunks[1].count / 2)
+    try writeSettledLines([settledHeader, chunks[0]], for: url, unterminatedTail: torn)
+
+    let load = reader.loadSettledSeed(coveredBy: events)
+    let history = try #require(load.history)
+    #expect(history.watermarkSequence == 2)
+    #expect(
+      load.outcome
+        == .used(
+          settledEvents: history.events.count,
+          partial: TranscriptRenderIndex.partialChunkInFlightReason))
+
+    try writeSettledLines([settledHeader, chunks[0], torn], for: url)
+    guard case .invalid(let reason) = reader.loadSettledSeed(coveredBy: events).outcome else {
+      Issue.record("expected invalid")
+      return
+    }
+    #expect(reason.contains("corrupt"))
+  }
+
+  /// The in-memory event at the watermark must be the indexed one: a history that diverges
+  /// exactly at the seam cannot be split there.
+  @Test func aWatermarkThatDiffersFromMemoryIsRejected() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settled = try #require(reader.loadSettledSeed(coveredBy: events).history)
+    let diverged = events.map { original -> AgentEvent in
+      guard original.seq == settled.watermarkSequence else { return original }
+      return AgentEvent(
+        sessionID: original.sessionID, seq: original.seq, at: original.at,
+        backend: original.backend, nativeType: original.nativeType,
+        kind: .assistantText(TextChunk(messageID: "other", text: "x", isPartial: false)))
+    }
+    #expect(
+      reader.loadSettledSeed(coveredBy: diverged).outcome
+        == .rejected(reason: TranscriptRenderIndex.seedWatermarkMismatchReason))
   }
 
   @Test func aSidecarThatCannotSeedThisHistoryIsRejected() async throws {
@@ -1002,10 +1150,21 @@ import HydrangeaCore
     let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
     let settled = try #require(reader.loadSettledSeed(coveredBy: events).history)
 
-    // The index is ahead of an in-memory history that stops before it.
+    // The sidecar is ahead of an in-memory history that stops inside its last chunk: the earlier
+    // chunk still seeds it, partially …
     let behind = events.filter { $0.seq < settled.watermarkSequence }
+    let partial = reader.loadSettledSeed(coveredBy: behind)
+    let partialHistory = try #require(partial.history)
+    #expect(partialHistory.watermarkSequence == 2)
     #expect(
-      reader.loadSettledSeed(coveredBy: behind).outcome
+      partial.outcome
+        == .used(
+          settledEvents: partialHistory.events.count,
+          partial: TranscriptRenderIndex.partialChunkAheadOfMemoryReason))
+    // … and one that stops inside the first chunk cannot be seeded at all.
+    let beforeFirst = events.filter { $0.seq < 2 }
+    #expect(
+      reader.loadSettledSeed(coveredBy: beforeFirst).outcome
         == .rejected(reason: TranscriptRenderIndex.seedAheadOfMemoryReason))
 
     // Covered, but the checkpoint's own event is not in the in-memory history.
@@ -1033,6 +1192,10 @@ import HydrangeaCore
   @Test func outcomesRenderForTheLog() {
     typealias Outcome = TranscriptRenderIndex.SettledSeedOutcome
     #expect(Outcome.used(settledEvents: 12).description == "used(settledEvents: 12)")
+    #expect(
+      Outcome.used(settledEvents: 12, partial: "z").description
+        == "used(settledEvents: 12, partial: z)")
+    #expect(Outcome.used(settledEvents: 12, partial: "z") != .used(settledEvents: 12))
     #expect(Outcome.missing.description == "missing")
     #expect(Outcome.invalid(reason: "stale: x").description == "invalid(stale: x)")
     #expect(Outcome.debugSuppressed.description == "debugSuppressed")

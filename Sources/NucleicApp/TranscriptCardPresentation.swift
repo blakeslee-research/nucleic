@@ -313,10 +313,11 @@ struct TranscriptCardPresentationBuilder {
         events: [AgentEvent],
         worktreeRoot: String?,
         projectRoot: String?,
-        lockLines: [String: [NoteLock]]
+        lockLines: [String: [NoteLock]],
+        orchestraSeed: OrchestraPairing = .empty
     ) -> TranscriptCardPresentations {
         let revisions = Self.eventRevisions(events)
-        let orchestraReplyQuestions = Self.orchestraReplyQuestions(events)
+        let orchestraReplyQuestions = Self.orchestraReplyQuestions(events, seed: orchestraSeed)
         var tools: [String: ToolCardPresentation] = [:]
         var groups: [String: ToolGroupPresentation] = [:]
         var nodeRevisions: [String: UInt64] = [:]
@@ -901,49 +902,73 @@ struct TranscriptCardPresentationBuilder {
         return trimmed.isEmpty ? nil : bounded(trimmed, limit: 8_192)
     }
 
+    /// The reply-question pairing's state at a seam: the question each worker was left waiting on
+    /// by the supervise and reply events before it. A tool call's id never straddles a seam, so
+    /// this is everything a fold of the events after the seam needs from the ones before it, and
+    /// a caller that keeps it per seam parses each supervise result once instead of every pass.
+    struct OrchestraPairing: Sendable {
+        static let empty = Self()
+        private(set) var pending: [SessionID: ToolCardPresentation.OrchestraExchange.Event] = [:]
+
+        /// Folds in `events`, which follow what this state covers and end at a seam.
+        mutating func absorb(_ events: some Sequence<AgentEvent>) {
+            _ = fold(events, pairingReplies: false)
+        }
+
+        /// The question each reply call in `events` answers, keyed by the reply's tool-call id
+        /// (only when `pairingReplies`), advancing `pending` past `events`.
+        fileprivate mutating func fold(
+            _ events: some Sequence<AgentEvent>, pairingReplies: Bool
+        ) -> [String: ToolCardPresentation.OrchestraExchange.Event] {
+            typealias Builder = TranscriptCardPresentationBuilder
+            var calls: [String: ToolCall] = [:]
+            var replies: [String: ToolCardPresentation.OrchestraExchange.Event] = [:]
+
+            for event in events {
+                switch event.kind {
+                case .toolCallStarted(let call), .toolCallCompleted(let call):
+                    calls[call.toolCallID] = call
+                    guard pairingReplies,
+                          SandboxToolDisplay.bareName(call.name)
+                        == MCPApprovalServer.orchestraReplyToWorkerToolName,
+                          let worker = Builder.nonEmpty(call.input["worker_id"]?.stringValue)
+                    else { continue }
+                    if let question = pending[SessionID(rawValue: worker)] {
+                        replies[call.toolCallID] = question
+                    }
+
+                case .toolResult(let result):
+                    guard let call = calls[result.toolCallID] else { continue }
+                    if SandboxToolDisplay.bareName(call.name)
+                        == MCPApprovalServer.orchestraSuperviseToolName,
+                       case let .supervised(events, _) = Builder.parseOrchestraExchange(
+                           call: call, result: result)?.kind
+                    {
+                        for question in events where question.kind == .question {
+                            pending[question.workerID] = question
+                        }
+                    } else if SandboxToolDisplay.bareName(call.name)
+                        == MCPApprovalServer.orchestraReplyToWorkerToolName,
+                              let worker = Builder.nonEmpty(call.input["worker_id"]?.stringValue) {
+                        pending[SessionID(rawValue: worker)] = nil
+                    }
+
+                default:
+                    continue
+                }
+            }
+            return replies
+        }
+    }
+
     /// Match an answer call to the outstanding question that made its worker wait. The source
     /// events are chronological, so a worker's second question replaces its first only after the
-    /// first reply has already been recorded.
+    /// first reply has already been recorded. `seed` is the pairing state before `events`.
     private static func orchestraReplyQuestions(
-        _ events: [AgentEvent]
+        _ events: [AgentEvent], seed: OrchestraPairing = .empty
     ) -> [String: ToolCardPresentation.OrchestraExchange.Event] {
-        var calls: [String: ToolCall] = [:]
-        var pending: [SessionID: ToolCardPresentation.OrchestraExchange.Event] = [:]
-        var replies: [String: ToolCardPresentation.OrchestraExchange.Event] = [:]
-
-        for event in events {
-            switch event.kind {
-            case .toolCallStarted(let call), .toolCallCompleted(let call):
-                calls[call.toolCallID] = call
-                guard SandboxToolDisplay.bareName(call.name)
-                    == MCPApprovalServer.orchestraReplyToWorkerToolName,
-                      let worker = nonEmpty(call.input["worker_id"]?.stringValue)
-                else { continue }
-                if let question = pending[SessionID(rawValue: worker)] {
-                    replies[call.toolCallID] = question
-                }
-
-            case .toolResult(let result):
-                guard let call = calls[result.toolCallID] else { continue }
-                if SandboxToolDisplay.bareName(call.name)
-                    == MCPApprovalServer.orchestraSuperviseToolName,
-                   case let .supervised(events, _) = parseOrchestraExchange(
-                       call: call, result: result)?.kind
-                {
-                    for question in events where question.kind == .question {
-                        pending[question.workerID] = question
-                    }
-                } else if SandboxToolDisplay.bareName(call.name)
-                    == MCPApprovalServer.orchestraReplyToWorkerToolName,
-                          let worker = nonEmpty(call.input["worker_id"]?.stringValue) {
-                    pending[SessionID(rawValue: worker)] = nil
-                }
-
-            default:
-                continue
-            }
-        }
-        return replies
+        var pairing = seed
+        return pairing.fold(events, pairingReplies: true)
     }
 
     private static func orchestraQuestionFingerprint(

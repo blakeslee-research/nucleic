@@ -4041,12 +4041,19 @@ public final class HydrangeaService {
 
     public func headsSnapshot(projectUUID: UUID?) async -> [HydrangeaHead] {
         func canonicalHeads(_ heads: [HydrangeaStoredHeadKey: HydrangeaHead]) -> [HydrangeaHead] {
-            heads.sorted { lhs, rhs in
+            // `uuidString` allocates, and a sort compares each element O(log n) times: render each
+            // project's string once (the dictionary has few distinct projects) instead of per compare.
+            var projectStrings: [UUID: String] = [:]
+            for key in heads.keys {
+                let uuid = key.streamKey.projectUUID
+                if projectStrings[uuid] == nil { projectStrings[uuid] = uuid.uuidString }
+            }
+            return heads.sorted { lhs, rhs in
                 let left = lhs.key
                 let right = rhs.key
                 if left.streamKey.projectUUID != right.streamKey.projectUUID {
-                    return left.streamKey.projectUUID.uuidString
-                        < right.streamKey.projectUUID.uuidString
+                    return projectStrings[left.streamKey.projectUUID]!
+                        < projectStrings[right.streamKey.projectUUID]!
                 }
                 if left.streamKey.stream != right.streamKey.stream {
                     return left.streamKey.stream.rawValue < right.streamKey.stream.rawValue
@@ -4074,6 +4081,13 @@ public final class HydrangeaService {
             all.append(contentsOf: canonicalHeads(await store.writerHeads(projectUUID: uuid)))
         }
         return all
+    }
+
+    /// The `(project, generation)` pairs project-scoped content heads need to be opened. Answered
+    /// by the store without copying or sorting the full head set onto the main actor; see
+    /// ``HydrangeaShardStore/projectLaneKeySlots()``.
+    public func projectLaneKeySlots() async -> Set<HydrangeaDecryptableProjectKey> {
+        await store.projectLaneKeySlots()
     }
 
     // MARK: - Applied-pin proof production (§7.1)

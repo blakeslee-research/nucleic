@@ -1787,6 +1787,15 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   ) {
     idleTimer?.cancel()
     idleTimer = channel.eventLoop.scheduleTask(in: timeout) {
+      // Idle between requests on a connection that already carried one is a keep-alive reap, not
+      // a timeout: counted, never a failure. A connection that never sent a byte, and every body
+      // deadline, stay request timeouts.
+      if error == .headerIdle && self.sawBytes && self.outstanding == 0 && self.currentBody == nil {
+        self.closeCause = .other
+        self.telemetry.noteIdleKeepAliveClose()
+        channel.close(promise: nil)
+        return
+      }
       self.closeCause = .requestTimeout
       self.telemetry.record(
         kind: .requestTimeout, phase: error == .headerIdle ? .header : .body,

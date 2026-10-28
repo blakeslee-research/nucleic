@@ -218,6 +218,8 @@ public struct ControlSocketTelemetrySnapshot: Sendable, Equatable {
   public var monoMs: Int64
   public var accepted: UInt64
   public var closed: UInt64
+  /// Keep-alive connections the header-idle deadline reaped between requests. Not failures.
+  public var idleKeepAliveClosed: UInt64
   public var activeConnections: Int
   public var peakActiveConnections: Int
   public var activeHandlers: Int
@@ -245,6 +247,7 @@ public struct ControlSocketTelemetrySnapshot: Sendable, Equatable {
       "mono_ms=\(monoMs) accepted=\(accepted) closed=\(closed) active=\(activeConnections) "
       + "peak_active=\(peakActiveConnections) handlers=\(activeHandlers) "
       + "peak_handlers=\(peakActiveHandlers) failures=[\(fail)]"
+    if idleKeepAliveClosed > 0 { text += " idle_keepalive_closed=\(idleKeepAliveClosed)" }
     if let bridge {
       text += " bridge=\(bridge.total)/\(bridge.cap) bridge_peak=\(bridgePeakTotal)"
     }
@@ -265,6 +268,7 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
   private var seq: UInt64 = 0
   private var accepted: UInt64 = 0
   private var closed: UInt64 = 0
+  private var idleKeepAliveClosed: UInt64 = 0
   private var active = 0
   private var peakActive = 0
   private var handlers = 0
@@ -328,6 +332,13 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
       self.active = active
       if let lifetimeMs { histograms[.connectionLifetime, default: .init()].add(lifetimeMs) }
     }
+  }
+
+  /// A connection that had already carried a request sat idle past the header deadline and was
+  /// closed by the server. That is a keep-alive reap, the server's normal housekeeping, so it
+  /// counts here and is never a failure (no `failures`, no `recent` entry, no log line).
+  public func noteIdleKeepAliveClose() {
+    lock.withLock { idleKeepAliveClosed += 1 }
   }
 
   public func handlerStarted(active: Int) {
@@ -436,7 +447,7 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
     return lock.withLock {
       ControlSocketTelemetrySnapshot(
         monoMs: Int64(at / 1_000_000), accepted: accepted, closed: closed,
-        activeConnections: active, peakActiveConnections: peakActive, activeHandlers: handlers,
+        idleKeepAliveClosed: idleKeepAliveClosed, activeConnections: active, peakActiveConnections: peakActive, activeHandlers: handlers,
         peakActiveHandlers: peakHandlers, failures: failures, failuresByPhase: byPhase,
         rejections: rejections, errorCodes: errorCodes, histograms: histograms, bridge: bridge,
         bridgePeakTotal: bridgePeak,

@@ -4728,12 +4728,16 @@ actor TranscriptProjectionWorker {
     /// What the post-passes derived for the projector's sealed rows. Sealed rows are append-only
     /// within a `TranscriptSealBoundary.epoch`, so each pass folds only the rows that sealed since
     /// the last commit plus the live tail; everything here is dropped (`resetSealedPostPass`)
-    /// whenever one of its inputs changes (`PostPassKey`) or the projector refolds.
+    /// whenever one of its inputs changes (`PostPassKey`, a lock line of a cached group) or the
+    /// projector refolds. Every collection is bounded by the committed display rows: `items` is
+    /// them, the presentation maps hold their nodes, and the segment caches hold segments that
+    /// end inside them (a segment's id is its first row).
     private struct SealedPostPass {
         /// Display rows (debug/lock/auth filtered) of projected rows `[0..<rows)`.
         var items: [TranscriptItem] = []
+        /// Projected (unfiltered) rows behind `items`: the cursor's row space, not the display's.
         var rows = 0
-        /// `projectionEvents[0..<events]` are folded into `metadata` and the orchestra carry.
+        /// `projectionEvents[0..<events]` are folded into `metadata` and `orchestra`.
         var events = 0
         /// Latest sign-in completion among the prefix's rows, before the auth filter ran.
         var authResolvedSeq: UInt64?
@@ -4742,31 +4746,40 @@ actor TranscriptProjectionWorker {
         var tools: [String: ToolCardPresentation] = [:]
         var groups: [String: ToolGroupPresentation] = [:]
         var nodeRevisions: [String: UInt64] = [:]
+        /// Tool-call ids of every group entry in `items`, nested ones included: the only cached
+        /// presentations a lock line reaches.
+        var groupCallIDs: Set<String> = []
         var cost: TranscriptRenderCost = .empty
-        /// Sealed supervise/reply tool events: `orchestraReplyQuestions` pairs a reply with a
-        /// question surfaced by an earlier supervise result, possibly across the seam.
-        var orchestraEvents: [AgentEvent] = []
-        var orchestraCallIDs: Set<String> = []
+        /// `orchestraReplyQuestions`'s state after the prefix's events, so a reply in the tail is
+        /// paired with a question an earlier, sealed supervise result surfaced.
+        var orchestra = TranscriptCardPresentationBuilder.OrchestraPairing.empty
         var metadata: TranscriptProjectionMetadata = .empty
+        /// The lock token every cached segment revision folds in.
+        var segmentRevisionsLockToken: UInt64 = 0
         var segmentRevisions: [Int: SegmentCacheEntry<UInt64>] = [:]
         var segmentEstimates: [Int: SegmentCacheEntry<TranscriptRenderSegmentEstimate>] = [:]
     }
 
     /// Inputs that change what a sealed row's derived results are, beyond the projector's epoch.
+    /// Lock lines are not here: they reach only group presentations and segment revisions, so a
+    /// change drops the prefix only when it touches a cached group (`lockLinesChanged`) and
+    /// otherwise just the segment revisions.
     private struct PostPassKey: Equatable {
         let showDebug: Bool
         let showLock: Bool
         let worktreeRoot: String?
         let projectRoot: String?
         let markdownCacheWarm: Bool
-        /// Lock lines reach group presentations and every segment revision.
-        let lockToken: UInt64
         let textOnly: Bool
     }
 
     private var sealedPostPass = SealedPostPass()
     private var sealedPostPassKey: PostPassKey?
     private var sealedCursor = TranscriptSealedPrefixCursor()
+    /// The previous pass's lock lines and their token, so an unchanged map is neither re-hashed
+    /// nor diffed.
+    private var lastLockLines: [String: [NoteLock]] = [:]
+    private var lastLockToken: UInt64 = 0
     /// The previous pass's presentations and the roots they were built under, so a card the card
     /// builder rebuilt only because its cache entry was pruned is not reported as cold.
     private var lastCardPresentations: TranscriptCardPresentations?
@@ -4828,14 +4841,32 @@ actor TranscriptProjectionWorker {
 
         // Every post-pass below is the old whole-list pass restricted to the rows that sealed
         // since the last commit plus the live tail; the sealed prefix's results are cached in
-        // `sealedPostPass` and only dropped when `key` changes or the projector refolds.
+        // `sealedPostPass` and only dropped when `key` changes, a lock line of a cached group
+        // changes, or the projector refolds.
         let key = PostPassKey(
             showDebug: showDebug, showLock: showLock, worktreeRoot: worktreeRoot,
-            projectRoot: projectRoot, markdownCacheWarm: markdownCacheWarm,
-            lockToken: Self.lockToken(lockLines), textOnly: textOnly)
+            projectRoot: projectRoot, markdownCacheWarm: markdownCacheWarm, textOnly: textOnly)
         if sealedPostPassKey != key {
             resetSealedPostPass()
             sealedPostPassKey = key
+        }
+        let lockToken: UInt64
+        if lockLines == lastLockLines {
+            lockToken = lastLockToken
+        } else {
+            if Self.lockLinesChanged(
+                from: lastLockLines, to: lockLines, touching: sealedPostPass.groupCallIDs)
+            {
+                resetSealedPostPass()
+            }
+            lockToken = Self.lockToken(lockLines)
+            lastLockLines = lockLines
+            lastLockToken = lockToken
+        }
+        // Every segment revision folds in the lock token, so a lock change outdates them all.
+        if sealedPostPass.segmentRevisionsLockToken != lockToken {
+            sealedPostPass.segmentRevisions = [:]
+            sealedPostPass.segmentRevisionsLockToken = lockToken
         }
         var plan = sealedCursor.plan(seal, items: projected.items)
         if sealedPostPass.rows != plan.reusedRows || sealedPostPass.events != plan.reusedEvents {
@@ -4871,15 +4902,15 @@ actor TranscriptProjectionWorker {
         let workItems = newlySealedFinal + tailFinal
         guard !Task.isCancelled else { return nil }
 
-        // Presentations for the work rows only. `events` is the work rows' own events plus the
-        // sealed supervise/reply events that the reply-question pairing reads across the seam.
+        // Presentations for the work rows only, from the work rows' own events; the reply-question
+        // pairing starts from the prefix's state rather than re-reading its supervise results.
         let builtCards = cardPresentationBuilder.update(
             items: workItems,
-            events: sealedPostPass.orchestraEvents
-                + Array(projectionEvents[plan.reusedEvents...]),
+            events: Array(projectionEvents[plan.reusedEvents...]),
             worktreeRoot: worktreeRoot,
             projectRoot: projectRoot,
-            lockLines: lockLines)
+            lockLines: lockLines,
+            orchestraSeed: sealedPostPass.orchestra)
         guard !Task.isCancelled else { return nil }
         let cardRootsChanged = lastCardRoots.map {
             $0.worktree != worktreeRoot || $0.project != projectRoot
@@ -5013,13 +5044,7 @@ actor TranscriptProjectionWorker {
         // Nothing past this point can abandon the pass, so the cached prefix is only ever
         // advanced by a pass that completed.
         if commits {
-            for event in projectionEvents[plan.reusedEvents..<seal.sealedEvents] {
-                if Self.carriesOrchestraExchange(
-                    event, callIDs: &sealedPostPass.orchestraCallIDs)
-                {
-                    sealedPostPass.orchestraEvents.append(event)
-                }
-            }
+            sealedPostPass.orchestra.absorb(projectionEvents[plan.reusedEvents..<seal.sealedEvents])
             Self.absorbPresentations(
                 of: newlySealedFinal, from: builtCards, into: &sealedPostPass)
             sealedPostPass.items.append(contentsOf: newlySealedFinal)
@@ -5058,12 +5083,17 @@ actor TranscriptProjectionWorker {
 
         let postPassMilliseconds = Self.milliseconds(ContinuousClock.now - postPassStarted)
         let milliseconds = Self.milliseconds(ContinuousClock.now - started)
+        // `rows`/`sealed_rows` are display rows (the cached prefix is a prefix of `items`);
+        // `projected_*` is the projector's unfiltered row space the seal boundary counts in, and
+        // `work_*` is what this pass's post-passes walked.
+        let sealedRows = sealedPostPass.items.count
+        let workEvents = projectionEvents.count - plan.reusedEvents
         if milliseconds >= 50 {
             logger.notice(
-                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(seal.sealedRows) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(sealedRows) projected_rows=\(projected.items.count) projected_sealed_rows=\(seal.sealedRows) work_rows=\(workItems.count) work_events=\(workEvents) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         } else {
             logger.debug(
-                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(seal.sealedRows) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(sealedRows) projected_rows=\(projected.items.count) projected_sealed_rows=\(seal.sealedRows) work_rows=\(workItems.count) work_events=\(workEvents) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         }
         let shapeStarted = ContinuousClock.now
         let benchmarkStatistics = benchmark.isEnabled
@@ -5093,6 +5123,7 @@ actor TranscriptProjectionWorker {
         sealedPostPass = SealedPostPass()
         // A fresh prefix folds the events from the start, from the settled seed's totals.
         sealedPostPass.metadata = settledMetadata
+        sealedPostPass.segmentRevisionsLockToken = lastLockToken
     }
 
     /// Logs, once per outcome change (so about once per chat), whether this chat's projection was
@@ -5120,8 +5151,9 @@ actor TranscriptProjectionWorker {
             + Double(parts.attoseconds) / 1_000_000_000_000_000
     }
 
-    /// Stands in for the lock lines in `PostPassKey`: the hash `TranscriptRenderSegmentContentRevision`
-    /// folds into every segment, taken from a segment with no rows.
+    /// Stands in for the lock lines in the cached segment revisions: the hash
+    /// `TranscriptRenderSegmentContentRevision` folds into every segment, taken from a segment with
+    /// no rows.
     private static func lockToken(_ lockLines: [String: [NoteLock]]) -> UInt64 {
         guard !lockLines.isEmpty else { return 0 }
         return TranscriptRenderSegmentContentRevision.make(
@@ -5199,6 +5231,7 @@ actor TranscriptProjectionWorker {
                 prefix.groups[id] = cards.groups[id]
                 for entry in entries {
                     prefix.tools[entry.call.toolCallID] = cards.tools[entry.call.toolCallID]
+                    prefix.groupCallIDs.insert(entry.call.toolCallID)
                     entry.children.forEach(absorb)
                 }
             case .event, .assistant, .thinking, .thinkingTokens:
@@ -5208,24 +5241,16 @@ actor TranscriptProjectionWorker {
         rows.forEach(absorb)
     }
 
-    /// Whether the card builder's reply-question pairing needs `event` from a sealed region: the
-    /// supervise and reply calls and their results (see `orchestraReplyQuestions`).
-    private static func carriesOrchestraExchange(
-        _ event: AgentEvent, callIDs: inout Set<String>
+    /// Whether any of `ids` has different lock lines in `new` than in `old`. Lock lines reach a
+    /// cached row only through a group entry's lines (`TranscriptCardPresentationBuilder`'s group
+    /// revision and `makeGroup`), so this is whether the cached prefix is stale.
+    private static func lockLinesChanged(
+        from old: [String: [NoteLock]], to new: [String: [NoteLock]], touching ids: Set<String>
     ) -> Bool {
-        switch event.kind {
-        case .toolCallStarted(let call), .toolCallCompleted(let call):
-            let name = SandboxToolDisplay.bareName(call.name)
-            guard name == MCPApprovalServer.orchestraReplyToWorkerToolName
-                || name == MCPApprovalServer.orchestraSuperviseToolName
-            else { return false }
-            callIDs.insert(call.toolCallID)
-            return true
-        case .toolResult(let result):
-            return callIDs.contains(result.toolCallID)
-        default:
-            return false
-        }
+        guard !ids.isEmpty else { return false }
+        for (id, locks) in new where ids.contains(id) && old[id] != locks { return true }
+        for id in old.keys where ids.contains(id) && new[id] == nil { return true }
+        return false
     }
 
     /// Row-wise sums and maxima: exactly what `TranscriptRenderCostBuilder` accumulates, so a

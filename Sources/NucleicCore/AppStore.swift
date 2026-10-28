@@ -5331,8 +5331,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
-    nonisolated private static func prepareSession(
-        _ item: SessionPreparationPool.Item, calendar: Calendar
+    /// `repairSidecars: false` is for a session that already has a live controller or writer (the
+    /// dashboard's stale-cache repair): its appenders extend the sidecars they opened with, so a
+    /// rebuild here would swap the file under them. Such a call reads and tallies only.
+    nonisolated static func prepareSession(
+        _ item: SessionPreparationPool.Item, calendar: Calendar, repairSidecars: Bool = true
     ) -> PreparedSession {
         let transcriptURL = URL(fileURLWithPath: item.path)
         // A compressed-away session (`sweepCompressibleSessionStorage`) unpacks before any
@@ -5387,7 +5390,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
         let headerCorrupt: Bool
         if case .headerCorrupt = storageFault { headerCorrupt = true } else { headerCorrupt = false }
-        if !readOnlyRoot, !headerCorrupt {
+        if !readOnlyRoot, !headerCorrupt, repairSidecars {
             do {
                 let validation = try indexReader.validate(
                     expectedLastSequence: events.last?.seq ?? 0)
@@ -5412,11 +5415,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Bounded batch helper for non-interactive callers such as a stale dashboard-cache repair.
     /// Startup uses the pool directly so a selection can dynamically promote one queued item.
-    nonisolated private static func prepareSessions(
-        _ items: [(id: SessionID, path: String)], calendar: Calendar
+    ///
+    /// `sidecarRepairExempt` names sessions with a live controller or writer: they are read and
+    /// tallied for the dashboard cache but their render-index and settled sidecars are left alone.
+    nonisolated static func prepareSessions(
+        _ items: [(id: SessionID, path: String)], calendar: Calendar,
+        sidecarRepairExempt: Set<SessionID> = []
     ) async -> [SessionID: PreparedSession] {
         let pool = SessionPreparationPool(
-            items: items.map { .init(id: $0.id, path: $0.path) }, calendar: calendar)
+            items: items.map { .init(id: $0.id, path: $0.path) }, calendar: calendar,
+            prepare: { item, calendar in
+                AppStore.prepareSession(
+                    item, calendar: calendar,
+                    repairSidecars: !sidecarRepairExempt.contains(item.id))
+            })
         let stream = await pool.start()
         var result: [SessionID: PreparedSession] = [:]
         for await prepared in stream {
@@ -13508,7 +13520,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for id in staleIDs {
             if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
         }
-        let prepared = await Self.prepareSessions(stale, calendar: calendar)
+        // A chat with a controller (or one being hydrated) has a writer whose sidecar appenders
+        // extend the files they opened; rebuilding either here would swap one under them and
+        // strand every later chunk. Only its cache entry is refreshed — the sidecars are rebuilt
+        // by the next hydration, as for any session without a controller.
+        let sidecarExempt = Set(staleIDs.filter {
+            controllers[$0] != nil || controllerHydrationTasks[$0] != nil
+                || startupHydrationSessions[$0] != nil
+        })
+        let prepared = await Self.prepareSessions(
+            stale, calendar: calendar, sidecarRepairExempt: sidecarExempt)
         for (id, prep) in prepared {
             messages += prep.messageCount
             tokens += prep.tokenCount
@@ -29623,16 +29644,9 @@ extension AppStore: SyncHostBridge {
             decryptableProjectKeyGenerations = await runtimeBox.withRuntime { runtime in
                 guard let service = await runtime.hydrangeaService else { return [] }
                 if cockpitHeadCandidates {
-                    for head in await service.headsSnapshot(projectUUID: nil) {
-                        guard head.key.sessionID == nil,
-                              head.key.stream == .history
-                                || head.key.stream == .worktreeSnapshot
-                        else { continue }
-                        let generation = head.keyGeneration.map { max($0, 1) } ?? 1
-                        candidateSlots.insert(HydrangeaDecryptableProjectKey(
-                            projectUUID: head.key.projectUUID, generation: generation)
-                        )
-                    }
+                    // The store answers with just the project-lane pairs; this runs on every
+                    // presence build, so it must not copy and sort every session head here.
+                    candidateSlots.formUnion(await service.projectLaneKeySlots())
                 }
                 var decryptable: [HydrangeaDecryptableProjectKey] = []
                 for slot in candidateSlots where service.custody.key(
