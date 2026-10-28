@@ -3,6 +3,9 @@
 Hand-off for planning and delegation. Status: investigated, nothing fixed. Line numbers are at
 `35a51dccff`; every cited file is identical to the shipped Canary 0.10.3 (1021) `c9459455f3`.
 
+**Update 2026-10-27:** the findings below have since been worked; see [Resolution](#resolution) for what
+landed and what remains.
+
 **Verification key:** **V** = verified in code or reproduced by the investigator; **W** = reported
 by an audit worker and not re-verified (treat as a lead); **E** = established from host
 evidence (diagnostic reports, logs, on-disk state).
@@ -132,3 +135,354 @@ Lifecycle Debug", "Main Actor Code Review", "Connection Indicator Update", "Clou
 - How did the 7 Sep-24 transcripts disappear (D1 vs D3 vs an older storage layout)?
 - Did atlas (lane follower) lose files during the 17 h of degraded capture? Inspect atlas's lane backups and worktrees.
 - Which component ran `git commit-graph write` with Xcode's git, and why did it segfault (NULL `strcmp` in `write_commit_graph`)?
+
+## Resolution
+
+Status as of 2026-10-27, on `dev`. The incident was worked in three waves. Wave 1 landed as five
+commits: `9079530712` (LaneOpLog ring accounting, M3), `e323ac134f` (session-storage inventory
+script), `902f1929eb` (diagnostics), `498dc59a00` (root-lane follower policy) and `d060751cab`
+(session storage containment and the data-root format-version guard). Waves 2 and 3, plus the
+2026-10-25 file-table crash fixes ([INCIDENT_2026-10-25_CANARY_FILE_TABLE.md](INCIDENT_2026-10-25_CANARY_FILE_TABLE.md)),
+landed together as ONE commit, `2f5f9f98d1` "Nucleic: Hydrangea Platform Conversion" (123 files). They
+were prepared as seven concern slices, but the commit gate was down when they were to be landed, so the
+notes below, condensed from those slice messages, are that commit's record of what changed and why. The
+same commit carries one small Darwin-only test fix (`HydrangeadCoreTests`: the host-launch test compares
+the launched shell's working directory through `realpath(3)`, because `/tmp` is a symlink to
+`/private/tmp` on macOS and `resolvingSymlinksInPath()` strips the prefix).
+
+Each "Verified" line states what the slice's message states. Linux means the build container (the whole
+hydrangea package builds with `--build-tests`; the full serial run passes 4,274 Swift Testing tests + 36
+XCTest). Darwin means the owner's Mac through `host_exec` with `--build-system native` (the full
+`make test` passes 4,240 tests; the hydrangea SDK's full suite passes 4,190 tests serially; `make dev`
+builds the app), with no failure outside the known load-sensitive suites listed under "Watch items and
+deferred work", which pass in isolation.
+
+### Containment and diagnostics (wave 1)
+
+Interim measures that made the data root and the lanes safe while the real fixes were built. Owner
+decisions are dated 2026-10-25.
+
+- **M3** (`9079530712`). `LaneOpLog` attributes each entry its chunk bytes + the op's inline payload
+  (`LaneOp.payloadBytes`) + `LaneSealer.approximateSize(of:)`, so `nativeAppend` is counted twice and
+  errs safe. The counter is `heldBytes`; `evict()` no longer keeps a last-entry exemption, so a single
+  200 MiB capture is no longer held whole (at the op limit a lane could hold ~4 GiB, against a 64 MiB
+  budget). An oversized write op keeps its record and drops its chunk bytes (the publisher falls back to
+  `capturer.chunkBytes`, then an explicit reset); an oversized inline op becomes a replay barrier
+  (`replayFloor`) so earlier cursors reset explicitly. `chunk(_:)` is O(1) through a
+  `[chunkID: opSeq]` index.
+- **Section 2 recovery** (`e323ac134f`). `scripts/session-storage-inventory.py` is a read-only inventory
+  and salvage preview for the seven archives without a transcript (guide:
+  `docs/SESSION_STORAGE_INVENTORY.md`). Owner decision: recover from backups first, then offer
+  native-history salvage with explicit provenance, never silently manufacturing a canonical equivalent.
+  It never writes into the data root and never writes a `transcript.jsonl`.
+- **A3 and M1 confirmation, part of WS7** (`902f1929eb`). Always-on counters and durable lifecycle logs,
+  no behaviour change: queued/sent bytes per follower outbox with a high-water mark,
+  `ConnectionBacklogSnapshot`, relay room-socket buffered bytes (`diagnosticBufferedBytes`, which does not
+  engage the shedding gate), `HydrangeaNode.queueDiagnostics()`, a 60 s `ProcessFootprintReporter` line
+  (`com.nucleic/footprint`), and `.notice` lifecycle logs for the approval proxy, token proxy and control
+  socket, limited to 5 lines per 60 s per site. Owner decision: always-on lightweight counters and durable
+  lifecycle logs now; threshold-triggered captures (the automatic `vmmap`/memgraph) stay a later opt-in.
+- **Immediate action 3, D4–D6, D13, D15 interim** (`498dc59a00`). `LaneFollowerPolicy` is `destructive` or
+  `nonDestructive`; `default(for:)` is `nonDestructive` for `.projectRoot` only. Under it `LaneReplica`
+  judges every operation against the disk and parks deletes, reset omissions, digest-only writes onto an
+  existing file and renames of an existing source as `PendingReconcile` records; a pure add applies; an
+  overwrite applies only for an unmodified copy with a verified pre-image backup. The Mesh Viewer shows
+  "N files pending reconcile on <host>". Owner decision 2026-10-25: pause destructive apply on root-lane
+  followers until those paths pass fault-injection tests, but let overwrites of untouched copies through.
+  The lane-safety subsection below supplies the fixes and the suite; the policy default is unchanged.
+- **Immediate actions 2 and 4, D1–D3 and D7 exposure** (`d060751cab`). `SessionStorageSettings.archiveMutations`
+  defaults OFF and gates every mutation call site in `AppStore` (compress, slim, runtime prune, the manual
+  reclamation and full-storage branches). Archived chats stay readable:
+  `SessionStorageArchiver.withStagedSession` and `restoreForHydration` extract into `.<id>.read/` /
+  `.<id>.restore/` and keep the archive. `DataRootFormatVersion` stamps `format-version.json`
+  (`currentVersion` 1; bump it whenever the on-disk transcript, database or archive format gains records an
+  older reader cannot understand); a higher stamp puts an older build in read-only mode (read-only
+  `GRDBMetadataStore`, read-only `TranscriptWriter`, every send entry refuses with `DataRootReadOnlyError`,
+  an amber READ-ONLY strip, `dataRootReadOnlyNotice`). Owner decisions 2026-10-25: disable archive
+  mutations but keep archived chats readable; keep the shared root with tolerant readers plus an explicit
+  guard so an older build refuses to WRITE a root a newer build advanced.
+
+Verified: `9079530712` on Linux 21 tests in the LaneOpLog filters, on Darwin the SDK lane filter (374 tests
+in 61 suites); `e323ac134f` by 15 tests under `python3 -I -m unittest`; `902f1929eb` on Linux the node
+diagnostics, ControlSocket, ClaudeTokenProxy and Relay filters, on Darwin the SDK filter (374 tests) and the
+root filter, and the app builds; `498dc59a00` on Linux the LaneReplica, L1 and Wave3 filters (51 tests), on
+Darwin the SDK lane filter (374 tests in 61 suites), and the app builds; `d060751cab` on Linux the archiver
+harness against GNU tar (26 checks) and the SDK Transcript filter (66 tests), on Darwin the root filter (362
+tests in 20 suites) and the full `make test` (4,120 Swift Testing tests + 53 XCTest) with no failure in any
+file the change touches (HydrangeaGateCoordinator, TerminalHost, MeshDispatchCloudflaredAdoption,
+TraceVMEndpointSecurityWiring and OrchestraSupervisorLock failed only under full-suite load and passed twice
+in isolation), and the app builds.
+
+### Session storage integrity (D1–D3, D7, D10, D11, O3; WS1 and WS3)
+
+Owner decisions 2026-10-25: archive mutations stay off by default until these fixes land with
+fault-injection tests (the switch itself is unchanged, so with it off reconcile only classifies and logs);
+archived chats stay readable; tolerant readers on the shared root; quarantined storage is evidence, and an
+explicit user delete is the only thing that removes it.
+
+- **D1, D2, D3.** `SessionStorageArchiver+Transaction` makes compress and extract one verified transaction
+  and owns every name a session's storage can take under `sessions/` (`.<id>.tar.gz.partial`, `.verify`,
+  `.unpack`, `.retired`, `.deleting`, `.quarantine-<UTC>`, plus containment's staging names). Compress
+  writes the partial and proves it member for member (`tar -tzf` must list exactly the walked members; an
+  extraction into `.verify` must match every member's type, size, SHA-256 and link target; a required member
+  such as `transcript.jsonl` must be present before anything is written; a walk that cannot read an entry
+  fails instead of listing less), fsyncs it and the parent, renames it into place, then renames `<id>/` to
+  `.<id>.retired` (the commit point) and deletes that. Extract stages into `.<id>.unpack/` and publishes by
+  rename. `slimArchive` replaces the original by one rename only after the new archive verifies against the
+  pruned directory. No path deletes an archive. `ReconcileRule` orders what an interrupted transaction left
+  and runs at the start of every entry point (scope `.full`, `.leftovers` or `.reportOnly`).
+- **The seven lost transcripts, going forward.** `AppStore+SessionStorageIntegrity` runs once per launch
+  before the first compress/slim/prune sweep: a chat the DB says has events must have `transcript.jsonl` in
+  its directory or listed in its archive, otherwise it is recorded in `sessions/.quarantine/<id>.json` and
+  every automatic storage pass skips it. A read-only root writes neither records nor the cache.
+- **D7.** `TranscriptLineDecoder` classifies each canonical line as an event, an unknown kind kept losslessly
+  as raw (`AgentEvent.tolerateUnknownKindsKey`, a disk-only opt-in; wire decoders never set it, so a peer
+  still refuses kinds it cannot understand, which answers the question of whether on-disk kinds are gated),
+  an event recovered from behind torn bytes, or corrupt (reported and skipped). `TranscriptReader.read()` is
+  tolerant and `readWithReport()` returns a `TranscriptReadReport`; only an unreadable file or a header that
+  does not decode (`headerCorrupt`) throws. `TranscriptTailRepair` runs only from
+  `TranscriptWriter(appendingTo:)` and copies a torn tail to `<name>.torn-<offset>-<UTC>.bin` before
+  truncating. A header that does not decode opens the chat with a read-only writer and a `headerCorrupt`
+  quarantine record, leaving the file alone.
+- **D10, D11.** `DurableFileReplace` stages a new file beside the destination, fsyncs it, checks the size and
+  renames over the destination.
+  `TranscriptWriter.replace(keepingThroughSeq:header:boundary:refuseToDropEvents:expectedRetainedEvents:)`
+  keeps a byte prefix of the file instead of re-encoding from memory, so a revert cannot write an empty
+  in-memory history over a file that holds events. `TranscriptMirrorStore.truncate`, `HydrangeaRestore`
+  (streams the segment chain into a staged file) and `HydrangeaSessionResuscitator` (`moveOver` instead of
+  remove-then-move) use the same discipline.
+- **O3.** `SessionOrphanInventory` is a dry run that never deletes. A missing row plus a header-only
+  transcript is a candidate, proven unowned only when every ownership check is clean; proven entries are
+  moved by atomic rename into `sessions/.orphans/` after a durable manifest. Nothing calls it on its own.
+
+Verified: Linux builds the whole hydrangea package with `--build-tests` and the full serial run passes 4,274
+Swift Testing tests + 36 XCTest (one racy test fixed afterwards); new suites include
+`SessionStorageTransactionTests` (12 tests in 4 suites, with a crash matrix that snapshots the sessions root
+at every fault point and real interruptions with a SIGKILLed tar and an ENOSPC root),
+`SessionOrphanInventoryTests` (8), `TranscriptToleranceTests` (12), `TranscriptReplaceTests` (16) and
+`DurableFileReplaceTests` (21). Darwin: the full `make test` passes 4,240 tests with no failure outside the
+known load-sensitive suites, and the hydrangea SDK's full suite passes 4,190 tests serially.
+
+### Lane safety (D4–D6, D13–D15; WS2)
+
+Owner decision 2026-10-25 (the previous lane commit `498dc59a00`): root-lane followers stay paused
+(`LaneFollowerPolicy.nonDestructive`, with overwrites of unmodified copies allowed) until these paths pass
+fault-injection tests. The change supplies the fixes and the acceptance suite and does not change that
+policy default.
+
+- **D4, D5 (owner).** `LaneListing` carries `Completeness` (`complete`, `notRepository`, `degraded(reason)`).
+  Inside a git repository only git lists, and a failure, a timeout or anything on git's stderr is a degraded
+  listing with no paths, never the disk walk; only a root git says is not a repository is walked.
+  `LaneCapturer.seed(_:retaining:)` refuses a degraded listing (`LaneSeedOutcome.refused`); a listed path
+  that cannot be read is seeded as `LaneEntry.unavailable` and is uncertain. `capture` changes nothing on a
+  degraded listing and removes a path only when `lstat` says it is gone (ENOENT, ENOTDIR).
+  `LanePublisher.reset` sends an uncertain path without its chunk list so a follower keeps its bytes. All
+  file system calls go through `LaneFileSystem` (each throwing `LaneFileError` with the errno; Darwin's
+  `SF_DATALESS` is reported, never read), which is also the fault-injection seam, since a scratch container
+  runs as root and `chmod` cannot inject EACCES.
+- **D15 (follower).** A reset is held until its parts prove it arrived whole (every index exactly once, one
+  tree ID equal to `reset.manifestID`, and `LaneEntry.treeID(assembled)` equal to it); anything else is
+  dropped (`resetsRejected`) and the tree is untouched.
+- **D6 (follower).** `finishReset` is two phases: the first changes nothing and backs up and verifies the
+  pre-image of every path the reset will remove or overwrite; the second is announced by
+  `apply-intent.json`. `LaneBackup.preserve` copies a path into its own `<ms>-<opSeq>-<uuid8>/<path>`
+  directory, fsyncs, renames, reads back and compares the digest, so two backups of a path never collide and
+  an unreadable or cloud-only file is never "backed up" by skipping it. A failed apply no longer advances
+  the cursor: `state.blocked` (`LaneApplyBlock`) holds the lane and every later frame retries it.
+  `HydrangeaNode.laneApplyBlocks()` exposes the blocks beside the pending reconciles.
+- **D13.** Digest-only writes keep whatever the tree has and are reported ("oversized" or "unavailable").
+  `unwrittenPaths` records paths the lane never wrote that a non-destructive replica parked, closing the
+  `localEdit` hole in the previous change.
+- **D14.** `ImplicitPathLocks` persists its parked set to
+  `<durabilityStoreRoot>/convergence/parked/<namespace>/parked.json` and sets each newly parked path's local
+  version aside through `LaneBackup`. After a restart `startServing` reads the set back (`restoredParked`,
+  judged against the checkout's current content) and seeds with `LaneCapturer.seed(_:retaining:)`; `capture`
+  withholds every parked path.
+
+Verified: Linux passes the full serial run (4,274 Swift Testing tests + 36 XCTest) plus purity 180/8,
+convergence 549/0 and protocol-abi 541/541; the new suites are `LaneCapturerDegradedTests` (16),
+`LaneReplicaResetVerifyTests` (6), `LaneReplicaBackupTests` (11), `ImplicitPathLocksPersistenceTests` (8),
+`HydrangeaNodeLanesParkedRestartTests` (2) and the acceptance suite `RootLaneDestructiveGateTests` (10 tests,
+each run with the follower `.destructive` and `.nonDestructive` on a real owner node and a real root-lane
+follower node over real directories, asserting what is on the follower's disk and in its pending-reconcile
+records). Darwin: the SDK lane filter passes 166 tests, the full `make test` passes 4,240 tests with no
+failure outside the known load-sensitive suites, and Xcode's compiler rejected three logger autoclosures in
+`LaneCapturer` that captured mutating `self`, now bound to locals first.
+
+### Outbound byte budget (M1, M2, M4; M3 was fixed in wave 1; WS4)
+
+Owner decision: a hard cap of 256 MiB per peer device and 1 GiB per process, bytes reserved before a frame
+exists so a slow peer stalls its own producer instead of growing a queue; protocol order and wire format are
+untouched.
+
+- **Budget.** `OutboundByteBudget` (HydrangeaProtocol) keeps an `OutboundByteAccount` per peer device
+  (anonymous ones before the handshake count in the process total) with `reserved` and `inFlight`. Bulk
+  producers (lane frames, transcript batches) use `tryReserve` / `reserve`, which succeed only below the limit
+  minus headroom; control sends use `admitsControl` against the full limits and a refused one sheds the
+  connection. It is lock-based, not an actor, because `FrameChannel.send` must stay synchronous.
+  `HYDRANGEA_OUTBOUND_BUDGET=off` lifts the limits and keeps the accounting (the rollback).
+- **M4.** `FrameChannel` gains `bindOutboundAccount`; `OutboundBacklog` gains bind/close.
+  `RelayRoomSocket.send(_:onWritten:)` completes exactly once, written or abandoned, so the relay WebSocket's
+  send buffer is bounded and released. Relay, RUDP and Multipath channels now report their own backlog, and
+  LAN, NIO and FD channels bind and close theirs, so `ConnectionHandler` has something to defer, gate or shed
+  on. RUDP's output buffer is consumed by offset and Multipath removes an acked prefix in one operation
+  (both were quadratic).
+- **M1.** `HydrangeaNodeLanes` replaces the unbounded `AsyncStream` with an actor-held FIFO per follower of at
+  most `outboxWindow` (4) admitted frames plus header-sized ones. `produce()` reserves on the follower
+  device's account and refuses when the peer or process budget is past its bulk limit; the refused follower
+  is parked and caught up when its outbox drains or its budget frees, and one follower's park never holds
+  another up.
+- **M2.** `LanePublisher` no longer produces everything at once: every producing call takes an `Admission`
+  closure asked once per frame before it is sealed, and `catchUp` derives what is owed in order (reset
+  parts, chunks the acks named missing through a bounded 262,144-ID queue with an in-flight ledger, then the
+  ring's ops after `producedOpSeq`). A follower behind the ring is reset explicitly (`stats.budgetResets`). A
+  re-attach supersedes the outbox (queued frames dropped and released) and the stall allowance doubles (15,
+  30, 60, 120 s) with each re-attach that brings no frame.
+- **Diagnostics.** `HydrangeaNode+QueueDiagnostics` adds `reservedBytes`, `parked` and `admissionsRefused` per
+  outbox and stops double counting a relay room's share.
+
+Verified: Linux passes the full serial run (4,274 Swift Testing tests + 36 XCTest), purity 180/8,
+convergence 549/0 and protocol-abi 541/541. New suites include `OutboundByteBudgetTests` (34),
+`RelayBacklogAccountingTests` (8), `SyncHostBudgetTests` (6) and `LanePublisherAdmissionTests` (7); the soaks
+are `SyncHostBudgetSoakTests` (3), `HydrangeaMeshBudgetSoakTests` (2) and `RootLaneDestructiveGate1021Tests`
+(1, run with both follower policies: a 1021-style run of 30 captures against a slowly draining follower on a
+private small budget stays under budget and every follower converges). Two racy tests were fixed
+(`OutboundByteBudgetTests.waitersAreGrantedInArrivalOrder`; `HydrangeaNodeLanesWave3Tests`, which now waits
+on `stats.worktreesAttached`). Darwin: the full `make test` passes 4,240 tests with no failure outside the
+known load-sensitive suites, and the hydrangea SDK's full suite passes 4,190 tests serially (Wave3 three
+times in isolation).
+
+### Token-proxy path (A1–A3; WS7)
+
+The 07:17Z cause was never confirmed, and the logs from that hour had rotated out. This change fixes the
+ownership races, which are real regardless of what broke then, and adds evidence. It changes no capacity
+constant, admission limit, deadline, thread count or backlog; a capacity change needs its own proposal once
+the numbers exist.
+
+- **A1.** `TokenProxyLifecycle` (HydrangeaPluginClaude) is one slot per canonical socket path, in a phase
+  (stopped, starting, listening, stopping, failed/unhealthy) whose transitions are installed on the actor
+  before their first `await` and carry a generation, so a late completion changes nothing.
+  `tokenProxyIsActive` now asks the listener (`TokenProxySocketIdentity`), a lease survives a dead listener,
+  and the next acquisition repairs it without inflating the count. `ApprovalServerRegistry` drives it, and an
+  orphaned handler answers 503 instead of a bare EOF. `ControlSocketServer`'s Unix listener claims its path
+  with `ControlSocketUnixClaim` (an exclusive `flock` on `<path>.lock` plus the bound socket's device, inode
+  and ctime), so a stop unlinks only the socket whose identity still matches.
+- **A2.** `ControlSocketTelemetry` (observation only): failure counters, an errno table, histograms, a
+  bounded ring of recent events, active-connection counts and `ControlSocketBridgeCounts` parsed from the
+  guest bridge. Vendored containerization patch #24 (PATCHES.md) adds `UnixSocketRelayTelemetry` to the host
+  vsock-to-unix relay (failure counters by kind, a `kind:errno` table, connect-latency and relay-lifetime
+  histograms, started/completed/active/peak counts, a rate-limited `relay-telemetry` warning line).
+  `scripts/diagnostics/proxy-pressure-harness.py` gathers evidence (ramp, slow, idle and low-RLIMIT_NOFILE
+  scenarios) before anyone changes a constant, and never sends a credential.
+- **A3.** `ProxyHealthLog` is a persistent, bounded, versioned JSONL log written by typed events at explicit
+  call sites. `ClaudeTokenProxy` answers `GET`/`HEAD /__proxy/health` before the input budget, the token
+  provider and the upstream are touched, so a 200 proves a request framed by this listener reached this
+  proxy. `control-bridge.js` probes it once per container through guest `127.0.0.1:9098`, the path claude
+  takes. Diagnosis from the two probes: a host-probe failure with a healthy listener points at the listener;
+  a bridge-probe failure with a healthy host probe points at the relay or bridge.
+
+Verified: Linux passes the full serial run (4,274 Swift Testing tests + 36 XCTest) and scripts unittest 25;
+new suites include `TokenProxyLifecycleTests` (12), `ControlSocketOwnershipTests` (8),
+`ControlSocketTelemetryTests` (16), `ClaudeTokenProxyHealthTests` (9), `ProxyHealthLogTests` (34 XCTest
+methods), `control-bridge-health.test.js` (11 node tests) and `test_proxy_pressure_harness.py` (10). Darwin:
+the full `make test` passes 4,240 tests with no failure outside the known load-sensitive suites, the
+control-socket suites twice in isolation, and `make dev` builds the app, which compiles the vendored
+`UnixSocketRelay` patch (it has no test target of its own).
+
+### Shard store (M5 phase 1, O2, O4; WS5)
+
+Phase 1 of M5 changes how often and how much work each publication costs, never what a publication means.
+
+- **O4.** `HydrangeaDurableFileWriter` replaces the store's atomic write with a checked sequence (temp,
+  write, fsync, close, rename, fsync of the parent) that types every failure by what the caller may conclude
+  about the destination: `Outcome.destinationUnchanged` before the rename, `publishedDurabilityUncertain`
+  from it onwards. A filesystem that reports directory fsync unsupported still succeeds and the `Receipt`
+  says `processDeathAtomicOnly`. `HydrangeaShardStore.atomicWrite` is now this writer.
+- **M5 phase 1.** `HydrangeaShardMetadataStore` takes one strict snapshot per transaction (an unreadable
+  ledger stays unreadable and is never overwritten), detects semantic no-ops before encoding, and
+  `publishHeads(_:)` batches publications the caller already holds (at most 64 per transaction, validated in
+  order against the state the earlier ones produced, one write per changed file). Write order and the
+  over-pin-only failure mode are unchanged. `scripts/diagnostics/shard-metadata-benchmark.swift` is the
+  benchmark recipe.
+- **O2.** `HydrangeaShardTempMaintenance.sweepStaleTemps(policy:now:)` removes a `.tmp-<UUID>` file only when
+  it is provably nobody's work in progress, using a `<root>/.shard-maintenance/` sidecar (a lock file and
+  per-write owner records with process start identity, so a recycled PID is not mistaken for the writer). A
+  live owner, an owner whose liveness cannot be determined, quarantine directories, symlinks, directories and
+  multiply-linked files are retained. It is never run implicitly.
+
+Verified: Linux passes the full serial run (4,274 Swift Testing tests + 36 XCTest) and the whole
+`HydrangeaCoreTests` target passes 788 tests; new suites are `HydrangeaDurableFileWriterTests` (20),
+`HydrangeaShardMetadataPublicationTests` (10), `HydrangeaShardMetadataRecoveryTests` (8),
+`HydrangeaShardStoreMemoryTests` (5) and `HydrangeaShardTempMaintenanceTests` (26). Darwin: the full
+`make test` passes 4,240 tests with no failure outside the known load-sensitive suites, the durable-writer
+suite twice in isolation, and `make dev` builds the app; the writer's crash harness now parks the child's
+thread after `kill(getpid(), SIGKILL)`, because on macOS a process-directed signal can land on another
+thread.
+
+### Git operations (D8, D9, D12; WS6)
+
+D16 (Orchestra supervisor re-dispatch) is not touched.
+
+- **Common contract.** `GitOperationJournal` keeps one record per operation under the repository's common
+  Git directory: intent is written durably before every effect, a record is claimed by a lease (so a live
+  owner is never "recovered"), and anything set aside is pinned under `refs/nucleic-recovery/<op>/` and
+  applied only by its exact OID, never `pop`. `GitOperationSafety` supplies the fail-closed precondition: a
+  `Probe` whose `Blocker` is unreadable, an operation in progress, a sequencer, unmerged entries, a staged
+  `merge --squash` or an unsettled journaled operation. `GitOperationReconciler` finishes a kill anywhere
+  using only what the repository proves.
+- **D8.** `WorktreeManager.integrate` settles any earlier interrupted operation first and refuses a
+  mid-operation or unreadable target or source. `stashDirt` journals the label and base commit, finds the
+  stash by its unique label (never `stash@{0}`), proves it ours, pins it and journals the OID. The stash is
+  kept until its application is proven against the expected merged tree.
+- **D12.** `reclaim` and `removeWorktree` share one journaled core (intent, pin, WIP commit, recheck, removal,
+  recheck that the branch is still at the pinned commit, `branch -D`) and refuse a mid-operation checkout.
+  `GitReclaimReconciler` concludes it after a kill; `AppStore.restoreReclaimedBranch` recreates a branch from
+  a retained pin.
+- **D9.** `GitPromotion` (`GitPromotionSafety`) refuses before touching anything, builds the commit in a
+  private detached worktree (`<repo>/.nucleic/promotions/<op>`, never a user checkout), pins it, and
+  publishes with a compare-and-swap (`update-ref`, or `merge --ff-only` in the holder of base).
+  `NvrsionTrunk.promote` and `promoteSession` go through it; the legacy `.nucleic/promote` worktrees are never
+  reused or force-cleaned.
+- **Launch.** `AppStore.gitRecovery` (`GitRecoveryState`) is filled once per launch by
+  `recoverInterruptedGitOperations`; `GitRecoveryItem` is `needsDecision`, `stashRetained`,
+  `journalUnreadable` or `branchRetained`, and `acknowledgeGitRecoveryItem` and `restoreReclaimedBranch` are
+  the user's way out.
+
+Verified: Linux builds NucleicCore and the five git suites (169 tests) pass serially against real git (the
+Linux GitRunner/libdispatch crash under parallel tests is pre-existing and recorded). Darwin: the first run
+failed three missing-directory reclaim cases because `URL.resolvingSymlinksInPath` cannot canonicalise a
+path whose leaf is gone, so the caller's `/var` spelling never matched git's `/private/var` registration;
+`registeredAdminDirectory` now canonicalises the longest existing prefix with `realpath(3)`, and after that
+the git suites pass 143 tests, the full `make test` passes 4,240 tests with no failure outside the known
+load-sensitive suites, and `make dev` builds the app.
+
+### Watch items and deferred work
+
+- **Mesh-soak head-of-line observation.** With the brief's small budget, one saturated peer can hold a
+  healthy peer's 16 MiB transcript batch. At production defaults that needs ~4 peers saturated at their bulk
+  caps.
+- **M5 phase 2.** Compaction of retained roots, tombstones and `.retired` records is not in these commits;
+  shipping GC is still `.orphanOnly`, so the metadata files still grow.
+- **D16.** The Orchestra supervisor still re-dispatches interrupted workers at least once; non-idempotent
+  steps (push, merge) may repeat.
+- **Inbound-buffer bounds.** The byte budget bounds outbound bytes only; inbound buffers are not bounded by
+  it.
+- **`HydrangeaNode` `lanesOutboundBudget` test seam.** The lane budget is
+  `HydrangeaNodeLanesEnvironment.outboundBudget` (default `OutboundByteBudget.process`), and `HydrangeaNode`
+  exposes no `lanesOutboundBudget`, so node-level tests cannot set a private budget through it.
+- **`LaneFileSystem` seam on `HydrangeaNodeLanesEnvironment`.** The capturer takes the `LaneFileSystem` seam,
+  but the node's environment has no such field, so node-level tests cannot inject file-system faults.
+- **Owner decision: should `LaneReplica.backUp` always keep a pre-image on destructive overwrites?** Under
+  the destructive policy a failed backup still fails open (unlike `nonDestructive`, which parks
+  `backupFailed`).
+- **Owner-run items.**
+  - Run `python3 -I scripts/session-storage-inventory.py --all-missing --out ~/Desktop/nucleic-inventory` for
+    the seven archives (Full Disk Access is needed to list Time Machine; see
+    `docs/SESSION_STORAGE_INVENTORY.md`).
+  - O1: remove the stale `.git/objects/info/commit-graphs/commit-graph-chain.lock` and the `tmp_graph_*`
+    files left by the Oct 22 `git commit-graph write` SIGSEGV. This is a manual step; nothing in these
+    commits does it.
+  - Audit the Atlas backup (Time Machine, `IRONWOLF-1-TM`) for a pre-Sep-24 copy of the seven transcripts.
+- **Known load-sensitive Darwin suites** that fail only under full-suite load and pass in isolation:
+  AppStoreHydrangeaNodeLifecycle, ContextSwitch, OrchestraSupervisorLock, OrchestraRebind,
+  HostConditionWiring, TerminalHost, TraceVMEndpointSecurityWiring.
