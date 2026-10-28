@@ -1090,10 +1090,16 @@ public final class IncrementalTranscriptProjection {
 /// id they reference recurs in `events[sealedEvents...]`. Row identity is `TranscriptItem.id`;
 /// `lastSealedRowID` pins the seam's last row so a cache can tell a shifted prefix from an
 /// extended one.
+///
+/// Rows here are the projector's own, before any display filter (advanced detail, lock notes,
+/// resolved sign-in prompts): `sealedRows <= items.count` always, but a consumer that filters
+/// counts its cached prefix in its own rows (a 43k-event chat can seal 30k projected rows behind
+/// 3k display rows).
 public struct TranscriptSealBoundary: Equatable, Sendable {
     /// Changes whenever the sealed prefix was discarded and rebuilt (refold, worktree-root
     /// change, settled-seed change). A cache keyed on a different epoch must start over.
     public let epoch: Int
+    /// Projected rows in the sealed prefix: `items[0..<sealedRows]`.
     public let sealedRows: Int
     public let sealedEvents: Int
     /// `events.count` of the call that produced this boundary.

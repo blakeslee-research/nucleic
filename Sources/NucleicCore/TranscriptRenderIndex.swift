@@ -56,12 +56,16 @@ public enum TranscriptRenderIndex {
   /// `settled_events=0` used to be indistinguishable between "no sidecar", "sidecar rejected",
   /// "feature flag off" and "advanced detail suppressed it"; each now has its own case.
   public enum SettledSeedOutcome: Sendable, Equatable, CustomStringConvertible {
-    /// A validated seed was installed.
-    case used(settledEvents: Int)
+    /// A validated seed was installed. `partial` is nil when the whole sidecar validated exactly;
+    /// otherwise it names why only its intact covered prefix was used (the canonical file grew
+    /// past the index snapshot, or later settled chunks were newer than the snapshot, ahead of
+    /// the in-memory history, still being written, or discontinuous) — the running-chat rule of
+    /// ``TranscriptRenderIndex/Reader/readSettledHistory(coveredBy:)``.
+    case used(settledEvents: Int, partial: String? = nil)
     /// No sidecar, no settled stream, or no checkpoint to seed from. An ordinary cache miss.
     case missing
     /// The sidecar exists but failed its own validation (corrupt, unsupported schema, or stale
-    /// against the canonical file — including the writer having appended past the index).
+    /// against the canonical file — a shorter file, a revert epoch, a broken seam).
     case invalid(reason: String)
     /// Advanced detail needs the exact canonical stream, so the view withholds the seed.
     case debugSuppressed
@@ -73,7 +77,9 @@ public enum TranscriptRenderIndex {
 
     public var description: String {
       switch self {
-      case .used(let settledEvents): "used(settledEvents: \(settledEvents))"
+      case .used(let settledEvents, nil): "used(settledEvents: \(settledEvents))"
+      case .used(let settledEvents, let partial?):
+        "used(settledEvents: \(settledEvents), partial: \(partial))"
       case .missing: "missing"
       case .invalid(let reason): "invalid(\(reason))"
       case .debugSuppressed: "debugSuppressed"
@@ -87,6 +93,19 @@ public enum TranscriptRenderIndex {
   /// throwing site and the outcome classifier cannot drift apart.
   static let seedAheadOfMemoryReason = "render index is ahead of the in-memory history"
   static let seedWatermarkMissingReason = "settled watermark is missing from the in-memory history"
+  static let seedWatermarkMismatchReason =
+    "settled watermark record does not match the in-memory history"
+
+  /// Why a running chat's seed covers less than its sidecar offers (`used(partial:)`). The
+  /// covered prefix is still proven intact; these only name what was left for the projector.
+  static let partialCanonicalGrewReason = "canonical file grew past the render-index snapshot"
+  static let partialChunkInFlightReason = "a settled chunk is still being written"
+  static let partialChunkAheadOfIndexReason =
+    "a later settled chunk is newer than the render-index snapshot"
+  static let partialChunkAheadOfMemoryReason =
+    "a later settled chunk is ahead of the in-memory history"
+  static let partialChunkDiscontinuousReason =
+    "a later settled chunk does not continue the watermark"
 
   /// A running chat's seed load: the history (nil unless `outcome` is `.used`) and why.
   public struct SettledSeedLoad: Sendable {
@@ -256,15 +275,21 @@ public enum TranscriptRenderIndex {
     public let transcriptHeader: SessionHeader
     public let canonicalFileSize: UInt64
     public let lastSequence: UInt64
+    /// End of the last indexed canonical record (the header length for an empty index). Equal to
+    /// `canonicalFileSize` except under `validate(allowingCanonicalGrowth: true)`, where the
+    /// file may run ahead of the index snapshot.
+    public let indexedCanonicalEnd: UInt64
 
     public init(
       header: Header, transcriptHeader: SessionHeader,
-      canonicalFileSize: UInt64, lastSequence: UInt64
+      canonicalFileSize: UInt64, lastSequence: UInt64,
+      indexedCanonicalEnd: UInt64? = nil
     ) {
       self.header = header
       self.transcriptHeader = transcriptHeader
       self.canonicalFileSize = canonicalFileSize
       self.lastSequence = lastSequence
+      self.indexedCanonicalEnd = indexedCanonicalEnd ?? canonicalFileSize
     }
   }
 
@@ -473,7 +498,15 @@ public enum TranscriptRenderIndex {
     /// Validate without decoding any canonical event. Only canonical line 0, file attributes,
     /// and the sidecar's first/last records are visited, so one oversized final tool result does
     /// not become a startup latency barrier.
-    public func validate(expectedLastSequence: UInt64? = nil) throws -> Validation {
+    ///
+    /// `allowingCanonicalGrowth` is the running-chat rule: the writer appends each canonical line
+    /// before its index record, so a reader that maps the index and then stats the file may find
+    /// the file ahead of that snapshot, never behind it. The covered prefix stays exact because
+    /// nothing rewrites bytes inside it without the sidecar observing (see
+    /// ``readSettledHistory(coveredBy:)``); a file *shorter* than the index is still stale.
+    public func validate(
+      expectedLastSequence: UInt64? = nil, allowingCanonicalGrowth: Bool = false
+    ) throws -> Validation {
       guard FileManager.default.fileExists(atPath: indexURL.path) else {
         throw IndexError.missing
       }
@@ -534,8 +567,14 @@ public enum TranscriptRenderIndex {
       } else {
         indexedEnd = indexHeader.canonicalHeaderByteLength
       }
-      guard indexedEnd == canonicalSize else {
-        throw IndexError.stale("canonical file size changed")
+      if allowingCanonicalGrowth {
+        guard indexedEnd <= canonicalSize else {
+          throw IndexError.stale("canonical file is shorter than the render index")
+        }
+      } else {
+        guard indexedEnd == canonicalSize else {
+          throw IndexError.stale("canonical file size changed")
+        }
       }
       let lastSequence = lastRecord?.sequence ?? 0
       if let expectedLastSequence, lastSequence != expectedLastSequence {
@@ -543,7 +582,8 @@ public enum TranscriptRenderIndex {
       }
       return Validation(
         header: indexHeader, transcriptHeader: transcriptHeader,
-        canonicalFileSize: canonicalSize, lastSequence: lastSequence)
+        canonicalFileSize: canonicalSize, lastSequence: lastSequence,
+        indexedCanonicalEnd: indexedEnd)
     }
 
     /// Read a bounded page of lightweight records from the sidecar tail.
@@ -645,7 +685,31 @@ public enum TranscriptRenderIndex {
 
     /// Load and validate the compact settled prefix. A missing/invalid companion is an ordinary
     /// cache miss: callers fall back to reverse index paging or canonical decoding.
+    ///
+    /// Every chunk must validate: this is the exact rule the cold-open preview, the launch
+    /// backfill check and a reopening appender rely on (the appender continues from the last
+    /// chunk, so it must never adopt a stream it would append discontinuously to).
     public func readSettledHistory(validation: Validation) throws -> SettledHistory? {
+      try readSettledChunks(validation: validation, coveredPrefixThrough: nil)?.history
+    }
+
+    /// A settled-stream read: the history through the last chunk used, and why a later chunk
+    /// was left unused (nil when every chunk was used).
+    private struct SettledChunkRead {
+      let history: SettledHistory
+      let stoppedEarly: String?
+    }
+
+    /// The settled-stream reader behind both rules. With `memoryLastSequence` nil every chunk must
+    /// validate. With it set (a running chat, ``readSettledHistory(coveredBy:)``) the longest
+    /// continuous run of chunks from seq 1 that lies inside the validated index snapshot and the
+    /// in-memory history is used, and the first chunk past it — newer than the snapshot, ahead of
+    /// memory, an unterminated line the writer is still appending, or a chunk that does not
+    /// continue the watermark (a second writer's) — ends the read instead of failing it. A chunk
+    /// that claims the expected range but is malformed is still corrupt in both modes.
+    private func readSettledChunks(
+      validation: Validation, coveredPrefixThrough memoryLastSequence: UInt64?
+    ) throws -> SettledChunkRead? {
       guard TranscriptRenderIndex.settledHistoryEnabled else { return nil }
       let settledURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
       guard FileManager.default.fileExists(atPath: settledURL.path) else { return nil }
@@ -672,6 +736,7 @@ public enum TranscriptRenderIndex {
       var compactEvents: [AgentEvent] = []
       var expectedLower: UInt64 = 1
       var latest: SettledTurn?
+      var stoppedEarly: String?
       var lineStart = data.index(after: firstLF)
       while lineStart < data.endIndex {
         if Task.isCancelled { throw CancellationError() }
@@ -685,7 +750,23 @@ public enum TranscriptRenderIndex {
         do {
           chunk = try decoder.decode(SettledTurn.self, from: Data(content))
         } catch {
+          if memoryLastSequence != nil, newline == nil {
+            stoppedEarly = TranscriptRenderIndex.partialChunkInFlightReason
+            break
+          }
           throw IndexError.corrupt("invalid settled turn")
+        }
+        if let memoryLastSequence {
+          if chunk.lowerSequence != expectedLower {
+            stoppedEarly = TranscriptRenderIndex.partialChunkDiscontinuousReason
+          } else if chunk.upperSequence > validation.lastSequence
+            || chunk.canonicalByteEndOffset > validation.indexedCanonicalEnd
+          {
+            stoppedEarly = TranscriptRenderIndex.partialChunkAheadOfIndexReason
+          } else if chunk.upperSequence > memoryLastSequence {
+            stoppedEarly = TranscriptRenderIndex.partialChunkAheadOfMemoryReason
+          }
+          if stoppedEarly != nil { break }
         }
         guard chunk.lowerSequence == expectedLower,
           chunk.upperSequence >= chunk.lowerSequence,
@@ -716,12 +797,22 @@ public enum TranscriptRenderIndex {
         }
         expectedLower = chunk.upperSequence + 1
       }
-      guard let latest else { return nil }
+      guard let latest else {
+        // Not even the first chunk is usable. A first chunk still being written is simply no
+        // checkpoint yet; one past the in-memory history cannot seed it; anything else is stale.
+        switch stoppedEarly {
+        case nil, .some(TranscriptRenderIndex.partialChunkInFlightReason): return nil
+        case .some(TranscriptRenderIndex.partialChunkAheadOfMemoryReason):
+          throw IndexError.stale(TranscriptRenderIndex.seedAheadOfMemoryReason)
+        case .some(let reason): throw IndexError.stale(reason)
+        }
+      }
 
       // Validate both byte watermarks against the render index. The first tail record must be the
       // canonical successor, or EOF when the transcript is exactly settled. This catches stale
       // snapshots, index rebuild offset drift, truncation, and sequence discontinuity without
-      // decoding historical canonical events.
+      // decoding historical canonical events. (`indexedCanonicalEnd` is the file size under the
+      // exact rule; under the covered-prefix rule the file may have grown past it.)
       let tail = try readForwardBatch(
         startingAtByteOffset: latest.renderIndexByteEndOffset,
         maximumRecords: 1, maximumEncodedBytes: 1)
@@ -731,35 +822,64 @@ public enum TranscriptRenderIndex {
         else { throw IndexError.stale("settled-history tail is discontinuous") }
       } else {
         guard latest.upperSequence == validation.lastSequence,
-          latest.canonicalByteEndOffset == validation.canonicalFileSize
+          latest.canonicalByteEndOffset == validation.indexedCanonicalEnd
         else { throw IndexError.stale("settled-history tail is missing") }
       }
-      return SettledHistory(
-        events: compactEvents,
-        watermarkSequence: latest.upperSequence,
-        canonicalByteOffset: latest.canonicalByteEndOffset,
-        renderIndexByteOffset: latest.renderIndexByteEndOffset)
+      return SettledChunkRead(
+        history: SettledHistory(
+          events: compactEvents,
+          watermarkSequence: latest.upperSequence,
+          canonicalByteOffset: latest.canonicalByteEndOffset,
+          renderIndexByteOffset: latest.renderIndexByteEndOffset),
+        stoppedEarly: stoppedEarly)
     }
 
     /// The settled prefix for a transcript whose controller already holds `events` in memory
     /// (a running or recovered chat), as opposed to the cold-open preview path.
     ///
-    /// Unlike ``validate(expectedLastSequence:)`` callers, a live chat's sidecar may legitimately
-    /// lag its in-memory history by the events the writer has not flushed yet, so the index's
-    /// last sequence only has to be covered by `events`, not equal to it. The checkpoint's last
-    /// event must itself be present in `events` so the projector can split exactly there. Tool
-    /// payloads are hydrated from `events` so the seed renders like the canonical prefix.
+    /// A running chat's writer is always ahead of any snapshot of its sidecars, so this does not
+    /// require the sidecar to describe the whole file. It seeds the longest settled prefix that is
+    /// still provably intact, and the projector folds only the in-memory events after it:
+    ///
+    /// - The canonical file may have grown past the index snapshot, never shrunk below it
+    ///   (``validate(expectedLastSequence:allowingCanonicalGrowth:)``), and identity and revert
+    ///   epoch must match.
+    /// - Settled chunks are used from seq 1 for as long as they are continuous and lie inside both
+    ///   the index snapshot and `events`; a later chunk past that (or still being written, or a
+    ///   second writer's discontinuous chunk) is left to the projector (`used(partial:)`).
+    /// - The seam is pinned three ways: the index record after the watermark is its successor at
+    ///   the covered end offset (the exact rule's tail check), the index record that ends at the
+    ///   watermark is that event at that address, and it matches the in-memory event there. The
+    ///   canonical byte before the covered end must still be the LF that ends that record.
+    ///
+    /// Why the covered bytes cannot have been rewritten: the canonical file is append-only except
+    /// for three writers, each observable here. `TranscriptWriter.replace(keepingThroughSeq:)`
+    /// (revert) stamps a bumped `revertEpoch` into line 0 — an epoch mismatch — and synchronously
+    /// rebuilds or deletes both sidecars before its next append; its retained bytes are a verbatim
+    /// prefix anyway. `TranscriptTailRepair` only touches bytes after the file's last LF, outside
+    /// every covered range (a record indexed without its LF ends past the file, so no chunk can
+    /// cover it), and when it truncates, the reopening writer's exact validation fails and deletes
+    /// the sidecars. `TranscriptHeaderRewriter` deletes the sidecars itself.
+    ///
+    /// The watermark event must be present in `events` so the projector can split exactly there.
+    /// Tool payloads are hydrated from `events` so the seed renders like the canonical prefix.
     /// Returns nil when there is no usable checkpoint; any validation failure is an ordinary
     /// cache miss for the caller.
     public func readSettledHistory(coveredBy events: [AgentEvent]) throws -> SettledHistory? {
+      try readSettledPrefix(coveredBy: events)?.history
+    }
+
+    /// ``readSettledHistory(coveredBy:)`` with why the seed covers less than the sidecar offers.
+    private func readSettledPrefix(
+      coveredBy events: [AgentEvent]
+    ) throws -> (history: SettledHistory, partial: String?)? {
       guard let lastSequence = events.last?.seq else { return nil }
-      let validation = try validate()
-      guard validation.lastSequence <= lastSequence else {
-        throw IndexError.stale(TranscriptRenderIndex.seedAheadOfMemoryReason)
-      }
-      guard let settled = try readSettledHistory(validation: validation),
-        settled.watermarkSequence > 0
+      let validation = try validate(allowingCanonicalGrowth: true)
+      guard let read = try readSettledChunks(
+        validation: validation, coveredPrefixThrough: lastSequence),
+        read.history.watermarkSequence > 0
       else { return nil }
+      let settled = read.history
       var lower = 0
       var upper = events.count
       while lower < upper {
@@ -769,7 +889,46 @@ public enum TranscriptRenderIndex {
       guard lower < events.count, events[lower].seq == settled.watermarkSequence else {
         throw IndexError.stale(TranscriptRenderIndex.seedWatermarkMissingReason)
       }
-      return settled.hydratingToolPayloads(from: events)
+      try verifySeam(of: settled, matches: events[lower])
+
+      var partial: [String] = []
+      if validation.canonicalFileSize > validation.indexedCanonicalEnd {
+        partial.append(TranscriptRenderIndex.partialCanonicalGrewReason)
+      }
+      if let stoppedEarly = read.stoppedEarly { partial.append(stoppedEarly) }
+      return (
+        settled.hydratingToolPayloads(from: events),
+        partial.isEmpty ? nil : partial.joined(separator: "; "))
+    }
+
+    /// The watermark seam of a covered-prefix seed: the render-index record ending at the settled
+    /// cursor is the watermark event at the settled canonical end, its line still ends in LF in
+    /// the canonical file, and the in-memory event at that seq is the same event. One bounded
+    /// index read and a one-byte canonical read; no canonical event is decoded.
+    private func verifySeam(of settled: SettledHistory, matches memory: AgentEvent) throws {
+      let seam = try readReverseBatch(
+        beforeByteOffset: settled.renderIndexByteOffset, maximumRecords: 1, maximumEncodedBytes: 1)
+      guard let record = seam.records.last, record.sequence == settled.watermarkSequence,
+        record.canonicalByteLength > 0,
+        record.canonicalByteOffset <= UInt64.max - UInt64(record.canonicalByteLength),
+        record.canonicalByteOffset + UInt64(record.canonicalByteLength)
+          == settled.canonicalByteOffset
+      else { throw IndexError.stale("settled watermark does not match its render-index record") }
+
+      let handle = try FileHandle(forReadingFrom: transcriptURL)
+      defer { try? handle.close() }
+      try handle.seek(toOffset: settled.canonicalByteOffset - 1)
+      guard try handle.read(upToCount: 1)?.first == 0x0A else {
+        throw IndexError.stale("canonical file has no line boundary at the settled watermark")
+      }
+
+      let expected = Record.make(
+        event: memory, canonicalByteOffset: record.canonicalByteOffset,
+        canonicalByteLength: record.canonicalByteLength)
+      guard record.kind == expected.kind, record.messageID == expected.messageID,
+        record.toolCallID == expected.toolCallID,
+        record.parentToolCallID == expected.parentToolCallID
+      else { throw IndexError.stale(TranscriptRenderIndex.seedWatermarkMismatchReason) }
     }
 
     /// `readSettledHistory(coveredBy:)` with the failure classified instead of thrown: the same
@@ -780,18 +939,20 @@ public enum TranscriptRenderIndex {
         return SettledSeedLoad(history: nil, outcome: .flagDisabled)
       }
       do {
-        guard let settled = try readSettledHistory(coveredBy: events) else {
+        guard let read = try readSettledPrefix(coveredBy: events) else {
           return SettledSeedLoad(history: nil, outcome: .missing)
         }
         return SettledSeedLoad(
-          history: settled, outcome: .used(settledEvents: settled.events.count))
+          history: read.history,
+          outcome: .used(settledEvents: read.history.events.count, partial: read.partial))
       } catch let error as IndexError {
         switch error {
         case .missing:
           return SettledSeedLoad(history: nil, outcome: .missing)
         case .stale(let reason)
         where reason == TranscriptRenderIndex.seedAheadOfMemoryReason
-          || reason == TranscriptRenderIndex.seedWatermarkMissingReason:
+          || reason == TranscriptRenderIndex.seedWatermarkMissingReason
+          || reason == TranscriptRenderIndex.seedWatermarkMismatchReason:
           return SettledSeedLoad(history: nil, outcome: .rejected(reason: reason))
         case .stale(let reason):
           return SettledSeedLoad(history: nil, outcome: .invalid(reason: "stale: \(reason)"))
@@ -1596,10 +1757,36 @@ extension TranscriptRenderIndex.Record {
 fileprivate final class AppendOnlyFile {
   let url: URL
   private var descriptor: Int32?
+  /// The file this handle was created to extend, when the caller pinned it (see `pinIdentity`).
+  /// Every reopen is checked against it, so a path the sidecar was atomically rebuilt over is
+  /// never appended to as if it were the stream the in-memory offsets describe.
+  private var pinned: Identity?
+
+  /// Device + inode: an atomic `.atomic` write or `replaceItemAt` always lands a new inode while
+  /// the old one is still linked, so a replaced file never matches its predecessor.
+  struct Identity: Equatable {
+    let device: UInt64
+    let inode: UInt64
+
+    init(_ info: stat) {
+      device = UInt64(truncatingIfNeeded: info.st_dev)
+      inode = UInt64(truncatingIfNeeded: info.st_ino)
+    }
+  }
+
+  /// `append` found a different file at the path than the one `pinIdentity` recorded.
+  struct ReplacedError: Error {}
 
   init(url: URL) { self.url = url }
 
   deinit { release() }
+
+  /// Records the file currently at `url` as the one later appends must extend. A path that does
+  /// not exist (or cannot be stat'ed) pins nothing, which leaves the check off.
+  func pinIdentity() {
+    var info = stat()
+    pinned = stat(url.path, &info) == 0 ? Identity(info) : nil
+  }
 
   /// Appends all of `data`, opening the file first if no descriptor is held.
   func append(_ data: Data) throws {
@@ -1645,6 +1832,15 @@ fileprivate final class AppendOnlyFile {
       fd = open(url.path, O_WRONLY | O_APPEND | O_CLOEXEC)
     } while fd < 0 && errno == EINTR
     guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    if let pinned {
+      // fstat on the descriptor just opened, not a stat of the path: nothing can swap the file
+      // between the identity check and the write that follows.
+      var info = stat()
+      guard fstat(fd, &info) == 0, Identity(info) == pinned else {
+        _ = close(fd)
+        throw ReplacedError()
+      }
+    }
     descriptor = fd
     return fd
   }
@@ -1692,6 +1888,7 @@ final class TranscriptSettledHistoryAppender {
     line.append(0x0A)
     try line.write(to: url, options: .atomic)
     self.file = AppendOnlyFile(url: url)
+    file.pinIdentity()
   }
 
   init?(
@@ -1703,9 +1900,14 @@ final class TranscriptSettledHistoryAppender {
     do {
       let historyURL = TranscriptRenderIndex.settledHistoryURL(for: transcriptURL)
       let reader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+      // Pin the file *before* reading it: a rebuild landing between the read and the pin would
+      // otherwise be adopted as the stream this appender extends. Pinned early, the worst case
+      // is a false "replaced" that stops checkpointing until the next relaunch.
+      let file = AppendOnlyFile(url: historyURL)
+      file.pinIdentity()
       let settled = try reader.readSettledHistory(validation: validation)
       self.url = historyURL
-      self.file = AppendOnlyFile(url: historyURL)
+      self.file = file
       self.transcriptHeader = validation.transcriptHeader
       self.policy = policy
       self.nextCheckpointAttemptAt = policy.minimumEvents
@@ -1722,6 +1924,7 @@ final class TranscriptSettledHistoryAppender {
         var line = try encoder.encode(header)
         line.append(0x0A)
         try line.write(to: historyURL, options: .atomic)
+        file.pinIdentity()
       }
 
       // A reconstructed local controller already owns canonical history. Prime the unfinished
@@ -1766,6 +1969,10 @@ final class TranscriptSettledHistoryAppender {
     record: TranscriptRenderIndex.Record,
     renderIndexByteEndOffset: Int
   ) throws {
+    // Detached: the file was rebuilt under us. Nothing more is appended or retained, and no
+    // error is raised — the caller's failure path deletes the sidecar, which here would destroy
+    // the rebuilt stream that is the one correct file.
+    if detached { return }
     guard event.seq == expectedSequence, record.sequence == event.seq else {
       throw TranscriptRenderIndex.IndexError.stale("settled-history sequence discontinuity")
     }
@@ -1791,8 +1998,7 @@ final class TranscriptSettledHistoryAppender {
       events: compact)
     var line = try encoder.encode(chunk)
     line.append(0x0A)
-    try file.append(line)
-    file.release()
+    guard try appendChunk(line) else { return }
     watermarkSequence = event.seq
     pending.removeAll(keepingCapacity: true)
     pendingIndexEnds.removeAll(keepingCapacity: true)
@@ -1844,8 +2050,7 @@ final class TranscriptSettledHistoryAppender {
       midTurn: true)
     var line = try encoder.encode(chunk)
     line.append(0x0A)
-    try file.append(line)
-    file.release()
+    guard try appendChunk(line) else { return }
     watermarkSequence = tailRecord.event.seq
     pending.removeFirst(seam)
     pendingIndexEnds.removeFirst(seam)
@@ -1858,8 +2063,45 @@ final class TranscriptSettledHistoryAppender {
       "settled_checkpoint kind=mid_turn pending=\(count) covered=\(seam) upper_seq=\(upperSequence) compact_events=\(compactCount) bytes=\(bytes) elapsed_ms=\(elapsed)")
   }
 
-  func sync() throws { try file.sync() }
+  func sync() throws {
+    if detached { return }
+    do {
+      try file.sync()
+    } catch is AppendOnlyFile.ReplacedError {
+      detach()
+    }
+  }
   func close() throws { file.release() }
+
+  /// True once an append found the settled file replaced since this appender pinned it (a
+  /// rebuild atomically swapped it). Chunks written after a rebuilt stream would not continue it,
+  /// so the appender stops for the life of the process; the next launch rebuilds as usual.
+  private(set) var detached = false
+
+  /// Appends one encoded chunk and releases the descriptor. `false` means the file was replaced:
+  /// the appender has detached itself and the chunk was not written.
+  private func appendChunk(_ line: Data) throws -> Bool {
+    do {
+      try file.append(line)
+      file.release()
+      return true
+    } catch is AppendOnlyFile.ReplacedError {
+      detach()
+      return false
+    }
+  }
+
+  private func detach() {
+    guard !detached else { return }
+    detached = true
+    file.release()
+    pending.removeAll()
+    pendingIndexEnds.removeAll()
+    let watermark = watermarkSequence
+    let expected = expectedSequence
+    settledLog.error(
+      "settled_checkpoint_detached reason=file_replaced watermark=\(watermark) expected_seq=\(expected)")
+  }
 
   private static func records(
     for events: [AgentEvent], reader: TranscriptRenderIndex.Reader, startingAt offset: Int

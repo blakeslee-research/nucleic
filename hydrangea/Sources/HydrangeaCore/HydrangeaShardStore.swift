@@ -229,6 +229,24 @@ public actor HydrangeaShardStore {
         return legacyProjection(loadHeads(projectUUID))
     }
 
+    /// Every `(project, key generation)` that some project-scoped content head (history or
+    /// worktree snapshot, any writer lane) needs to be opened — a head with no generation reads
+    /// as generation 1. This is all the cockpit's presence card takes from the heads, so it is
+    /// answered here, filtered before anything is copied out, rather than by materializing and
+    /// sorting every session and lock head on the caller's actor.
+    public func projectLaneKeySlots() -> Set<HydrangeaDecryptableProjectKey> {
+        var slots: Set<HydrangeaDecryptableProjectKey> = []
+        for uuid in knownProjects() {
+            for head in writerHeads(projectUUID: uuid).values
+            where HydrangeaStoredHeadKey.isWriterDiscriminated(head.key) {
+                slots.insert(HydrangeaDecryptableProjectKey(
+                    projectUUID: head.key.projectUUID,
+                    generation: max(head.keyGeneration ?? 1, 1)))
+            }
+        }
+        return slots
+    }
+
     public func writerEpoch(
         projectUUID: UUID, writerDeviceID: String
     ) throws -> HydrangeaWriterEpochRecord? {

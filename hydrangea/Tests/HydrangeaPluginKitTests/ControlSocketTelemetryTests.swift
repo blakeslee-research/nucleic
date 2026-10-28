@@ -565,6 +565,61 @@ private final class EventBox: @unchecked Sendable {
     return await condition()
   }
 
+  // MARK: Keep-alive reaping
+
+  /// A client that sent a request, read the answer and kept the connection open is reaped by the
+  /// header deadline as housekeeping: counted, closed, and never a request-timeout failure.
+  @Test func anIdleKeepAliveConnectionIsReapedWithoutAFailure() async throws {
+    var policy = ControlSocketLimitPolicy.approval
+    policy.headerIdleTimeout = .milliseconds(80)
+    let (telemetry, box) = quietTelemetry()
+    let service = tcpServer(policy: policy, telemetry: telemetry)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+
+    let client = try connectTCP(port)
+    defer { telemetryClose(client) }
+    try sendAll(client, Data("GET /h HTTP/1.1\r\nHost: l\r\n\r\n".utf8))
+    #expect(String(decoding: receive(client), as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+
+    #expect(await eventually { telemetry.snapshot().idleKeepAliveClosed == 1 })
+    #expect(await eventually { telemetry.snapshot().closed == 1 })
+    let snapshot = telemetry.snapshot()
+    #expect(snapshot.totalFailures == 0)
+    #expect(snapshot.recent.isEmpty)
+    #expect(box.events.isEmpty)
+    #expect(snapshot.line.contains("idle_keepalive_closed=1"))
+    #expect(snapshot.line.contains("failures=[]"))
+  }
+
+  /// A second request on the same connection restarts the deadline, and a connection that never
+  /// speaks (no request ever) is still the attributed failure, so the two are told apart.
+  @Test func onlyAConnectionThatNeverSpokeIsStillARequestTimeout() async throws {
+    var policy = ControlSocketLimitPolicy.approval
+    policy.headerIdleTimeout = .milliseconds(150)
+    let (telemetry, box) = quietTelemetry()
+    let service = tcpServer(policy: policy, telemetry: telemetry)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+
+    let silent = try connectTCP(port)
+    defer { telemetryClose(silent) }
+    let busy = try connectTCP(port)
+    defer { telemetryClose(busy) }
+    for _ in 0..<2 {
+      try sendAll(busy, Data("GET /h HTTP/1.1\r\nHost: l\r\n\r\n".utf8))
+      #expect(String(decoding: receive(busy), as: UTF8.self).hasPrefix("HTTP/1.1 200"))
+      try await Task.sleep(for: .milliseconds(60))
+    }
+    #expect(await eventually { !box.events(.requestTimeout).isEmpty })
+    #expect(await eventually { telemetry.snapshot().idleKeepAliveClosed == 1 })
+    #expect(box.events(.requestTimeout).count == 1)
+    let event = try #require(box.events(.requestTimeout).first)
+    #expect(event.phase == .header)
+    #expect(event.detail?.hasSuffix("no_request") == true)
+    #expect(telemetry.snapshot().totalFailures == 1)
+  }
+
   // MARK: Peer pid
 
   #if !os(Windows)
