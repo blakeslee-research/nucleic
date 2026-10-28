@@ -239,9 +239,21 @@ public final class IncrementalTranscriptProjection {
     public func update(events: [AgentEvent], worktreeRoot: String?)
         -> (items: [TranscriptItem], lockLines: [String: [NoteLock]])
     {
+        let projected = project(events: events, worktreeRoot: worktreeRoot)
+        return (projected.items, projected.lockLines)
+    }
+
+    /// `update`, plus the sealed/tail boundary of the result so downstream passes can keep their
+    /// own results for the sealed prefix and recompute only the tail (see
+    /// `TranscriptSealBoundary`). The projection itself is exactly `update`'s.
+    public func project(events: [AgentEvent], worktreeRoot: String?) -> TranscriptProjectionResult {
         let key = MemoKey(count: events.count, firstSeq: events.first?.seq ?? 0,
                           lastSeq: events.last?.seq ?? 0, worktreeRoot: worktreeRoot)
-        if memoKey == key { return (memoItems, memoLockLines) }
+        if memoKey == key {
+            return TranscriptProjectionResult(
+                items: memoItems, lockLines: memoLockLines,
+                boundary: sealBoundary(eventCount: events.count))
+        }
         let started = ContinuousClock.now
         let resetsBefore = resetCount
 
@@ -255,6 +267,7 @@ public final class IncrementalTranscriptProjection {
             sealedEdits = []
             itemsSealedThrough = 0
             settledDisplayPrimed = false
+            sealEpoch += 1
         }
         self.worktreeRoot = worktreeRoot
         hasWorktreeRoot = true
@@ -268,7 +281,28 @@ public final class IncrementalTranscriptProjection {
         memoItems = result.items
         memoLockLines = result.lockLines
         noteUpdate(eventCount: events.count, started: started, resetsBefore: resetsBefore)
-        return result
+        return TranscriptProjectionResult(
+            items: result.items, lockLines: result.lockLines,
+            boundary: sealBoundary(eventCount: events.count))
+    }
+
+    /// Bumped whenever the sealed display prefix is discarded and rebuilt (a refold, a root
+    /// change, a different settled seed), so a downstream cache of sealed-prefix results knows
+    /// it can no longer extend what it holds.
+    private var sealEpoch = 0
+
+    private func sealBoundary(eventCount: Int) -> TranscriptSealBoundary {
+        // After `advance` the display arrays always cover exactly the sealed events; the guard
+        // only keeps a future change from advertising a prefix the arrays do not hold.
+        let aligned = itemsRequested && itemsSealedThrough == sealedEventCount
+        let rows = aligned ? sealedItems.count : 0
+        return TranscriptSealBoundary(
+            epoch: sealEpoch,
+            sealedRows: rows,
+            sealedEvents: aligned ? sealedEventCount : 0,
+            eventCount: eventCount,
+            lastSealedRowID: rows > 0 ? sealedItems[rows - 1].id : nil,
+            refolds: resetCount)
     }
 
     /// Reset (full refold) counter and the slow-update log throttle, for diagnostics only.
@@ -370,6 +404,7 @@ public final class IncrementalTranscriptProjection {
 
     private func reset() {
         resetCount += 1
+        sealEpoch += 1
         sealedEventCount = 0
         sealedLastSeq = 0
         streamFirstSeq = nil
@@ -415,6 +450,7 @@ public final class IncrementalTranscriptProjection {
         sealedLockLines = segment.lockLines
         sealedEdits = segment.edits
         settledDisplayPrimed = true
+        sealEpoch += 1
     }
 
     // MARK: - Watermark selection
@@ -1041,6 +1077,98 @@ public final class IncrementalTranscriptProjection {
             [unowned self] childID, childDepth in
             self.scopeChildren(childID, depth: childDepth, cache: cache)
         }
+    }
+}
+
+/// Where the projector's sealed prefix ends, for the `events` array it was last handed.
+///
+/// `items[0..<sealedRows]` is the sealed display prefix (settled-seed rows included): it is
+/// append-only until `epoch` changes, so a downstream pass may keep per-row results for it and
+/// recompute only `items[sealedRows...]`. `sealedEvents` is the same seam in event space,
+/// relative to the array passed to `project(events:worktreeRoot:)`: `events[0..<sealedEvents]`
+/// produced exactly the rows (beyond any settled seed) that are sealed, and by the seam rules no
+/// id they reference recurs in `events[sealedEvents...]`. Row identity is `TranscriptItem.id`;
+/// `lastSealedRowID` pins the seam's last row so a cache can tell a shifted prefix from an
+/// extended one.
+public struct TranscriptSealBoundary: Equatable, Sendable {
+    /// Changes whenever the sealed prefix was discarded and rebuilt (refold, worktree-root
+    /// change, settled-seed change). A cache keyed on a different epoch must start over.
+    public let epoch: Int
+    public let sealedRows: Int
+    public let sealedEvents: Int
+    /// `events.count` of the call that produced this boundary.
+    public let eventCount: Int
+    public let lastSealedRowID: String?
+    /// The projector's cumulative from-scratch refold count.
+    public let refolds: Int
+
+    public var tailEvents: Int { eventCount - sealedEvents }
+}
+
+/// `IncrementalTranscriptProjection.project`'s result: the same items and lock lines `update`
+/// returns, with the sealed/tail seam.
+public struct TranscriptProjectionResult: Sendable {
+    public let items: [TranscriptItem]
+    public let lockLines: [String: [NoteLock]]
+    public let boundary: TranscriptSealBoundary
+}
+
+/// Bookkeeping for a downstream pass that keeps results for the sealed prefix.
+///
+/// The pass asks `plan` what it may reuse, folds only `items[plan.reusedRows...]` /
+/// `events[plan.reusedEvents...]` into its cache (the newly sealed rows join the prefix, the
+/// tail is recomputed per call), then calls `commit` once the whole pass succeeded. Any change
+/// the cursor cannot see (a filter toggle, a different root, a lock-line change) is the
+/// caller's to report through `invalidate()`.
+public struct TranscriptSealedPrefixCursor: Sendable {
+    public struct Plan: Equatable, Sendable {
+        /// Projected rows `[0..<reusedRows)` are already folded into the caller's caches.
+        public let reusedRows: Int
+        /// Events `[0..<reusedEvents)` are already folded into the caller's caches.
+        public let reusedEvents: Int
+        /// Rows of `[reusedRows..<boundary.sealedRows)` that were tail rows last pass.
+        public let newlySealedRows: Int
+        /// The cursor held a prefix but could not extend it (epoch change, history shrank, or
+        /// the seam row's identity moved): the caller recomputes from row 0.
+        public let rebuilt: Bool
+    }
+
+    public private(set) var epoch: Int?
+    public private(set) var rows = 0
+    public private(set) var events = 0
+    private var lastRowID: String?
+
+    public init() {}
+
+    public mutating func plan(_ boundary: TranscriptSealBoundary, items: [TranscriptItem]) -> Plan {
+        let extendable = epoch == boundary.epoch
+            && rows <= boundary.sealedRows && rows <= items.count
+            && events <= boundary.sealedEvents
+            && (rows == 0 || items[rows - 1].id == lastRowID)
+        guard extendable else {
+            let hadPrefix = epoch != nil
+            invalidate()
+            return Plan(
+                reusedRows: 0, reusedEvents: 0,
+                newlySealedRows: boundary.sealedRows, rebuilt: hadPrefix)
+        }
+        return Plan(
+            reusedRows: rows, reusedEvents: events,
+            newlySealedRows: boundary.sealedRows - rows, rebuilt: false)
+    }
+
+    public mutating func commit(_ boundary: TranscriptSealBoundary) {
+        epoch = boundary.epoch
+        rows = boundary.sealedRows
+        events = boundary.sealedEvents
+        lastRowID = boundary.lastSealedRowID
+    }
+
+    public mutating func invalidate() {
+        epoch = nil
+        rows = 0
+        events = 0
+        lastRowID = nil
     }
 }
 

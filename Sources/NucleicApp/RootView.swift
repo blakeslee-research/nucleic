@@ -141,6 +141,7 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var store = store
+        let _ = UIUpdateCounters.hit(.rootBody)
         NavigationSplitView {
             VStack(spacing: 0) {
                 // An auto-update prompt, pinned above everything when a background check has
@@ -573,9 +574,12 @@ struct RootView: View {
     @ViewBuilder
     private var loadedSessionsTab: some View {
         let query = SearchQuery(searchText)
-        let allRecents = store.recentSummaries()
+        // The Recent block and the project tree read one presentation snapshot (not `projection`):
+        // it changes only when something a row draws changes, so a streamed turn's prose events
+        // leave this whole tab's body alone.
+        let allRecents = store.sidebarPresentation.recents
         let recents = query.isEmpty ? allRecents
-            : allRecents.filter { store.sessionMatches($0, query) }
+            : allRecents.filter { $0.matches(query) }
         // A search forces Recent open, matching the per-project archived disclosure: matching
         // chats must remain visible even if the user previously collapsed the group.
         let showingRecents = recentsExpanded || !query.isEmpty
@@ -596,7 +600,7 @@ struct RootView: View {
                         .rotationEffect(.degrees(showingRecents ? 90 : 0))
                     Spacer(minLength: 0)
                 }
-                Text(recentsSummary(allRecents))
+                Text(store.sidebarPresentation.recentsCaption)
                     .font(.caption)
                     .foregroundStyle(AppTheme.softText)
                     .lineLimit(1)
@@ -613,8 +617,8 @@ struct RootView: View {
             // with its project name (see `recentsRow`). Key them by a Recent-specific identity:
             // the same session appears again under its project in this List, and raw SessionIDs
             // would make SwiftUI recycle the wrong row.
-            ForEach(recents, id: \.recentsRowID) { summary in
-                recentsRow(summary)
+            ForEach(recents, id: \.recentsRowID) { row in
+                recentsRow(row)
                     .transition(.opacity)
             }
         }
@@ -731,7 +735,14 @@ struct RootView: View {
     /// List exactly as before — this is a `@ViewBuilder` split for legibility, not a container.
     @ViewBuilder
     private var projectTree: some View {
-        if store.sessionsSidebarProjects.isEmpty {
+        // Everything below that comes from the projection — the project order, each project's
+        // active and archived chats already filtered and sorted, the blocked-peer rows — is read
+        // from this one snapshot (`AppStore+SidebarPresentation.swift`), which is assigned only
+        // when it differs. This closure assembles per-project rows from that pre-sorted data; it
+        // no longer resolves pools, sorts or filters by archive state, and reads no `projection`.
+        let snapshot = store.sidebarPresentation
+        let _ = UIUpdateCounters.hit(.projectTree)
+        if snapshot.sections.isEmpty {
             Text("Add a project to begin").foregroundStyle(AppTheme.softText)
         }
         // Flat rows rather than `Section { } header: { }`: the macOS `.sidebar`
@@ -766,14 +777,15 @@ struct RootView: View {
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
-            ForEach(store.projectionUpdateRequired) { entry in
+            ForEach(snapshot.updateRequired) { entry in
                 updateRequiredRow(entry)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
         }
-        ForEach(store.sessionsSidebarProjects, id: \.rowID) { project in
+        ForEach(snapshot.sections, id: \.rowID) { section in
+            let project = section.project
             // While the project's repo is relocating, lock the whole block: its
             // sessions gray out and stop responding to taps/swipes.
             let isMoving = store.moveProgress(of: project.id) != nil
@@ -781,12 +793,12 @@ struct RootView: View {
             // projects) rather than inheriting the globally-active project's palette, so a
             // non-control project's icons stay teal even while a Control project is open.
             let pal = palette(for: project)
-            let allSessions = store.summaries(for: project)
-            let allArchived = store.archivedSummaries(for: project)
+            let allSessions = section.active
+            let allArchived = section.archived
             // Under a search, filter both live and archived chats to matches; the project
             // header only renders when at least one of either matches.
-            let sessions = searching ? allSessions.filter { store.sessionMatches($0, query) } : allSessions
-            let archived = searching ? allArchived.filter { store.sessionMatches($0, query) } : allArchived
+            let sessions = searching ? allSessions.filter { $0.matches(query) } : allSessions
+            let archived = searching ? allArchived.filter { $0.matches(query) } : allArchived
             if !searching || !sessions.isEmpty || !archived.isEmpty {
                 projectHeader(project)
                     .environment(\.appPalette, pal)
@@ -804,8 +816,8 @@ struct RootView: View {
                     ? AppStore.sidebarCollapsedRows(
                         sessions, limit: collapsedSessionLimit, now: sidebarCollapseNow)
                     : sessions
-                ForEach(visibleSessions, id: \.sidebarRowID) { summary in
-                    sessionRow(summary)
+                ForEach(visibleSessions, id: \.rowID) { row in
+                    sessionRow(row)
                         .environment(\.appPalette, pal)
                         .opacity(isMoving ? 0.45 : 1)
                         .disabled(isMoving)
@@ -838,8 +850,8 @@ struct RootView: View {
                         .listRowSeparator(.hidden)
                     // A search forces the archived group open so matching archived chats show.
                     if searching || expandedArchive.contains(project.id) {
-                        ForEach(archived, id: \.sidebarRowID) { summary in
-                            sessionRow(summary)
+                        ForEach(archived, id: \.rowID) { row in
+                            sessionRow(row)
                                 .environment(\.appPalette, pal)
                                 .opacity(isMoving ? 0.45 : 0.7)
                                 .disabled(isMoving)
@@ -1399,50 +1411,19 @@ struct RootView: View {
         .help("Open this to-do")
     }
 
-    /// Terse, glanceable summary of the recent chats — the count of chats active in the
-    /// last 24h, plus the two states worth surfacing up front from the listed rows: how
-    /// many are actively working and how many are waiting on the user. Mirrors the AI
-    /// ("2 running · 1 waiting") and lock summaries.
-    private func recentsSummary(_ recents: [SessionSummary]) -> String {
-        guard !recents.isEmpty else { return "No recent chats" }
-        let working = recents.filter { $0.status == .running || $0.status == .provisioning }.count
-        let needsYou = recents.filter {
-            $0.status == .awaitingApproval
-                || ($0.status == .awaitingInput && $0.disposition == .awaitingInput)
-                // A supervisor whose worker is blocked reads as working, but the answer has to
-                // come from the user here — count it with the rest of the "needs you" rollup.
-                || $0.workerAttentionCount > 0
-        }.count
-        // The count is every unarchived chat touched in the last 24h — not the (eight-row)
-        // listed set — so it reflects the day's real activity, not just what's on screen.
-        var parts = ["\(store.recentCount()) recent"]
-        if working > 0 { parts.append("\(working) working") }
-        if needsYou > 0 { parts.append("\(needsYou) need\(needsYou == 1 ? "s" : "") you") }
-        return parts.joined(separator: " · ")
-    }
-
     /// A Recents-section row: the same `SessionRow` used per-project, but tagged with
     /// its project name as subtext and carrying its own tap/context/swipe handlers.
-    /// Resolves through `projectSummary` so a recent chat on a peer Mac carries its project
-    /// name (and control accent) exactly like a local one.
+    /// The row carries its project (resolved through `projectSummary` when the snapshot was
+    /// derived), so a recent chat on a peer Mac gets its project name (and control accent)
+    /// exactly like a local one. The rollup line above the block is `recentsCaption` on the
+    /// snapshot.
     @ViewBuilder
-    private func recentsRow(_ summary: SessionSummary) -> some View {
-        let project = store.projectSummary(summary.projectID)
-        sessionRow(summary, projectName: project?.name)
+    private func recentsRow(_ row: SidebarSessionPresentation) -> some View {
+        let project = row.project
+        sessionRow(row, projectName: project?.name)
             // Tag the row with its own project's accent so a recent chat from a non-control
             // project stays teal even when the open project is a Control one.
             .environment(\.appPalette, project.map(palette(for:)) ?? palette)
-    }
-
-    /// The projected row behind a sidebar summary, resolved by its origin-qualified key (design
-    /// §10): every sidebar summary is already folded from one of these, so this is a lookup back
-    /// to the single derivation rather than a second source. Nil only for a row the projection
-    /// hasn't folded yet (a chat inserted locally between two folds), where the summary's own
-    /// bridged copies stand in.
-    private func projectedRow(_ summary: SessionSummary) -> NucleicSessionRow? {
-        store.projection.sessionRow(
-            NucleicProjectionSessionKey(
-                hostID: summary.hostID ?? store.projectionLocalHostID, sessionID: summary.id))
     }
 
     /// Whether the hourglass shows. A peer's chat mirrors what its owner published on the row
@@ -1453,22 +1434,16 @@ struct RootView: View {
         return store.sessionsWaitingForAccess.contains(summary.id)
     }
 
-    /// Whether the gold orchestra marker applies to this row. The *mode* comes from the
-    /// projection's explicit `orchestra` facet — a viewer never infers it from the effort
-    /// sentinel — and is still gated on the project being under Nucleic Control, the same gate
-    /// `AppStore.orchestraActive` applies to the legacy read this falls back to.
-    ///
-    /// Takes the already-resolved row: callers rendering a row have one in hand, and re-resolving
-    /// here doubled the per-row lookup for an answer that cannot differ.
-    private func isOrchestraActive(_ summary: SessionSummary, projected: NucleicSessionRow?) -> Bool
-    {
-        guard let projected else { return store.orchestraActive(summary) }
-        return projected.isOrchestra
-            && store.projectSummary(summary.projectID)?.isNucleicControlled == true
-    }
-
+    /// One chat row. The orchestra marker, the projected row behind the summary and the
+    /// arrived-by-resuscitation wording are resolved when the snapshot is derived
+    /// (`SidebarSessionPresentation`), not looked up here, so building a row reads no projection.
+    /// The row is wrapped in an `Equatable` cell keyed by everything it draws or acts on
+    /// (`SidebarSessionRowKey`): when a re-evaluation of this builder produces an equal key the
+    /// cell's body — and the status dot, title, markers and wash inside it — is not re-run.
     @ViewBuilder
-    private func sessionRow(_ summary: SessionSummary, projectName: String? = nil) -> some View {
+    private func sessionRow(_ row: SidebarSessionPresentation, projectName: String? = nil) -> some View {
+        let _ = UIUpdateCounters.hit(.sidebarRowBuild)
+        let summary = row.summary
         // A moved-away tombstone (mesh P5) resolves its destination name live from the paired
         // list — so it upgrades from the persisted "another Mac" fallback the moment paired Macs
         // load after a relaunch (`loadSessions` runs before the sync server populates them).
@@ -1488,8 +1463,9 @@ struct RootView: View {
             store.pairedDevices.first { $0.deviceID == hostID }?.label ?? "another Mac"
         }
         // The projected row behind this summary — one derivation for the marks below and for the
-        // "autoship needs attention" state the context menu offers to clear.
-        let projected = projectedRow(summary)
+        // "autoship needs attention" state the context menu offers to clear. Carried by the
+        // presentation row (resolved when the snapshot was derived), not looked up in `projection`.
+        let projected = row.projected
         let alarmed = projected.map { $0.autoShipFailed == true || $0.autoShipConflict == true }
             ?? (summary.autoShipFailed || summary.autoShipConflict)
         // The selection background lives inside SessionRow (not in
@@ -1498,15 +1474,27 @@ struct RootView: View {
         // while `.swipeActions` slides only the row content.
         // Selection is origin-qualified: after a move, the local tombstone and the live twin
         // mirrored from the new owner share a raw id — matching on id alone would paint both.
-        return SessionRow(summary: summary,
+        let isSelected = store.openSessionID == summary.id && store.openHostID == summary.hostID
+        let isWaiting = isWaitingForLock(summary, projected: projected)
+        let hostNameForRow = projectName == nil ? nil : remoteHostName
+        // The cell is compared on this key alone — the closures below are rebuilt every pass but
+        // only read what the key already contains (the row's identity, title, favorite/archived
+        // flags, origin and tombstone state), so a stale copy of them acts on the same chat.
+        return SidebarEquatableRow(
+            key: SidebarSessionRowKey(
+                row: row, isSelected: isSelected, isWaitingForLock: isWaiting,
+                projectName: projectName, movedToName: movedToName,
+                arrivedFromName: arrivedFromName, remoteHostName: hostNameForRow),
+            content: SessionRow(summary: summary,
                    projected: projected,
-                   isSelected: store.openSessionID == summary.id && store.openHostID == summary.hostID,
-                   isWaitingForLock: isWaitingForLock(summary, projected: projected),
+                   isSelected: isSelected,
+                   isWaitingForLock: isWaiting,
                    projectName: projectName,
-                   isOrchestraActive: isOrchestraActive(summary, projected: projected),
+                   isOrchestraActive: row.isOrchestraActive,
                    movedToName: movedToName, arrivedFromName: arrivedFromName,
-                   arrivedByResuscitation: store.sessionArrivedByResuscitation(summary.id),
-                   remoteHostName: projectName == nil ? nil : remoteHostName)
+                   arrivedByResuscitation: row.arrivedByResuscitation,
+                   remoteHostName: hostNameForRow))
+            .equatable()
             .contentShape(Rectangle())
             .onTapGesture { store.openSession(summary) }
             .listRowInsets(EdgeInsets())
@@ -1748,15 +1736,6 @@ private struct SidebarSessionSwipeActions: ViewModifier {
     }
 }
 
-private extension SessionSummary {
-    /// List-row identity for the cross-project "Recents" section. The same session
-    /// also has a row under its own project in the *same* `List`; keying both by the
-    /// raw `SessionID` is a duplicate-ID bug (SwiftUI merges/reuses the rows). The
-    /// "recents-" prefix keeps the Recents row distinct so its project-name subtext
-    /// stays put and never leaks onto the in-project row.
-    var recentsRowID: String { "recents-\(id.rawValue)" }
-}
-
 /// Geometry shared between the sidebar List and the row highlights drawn inside it.
 ///
 /// Right-clicking a row makes AppKit stroke its blue context-menu ring around the *cell* —
@@ -1790,6 +1769,31 @@ enum SidebarRowMetrics {
     /// `verticalGap` is the row's own outer padding — 0 for a row that adds none.
     static func expandToCell<V: View>(_ view: V, verticalGap: CGFloat = rowGap) -> some View {
         view.padding(.horizontal, -listSafeAreaInset).padding(.vertical, -verticalGap)
+    }
+}
+
+/// The `Equatable` cell the sidebar wraps each `SessionRow` in. SwiftUI re-runs the wrapped row's
+/// body only when `key` differs from the previous pass's, so re-evaluating the sidebar builders —
+/// for any reason — costs a comparison per row instead of a body, a diff and a layout.
+///
+/// The key (`SidebarSessionRowKey`) is the whole contract: the presentation row plus every flag
+/// the parent resolves from live state that the row draws (selection, the lock hourglass, the
+/// names looked up from the paired-device list). `content` is deliberately not compared — it is
+/// built from exactly those values, and the action closures around the cell read only fields the
+/// key contains.
+private struct SidebarEquatableRow<Content: View>: View, Equatable {
+    nonisolated let key: SidebarSessionRowKey
+    let content: Content
+
+    nonisolated static func == (
+        lhs: SidebarEquatableRow<Content>, rhs: SidebarEquatableRow<Content>
+    ) -> Bool {
+        lhs.key == rhs.key
+    }
+
+    var body: some View {
+        let _ = UIUpdateCounters.hit(.sidebarRowBody)
+        content
     }
 }
 
@@ -1877,6 +1881,7 @@ struct SessionRow: View {
     }
 
     var body: some View {
+        let _ = UIUpdateCounters.hit(.sessionRowBody)
         HStack(spacing: 6) {
             if isWaitingForLock {
                 Image(systemName: "hourglass")

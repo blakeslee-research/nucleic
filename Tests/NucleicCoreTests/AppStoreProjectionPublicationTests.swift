@@ -1,6 +1,8 @@
 import Foundation
 import NucleicProjection
 import HydrangeaProtocol
+import HydrangeaProjectionStore
+import Observation
 import Testing
 import HydrangeaMesh
 
@@ -609,5 +611,743 @@ struct AppStoreProjectionPublicationTests {
                 store, .note(session: ownKey, text: "no scope", icon: nil),
                 requestID: "unscoped", from: viewer)
         }
+    }
+}
+
+// MARK: - The session-list fold, off the main actor
+
+/// `projectionPublish` hands the fold to `projectionFoldActor` and publishes what comes back:
+/// where the fold runs, how a burst coalesces, which results are dropped, and when an awaitable
+/// broadcast, a rebind and the streaming cadence publish. The actor's own coalescing is pinned on
+/// Linux in NucleicProjectionTests' `NucleicProjectionFoldActorTests`.
+@MainActor
+@Suite("AppStore projection fold actor publication", .serialized, .isolatedContainerSettings)
+struct AppStoreProjectionFoldActorPublicationTests {
+    private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// Folds park in `willFold` while the gate is closed. Open by default.
+    final class FoldGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var closed = false
+        private var entered: [UInt64] = []
+        private var parked: [CheckedContinuation<Void, Never>] = []
+
+        func pass(_ generation: UInt64) async {
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                entered.append(generation)
+                if closed {
+                    parked.append(continuation)
+                    lock.unlock()
+                } else {
+                    lock.unlock()
+                    continuation.resume()
+                }
+            }
+        }
+
+        func close() {
+            lock.lock()
+            closed = true
+            lock.unlock()
+        }
+
+        func open() {
+            lock.lock()
+            closed = false
+            let waiting = parked
+            parked = []
+            lock.unlock()
+            for continuation in waiting { continuation.resume() }
+        }
+
+        var parkedCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return parked.count
+        }
+    }
+
+    /// The thread every worker-tree construction ran on; the observer runs inside the fold body.
+    final class ThreadLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var onMain: [Bool] = []
+
+        func record() {
+            let main = Thread.isMainThread
+            lock.lock()
+            onMain.append(main)
+            lock.unlock()
+        }
+
+        var constructions: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return onMain.count
+        }
+
+        var anyOnMain: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return onMain.contains(true)
+        }
+    }
+
+    private actor Flag {
+        private(set) var isSet = false
+        func set() { isSet = true }
+    }
+
+    private func makeStore(
+        gate: FoldGate = FoldGate(), threads: ThreadLog = ThreadLog()
+    ) -> AppStore {
+        // One level down, not straight under the temporary directory: the store's data root is
+        // `transcriptsDir`'s parent, and `sidebar-identity.json` there remembers this Mac's host
+        // id across stores and across runs. Shared, the rebind case's id was every later store's
+        // `projectionLocalHostID` from its first read, so its rebind had nothing to do.
+        let transcriptsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fold-actor-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("transcripts", isDirectory: true)
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
+            transcriptsDir: transcriptsDir, now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+        store.projectionFoldActor = NucleicProjectionFoldActor(
+            engine: store.projectionEngine,
+            workerTreeConstructionObserver: { _ in threads.record() },
+            hooks: NucleicProjectionFoldActor.Hooks(
+                clock: { ContinuousClock.now }, willFold: { await gate.pass($0) }))
+        return store
+    }
+
+    private func session(
+        _ id: String, title: String = "peer chat", status: SessionStatus = .running,
+        pendingApprovals: Int = 0, parent: String? = nil
+    ) -> HydrangeaProtocol.SessionSummary {
+        HydrangeaProtocol.SessionSummary(
+            sessionID: SessionID(rawValue: id), projectID: "peer-project",
+            projectName: "Peer Project", backend: .claudeCode, status: status, title: title,
+            branch: "nucleic/peer", lastSeq: 1, diffStat: nil,
+            pendingApprovalCount: pendingApprovals, updatedAt: t0,
+            workerParentSessionID: parent.map(SessionID.init(rawValue:)),
+            workerRootSessionID: parent.map(SessionID.init(rawValue:)), createdAt: t0,
+            appFacets: NucleicFacetCodec.setting(
+                NucleicSessionFacet(orchestra: parent == nil),
+                namespace: NucleicFacetNamespace.session))
+    }
+
+    /// A ready host with a supervisor and three workers, connected the way a viewer connects one.
+    @discardableResult
+    private func connect(
+        _ store: AppStore, _ hostID: String = "peer-a"
+    ) async -> HydrangeaProjectionConnectionID {
+        let connection = await store.projectionStore.connect(
+            hostID: hostID, hostLabel: "Mac \(hostID)",
+            capabilities: WireCapabilities(
+                canModifyToolInput: false, allowAlwaysScopes: [],
+                canServeTreeApprovals: true, canServeUnifiedProjection: true),
+            connectivity: .connected(transport: .lan))
+        await store.projectionStore.setPeerFacets(
+            NucleicFacetCodec.setting(
+                NucleicPeerFacet(), namespace: NucleicFacetNamespace.projection),
+            for: hostID, connection: connection)
+        await store.projectionStore.replaceSessions(
+            [session("\(hostID)-root")]
+                + (0..<3).map { session("\(hostID)-w\($0)", parent: "\(hostID)-root") },
+            for: hostID, connection: connection)
+        return connection
+    }
+
+    private func title(_ store: AppStore, _ id: String) -> String? {
+        store.projection.sessionRows.first { $0.sessionID.rawValue == id }?.title
+    }
+
+    private func waitUntil(
+        _ what: String, timeout: Duration = .seconds(5), _ condition: () async -> Bool
+    ) async {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        Issue.record("timed out waiting for \(what)")
+    }
+
+    // MARK: (1) off the main actor
+
+    @Test("a publish folds off the main thread and publishes on the main actor")
+    func foldNeverRunsOnTheMainActor() async throws {
+        let threads = ThreadLog()
+        let store = makeStore(threads: threads)
+        await connect(store)
+
+        await store.projectionPublish()
+        MainActor.assertIsolated()
+        #expect(threads.constructions >= 1, "the supervisor's worker tree was built")
+        #expect(!threads.anyOnMain, "a worker tree was built on the main thread")
+        let published = try #require(store.projectionFoldTelemetry.lastPublication)
+        #expect(!published.foldedOnMainThread)
+        #expect(published.disposition == .published)
+        #expect(store.projection == NucleicProjectionFold.fold(
+            rows: await store.projectionStore.snapshot(),
+            localHostID: store.projectionLocalHostID,
+            overlays: store.projectionOverlaySnapshot(),
+            workerTokenTallies: store.projectionWorkerTokenTallies()))
+    }
+
+    // MARK: (2) coalescing
+
+    @Test("50 rapid publishes behind a held fold produce one trailing fold of the newest inputs")
+    func rapidPublishesCoalesce() async throws {
+        let gate = FoldGate()
+        let store = makeStore(gate: gate)
+        let connection = await connect(store)
+        await store.projectionPublish()
+        let baseline = await store.projectionFoldActor.statistics
+        let firstGeneration = store.projectionFoldGeneration
+
+        gate.close()
+        await store.projectionStore.upsertSession(
+            session("peer-a-root", title: "t0"), for: "peer-a", connection: connection)
+        let held = Task { await store.projectionPublish() }
+        await waitUntil("the first fold to park") { gate.parkedCount == 1 }
+
+        var publishes: [Task<Void, Never>] = []
+        for index in 1...50 {
+            await store.projectionStore.upsertSession(
+                session("peer-a-root", title: "t\(index)"), for: "peer-a", connection: connection)
+            publishes.append(Task { await store.projectionPublish() })
+            let expected = firstGeneration + 1 + UInt64(index)
+            await waitUntil("publish \(index) to reach the actor") {
+                await store.projectionFoldActor.pendingGeneration == expected
+            }
+        }
+        #expect(store.projectionFoldsInFlight == 2, "one running, one pending — never a backlog")
+        gate.open()
+
+        await held.value
+        for publish in publishes {
+            await publish.value
+            // Every caller, superseded or not, returns only once the newest state is published.
+            #expect(title(store, "peer-a-root") == "t50")
+        }
+        let statistics = await store.projectionFoldActor.statistics
+        #expect(statistics.folds - baseline.folds == 2, "the held fold and one trailing fold")
+        #expect(statistics.superseded - baseline.superseded == 49)
+        #expect(statistics.peakPending == 1)
+        #expect(statistics.peakRunning == 1)
+        #expect(store.projectionFoldsInFlight == 0)
+        #expect(store.projectionPublicationWaiters.isEmpty)
+    }
+
+    // MARK: (3) unchanged inputs
+
+    @Test("unchanged inputs fold zero times and publish nothing")
+    func unchangedInputsFoldZeroTimes() async throws {
+        let store = makeStore()
+        await connect(store)
+        await store.projectionPublish()
+        let folds = await store.projectionFoldActor.statistics.folds
+        let publications = store.projectionFoldCount
+        let skipped = store.projectionFoldTelemetry.window.skipped
+
+        for _ in 0..<5 { await store.projectionPublish() }
+        #expect(await store.projectionFoldActor.statistics.folds == folds)
+        #expect(await store.projectionFoldActor.statistics.reuses == 0, "skipped before the hop")
+        #expect(store.projectionFoldCount == publications)
+        #expect(store.projectionFoldTelemetry.window.skipped == skipped + 5)
+    }
+
+    // MARK: (4) stale results
+
+    @Test("a result whose generation was overtaken during the fold is dropped; the newer one publishes")
+    func staleResultIsDropped() async throws {
+        let gate = FoldGate()
+        let store = makeStore(gate: gate)
+        let connection = await connect(store)
+        await store.projectionPublish()
+        let publications = store.projectionFoldCount
+
+        gate.close()
+        await store.projectionStore.upsertSession(
+            session("peer-a-root", title: "folded while overtaken"), for: "peer-a",
+            connection: connection)
+        let held = Task { await store.projectionPublish() }
+        await waitUntil("the fold to park") { gate.parkedCount == 1 }
+        // A newer generation publishes while this fold runs (what a rebind's staged
+        // publication does): the held result is now older than what is on screen.
+        store.projectionFoldGeneration += 1
+        store.projectionAcceptedFoldGeneration = store.projectionFoldGeneration
+        gate.open()
+        await held.value
+
+        #expect(store.projectionFoldTelemetry.lastPublication?.disposition == .stale)
+        #expect(store.projectionFoldCount == publications, "a stale result is never assigned")
+        #expect(title(store, "peer-a-root") == "peer chat")
+
+        // The next request carries the same inputs; the actor hands its fold back unfolded and
+        // this time it is current, so it publishes.
+        let folds = await store.projectionFoldActor.statistics.folds
+        await store.projectionPublish()
+        #expect(store.projectionFoldTelemetry.lastPublication?.disposition == .published)
+        #expect(store.projectionFoldTelemetry.lastPublication?.folded == false)
+        #expect(await store.projectionFoldActor.statistics.folds == folds)
+        #expect(title(store, "peer-a-root") == "folded while overtaken")
+    }
+
+    // MARK: (5) awaitable broadcasts
+
+    @Test("an awaitable broadcast resolves only after its revision is published")
+    func awaitableBroadcastWaitsForPublication() async throws {
+        let gate = FoldGate()
+        let store = makeStore(gate: gate)
+        let connection = await connect(store)
+        await store.projectionPublish()
+
+        gate.close()
+        await store.projectionStore.upsertSession(
+            session("peer-a-late", title: "late"), for: "peer-a", connection: connection)
+        let returned = Flag()
+        let waiter = Task {
+            await store.projectionAwaitLocalApplication(store.projectionLocalApplicationSequence)
+            await returned.set()
+        }
+        await waitUntil("the waiter's fold to park") { gate.parkedCount == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!(await returned.isSet), "returned before publication")
+        #expect(title(store, "peer-a-late") == nil)
+
+        gate.open()
+        await waiter.value
+        #expect(await returned.isSet)
+        #expect(title(store, "peer-a-late") == "late")
+        #expect(store.projectionFoldTelemetry.lastPublication?.trigger == .waiter)
+    }
+
+    // MARK: (6) rebind
+
+    @Test("a rebind's staged fold runs on the actor and swaps the new id in atomically")
+    func rebindStagedFoldPublishesAtomically() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let gate = FoldGate()
+        let threads = ThreadLog()
+        let store = makeStore(gate: gate, threads: threads)
+        store.startUnifiedProjection()
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+        await waitUntil("the local row") {
+            store.projection.sessionRows.contains { $0.sessionID == sessionID }
+        }
+        let before = try #require(store.projectionConnectedLocalHostID)
+        try #require(before != "rebound-local-host", "the store started under the rebind's target id")
+
+        gate.close()
+        store.syncHostID = "rebound-local-host"
+        let rebind = Task { _ = await store.projectionLocalBinding() }
+        await waitUntil("the staged fold to park", timeout: .seconds(10)) {
+            store.projectionRebindPublicationToken != nil && gate.parkedCount >= 1
+        }
+        // Held mid-fold: the old generation is still the whole published picture.
+        let rows = store.projection.sessionRows
+        #expect(rows.contains { $0.hostID == before && $0.sessionID == sessionID })
+        #expect(!rows.contains { $0.hostID == "rebound-local-host" })
+
+        gate.open()
+        await rebind.value
+        let after = store.projection.sessionRows
+        #expect(store.projectionConnectedLocalHostID == "rebound-local-host")
+        #expect(after.contains { $0.hostID == "rebound-local-host" && $0.sessionID == sessionID })
+        #expect(!after.contains { $0.hostID == before }, "both generations never show together")
+        #expect(store.projectionRebindPublicationToken == nil)
+        #expect(!threads.anyOnMain)
+    }
+
+    @Test("an awaitable broadcast behind a held rebind returns once its row is published under the new id")
+    func waiterBehindARebindHoldReturns() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let gate = FoldGate()
+        let store = makeStore(gate: gate)
+        store.startUnifiedProjection()
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+        await waitUntil("the local row") {
+            store.projection.sessionRows.contains { $0.sessionID == sessionID }
+        }
+        let before = try #require(store.projectionConnectedLocalHostID)
+        let rebound = "rebound-\(UUID().uuidString)"
+
+        gate.close()
+        store.syncHostID = rebound
+        await waitUntil("the staged fold to park", timeout: .seconds(10)) {
+            store.projectionRebindPublicationToken != nil && gate.parkedCount >= 1
+        }
+
+        // Applied behind the rebind (every local write rebinds first), then awaited: the waiter
+        // must neither return under the hold nor wait on a generation the hold never settles.
+        let sequence = store.projectionApplyLocalBroadcast(
+            .sessionUpdated(session("late-local", title: "late")))
+        let returned = Flag()
+        let waiter = Task {
+            await store.projectionAwaitLocalApplication(sequence)
+            await returned.set()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!(await returned.isSet), "returned while the rebind still held publication")
+        #expect(title(store, "late-local") == nil)
+        #expect(!store.projection.sessionRows.contains { $0.hostID == rebound })
+
+        gate.open()
+        await waiter.value
+        let rows = store.projection.sessionRows
+        #expect(rows.contains { $0.hostID == rebound && $0.sessionID.rawValue == "late-local" })
+        #expect(rows.contains { $0.hostID == rebound && $0.sessionID == sessionID })
+        #expect(!rows.contains { $0.hostID == before })
+        #expect(store.projectionRebindPublicationToken == nil)
+        #expect(store.projectionPublicationWaiters.isEmpty)
+        #expect(store.projectionFoldsInFlight == 0)
+    }
+
+    // MARK: (7) cadence and immediate flushes
+
+    @Test("streaming folds wait out the cadence; an immediate trigger cuts the wait short")
+    func cadenceAndImmediateFlush() async throws {
+        let store = makeStore()
+        let connection = await connect(store)
+        await store.projectionPublish()
+        store.projectionFoldMinimumInterval = .seconds(30)
+        let folds = await store.projectionFoldActor.statistics.folds
+
+        await store.projectionStore.upsertSession(
+            session("peer-a-root", title: "streamed"), for: "peer-a", connection: connection)
+        store.projectionScheduleFold(.storeChange)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(store.projectionFoldScheduled, "a streaming fold waits out the interval")
+        #expect(await store.projectionFoldActor.statistics.folds == folds)
+        #expect(title(store, "peer-a-root") == "peer chat")
+
+        store.projectionScheduleFold(.approval)
+        await waitUntil("the immediate flush") { title(store, "peer-a-root") == "streamed" }
+        #expect(await store.projectionFoldActor.statistics.folds == folds + 1)
+        #expect(store.projectionFoldTelemetry.lastPublication?.trigger == .approval)
+        #expect(!store.projectionFoldScheduled)
+    }
+
+    @Test("a continuous stream folds at most every interval, and never starves")
+    func continuousStreamIsPacedNotStarved() async throws {
+        let store = makeStore()
+        let connection = await connect(store)
+        await store.projectionPublish()
+        store.projectionFoldMinimumInterval = .milliseconds(100)
+        let folds = await store.projectionFoldActor.statistics.folds
+
+        let start = ContinuousClock.now
+        var index = 0
+        while ContinuousClock.now - start < .milliseconds(1_000) {
+            index += 1
+            await store.projectionStore.upsertSession(
+                session("peer-a-root", title: "s\(index)"), for: "peer-a", connection: connection)
+            store.projectionScheduleFold(.storeChange)
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let streamed = await store.projectionFoldActor.statistics.folds - folds
+        // ~100+ requests over one second: paced to ≤ 10 a second (plus the leading fold), yet
+        // folding throughout rather than only once the stream stops.
+        #expect(streamed <= 12, "\(streamed) folds in one second of streaming")
+        #expect(streamed >= 4, "the stream starved the fold: \(streamed)")
+        #expect(store.projectionFoldTelemetry.window.coalesced > 0)
+
+        // The trailing fold carries the last inputs.
+        await waitUntil("the trailing fold") { title(store, "peer-a-root") == "s\(index)" }
+    }
+
+    @Test("a local summary that only streams is paced; completion and approval counts flush")
+    func localSummaryTriggerClassification() async throws {
+        let store = makeStore()
+        let hostID = store.projectionLocalHostID
+        let connection = await store.projectionStore.connect(
+            hostID: hostID, hostLabel: "This Mac",
+            capabilities: WireCapabilities(
+                canModifyToolInput: false, allowAlwaysScopes: [],
+                canServeTreeApprovals: true, canServeUnifiedProjection: true),
+            connectivity: .connected(transport: .lan))
+        await store.projectionStore.setPeerFacets(
+            NucleicFacetCodec.setting(
+                NucleicPeerFacet(), namespace: NucleicFacetNamespace.projection),
+            for: hostID, connection: connection)
+        await store.projectionStore.replaceSessions(
+            [session("mine")], for: hostID, connection: connection)
+        await store.projectionPublish()
+        #expect(store.projection.sessionRows.contains { $0.sessionID.rawValue == "mine" })
+
+        func trigger(_ summary: HydrangeaProtocol.SessionSummary) -> NucleicProjectionFoldTrigger {
+            store.projectionFoldTrigger(for: .sessionUpdated(summary))
+        }
+        #expect(trigger(session("mine", title: "still streaming")) == .summaryStream)
+        #expect(trigger(session("mine", status: .finished)) == .completion)
+        #expect(trigger(session("mine", pendingApprovals: 1)) == .approval)
+        #expect(trigger(session("brand-new")) == .action)
+    }
+}
+
+// MARK: - The sidebar's presentation snapshot, across real publications
+
+/// `projectionPublish` derives `sidebarPresentation` beside `projection` and assigns it only when it
+/// differs. A transcript batch advances `projection` (the row's `lastSeq` and `updatedAt` move) and
+/// must leave the snapshot — and every view observing it — alone; a title, status, favorite or
+/// archive change must not. The snapshot's own equality is pinned in `SidebarPresentationSnapshotTests`.
+@MainActor
+@Suite("AppStore sidebar presentation publication", .serialized, .isolatedContainerSettings)
+struct AppStoreSidebarPresentationPublicationTests {
+    private let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// Set by an `onChange` closure, which is `@Sendable`.
+    private final class Fired: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        func fire() { lock.lock(); value = true; lock.unlock() }
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
+    /// `projectionAnswering` marks the loopback as having folded once, which is what lets the
+    /// bridged reads (Recents, project pools) answer from the projection rather than the pre-fold
+    /// fallback — a peer-only fixture has no local loopback to do it.
+    private func makeStore(projectionAnswering: Bool = true) -> AppStore {
+        let transcriptsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sidebar-presentation-\(UUID().uuidString)", isDirectory: true)
+        let store = AppStore(
+            database: try! GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
+            transcriptsDir: transcriptsDir, now: { Date(timeIntervalSince1970: 1_700_000_000) }
+        ) { _ in
+            ScriptedBackend { e, _ in e.emit(.runFinished(RunFinished(outcome: .completed))) }
+        }
+        store.projectionLocalReady = projectionAnswering
+        return store
+    }
+
+    private func session(
+        _ id: String, title: String = "peer chat", status: SessionStatus = .running,
+        lastSeq: UInt64 = 1, updatedAt: Date? = nil, favorite: Bool = false,
+        archived: Bool = false, parent: String? = nil
+    ) -> HydrangeaProtocol.SessionSummary {
+        HydrangeaProtocol.SessionSummary(
+            sessionID: SessionID(rawValue: id), projectID: "peer-project",
+            projectName: "Peer Project", backend: .claudeCode, status: status, title: title,
+            branch: "nucleic/peer", lastSeq: lastSeq, diffStat: nil, favorite: favorite,
+            archived: archived, updatedAt: updatedAt ?? t0,
+            workerParentSessionID: parent.map(SessionID.init(rawValue:)),
+            workerRootSessionID: parent.map(SessionID.init(rawValue:)), createdAt: t0,
+            appFacets: NucleicFacetCodec.setting(
+                NucleicSessionFacet(orchestra: parent == nil),
+                namespace: NucleicFacetNamespace.session))
+    }
+
+    /// A ready peer holding one supervisor and two of its workers.
+    @discardableResult
+    private func connect(
+        _ store: AppStore, _ hostID: String = "peer-a"
+    ) async -> HydrangeaProjectionConnectionID {
+        let connection = await store.projectionStore.connect(
+            hostID: hostID, hostLabel: "Mac \(hostID)",
+            capabilities: WireCapabilities(
+                canModifyToolInput: false, allowAlwaysScopes: [],
+                canServeTreeApprovals: true, canServeUnifiedProjection: true),
+            connectivity: .connected(transport: .lan))
+        await store.projectionStore.setPeerFacets(
+            NucleicFacetCodec.setting(
+                NucleicPeerFacet(), namespace: NucleicFacetNamespace.projection),
+            for: hostID, connection: connection)
+        await store.projectionStore.replaceSessions(
+            [session("\(hostID)-root")]
+                + (0..<2).map { session("\(hostID)-w\($0)", parent: "\(hostID)-root") },
+            for: hostID, connection: connection)
+        return connection
+    }
+
+    private func recentTitle(_ store: AppStore, _ id: String = "peer-a-root") -> String? {
+        store.sidebarPresentation.recents.first { $0.sessionID.rawValue == id }?.title
+    }
+
+    private func waitUntil(
+        _ what: String, timeout: Duration = .seconds(10), _ condition: () async -> Bool
+    ) async {
+        let deadline = ContinuousClock.now + timeout
+        while ContinuousClock.now < deadline {
+            if await condition() { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("timed out waiting for \(what)")
+    }
+
+    @Test("a publication derives the snapshot in the same turn as the projection")
+    func snapshotFollowsPublication() async throws {
+        let store = makeStore()
+        await connect(store)
+        await store.projectionPublish()
+
+        #expect(recentTitle(store) == "peer chat", "the peer's chat reached the Recent block")
+        #expect(!store.sidebarPresentation.recents.contains { $0.sessionID.rawValue == "peer-a-w0" },
+                "a worker never gets a sidebar row")
+        #expect(store.sidebarPresentationAssignments >= 1)
+        let row = try #require(store.sidebarPresentation.recents.first)
+        #expect(row.hostID == "peer-a", "origin-qualified: a peer's chat keeps its host")
+        #expect(row.rowID == "peer-a-peer-a-root")
+        #expect(row.projected?.hostID == "peer-a")
+    }
+
+    @Test("a transcript batch advances the projection and leaves the snapshot assignment count alone")
+    func proseOnlyBatchDoesNotAssignTheSnapshot() async throws {
+        let store = makeStore()
+        let connection = await connect(store)
+        await store.projectionPublish()
+        let snapshot = store.sidebarPresentation
+        let assignments = store.sidebarPresentationAssignments
+        let folds = store.projectionFoldCount
+        let projectionFired = Fired()
+        let snapshotFired = Fired()
+        withObservationTracking { _ = store.projection } onChange: { projectionFired.fire() }
+        withObservationTracking { _ = store.sidebarPresentation } onChange: { snapshotFired.fire() }
+
+        // A streamed batch: the row's lastSeq and updatedAt move on every event; nothing a
+        // sidebar row draws does.
+        for event in 1...25 {
+            await store.projectionStore.upsertSession(
+                session(
+                    "peer-a-root", lastSeq: UInt64(1 + event),
+                    updatedAt: t0.addingTimeInterval(Double(event))),
+                for: "peer-a", connection: connection)
+            await store.projectionPublish()
+        }
+
+        #expect(store.projectionFoldCount == folds + 25, "projection advanced on every event")
+        #expect(store.projection.sessionRow(
+            NucleicProjectionSessionKey(
+                hostID: "peer-a", sessionID: SessionID(rawValue: "peer-a-root")))?.lastSeq == 26)
+        #expect(projectionFired.isSet, "the contrast: observers of `projection` are invalidated")
+        #expect(store.sidebarPresentationAssignments == assignments)
+        #expect(!snapshotFired.isSet, "no observer of the snapshot was invalidated")
+        #expect(store.sidebarPresentation == snapshot)
+    }
+
+    @Test("a title, status, favorite or archive change assigns the snapshot and invalidates its observers")
+    func meaningfulChangesAssignTheSnapshot() async throws {
+        let store = makeStore()
+        let connection = await connect(store)
+        await store.projectionPublish()
+
+        func publish(_ summary: HydrangeaProtocol.SessionSummary) async {
+            await store.projectionStore.upsertSession(summary, for: "peer-a", connection: connection)
+            await store.projectionPublish()
+        }
+        func assertAssigns(_ what: String, _ summary: HydrangeaProtocol.SessionSummary) async {
+            let before = store.sidebarPresentationAssignments
+            let fired = Fired()
+            withObservationTracking { _ = store.sidebarPresentation } onChange: { fired.fire() }
+            await publish(summary)
+            #expect(store.sidebarPresentationAssignments == before + 1, "\(what) assigns once")
+            #expect(fired.isSet, "\(what) invalidates the snapshot's observers")
+        }
+
+        await assertAssigns("a title change", session("peer-a-root", title: "renamed", lastSeq: 2))
+        #expect(recentTitle(store) == "renamed")
+        // `.awaitingApproval` rather than `.finished`: a peer chat finishing also lights this
+        // viewer's own unseen dot, a second (correct) assignment this step isn't about.
+        await assertAssigns(
+            "a status change",
+            session("peer-a-root", title: "renamed", status: .awaitingApproval, lastSeq: 3))
+        #expect(store.sidebarPresentation.recents.first?.status == .awaitingApproval)
+        await assertAssigns(
+            "a favorite toggle",
+            session(
+                "peer-a-root", title: "renamed", status: .awaitingApproval, lastSeq: 4,
+                favorite: true))
+        #expect(store.sidebarPresentation.recents.first?.favorite == true)
+        await assertAssigns(
+            "archiving",
+            session(
+                "peer-a-root", title: "renamed", status: .awaitingApproval, lastSeq: 5,
+                favorite: true, archived: true))
+        #expect(recentTitle(store) == nil, "an archived chat leaves the Recent block")
+    }
+
+    @Test("the detail view's lookups follow the same rule")
+    func lookupsAreAssignedOnlyWhenTheyChange() async throws {
+        let store = makeStore()
+        let connection = await connect(store)
+        await store.projectionPublish()
+
+        let root = SessionID(rawValue: "peer-a-root")
+        #expect(store.workerParentSummary(root, on: "peer-a")?.title == "peer chat")
+        #expect(store.workerParentSummary(root, on: "some-other-host") == nil)
+
+        let fired = Fired()
+        withObservationTracking { _ = store.projectionLookups } onChange: { fired.fire() }
+        // The parent streaming does not move the worker-parent lookup...
+        await store.projectionStore.upsertSession(
+            session("peer-a-root", status: .awaitingApproval, lastSeq: 40, updatedAt: t0 + 30),
+            for: "peer-a", connection: connection)
+        await store.projectionPublish()
+        #expect(!fired.isSet)
+        // ...renaming it does.
+        await store.projectionStore.upsertSession(
+            session("peer-a-root", title: "supervisor", status: .awaitingApproval, lastSeq: 41),
+            for: "peer-a", connection: connection)
+        await store.projectionPublish()
+        #expect(fired.isSet)
+        #expect(store.workerParentSummary(root, on: "peer-a")?.title == "supervisor")
+    }
+
+    @Test("an input the fold does not carry re-derives the snapshot, and the watch re-arms itself")
+    func inputsOutsideTheFoldRefreshTheSnapshot() async throws {
+        let store = makeStore()
+        await connect(store)
+        await store.projectionPublish()
+        #expect(store.sidebarPresentationTrackingArmed, "a publication arms the watch")
+
+        var last = store.sidebarPresentationLastRefreshAt
+        for round in 1...3 {
+            // The Sessions tab's project-order baseline: observable store state the derivation
+            // reads and no fold ever carries.
+            store.sidebarProjectActivity = ["local-p\(round)": t0]
+            await waitUntil("refresh \(round)") { store.sidebarPresentationLastRefreshAt != last }
+            last = store.sidebarPresentationLastRefreshAt
+            #expect(store.sidebarPresentationTrackingArmed, "the watch is one-shot and re-armed")
+        }
+    }
+
+    @Test("a local project's chats arrive in its section, pre-sorted, with Control resolved")
+    func sectionsFollowALocalProject() async throws {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = makeStore(projectionAnswering: false)
+        store.startUnifiedProjection()
+        let project = try #require(
+            await store.addProject(name: "demo", rootPath: repo.root, defaultBranch: "main"))
+        let sessionID = try await store.createSession(in: project, title: "here", prompt: "go")
+        await store.awaitOpenSessionSettled()
+
+        await waitUntil("the project's section to hold the chat") {
+            store.sidebarPresentation.sections
+                .first { $0.project.id == project.id }?
+                .active.contains { $0.sessionID == sessionID } == true
+        }
+        let section = try #require(
+            store.sidebarPresentation.sections.first { $0.project.id == project.id })
+        let row = try #require(section.active.first { $0.sessionID == sessionID })
+        #expect(row.hostID == nil, "this Mac's chat keeps the local origin marker")
+        #expect(row.rowID == "local-\(sessionID.rawValue)")
+        #expect(row.hasProjectedRow)
+        #expect(store.isNucleicControlledProject(project.id) == project.isNucleicControlled)
+        // The row's project is the project the section is for.
+        #expect(row.project?.id == project.id)
     }
 }

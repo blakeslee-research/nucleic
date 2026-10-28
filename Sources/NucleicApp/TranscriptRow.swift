@@ -330,6 +330,7 @@ struct TranscriptRow: View, Equatable {
     }
 
     var body: some View {
+        let _ = UIUpdateCounters.hit(.transcriptRowBody)
         switch benchmarkVariant {
         case .production:
             productionBody

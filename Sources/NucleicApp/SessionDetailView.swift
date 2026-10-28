@@ -344,6 +344,7 @@ struct SessionDetailView: View {
     private var quotaBackend: BackendID? { BackendID.forModel(effectiveModel) ?? session?.backend }
 
     var body: some View {
+        let _ = UIUpdateCounters.hit(.sessionDetailBody)
         VStack(spacing: 0) {
             header
             Divider()
@@ -372,7 +373,11 @@ struct SessionDetailView: View {
         // outside the transcript's GeometryReader) can ease their width in lockstep with the
         // transcript during a horizontal window resize — keeping them horizontally locked
         // instead of snapping ahead while the transcript's eased reflow trails behind.
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
+        // ui-s2 item 2 (redundant geometry writes): assign only when the width differs, so a
+        // re-delivered identical width writes no @State and re-evaluates nothing.
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            if UIUpdateCounters.changed(columnWidth, width) { columnWidth = width }
+        }
         .onChange(of: store.openSessionID) { _, id in
             transcriptSettling = true
             transcriptRevealed = false
@@ -867,7 +872,10 @@ struct SessionDetailView: View {
     /// Resolved through `projectSummary` so a Control chat on a peer Mac themes and gates
     /// identically to a local one (mesh session sync; the owner applies the real control gate).
     private var isControlProject: Bool {
-        session.flatMap { store.projectSummary($0.projectID) }?.isNucleicControlled == true
+        // From the store's lookups (derived beside the sidebar snapshot, same resolution as
+        // `projectSummary`), so this view is invalidated by the set of Control projects
+        // changing — not by every fold of the whole projection.
+        session.map { store.isNucleicControlledProject($0.projectID) } ?? false
     }
 
     private var effortMenu: some View {
@@ -1879,9 +1887,11 @@ struct SessionDetailView: View {
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
         let local = store.projectionLocalHostID
-        if let row = store.projection.sessionRow(
-            NucleicProjectionSessionKey(hostID: store.openHostID ?? local, sessionID: parent)) {
-            return SessionSummary(row: row, localHostID: local)
+        // The parent comes from the store's worker-parent lookup (derived with the sidebar
+        // snapshot): this view observes that value, which changes when a parent appears or is
+        // renamed — not the whole projection, which changes on every streamed event.
+        if let summary = store.workerParentSummary(parent, on: store.openHostID ?? local) {
+            return summary
         }
         return store.openHostID == nil ? store.summaries.first { $0.id == parent } : nil
     }
@@ -3597,6 +3607,9 @@ struct SessionDetailView: View {
                 resizeWidth: columnWidth, settling: transcriptSettling)
             .padding(.bottom, 12)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                // ui-s2 item 2: both clusters write this height; skip a re-delivery of the value
+                // already stored (no @State write, no animation transaction opened for nothing).
+                guard UIUpdateCounters.changed(floatingComposerHeight, height) else { return }
                 if transcriptSettling {
                     floatingComposerHeight = height
                 } else {
@@ -3764,7 +3777,9 @@ struct SessionDetailView: View {
                 // while the popup above it runs its reveal.
                 .geometryGroup()
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    composerChromeHeight = height
+                    // ui-s2 item 2: it feeds the reveal's max height, so an equal value must not
+                    // re-publish.
+                    if UIUpdateCounters.changed(composerChromeHeight, height) { composerChromeHeight = height }
                 }
         }
         // The reveal viewport above already caps itself at `maxHeight - composerChromeHeight`.
@@ -3842,6 +3857,8 @@ struct SessionDetailView: View {
         // opened chat settles, the write stays instant: its first measurement must place the
         // transcript, not slide it.
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+            // ui-s2 item 2: compare before assigning (see the worker cluster's twin above).
+            guard UIUpdateCounters.changed(floatingComposerHeight, height) else { return }
             if transcriptSettling {
                 floatingComposerHeight = height
             } else {
@@ -4044,7 +4061,10 @@ struct SessionDetailView: View {
                     }
                 }
             }
-            .onPreferenceChange(ComposerActionColumnHeightKey.self) { composerActionColumnHeight = $0 }
+            // ui-s2 item 2: preference re-delivery of the stored height writes nothing.
+            .onPreferenceChange(ComposerActionColumnHeightKey.self) { height in
+                if UIUpdateCounters.changed(composerActionColumnHeight, height) { composerActionColumnHeight = height }
+            }
             HStack(alignment: .composerControlRow, spacing: 8) {
                 autoToggle
                 // Shipping implies Auto, so the Merge control is only meaningful when Auto
@@ -4699,8 +4719,59 @@ actor TranscriptProjectionWorker {
 
     private let projector = IncrementalTranscriptProjection()
     private var segmenter = TranscriptRenderSegmenter()
-    private var estimateCache:
-        [TranscriptRenderSegmentIdentity: TranscriptRenderSegmentEstimate] = [:]
+    /// A segment's cached result is only reusable while its row range is unchanged.
+    private struct SegmentCacheEntry<Value> {
+        let range: Range<Int>
+        let value: Value
+    }
+
+    /// What the post-passes derived for the projector's sealed rows. Sealed rows are append-only
+    /// within a `TranscriptSealBoundary.epoch`, so each pass folds only the rows that sealed since
+    /// the last commit plus the live tail; everything here is dropped (`resetSealedPostPass`)
+    /// whenever one of its inputs changes (`PostPassKey`) or the projector refolds.
+    private struct SealedPostPass {
+        /// Display rows (debug/lock/auth filtered) of projected rows `[0..<rows)`.
+        var items: [TranscriptItem] = []
+        var rows = 0
+        /// `projectionEvents[0..<events]` are folded into `metadata` and the orchestra carry.
+        var events = 0
+        /// Latest sign-in completion among the prefix's rows, before the auth filter ran.
+        var authResolvedSeq: UInt64?
+        /// The sign-in completion `items` was auth-filtered against.
+        var appliedResolvedSeq: UInt64?
+        var tools: [String: ToolCardPresentation] = [:]
+        var groups: [String: ToolGroupPresentation] = [:]
+        var nodeRevisions: [String: UInt64] = [:]
+        var cost: TranscriptRenderCost = .empty
+        /// Sealed supervise/reply tool events: `orchestraReplyQuestions` pairs a reply with a
+        /// question surfaced by an earlier supervise result, possibly across the seam.
+        var orchestraEvents: [AgentEvent] = []
+        var orchestraCallIDs: Set<String> = []
+        var metadata: TranscriptProjectionMetadata = .empty
+        var segmentRevisions: [Int: SegmentCacheEntry<UInt64>] = [:]
+        var segmentEstimates: [Int: SegmentCacheEntry<TranscriptRenderSegmentEstimate>] = [:]
+    }
+
+    /// Inputs that change what a sealed row's derived results are, beyond the projector's epoch.
+    private struct PostPassKey: Equatable {
+        let showDebug: Bool
+        let showLock: Bool
+        let worktreeRoot: String?
+        let projectRoot: String?
+        let markdownCacheWarm: Bool
+        /// Lock lines reach group presentations and every segment revision.
+        let lockToken: UInt64
+        let textOnly: Bool
+    }
+
+    private var sealedPostPass = SealedPostPass()
+    private var sealedPostPassKey: PostPassKey?
+    private var sealedCursor = TranscriptSealedPrefixCursor()
+    /// The previous pass's presentations and the roots they were built under, so a card the card
+    /// builder rebuilt only because its cache entry was pruned is not reported as cold.
+    private var lastCardPresentations: TranscriptCardPresentations?
+    private var lastCardRoots: (worktree: String?, project: String?)?
+    private var loggedSeedOutcome: TranscriptRenderIndex.SettledSeedOutcome?
     /// Once a session takes the native-list path, keep that hierarchy stable as Markdown and
     /// presentation caches warm or a tail revision becomes temporarily cheaper.
     private var hasVirtualized = false
@@ -4744,76 +4815,255 @@ actor TranscriptProjectionWorker {
             settledMetadata = .empty
             settledMetadataWatermark = nil
         }
-        var result = projector.update(events: projectionEvents, worktreeRoot: worktreeRoot)
+        let projected = projector.project(events: projectionEvents, worktreeRoot: worktreeRoot)
         guard !Task.isCancelled else { return nil }
-        if !showDebug { result.items = TranscriptProjection.hidingAdvancedDetail(in: result.items) }
-        if !showLock { result.items = result.items.filter { !$0.isLockEvent } }
-        result.items = TranscriptRow.hidingResolvedAuthArtifacts(result.items)
+        let postPassStarted = ContinuousClock.now
+        let seal = projected.boundary
+        let lockLines = projected.lockLines
+        let benchmark = TranscriptRenderBenchmarkConfiguration.current
+        let textOnly = benchmark.variant == .textOnly
+        noteSeedOutcome(
+            settledHistory: settledHistory, showDebug: showDebug,
+            session: events.first?.sessionID.rawValue ?? "unknown")
+
+        // Every post-pass below is the old whole-list pass restricted to the rows that sealed
+        // since the last commit plus the live tail; the sealed prefix's results are cached in
+        // `sealedPostPass` and only dropped when `key` changes or the projector refolds.
+        let key = PostPassKey(
+            showDebug: showDebug, showLock: showLock, worktreeRoot: worktreeRoot,
+            projectRoot: projectRoot, markdownCacheWarm: markdownCacheWarm,
+            lockToken: Self.lockToken(lockLines), textOnly: textOnly)
+        if sealedPostPassKey != key {
+            resetSealedPostPass()
+            sealedPostPassKey = key
+        }
+        var plan = sealedCursor.plan(seal, items: projected.items)
+        if sealedPostPass.rows != plan.reusedRows || sealedPostPass.events != plan.reusedEvents {
+            resetSealedPostPass()
+            plan = sealedCursor.plan(seal, items: projected.items)
+        }
+
+        // Debug/lock filtering is per row. Auth cleanup depends on the newest sign-in completion
+        // anywhere in the list, so the prefix is only reusable while that stays what it was
+        // filtered against.
+        func visibleRows(_ rows: ArraySlice<TranscriptItem>) -> [TranscriptItem] {
+            var visible = Array(rows)
+            if !showDebug { visible = TranscriptProjection.hidingAdvancedDetail(in: visible) }
+            if !showLock { visible = visible.filter { !$0.isLockEvent } }
+            return visible
+        }
+        var newlySealedVisible = visibleRows(projected.items[plan.reusedRows..<seal.sealedRows])
+        let tailVisible = visibleRows(projected.items[seal.sealedRows...])
+        var prefixAuthSeq = Self.latestAuthResolution(
+            sealedPostPass.authResolvedSeq, in: newlySealedVisible)
+        var resolvedSeq = Self.latestAuthResolution(prefixAuthSeq, in: tailVisible)
+        if plan.reusedRows > 0, sealedPostPass.appliedResolvedSeq != resolvedSeq {
+            resetSealedPostPass()
+            plan = sealedCursor.plan(seal, items: projected.items)
+            newlySealedVisible = visibleRows(projected.items[plan.reusedRows..<seal.sealedRows])
+            prefixAuthSeq = Self.latestAuthResolution(
+                sealedPostPass.authResolvedSeq, in: newlySealedVisible)
+            resolvedSeq = Self.latestAuthResolution(prefixAuthSeq, in: tailVisible)
+        }
+        let newlySealedFinal = Self.withoutResolvedAuthArtifacts(
+            newlySealedVisible, resolvedSeq: resolvedSeq)
+        let tailFinal = Self.withoutResolvedAuthArtifacts(tailVisible, resolvedSeq: resolvedSeq)
+        let workItems = newlySealedFinal + tailFinal
         guard !Task.isCancelled else { return nil }
-        let cardPresentations = cardPresentationBuilder.update(
-            items: result.items,
-            // Settled cards use their bounded payload fingerprint fallback. Only the live tail's
-            // canonical revisions need scanning on each streaming update.
-            events: projectionEvents,
+
+        // Presentations for the work rows only. `events` is the work rows' own events plus the
+        // sealed supervise/reply events that the reply-question pairing reads across the seam.
+        let builtCards = cardPresentationBuilder.update(
+            items: workItems,
+            events: sealedPostPass.orchestraEvents
+                + Array(projectionEvents[plan.reusedEvents...]),
             worktreeRoot: worktreeRoot,
             projectRoot: projectRoot,
-            lockLines: result.lockLines)
+            lockLines: lockLines)
         guard !Task.isCancelled else { return nil }
-        // All variants consume this exact projection. Only the text baseline derives a smaller
-        // presentation list; production/skeleton/generic retain identical row identities.
-        let projectedItems = result.items
-        let benchmark = TranscriptRenderBenchmarkConfiguration.current
-        if benchmark.variant == .textOnly {
-            result.items = projectedItems.filter(TranscriptRow.isTextOnlyBenchmarkItem)
+        let cardRootsChanged = lastCardRoots.map {
+            $0.worktree != worktreeRoot || $0.project != projectRoot
+        } ?? true
+        let coldToolIDs: Set<String>
+        let coldGroupIDs: Set<String>
+        if !cardRootsChanged, let previous = lastCardPresentations,
+           !builtCards.coldToolIDs.isEmpty || !builtCards.coldGroupIDs.isEmpty
+        {
+            // The builder prunes its cache to the rows it was handed, so a sealed row handed back
+            // after a reset is rebuilt although nothing about it changed. Cold means "built because
+            // it changed": keep only the ids whose presentation revision differs from last pass.
+            coldToolIDs = builtCards.coldToolIDs.filter { id in
+                guard let before = previous.tools[id], let now = builtCards.tools[id] else {
+                    return true
+                }
+                return before.revision != now.revision
+            }
+            coldGroupIDs = builtCards.coldGroupIDs.filter { id in
+                guard let before = previous.groups[id], let now = builtCards.groups[id] else {
+                    return true
+                }
+                return before.revision != now.revision
+            }
+        } else {
+            coldToolIDs = builtCards.coldToolIDs
+            coldGroupIDs = builtCards.coldGroupIDs
         }
-        let renderCost = renderCostBuilder.update(
-            items: result.items,
-            cardPresentations: cardPresentations,
-            markdownCacheState: markdownCacheWarm ? .warm : .cold)
+        var allTools = sealedPostPass.tools
+        allTools.merge(builtCards.tools) { _, new in new }
+        var allGroups = sealedPostPass.groups
+        allGroups.merge(builtCards.groups) { _, new in new }
+        var allNodeRevisions = sealedPostPass.nodeRevisions
+        allNodeRevisions.merge(builtCards.nodeRevisions) { _, new in new }
+        let cardPresentations = TranscriptCardPresentations(
+            tools: allTools,
+            groups: allGroups,
+            nodeRevisions: allNodeRevisions,
+            coldToolIDs: coldToolIDs,
+            coldGroupIDs: coldGroupIDs)
+
+        // A row that is cold in this pass has a weight that will change once it is warm, so the
+        // newly sealed rows join the cached prefix only once they are not cold. Until then they
+        // stay in the work region, which costs nothing but a repeat of their own few rows.
+        let commits = !textOnly && !Self.containsColdPresentation(
+            newlySealedFinal, toolIDs: coldToolIDs, groupIDs: coldGroupIDs)
+        let committedRows = sealedPostPass.items.count + (commits ? newlySealedFinal.count : 0)
+
+        // All variants consume this exact projection. Only the text baseline derives a smaller
+        // presentation list; production/skeleton/generic retain identical row identities. (The
+        // text baseline never commits, so its prefix is empty and its rows are all work rows.)
+        let projectedItems = sealedPostPass.items + workItems
+        let items = textOnly
+            ? projectedItems.filter(TranscriptRow.isTextOnlyBenchmarkItem) : projectedItems
+        let markdownState: TranscriptRenderCost.MarkdownCacheState = markdownCacheWarm ? .warm : .cold
+        let costNewlySealed = textOnly
+            ? newlySealedFinal.filter(TranscriptRow.isTextOnlyBenchmarkItem) : newlySealedFinal
+        let costTail = textOnly
+            ? tailFinal.filter(TranscriptRow.isTextOnlyBenchmarkItem) : tailFinal
+        let newlySealedCost = costNewlySealed.isEmpty
+            ? TranscriptRenderCost.empty
+            : renderCostBuilder.update(
+                items: costNewlySealed, cardPresentations: cardPresentations,
+                markdownCacheState: markdownState)
+        let tailCost = renderCostBuilder.update(
+            items: costTail, cardPresentations: cardPresentations,
+            markdownCacheState: markdownState)
+        let prefixCost = costNewlySealed.isEmpty
+            ? sealedPostPass.cost
+            : Self.merged(sealedPostPass.cost, newlySealedCost, markdownCacheState: markdownState)
+        let renderCost = Self.merged(prefixCost, tailCost, markdownCacheState: markdownState)
         if renderCost.shouldVirtualize { hasVirtualized = true }
         let usesVirtualizedLayout = hasVirtualized
         let segments = segmenter.update(rowWeights: renderCost.rowWeights)
-        let segmentContentRevisions = TranscriptRenderSegmentContentRevision.make(
-            segments: segments,
-            items: result.items,
-            cardPresentations: cardPresentations,
-            lockLines: result.lockLines)
-        var liveEstimateIdentities = Set<TranscriptRenderSegmentIdentity>()
-        let tailID = segments.last?.id
+
+        // A segment wholly inside the committed prefix keeps its revision and estimate as long as
+        // its row range is the same: its rows, their presentations and the lock token are fixed.
+        var segmentContentRevisions: [Int: UInt64] = [:]
+        segmentContentRevisions.reserveCapacity(segments.count)
+        var uncachedRevisionSegments: [TranscriptRenderSegment] = []
+        for segment in segments {
+            if segment.range.upperBound <= committedRows,
+               let cached = sealedPostPass.segmentRevisions[segment.id],
+               cached.range == segment.range
+            {
+                segmentContentRevisions[segment.id] = cached.value
+            } else {
+                uncachedRevisionSegments.append(segment)
+            }
+        }
+        if !uncachedRevisionSegments.isEmpty {
+            let computed = TranscriptRenderSegmentContentRevision.make(
+                segments: uncachedRevisionSegments,
+                items: items,
+                cardPresentations: cardPresentations,
+                lockLines: lockLines)
+            for (id, revision) in computed { segmentContentRevisions[id] = revision }
+        }
         var segmentEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
         segmentEstimates.reserveCapacity(segments.count)
+        var measuredEstimates: [Int: SegmentCacheEntry<TranscriptRenderSegmentEstimate>] = [:]
         for (ordinal, segment) in segments.enumerated() {
             if ordinal.isMultiple(of: 64), Task.isCancelled { return nil }
-            let slice = result.items[segment.range]
-            let identity = TranscriptRenderSegmentIdentity(
-                lowerBound: segment.range.lowerBound,
-                rowCount: segment.length,
-                firstItemID: slice.first?.id ?? "",
-                lastItemID: slice.last?.id ?? "")
-            liveEstimateIdentities.insert(identity)
-            let estimate: TranscriptRenderSegmentEstimate
-            if segment.id != tailID, let cached = estimateCache[identity] {
-                estimate = cached
-            } else {
-                estimate = TranscriptRenderSegmentEstimate.measure(slice)
-                estimateCache[identity] = estimate
+            let isPrefixSegment = segment.range.upperBound <= committedRows
+            if isPrefixSegment,
+               let cached = sealedPostPass.segmentEstimates[segment.id],
+               cached.range == segment.range
+            {
+                segmentEstimates[segment.id] = cached.value
+                continue
             }
+            let estimate = TranscriptRenderSegmentEstimate.measure(items[segment.range])
             segmentEstimates[segment.id] = estimate
+            if isPrefixSegment {
+                measuredEstimates[segment.id] = SegmentCacheEntry(
+                    range: segment.range, value: estimate)
+            }
         }
-        estimateCache = estimateCache.filter { liveEstimateIdentities.contains($0.key) }
-        guard !Task.isCancelled else { return nil }
-        let metadata = Self.metadata(in: projectionEvents, seededBy: settledMetadata)
         guard !Task.isCancelled else { return nil }
 
-        let parts = (ContinuousClock.now - started).components
-        let milliseconds = Double(parts.seconds) * 1_000
-            + Double(parts.attoseconds) / 1_000_000_000_000_000
+        // Header facts fold left, so the sealed events' result is the seed for the tail's.
+        let newlySealedMetadata = seal.sealedEvents > plan.reusedEvents
+            ? Self.metadata(
+                in: projectionEvents[plan.reusedEvents..<seal.sealedEvents],
+                seededBy: sealedPostPass.metadata)
+            : sealedPostPass.metadata
+        let metadata = Self.metadata(
+            in: projectionEvents[seal.sealedEvents...], seededBy: newlySealedMetadata)
+        guard !Task.isCancelled else { return nil }
+
+        // Nothing past this point can abandon the pass, so the cached prefix is only ever
+        // advanced by a pass that completed.
+        if commits {
+            for event in projectionEvents[plan.reusedEvents..<seal.sealedEvents] {
+                if Self.carriesOrchestraExchange(
+                    event, callIDs: &sealedPostPass.orchestraCallIDs)
+                {
+                    sealedPostPass.orchestraEvents.append(event)
+                }
+            }
+            Self.absorbPresentations(
+                of: newlySealedFinal, from: builtCards, into: &sealedPostPass)
+            sealedPostPass.items.append(contentsOf: newlySealedFinal)
+            sealedPostPass.rows = seal.sealedRows
+            sealedPostPass.events = seal.sealedEvents
+            sealedPostPass.authResolvedSeq = prefixAuthSeq
+            sealedPostPass.appliedResolvedSeq = resolvedSeq
+            sealedPostPass.cost = prefixCost
+            sealedPostPass.metadata = newlySealedMetadata
+            for segment in uncachedRevisionSegments where segment.range.upperBound <= committedRows {
+                if let revision = segmentContentRevisions[segment.id] {
+                    sealedPostPass.segmentRevisions[segment.id] = SegmentCacheEntry(
+                        range: segment.range, value: revision)
+                }
+            }
+            sealedPostPass.segmentEstimates.merge(measuredEstimates) { _, new in new }
+            sealedCursor.commit(seal)
+        } else if textOnly {
+            resetSealedPostPass()
+        }
+        lastCardPresentations = cardPresentations
+        lastCardRoots = (worktreeRoot, projectRoot)
+
+        #if DEBUG
+        if Self.verifiesIncrementalPostPass {
+            verifyAgainstFullPass(
+                projected: projected.items, lockLines: lockLines, events: projectionEvents,
+                showDebug: showDebug, showLock: showLock, worktreeRoot: worktreeRoot,
+                projectRoot: projectRoot, markdownCacheWarm: markdownCacheWarm,
+                textOnly: textOnly, items: items, cardPresentations: cardPresentations,
+                renderCost: renderCost, segments: segments,
+                segmentContentRevisions: segmentContentRevisions,
+                segmentEstimates: segmentEstimates, metadata: metadata)
+        }
+        #endif
+
+        let postPassMilliseconds = Self.milliseconds(ContinuousClock.now - postPassStarted)
+        let milliseconds = Self.milliseconds(ContinuousClock.now - started)
         if milliseconds >= 50 {
             logger.notice(
-                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(seal.sealedRows) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         } else {
             logger.debug(
-                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(result.items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(seal.sealedRows) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
         }
         let shapeStarted = ContinuousClock.now
         let benchmarkStatistics = benchmark.isEnabled
@@ -4821,24 +5071,270 @@ actor TranscriptProjectionWorker {
             : nil
         guard !Task.isCancelled else { return nil }
         if let stats = benchmarkStatistics {
-            let shapeParts = (ContinuousClock.now - shapeStarted).components
-            let shapeMilliseconds = Double(shapeParts.seconds) * 1_000
-                + Double(shapeParts.attoseconds) / 1_000_000_000_000_000
+            let shapeMilliseconds = Self.milliseconds(ContinuousClock.now - shapeStarted)
             logger.info(
-                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(result.items.count) virtualized=\(usesVirtualizedLayout) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) markdown_cache=\(renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
+                "benchmark_shape variant=\(benchmark.variant.rawValue, privacy: .public) events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) projected_rows=\(stats.topLevelRowCount) rendered_rows=\(items.count) virtualized=\(usesVirtualizedLayout) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) markdown_cache=\(renderCost.markdownCacheState.rawValue, privacy: .public) presentation_misses=\(renderCost.coldPresentationCount) nested_children=\(stats.nestedChildCount) max_depth=\(stats.maximumNestedDepth) tool_calls=\(stats.toolCallCount) max_group=\(stats.maximumGroupSize) visible_markdown_bytes=\(stats.visibleMarkdownBytes) shape_elapsed_ms=\(shapeMilliseconds, format: .fixed(precision: 1)) card_kinds=\(stats.cardKindSummary, privacy: .public)")
         }
         return Output(
-            items: result.items,
+            items: items,
             segments: segments,
             segmentContentRevisions: segmentContentRevisions,
             segmentEstimates: segmentEstimates,
-            lockLines: result.lockLines,
+            lockLines: lockLines,
             cardPresentations: cardPresentations,
             renderCost: renderCost,
             usesVirtualizedLayout: usesVirtualizedLayout,
             metadata: metadata,
             benchmarkStatistics: benchmarkStatistics)
     }
+
+    private func resetSealedPostPass() {
+        sealedCursor.invalidate()
+        sealedPostPass = SealedPostPass()
+        // A fresh prefix folds the events from the start, from the settled seed's totals.
+        sealedPostPass.metadata = settledMetadata
+    }
+
+    /// Logs, once per outcome change (so about once per chat), whether this chat's projection was
+    /// seeded. The store logs why a seed was *not* loaded (`settled_seed ... source=live`); this is
+    /// the projection's side: the seed it was handed, or that advanced detail withheld it.
+    private func noteSeedOutcome(
+        settledHistory: TranscriptRenderIndex.SettledHistory?, showDebug: Bool, session: String
+    ) {
+        let outcome: TranscriptRenderIndex.SettledSeedOutcome
+        if let settledHistory {
+            outcome = .used(settledEvents: settledHistory.events.count)
+        } else if showDebug {
+            outcome = .debugSuppressed
+        } else {
+            return
+        }
+        guard outcome != loggedSeedOutcome else { return }
+        loggedSeedOutcome = outcome
+        TranscriptRenderIndex.logSeedOutcome(outcome, session: session, source: "projection")
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Double {
+        let parts = duration.components
+        return Double(parts.seconds) * 1_000
+            + Double(parts.attoseconds) / 1_000_000_000_000_000
+    }
+
+    /// Stands in for the lock lines in `PostPassKey`: the hash `TranscriptRenderSegmentContentRevision`
+    /// folds into every segment, taken from a segment with no rows.
+    private static func lockToken(_ lockLines: [String: [NoteLock]]) -> UInt64 {
+        guard !lockLines.isEmpty else { return 0 }
+        return TranscriptRenderSegmentContentRevision.make(
+            segments: [TranscriptRenderSegment(range: 0..<0)],
+            items: [],
+            cardPresentations: .empty,
+            lockLines: lockLines)[0] ?? 0
+    }
+
+    /// The newest sign-in completion among `rows`, no older than `seed`
+    /// (`TranscriptRow.hidingResolvedAuthArtifacts`'s first loop).
+    private static func latestAuthResolution(
+        _ seed: UInt64?, in rows: [TranscriptItem]
+    ) -> UInt64? {
+        var resolved = seed
+        for item in rows {
+            guard case .event(let event) = item, case .note(let note) = event.kind,
+                  TranscriptRow.isAuthResolvedNote(note.text)
+            else { continue }
+            resolved = max(resolved ?? UInt64.min, event.seq)
+        }
+        return resolved
+    }
+
+    /// `TranscriptRow.hidingResolvedAuthArtifacts`'s filter against an externally known newest
+    /// sign-in completion. Must stay in step with it; `verifyAgainstFullPass` checks that it does.
+    private static func withoutResolvedAuthArtifacts(
+        _ rows: [TranscriptItem], resolvedSeq: UInt64?
+    ) -> [TranscriptItem] {
+        guard let resolvedSeq else { return rows }
+        return rows.filter { item in
+            guard case .event(let event) = item, event.seq < resolvedSeq else { return true }
+            if case .note(let note) = event.kind,
+               note.text.range(of: "sign-in in your browser", options: .caseInsensitive) != nil {
+                return false
+            }
+            return !TranscriptRow.isAuthPromptEvent(event.kind)
+        }
+    }
+
+    private static func containsColdPresentation(
+        _ rows: [TranscriptItem], toolIDs: Set<String>, groupIDs: Set<String>
+    ) -> Bool {
+        guard !toolIDs.isEmpty || !groupIDs.isEmpty else { return false }
+        func isCold(_ item: TranscriptItem) -> Bool {
+            switch item {
+            case .tool(_, let call, _, _, let children):
+                return toolIDs.contains(call.toolCallID) || children.contains(where: isCold)
+            case .toolGroup(let id, _, let entries):
+                if groupIDs.contains(id) { return true }
+                return entries.contains { entry in
+                    toolIDs.contains(entry.call.toolCallID) || entry.children.contains(where: isCold)
+                }
+            case .event, .assistant, .thinking, .thinkingTokens:
+                return false
+            }
+        }
+        return rows.contains(where: isCold)
+    }
+
+    /// Copies the presentations `rows` own (their nodes, tool cards and groups, descendants
+    /// included) from one build into the cached prefix.
+    private static func absorbPresentations(
+        of rows: [TranscriptItem],
+        from cards: TranscriptCardPresentations,
+        into prefix: inout SealedPostPass
+    ) {
+        func absorb(_ item: TranscriptItem) {
+            prefix.nodeRevisions[item.id] = cards.nodeRevisions[item.id]
+            switch item {
+            case .tool(_, let call, _, _, let children):
+                prefix.tools[call.toolCallID] = cards.tools[call.toolCallID]
+                children.forEach(absorb)
+            case .toolGroup(let id, _, let entries):
+                prefix.groups[id] = cards.groups[id]
+                for entry in entries {
+                    prefix.tools[entry.call.toolCallID] = cards.tools[entry.call.toolCallID]
+                    entry.children.forEach(absorb)
+                }
+            case .event, .assistant, .thinking, .thinkingTokens:
+                break
+            }
+        }
+        rows.forEach(absorb)
+    }
+
+    /// Whether the card builder's reply-question pairing needs `event` from a sealed region: the
+    /// supervise and reply calls and their results (see `orchestraReplyQuestions`).
+    private static func carriesOrchestraExchange(
+        _ event: AgentEvent, callIDs: inout Set<String>
+    ) -> Bool {
+        switch event.kind {
+        case .toolCallStarted(let call), .toolCallCompleted(let call):
+            let name = SandboxToolDisplay.bareName(call.name)
+            guard name == MCPApprovalServer.orchestraReplyToWorkerToolName
+                || name == MCPApprovalServer.orchestraSuperviseToolName
+            else { return false }
+            callIDs.insert(call.toolCallID)
+            return true
+        case .toolResult(let result):
+            return callIDs.contains(result.toolCallID)
+        default:
+            return false
+        }
+    }
+
+    /// Row-wise sums and maxima: exactly what `TranscriptRenderCostBuilder` accumulates, so a
+    /// prefix's cost plus the work rows' cost is the whole list's.
+    private static func merged(
+        _ lhs: TranscriptRenderCost, _ rhs: TranscriptRenderCost,
+        markdownCacheState: TranscriptRenderCost.MarkdownCacheState
+    ) -> TranscriptRenderCost {
+        TranscriptRenderCost(
+            topLevelRowCount: lhs.topLevelRowCount + rhs.topLevelRowCount,
+            totalWeight: lhs.totalWeight + rhs.totalWeight,
+            maximumRowWeight: max(lhs.maximumRowWeight, rhs.maximumRowWeight),
+            rowWeights: lhs.rowWeights + rhs.rowWeights,
+            markdownBytes: lhs.markdownBytes + rhs.markdownBytes,
+            markdownBlockCount: lhs.markdownBlockCount + rhs.markdownBlockCount,
+            toolGroupCallCount: lhs.toolGroupCallCount + rhs.toolGroupCallCount,
+            orchestrationWorkerCount: lhs.orchestrationWorkerCount + rhs.orchestrationWorkerCount,
+            nestedDescendantCount: lhs.nestedDescendantCount + rhs.nestedDescendantCount,
+            maximumNestedDepth: max(lhs.maximumNestedDepth, rhs.maximumNestedDepth),
+            specialCardWeight: lhs.specialCardWeight + rhs.specialCardWeight,
+            coldPresentationCount: lhs.coldPresentationCount + rhs.coldPresentationCount,
+            markdownCacheState: markdownCacheState)
+    }
+
+    #if DEBUG
+    /// Opt-in (`NUCLEIC_VERIFY_INCREMENTAL_POST_PASS=1`, Debug builds only) check that the
+    /// incremental post-passes equal the original whole-list passes: a reference pipeline with its
+    /// own builders re-runs every pass over the full list each update and the two are compared.
+    private static let verifiesIncrementalPostPass =
+        ProcessInfo.processInfo.environment["NUCLEIC_VERIFY_INCREMENTAL_POST_PASS"] == "1"
+    private var referenceCards = TranscriptCardPresentationBuilder()
+    private var referenceCost = TranscriptRenderCostBuilder()
+    private var referenceSegmenter = TranscriptRenderSegmenter()
+    private var referenceHasVirtualized = false
+
+    private func verifyAgainstFullPass(
+        projected: [TranscriptItem],
+        lockLines: [String: [NoteLock]],
+        events: [AgentEvent],
+        showDebug: Bool,
+        showLock: Bool,
+        worktreeRoot: String?,
+        projectRoot: String?,
+        markdownCacheWarm: Bool,
+        textOnly: Bool,
+        items: [TranscriptItem],
+        cardPresentations: TranscriptCardPresentations,
+        renderCost: TranscriptRenderCost,
+        segments: [TranscriptRenderSegment],
+        segmentContentRevisions: [Int: UInt64],
+        segmentEstimates: [Int: TranscriptRenderSegmentEstimate],
+        metadata: TranscriptProjectionMetadata
+    ) {
+        var rows = projected
+        if !showDebug { rows = TranscriptProjection.hidingAdvancedDetail(in: rows) }
+        if !showLock { rows = rows.filter { !$0.isLockEvent } }
+        rows = TranscriptRow.hidingResolvedAuthArtifacts(rows)
+        let cards = referenceCards.update(
+            items: rows, events: events, worktreeRoot: worktreeRoot,
+            projectRoot: projectRoot, lockLines: lockLines)
+        let costRows = textOnly ? rows.filter(TranscriptRow.isTextOnlyBenchmarkItem) : rows
+        let cost = referenceCost.update(
+            items: costRows, cardPresentations: cards,
+            markdownCacheState: markdownCacheWarm ? .warm : .cold)
+        if cost.shouldVirtualize { referenceHasVirtualized = true }
+        let referenceSegments = referenceSegmenter.update(rowWeights: cost.rowWeights)
+        let referenceRevisions = TranscriptRenderSegmentContentRevision.make(
+            segments: referenceSegments, items: costRows, cardPresentations: cards,
+            lockLines: lockLines)
+        var referenceEstimates: [Int: TranscriptRenderSegmentEstimate] = [:]
+        for segment in referenceSegments {
+            referenceEstimates[segment.id] = TranscriptRenderSegmentEstimate.measure(
+                costRows[segment.range])
+        }
+        let referenceMetadata = Self.metadata(in: events, seededBy: settledMetadata)
+
+        var mismatches: [String] = []
+        if items.map(\.id) != costRows.map(\.id) { mismatches.append("items") }
+        if cardPresentations.nodeRevisions != cards.nodeRevisions { mismatches.append("nodeRevisions") }
+        if cardPresentations.tools.mapValues(\.revision) != cards.tools.mapValues(\.revision) {
+            mismatches.append("tools")
+        }
+        if cardPresentations.groups.mapValues(\.revision) != cards.groups.mapValues(\.revision) {
+            mismatches.append("groups")
+        }
+        if cardPresentations.coldToolIDs != cards.coldToolIDs { mismatches.append("coldTools") }
+        if cardPresentations.coldGroupIDs != cards.coldGroupIDs { mismatches.append("coldGroups") }
+        if renderCost != cost { mismatches.append("renderCost") }
+        if hasVirtualized != referenceHasVirtualized { mismatches.append("virtualized") }
+        if segments != referenceSegments { mismatches.append("segments") }
+        if segmentContentRevisions != referenceRevisions { mismatches.append("segmentRevisions") }
+        if segmentEstimates != referenceEstimates { mismatches.append("segmentEstimates") }
+        if metadata.hasResponse != referenceMetadata.hasResponse
+            || metadata.sessionTokens != referenceMetadata.sessionTokens
+            || metadata.contextInputTokens != referenceMetadata.contextInputTokens
+            || metadata.currentTurnStart != referenceMetadata.currentTurnStart
+            || metadata.lastRunDurationMs != referenceMetadata.lastRunDurationMs
+        {
+            mismatches.append("metadata")
+        }
+        guard mismatches.isEmpty else {
+            let fields = mismatches.joined(separator: ",")
+            logger.fault(
+                "post_pass_mismatch fields=\(fields, privacy: .public) rows=\(items.count) events=\(events.count)")
+            assertionFailure("incremental post-pass diverged from the full pass: \(fields)")
+            return
+        }
+    }
+    #endif
 
     /// Header/summary facts formerly rediscovered by several whole-event-array scans on every
     /// SwiftUI body evaluation. Fold them once beside projection so long histories never leak an
@@ -4856,9 +5352,9 @@ actor TranscriptProjectionWorker {
         return lower
     }
 
-    private static func metadata(
-        in events: [AgentEvent], seededBy seed: TranscriptProjectionMetadata = .empty
-    ) -> TranscriptProjectionMetadata {
+    private static func metadata<Events: Sequence>(
+        in events: Events, seededBy seed: TranscriptProjectionMetadata = .empty
+    ) -> TranscriptProjectionMetadata where Events.Element == AgentEvent {
         var hasResponse = seed.hasResponse
         var tokenTotal = seed.sessionTokens ?? 0
         var sawTokens = seed.sessionTokens != nil
@@ -5057,6 +5553,7 @@ private struct TranscriptRenderSegmentView: View, Equatable {
     }
 
     var body: some View {
+        let _ = UIUpdateCounters.hit(.transcriptSegmentBody)
         VStack(alignment: .leading, spacing: 6) {
             ForEach(items) { item in
                 transcriptRow(item)
@@ -6643,7 +7140,10 @@ private struct ApprovalDetailBox: View {
         // Until the first measurement lands, show the content at full height so it
         // never flashes as a zero-height sliver.
         .frame(height: contentHeight == 0 ? nil : min(contentHeight, maxHeight))
-        .onPreferenceChange(ApprovalDetailHeightKey.self) { contentHeight = $0 }
+        // ui-s2 item 2: compare before assigning, as the composer geometry writes do.
+        .onPreferenceChange(ApprovalDetailHeightKey.self) { height in
+            if UIUpdateCounters.changed(contentHeight, height) { contentHeight = height }
+        }
         .background(palette.attention.opacity(0.06), in: .rect(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(palette.attention.opacity(0.15), lineWidth: 1))
     }
@@ -6694,7 +7194,11 @@ struct BoundedComposerReveal: ViewModifier {
         // overflow together, open at that actionable end while still allowing upward scrolling.
         .defaultScrollAnchor(.bottom)
         .scrollBounceBehavior(.basedOnSize)
-        .onPreferenceChange(ComposerRevealContentHeightKey.self) { contentHeight = $0 }
+        // ui-s2 item 2: an unchanged measurement must not rewrite the height that drives the
+        // `.animation(animation, value: contentHeight)` above.
+        .onPreferenceChange(ComposerRevealContentHeightKey.self) { height in
+            if UIUpdateCounters.changed(contentHeight, height) { contentHeight = height }
+        }
         // ScrollView supplies the overflow clipping itself. Keeping the popup out of an alpha
         // mask is important: masking rasterizes the whole subtree and softens glyphs even when
         // the fade has zero depth and the card is sitting still.

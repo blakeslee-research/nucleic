@@ -1249,6 +1249,14 @@ public actor HydrangeaSnapshotter {
             default: true
             }
         }
+
+        /// A decline that is a steady-state answer rather than an event: the chain is simply below
+        /// the savings floor, and every new head of a chain that stays small repeats it. Worth a
+        /// line now and then (rate-limited by the caller), not one per head.
+        public var isRoutine: Bool {
+            if case .belowMinimum = self { return true }
+            return false
+        }
     }
 
     public enum HistoryCompactionOutcome: Sendable, Equatable {

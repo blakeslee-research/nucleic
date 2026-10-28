@@ -144,10 +144,14 @@ extension AppStore {
 
     /// The platform source for this host's power, lid, heat and disk (R2, R3). Tests that fake the
     /// node's dependencies do not read the machine they run on, so they get no source unless they
-    /// install one.
+    /// install one. Neither does a store built inside an `AppStoreTestScope`: the Darwin source owns
+    /// an IOKit thread, a path monitor and a disk timer that only its deinit stops, and a test store
+    /// is never released (`stopForTesting` leaves the node alone), so each one leaked them for the
+    /// rest of the test process.
     func hydrangeaHostConditionSource() -> (any HydrangeaHostConditionSource)? {
         if let override = Self.hydrangeaHostConditionSourceOverride { return override(self) }
         guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return nil }
+        guard AppStoreTestScope.current == nil else { return nil }
         return HydrangeaHostSensing.makeDefaultSource(dataRoot: hydrangeaDurabilityStoreRoot)
     }
 

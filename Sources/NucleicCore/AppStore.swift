@@ -2426,8 +2426,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored public let projectionStore = HydrangeaProjectionStore()
     /// L1: the schema-blind transcript store the open chat's content is folded from.
     @ObservationIgnored public let projectionContentStore = HydrangeaSessionContentStore()
-    /// L2: the product fold, with its incremental content cache.
+    /// L2: the product fold, with its incremental content cache. Content is folded here on the
+    /// main actor; rows are folded only by `projectionFoldActor`, which owns this engine's memo
+    /// (`projectionEngine.foldMemo` stays readable for its statistics).
     @ObservationIgnored let projectionEngine = NucleicProjectionEngine()
+    /// L2, off the main actor: the session-list fold. One running fold plus the newest pending
+    /// inputs; results come back to `projectionPublish` for generation-checked publication.
+    /// `var` so a test can install one with hooks before the projection starts.
+    @ObservationIgnored lazy var projectionFoldActor = NucleicProjectionFoldActor(
+        engine: projectionEngine,
+        hooks: NucleicProjectionFoldActor.Hooks(clock: { ContinuousClock.now }))
     /// Viewer-only state the wire never carries (unseen dot, keywords, answered approvals).
     @ObservationIgnored var projectionOverlays = NucleicViewerOverlayStore()
     /// The memoised result of `projectionOverlaySnapshot()` and the inputs it was derived from.
@@ -2470,11 +2478,46 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionContentObserverTask: Task<Void, Never>?
     @ObservationIgnored var projectionFoldScheduled = false
     @ObservationIgnored var projectionFoldDeferred = false
-    /// The scheduled fold's task, so a caller that must not return until its rows are *published*
-    /// can await the coalesced fold rather than forcing its own. Deliberately never cleared: the
-    /// scheduled flag is lowered before `projectionPublish()` runs, so a newer fold can be
-    /// scheduled while an older task is still finishing, and a finished task awaits instantly.
+    /// The scheduled fold's task. Deliberately never cleared: the scheduled flag is lowered
+    /// before `projectionPublish()` runs, so a newer fold can be scheduled while an older task is
+    /// still finishing, and a finished task awaits instantly. Publication waiters no longer await
+    /// it (it may be pacing a stream); they flush through `projectionPublish(.waiter)`.
     @ObservationIgnored var projectionPendingFoldTask: Task<Void, Never>?
+    /// Set by an immediate trigger; cuts the scheduled fold's cadence wait short.
+    @ObservationIgnored var projectionFoldFlushRequested = false
+    /// The trigger (merged across coalesced requests) and request time of the scheduled fold.
+    @ObservationIgnored var projectionFoldScheduledTrigger: NucleicProjectionFoldTrigger?
+    @ObservationIgnored var projectionFoldScheduledAt: ContinuousClock.Instant?
+    /// Resumes a scheduled fold sleeping out the streaming cadence.
+    @ObservationIgnored var projectionFoldCadenceWake: CheckedContinuation<Void, Never>?
+    /// When the last fold request was handed to the actor — the cadence is measured from here.
+    @ObservationIgnored var projectionLastFoldSubmittedAt: ContinuousClock.Instant?
+    /// Streaming folds start at least this far apart. A test may shorten or lengthen it.
+    @ObservationIgnored var projectionFoldMinimumInterval =
+        NucleicProjectionFoldCadence.minimumStreamingInterval
+    /// Generations: issued to every request handed to the actor, accepted for the newest result
+    /// published (an older result arriving later is stale), and settled for the newest result
+    /// that came back at all — publication waiters resolve against the last.
+    @ObservationIgnored var projectionFoldGeneration: UInt64 = 0
+    @ObservationIgnored var projectionAcceptedFoldGeneration: UInt64 = 0
+    @ObservationIgnored var projectionSettledFoldGeneration: UInt64 = 0
+    /// Requests awaiting the fold actor right now (running or pending there).
+    @ObservationIgnored var projectionFoldsInFlight = 0
+    /// Callers whose request was superseded, waiting for a newer generation to settle.
+    @ObservationIgnored var projectionPublicationWaiters:
+        [(generation: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+    @ObservationIgnored var projectionFoldTelemetry = NucleicProjectionFoldTelemetry(
+        sink: AppStore.projectionFoldLogSink)
+    /// Fold timings go to the transcript projection's `transcript-performance` category.
+    nonisolated static let projectionFoldLog = Logger(
+        subsystem: "com.nucleic", category: "transcript-performance")
+    nonisolated static let projectionFoldLogSink: NucleicProjectionFoldTelemetry.Sink = {
+        level, line in
+        switch level {
+        case .debug: AppStore.projectionFoldLog.debug("\(line(), privacy: .public)")
+        case .notice: AppStore.projectionFoldLog.notice("\(line(), privacy: .public)")
+        }
+    }
     /// FIFO tail and monotonically increasing sequence for local loopback application.
     @ObservationIgnored var projectionLocalApplicationTask: Task<Void, Never>?
     @ObservationIgnored var projectionLocalApplicationSequence: UInt64 = 0
@@ -2509,7 +2552,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionMeshDeadlocks: Set<SessionID> = []
 
     /// L2: the whole viewer surface — every host's projects, session rows, worker trees,
-    /// approvals and update-required entries. Written only by `projectionPublish()`.
+    /// approvals and update-required entries. Folded by `projectionFoldActor`, off the main
+    /// actor; assigned only by `projectionPublish()` and a rebind's staged publication.
     ///
     /// Hand-rolled accessors rather than a macro-tracked stored property, on purpose. `@Observable`
     /// compares the old and new value of an `Equatable` property on every set to decide whether to
@@ -2539,6 +2583,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var projectionLastFoldInputs: ProjectionFoldInputs?
     /// Folds actually performed. Tests pin a redundant publish at zero additional folds.
     @ObservationIgnored var projectionFoldCount = 0
+
+    /// What the Sessions tab draws from `projection`, as a comparable value (see
+    /// `AppStore+SidebarPresentation.swift`). The sidebar reads this instead of `projection`: it is
+    /// derived when a fold is published and assigned only when it differs from the published one,
+    /// so a fold that changed nothing a sidebar row draws — a streamed prose event moves `lastSeq`
+    /// and `updatedAt` and nothing else — invalidates no sidebar view.
+    ///
+    /// Hand-rolled accessors for the same reason as `projection`: the macro's synthesized
+    /// comparison would walk every row again on the set the caller has just proved is a change.
+    /// The first read derives it in place (untracked), so a view never sees a placeholder.
+    public internal(set) var sidebarPresentation: SidebarPresentationSnapshot {
+        get {
+            if !sidebarPresentationDerived { deriveInitialSidebarPresentation() }
+            access(keyPath: \.sidebarPresentation)
+            return sidebarPresentationStorage
+        }
+        set {
+            withMutation(keyPath: \.sidebarPresentation) { sidebarPresentationStorage = newValue }
+        }
+    }
+    @ObservationIgnored var sidebarPresentationStorage: SidebarPresentationSnapshot = .empty
+    /// Per-session answers the detail view took from `projection` (Control projects, a worker's
+    /// parent chat), derived and assigned beside `sidebarPresentation` under the same rule.
+    public internal(set) var projectionLookups: SidebarProjectionLookups {
+        get {
+            if !sidebarPresentationDerived { deriveInitialSidebarPresentation() }
+            access(keyPath: \.projectionLookups)
+            return projectionLookupsStorage
+        }
+        set {
+            withMutation(keyPath: \.projectionLookups) { projectionLookupsStorage = newValue }
+        }
+    }
+    @ObservationIgnored var projectionLookupsStorage: SidebarProjectionLookups = .empty
+    /// Whether either value above has been derived at least once.
+    @ObservationIgnored var sidebarPresentationDerived = false
+    /// Snapshot assignments performed. A fold that only moves `lastSeq` leaves it where it was;
+    /// tests pin that against `projectionFoldCount`.
+    @ObservationIgnored var sidebarPresentationAssignments = 0
+    /// Whether a one-shot observation of the derivation's other inputs is live.
+    @ObservationIgnored var sidebarPresentationTrackingArmed = false
+    @ObservationIgnored var sidebarPresentationLastRefreshAt: ContinuousClock.Instant?
+    @ObservationIgnored var sidebarPresentationTrailingRefresh: Task<Void, Never>?
 
     /// The open chat's folded transcript, or `nil` when nothing is open. Fed incrementally from
     /// the content store for local and remote chats alike. Same hand-rolled accessors as
@@ -12976,7 +13063,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         async let hydrangea = hydrangeaStoreSnapshot()
         let (freshControl, freshHydrangea) = await (control, hydrangea)
         if systemsControlSnapshot != freshControl { systemsControlSnapshot = freshControl }
-        systemsHydrangeaSnapshot = freshHydrangea
+        // Equality-gated like the control snapshot: this runs every 2 s while the pane is visible,
+        // and an unconditional write to an `@Observable` property redraws its readers even when
+        // nothing the snapshot reports has changed.
+        if systemsHydrangeaSnapshot != freshHydrangea { systemsHydrangeaSnapshot = freshHydrangea }
     }
 
     /// Refresh the cached per-container resource samples off the snapshot's critical path. The
@@ -19419,19 +19509,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // P5 for a chat whose controller already exists (a running or recovered session): the
         // cold-open preview is the only other place a settled prefix is read, and it never runs
         // when a controller is live — so without this a running chat projects from event 0 every
-        // time (`settled_events=0`). A miss is an ordinary cache miss, never an error.
-        if openTranscriptSettledHistory == nil, TranscriptRenderIndex.settledHistoryEnabled {
-            let transcriptURL = URL(fileURLWithPath: snapshot.session.transcriptPath)
-            let liveSettled = await Task.detached(priority: .userInitiated) {
-                try? TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
-                    .readSettledHistory(coveredBy: events)
-            }.value
-            guard !Task.isCancelled, sessionID == openSessionID else { return }
-            // Installed in the same main-actor turn as the transcript below, so the projection
-            // never sees one without the other.
-            if openTranscriptSettledHistory == nil, let liveSettled {
-                openTranscriptSettledHistory = liveSettled
+        // time (`settled_events=0`). A miss is an ordinary cache miss, never an error — but it is
+        // classified (`SettledSeedOutcome`) and logged once per open so a soak can tell a missing
+        // sidecar from a stale or rejected one.
+        if openTranscriptSettledHistory == nil {
+            if TranscriptRenderIndex.settledHistoryEnabled {
+                let transcriptURL = URL(fileURLWithPath: snapshot.session.transcriptPath)
+                let load = await Task.detached(priority: .userInitiated) {
+                    TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
+                        .loadSettledSeed(coveredBy: events)
+                }.value
+                guard !Task.isCancelled, sessionID == openSessionID else { return }
+                TranscriptRenderIndex.logSeedOutcome(
+                    load.outcome, session: sessionID.rawValue, source: "live")
+                // Installed in the same main-actor turn as the transcript below, so the
+                // projection never sees one without the other.
+                if openTranscriptSettledHistory == nil, let liveSettled = load.history {
+                    openTranscriptSettledHistory = liveSettled
+                }
+            } else {
+                TranscriptRenderIndex.logSeedOutcome(
+                    .flagDisabled, session: sessionID.rawValue, source: "live")
             }
+        } else if let preseeded = openTranscriptSettledHistory {
+            TranscriptRenderIndex.logSeedOutcome(
+                .used(settledEvents: preseeded.events.count),
+                session: sessionID.rawValue, source: "preview")
         }
         if openTranscriptPreviewSessionID == sessionID {
             // The preview is a chronological tail, not a prefix, so the append-only writer cannot

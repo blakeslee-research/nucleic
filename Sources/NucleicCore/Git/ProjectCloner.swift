@@ -27,10 +27,26 @@ public struct ProjectCloner: Sendable {
     /// Whether `path` lives at or under the Nucleic-Control base directory — i.e. this is a
     /// repo Nucleic manages, not a user-chosen location. Compared in canonical
     /// (symlink-resolved) form so `/Users/me` and `/System/Volumes/Data/Users/me` match.
+    ///
+    /// Answered from ``ProjectControlCache`` — canonicalising costs a filesystem walk per path,
+    /// and this runs from view bodies on the main thread (`Project.isNucleicControlled`). A path
+    /// is resolved once; the entry is invalidated when the control base moves, and by
+    /// ``invalidateControlCache()`` for an in-place symlink retarget the path string can't show.
     public static func isControlled(_ path: String) -> Bool {
-        let canon = GitWorktreeManager.canonical(path)
-        let base = GitWorktreeManager.canonical(controlBase)
-        return canon == base || canon.hasPrefix(base + "/")
+        ProjectControlCache.shared.isControlled(path, controlBase: controlBase)
+    }
+
+    /// Forget every cached answer, so the next ``isControlled(_:)`` re-reads the filesystem. For a
+    /// caller that changed what a path resolves to without changing the path (a retargeted symlink).
+    public static func invalidateControlCache() {
+        ProjectControlCache.shared.invalidateAll()
+    }
+
+    /// The uncached answer — one filesystem canonicalisation of `path` and of the control base.
+    /// For a destructive caller that must not act on a remembered answer.
+    public static func isControlledUncached(_ path: String) -> Bool {
+        ProjectControlCache.evaluate(
+            path: path, controlBase: controlBase, resolve: ProjectControlCache.defaultResolver)
     }
 
     /// Derive a repo folder name from a git URL — the last path component minus a trailing
@@ -161,5 +177,94 @@ public struct ProjectCloner: Sendable {
         } else {
             _ = try? await git.run(["remote", "remove", "origin"], in: clone)
         }
+    }
+}
+
+/// Remembers whether a path lives under the Nucleic-Control base, so `ProjectCloner.isControlled`
+/// — read from SwiftUI bodies via `Project.isNucleicControlled` — never touches the filesystem
+/// after a path's first answer.
+///
+/// Keyed by the path string as given, and valued by the answer from its canonical (symlink-resolved)
+/// form. The control base's own canonical form is resolved once per distinct base string; a change
+/// of base (a different home directory) drops every entry. A project moving changes `rootPath`,
+/// which is a new key, so a stale answer is never read for the new location. What a path string
+/// can't show is a symlink retargeted in place: ``invalidateAll()`` covers that.
+///
+/// The resolver is injectable so a test can count filesystem touches.
+public final class ProjectControlCache: @unchecked Sendable {
+    public typealias Resolver = @Sendable (String) -> String
+
+    public static let defaultResolver: Resolver = { GitWorktreeManager.canonical($0) }
+    public static let shared = ProjectControlCache()
+
+    /// Entries are tiny, but a long-lived process that sees many transient paths shouldn't grow
+    /// without bound. Hitting the cap clears the table; the next answers re-resolve.
+    static let capacity = 4096
+
+    private let lock = NSLock()
+    private let resolve: Resolver
+    private var base: (raw: String, canonical: String)?
+    private var answers: [String: Bool] = [:]
+
+    public init(resolver: @escaping Resolver = ProjectControlCache.defaultResolver) {
+        self.resolve = resolver
+    }
+
+    /// Whether `path` is at or under `controlBase`, compared canonically. Resolves through the
+    /// filesystem only on a miss.
+    public func isControlled(_ path: String, controlBase: String) -> Bool {
+        enum Lookup { case hit(Bool), missBase, missPath(String) }
+        let lookup = lock.withLock { () -> Lookup in
+            guard let base, base.raw == controlBase else { return .missBase }
+            if let answer = answers[path] { return .hit(answer) }
+            return .missPath(base.canonical)
+        }
+        let baseCanonical: String
+        switch lookup {
+        case .hit(let answer):
+            return answer
+        case .missPath(let canonical):
+            baseCanonical = canonical
+        case .missBase:
+            baseCanonical = resolve(controlBase)
+            lock.withLock {
+                base = (controlBase, baseCanonical)
+                answers.removeAll(keepingCapacity: true)
+            }
+        }
+        let answer = Self.compare(canonical: resolve(path), base: baseCanonical)
+        lock.withLock {
+            // Only record against the base it was computed for: a concurrent base change has
+            // already dropped the table.
+            guard base?.raw == controlBase else { return }
+            if answers.count >= Self.capacity { answers.removeAll(keepingCapacity: true) }
+            answers[path] = answer
+        }
+        return answer
+    }
+
+    /// Forget every answer and the resolved base.
+    public func invalidateAll() {
+        lock.withLock {
+            base = nil
+            answers.removeAll()
+        }
+    }
+
+    /// Forget one path's answer — its project moved or a link on it was retargeted.
+    public func invalidate(path: String) {
+        lock.withLock { _ = answers.removeValue(forKey: path) }
+    }
+
+    /// The number of remembered paths (test visibility).
+    var count: Int { lock.withLock { answers.count } }
+
+    /// One uncached evaluation, shared by the cache's miss path semantics.
+    static func evaluate(path: String, controlBase: String, resolve: Resolver) -> Bool {
+        compare(canonical: resolve(path), base: resolve(controlBase))
+    }
+
+    private static func compare(canonical canon: String, base: String) -> Bool {
+        canon == base || canon.hasPrefix(base + "/")
     }
 }

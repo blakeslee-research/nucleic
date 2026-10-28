@@ -78,15 +78,42 @@ public struct NucleicProjection: Sendable, Equatable {
         updateRequiredEntries: [NucleicUpdateRequiredEntry],
         diagnostics: [NucleicFacetDiagnostic]
     ) {
+        var rowsByID = [NucleicProjectionSessionKey: NucleicSessionRow](
+            minimumCapacity: sessionRows.count)
+        for row in sessionRows { rowsByID[row.id] = row }
+        self.init(
+            revision: revision, localHostID: localHostID, hosts: hosts, projects: projects,
+            sessionRows: sessionRows, sessionRowsByID: rowsByID, workerTrees: workerTrees,
+            supervisorRollups: supervisorRollups,
+            presentedApprovalsBySession: presentedApprovalsBySession,
+            openSessions: openSessions, updateRequiredEntries: updateRequiredEntries,
+            diagnostics: diagnostics)
+    }
+
+    /// The memoized fold's spelling: `sessionRowsByID` is the fold memo's merged index, kept equal
+    /// to the index the public `init` would derive from `sessionRows` by updating only the keys of
+    /// the hosts that re-folded (`NucleicProjectionFoldMemoTests` compares the two).
+    init(
+        revision: UInt64,
+        localHostID: String,
+        hosts: [NucleicHostProjection],
+        projects: [NucleicProjectProjection],
+        sessionRows: [NucleicSessionRow],
+        sessionRowsByID: [NucleicProjectionSessionKey: NucleicSessionRow],
+        workerTrees: [NucleicProjectionSessionKey: NucleicWorkerTree],
+        supervisorRollups: [NucleicProjectionSessionKey: NucleicSupervisorRollup],
+        presentedApprovalsBySession:
+            [NucleicProjectionSessionKey: [NucleicPresentedApproval]],
+        openSessions: [NucleicProjectionSessionKey: NucleicOpenSessionProjection],
+        updateRequiredEntries: [NucleicUpdateRequiredEntry],
+        diagnostics: [NucleicFacetDiagnostic]
+    ) {
         self.revision = revision
         self.localHostID = localHostID
         self.hosts = hosts
         self.projects = projects
         self.sessionRows = sessionRows
-        var rowsByID = [NucleicProjectionSessionKey: NucleicSessionRow](
-            minimumCapacity: sessionRows.count)
-        for row in sessionRows { rowsByID[row.id] = row }
-        self.sessionRowsByID = rowsByID
+        self.sessionRowsByID = sessionRowsByID
         self.workerTrees = workerTrees
         self.supervisorRollups = supervisorRollups
         self.presentedApprovalsBySession = presentedApprovalsBySession
@@ -127,9 +154,13 @@ public typealias NucleicUIProjection = NucleicProjection
 
 public enum NucleicProjectionFold {
     /// `memo`, when given, carries each ready host's fold and decoded facets across calls, so an
-    /// unchanged host is reused rather than rebuilt (see `NucleicProjectionFoldMemo` for the key).
-    /// The result is identical with or without it; without it is the reference fold the memo is
-    /// tested against. `workerTreeConstructionObserver` fires only for hosts actually folded.
+    /// unchanged host is reused rather than rebuilt (see `NucleicProjectionFoldMemo` for the key);
+    /// a changed host rebuilds only its changed rows, re-orders only those within its project pools,
+    /// and reuses worker templates whose key is unchanged. The result is identical with or without
+    /// it; without it is the reference fold — every row built, every pool fully sorted, every table
+    /// merged afresh — that the memo is tested against. `workerTreeConstructionObserver` fires once
+    /// per worker-tree template actually built: never for a reused host, and, through the memo,
+    /// never for a template handed back unchanged.
     public static func fold(
         rows: HydrangeaProjectionSnapshot,
         localHostID: String,
@@ -143,6 +174,8 @@ public enum NucleicProjectionFold {
         let overlaySlices = memo?.overlaySlices(overlays)
         let tallySlices = memo?.tallySlices(workerTokenTallies)
         var readyHostIDs: Set<HydrangeaProjectionHostID> = []
+        var readyFolds: [ReadyHostFold] = []
+        var repeatsReadyHost = false
 
         var projectedHosts: [NucleicHostProjection] = []
         var allProjects: [NucleicProjectProjection] = []
@@ -172,7 +205,7 @@ public enum NucleicProjectionFold {
 
             let hostFold: ReadyHostFold
             if let memo {
-                readyHostIDs.insert(host.id)
+                if !readyHostIDs.insert(host.id).inserted { repeatsReadyHost = true }
                 let key = NucleicProjectionFoldMemo.HostKey(
                     host: host,
                     localHostID: localHostID,
@@ -183,40 +216,65 @@ public enum NucleicProjectionFold {
                 } else {
                     var facets: FacetDecoder? = FacetDecoder(
                         hostID: host.id, previous: memo.previousFacets(for: host.id))
+                    var remembered: RememberedRows? = RememberedRows(
+                        previous: memo.previousRows(for: host.id))
                     hostFold = foldReadyHost(
                         host, localHostID: localHostID, overlays: overlays,
                         workerTokenTallies: workerTokenTallies, facets: &facets,
+                        remembered: &remembered, counting: &memo.counting,
                         workerTreeConstructionObserver: workerTreeConstructionObserver)
-                    memo.store(hostFold, for: key, decoder: facets!)
+                    memo.store(
+                        hostFold, for: key, decoder: facets!, rows: remembered!.next!,
+                        delta: remembered!.delta!)
                 }
+                readyFolds.append(hostFold)
             } else {
                 var facets: FacetDecoder?
+                var remembered: RememberedRows?
+                var counting: NucleicProjectionFoldMemo.Instrumentation?
                 hostFold = foldReadyHost(
                     host, localHostID: localHostID, overlays: overlays,
                     workerTokenTallies: workerTokenTallies, facets: &facets,
+                    remembered: &remembered, counting: &counting,
                     workerTreeConstructionObserver: workerTreeConstructionObserver)
+                allWorkerTrees.merge(hostFold.workerTrees) { _, new in new }
+                allRollups.merge(hostFold.rollups) { _, new in new }
+                approvalsBySession.merge(hostFold.approvalsBySession) { _, new in new }
+                allOpenSessions.merge(hostFold.openSessions) { _, new in new }
             }
             projectedHosts.append(hostFold.host)
             allProjects.append(contentsOf: hostFold.projects)
             allRows.append(contentsOf: hostFold.rows)
-            allWorkerTrees.merge(hostFold.workerTrees) { _, new in new }
-            allRollups.merge(hostFold.rollups) { _, new in new }
-            approvalsBySession.merge(hostFold.approvalsBySession) { _, new in new }
-            allOpenSessions.merge(hostFold.openSessions) { _, new in new }
             diagnostics.append(contentsOf: hostFold.diagnostics)
         }
-        memo?.retain(only: readyHostIDs)
 
+        guard let memo else {
+            return NucleicProjection(
+                revision: rows.revision,
+                localHostID: localHostID,
+                hosts: projectedHosts,
+                projects: allProjects,
+                sessionRows: allRows,
+                workerTrees: allWorkerTrees,
+                supervisorRollups: allRollups,
+                presentedApprovalsBySession: approvalsBySession,
+                openSessions: allOpenSessions,
+                updateRequiredEntries: updateRequired,
+                diagnostics: diagnostics)
+        }
+        memo.retain(only: readyHostIDs)
+        let merged = memo.mergedTables(folds: readyFolds, exact: !repeatsReadyHost)
         return NucleicProjection(
             revision: rows.revision,
             localHostID: localHostID,
             hosts: projectedHosts,
             projects: allProjects,
             sessionRows: allRows,
-            workerTrees: allWorkerTrees,
-            supervisorRollups: allRollups,
-            presentedApprovalsBySession: approvalsBySession,
-            openSessions: allOpenSessions,
+            sessionRowsByID: merged.sessionRowsByID,
+            workerTrees: merged.workerTrees,
+            supervisorRollups: merged.rollups,
+            presentedApprovalsBySession: merged.approvalsBySession,
+            openSessions: merged.openSessions,
             updateRequiredEntries: updateRequired,
             diagnostics: diagnostics)
     }
@@ -252,21 +310,26 @@ public enum NucleicProjectionFold {
         let diagnostics: [NucleicFacetDiagnostic]
     }
 
+    /// `remembered` is nil on the reference path. Through the memo it carries the host's previous
+    /// `HostRowState` in and this fold's state and `HostRowDelta` out: rows whose `RowInputs` are
+    /// unchanged are the previous rows, pools change only where rows did, and a worker template
+    /// whose key is unchanged is handed back whole. `counting` is the memo's test instrumentation.
     private static func foldReadyHost(
         _ host: HydrangeaHostProjection,
         localHostID: String,
         overlays: NucleicViewerOverlays,
         workerTokenTallies: [NucleicProjectionSessionKey: Int]?,
         facets facetDecoder: inout FacetDecoder?,
+        remembered: inout RememberedRows?,
+        counting: inout NucleicProjectionFoldMemo.Instrumentation?,
         workerTreeConstructionObserver: ((NucleicProjectionSessionKey) -> Void)?
     ) -> ReadyHostFold {
         let lineage = HostLineageIndex(host: host)
         var diagnostics: [NucleicFacetDiagnostic] = []
+        // A repeated session id keeps its last summary, here and for its row below.
         var facetsByID: [SessionID: NucleicSessionFacet] = [:]
-        var baseRowsByID: [SessionID: NucleicSessionRow] = [:]
+        var summariesByID: [SessionID: SessionSummary] = [:]
         for summary in host.sessions {
-            let key = NucleicProjectionSessionKey(
-                hostID: host.id, sessionID: summary.sessionID)
             let decoded: (value: NucleicSessionFacet?, diagnostic: NucleicFacetDiagnostic?) =
                 facetDecoder?.session(summary)
                 ?? NucleicFacetCodec.decode(
@@ -277,12 +340,8 @@ public enum NucleicProjectionFold {
             if let diagnostic = decoded.diagnostic { diagnostics.append(diagnostic) }
             let facet = summary.appFacets?[NucleicFacetNamespace.session] == nil
                 ? summary.nucleicFacet(legacyFallback: true) : decoded.value
-            let row = NucleicSessionRow(
-                summary: summary, facet: facet, hostID: host.id, hostLabel: host.hostLabel,
-                localHostID: localHostID, overlay: overlays.sessions[key],
-                workerApprovalCount: 0, workerQuestionCount: nil, workerAttentionCount: 0)
             facetsByID[summary.sessionID] = facet
-            baseRowsByID[summary.sessionID] = row
+            summariesByID[summary.sessionID] = summary
         }
 
         var rawApprovalsBySession: [SessionID: [ApprovalRequest]] = [:]
@@ -302,23 +361,26 @@ public enum NucleicProjectionFold {
             rawApprovalsBySession[sessionID] = visible
 
             // Sidebar rollups must exist before a supervisor is opened (and therefore before its
-            // tree-approval subscription exists). The worker rows are the authoritative rollup
-            // input: each carries its pending counts, status, and autoship alarms. Approval bodies
-            // above are retained solely to build the composer's presented cards.
-            let workers = workerIDs.compactMap { baseRowsByID[$0] }
-            let approvalCount = workers.reduce(into: 0) {
-                $0 += $1.pendingApprovalCount
-            }
-            let questionCount = workers.lazy.compactMap(\.pendingQuestionCount).first
-            let attentionCount = workers.reduce(into: 0) { count, worker in
+            // tree-approval subscription exists). The workers' summaries and decoded facets — the
+            // very fields their rows carry — are the authoritative rollup input: each carries its
+            // pending counts, status, and autoship alarms. Approval bodies above are retained
+            // solely to build the composer's presented cards.
+            var approvalCount = 0
+            var questionCount: Int?
+            var attentionCount = 0
+            for workerID in workerIDs {
+                guard let worker = summariesByID[workerID] else { continue }
+                let facet = facetsByID[workerID]
+                approvalCount += worker.pendingApprovalCount
+                if questionCount == nil { questionCount = worker.pendingQuestionCount }
                 if worker.pendingApprovalCount > 0
-                    || worker.autoShipFailed == true || worker.autoShipConflict == true
+                    || facet?.autoShipFailed == true || facet?.autoShipConflict == true
                     // A just-answered request can leave the worker at awaiting-approval until the
                     // backend round-trip settles. Its count is already zero, but the defensive
                     // status-only block still needs one cue. Awaiting-input alone never counts.
                     || (worker.status == .awaitingApproval && worker.pendingApprovalCount == 0)
                 {
-                    count += 1
+                    attentionCount += 1
                 }
             }
             rollupParts[sessionID] = (
@@ -327,24 +389,63 @@ public enum NucleicProjectionFold {
                 attentionCount: attentionCount)
         }
 
-        var finalRowsByID: [SessionID: NucleicSessionRow] = [:]
-        for summary in host.sessions {
-            let key = NucleicProjectionSessionKey(
-                hostID: host.id, sessionID: summary.sessionID)
-            let rollup = rollupParts[summary.sessionID]
-            finalRowsByID[summary.sessionID] = NucleicSessionRow(
-                summary: summary,
-                facet: facetsByID[summary.sessionID],
-                hostID: host.id,
-                hostLabel: host.hostLabel,
-                localHostID: localHostID,
-                overlay: overlays.sessions[key],
-                workerApprovalCount: rollup?.approvalCount ?? 0,
-                workerQuestionCount: rollup?.questionCount,
-                workerAttentionCount: rollup?.attentionCount ?? 0)
+        // Each row is built once, from its last summary and its workers' rollup. Through the memo,
+        // a row whose inputs and host-wide inputs are unchanged is the previous fold's row.
+        let previous = remembered?.previous
+        let rowsReusable = previous.map {
+            $0.hostLabel == host.hostLabel && $0.localHostID == localHostID
+        } ?? false
+        var finalRowsByID = [SessionID: NucleicSessionRow](minimumCapacity: summariesByID.count)
+        var rowEntries: [SessionID: HostRowState.RowEntry] = [:]
+        var rebuilt: [NucleicSessionRow] = []
+        var added = 0
+        for summary in host.sessions where finalRowsByID[summary.sessionID] == nil {
+            let sessionID = summary.sessionID
+            let latest = summariesByID[sessionID] ?? summary
+            let key = NucleicProjectionSessionKey(hostID: host.id, sessionID: sessionID)
+            let overlay = overlays.sessions[key]
+            let rollup = rollupParts[sessionID]
+            let inputs = remembered == nil
+                ? nil
+                : RowInputs(
+                    summary: latest, overlay: overlay,
+                    workerApprovalCount: rollup?.approvalCount ?? 0,
+                    workerQuestionCount: rollup?.questionCount,
+                    workerAttentionCount: rollup?.attentionCount ?? 0)
+            let row: NucleicSessionRow
+            if rowsReusable, let inputs, let entry = previous?.rows[sessionID],
+                entry.inputs == inputs
+            {
+                row = entry.row
+            } else {
+                row = NucleicSessionRow(
+                    summary: latest,
+                    facet: facetsByID[sessionID],
+                    hostID: host.id,
+                    hostLabel: host.hostLabel,
+                    localHostID: localHostID,
+                    overlay: overlay,
+                    workerApprovalCount: rollup?.approvalCount ?? 0,
+                    workerQuestionCount: rollup?.questionCount,
+                    workerAttentionCount: rollup?.attentionCount ?? 0)
+                counting?.rowConstructions += 1
+                if remembered != nil {
+                    rebuilt.append(row)
+                    if previous?.rows[sessionID] == nil { added += 1 }
+                }
+            }
+            finalRowsByID[sessionID] = row
+            if let inputs { rowEntries[sessionID] = HostRowState.RowEntry(inputs: inputs, row: row) }
         }
 
         let finalRows = host.sessions.compactMap { finalRowsByID[$0.sessionID] }
+        let repeatsSession = finalRowsByID.count != host.sessions.count
+        // `finalRowsByID.count - added` previous rows are still here; scan only if some left.
+        var removed: [SessionID] = []
+        if let previous, previous.rows.count > finalRowsByID.count - added {
+            for id in previous.rows.keys where finalRowsByID[id] == nil { removed.append(id) }
+        }
+
         var projectedApprovals: [NucleicProjectionSessionKey: [NucleicPresentedApproval]] = [:]
         for row in finalRows {
             let workerIDs = Set(lineage.workerIDsByAnchor[row.sessionID] ?? [])
@@ -367,28 +468,45 @@ public enum NucleicProjectionFold {
             if let cached = workerTreeCache[anchorID] {
                 template = cached
             } else {
-                let anchorKey = NucleicProjectionSessionKey(
-                    hostID: host.id, sessionID: anchorID)
-                workerTreeConstructionObserver?(anchorKey)
                 let made = makeWorkerTree(
                     anchorID: anchorID,
                     ids: lineage.workerIDsByAnchor[anchorID] ?? [],
                     host: host,
                     lineage: lineage,
                     rowsByID: finalRowsByID,
-                    workerTokenTallies: workerTokenTallies)
-                workerTreeCache[anchorID] = made
-                template = made
+                    workerTokenTallies: workerTokenTallies,
+                    retained: previous?.workerTemplates[anchorID])
+                if made.built {
+                    workerTreeConstructionObserver?(made.template.anchorSession)
+                    counting?.workerTemplateBuilds += 1
+                } else {
+                    counting?.workerTemplateReuses += 1
+                }
+                workerTreeCache[anchorID] = made.template
+                template = made.template
             }
             workerTrees[row.id] = template.projected(for: row.id)
 
-            let nodes = makeNodes(
-                ids: lineage.workerIDsByAnchor[row.sessionID] ?? [],
-                anchor: row.sessionID, host: host, lineage: lineage,
-                rowsByID: finalRowsByID)
-            let progress = NucleicWorkerProgress(workers: nodes)
-            let tokenRollup = tokenRollup(
-                nodes: nodes, tallies: workerTokenTallies)
+            // A row that anchors its tree rolls up exactly that tree's workers: same ids, same
+            // anchor, same tallies.
+            let nodes: [NucleicWorkerNode]
+            let progress: NucleicWorkerProgress
+            let currentWaveProgress: NucleicWorkerProgress
+            let tokens: NucleicWorkerTokenRollup?
+            if anchorID == row.sessionID {
+                nodes = template.workers
+                progress = template.progress
+                currentWaveProgress = template.currentWaveProgress
+                tokens = template.tokenRollup
+            } else {
+                nodes = makeNodes(
+                    ids: lineage.workerIDsByAnchor[row.sessionID] ?? [],
+                    anchor: row.sessionID, host: host, lineage: lineage,
+                    rowsByID: finalRowsByID)
+                progress = NucleicWorkerProgress(workers: nodes)
+                currentWaveProgress = NucleicWorkerProgress.currentWave(nodes)
+                tokens = tokenRollup(nodes: nodes, tallies: workerTokenTallies)
+            }
             let parts = rollupParts[row.sessionID]
             rollups[row.id] = NucleicSupervisorRollup(
                 workerCount: nodes.count,
@@ -396,12 +514,27 @@ public enum NucleicProjectionFold {
                 workerQuestionCount: parts?.questionCount,
                 workerAttentionCount: parts?.attentionCount ?? 0,
                 progress: progress,
-                currentWaveProgress: NucleicWorkerProgress.currentWave(nodes),
-                tokens: tokenRollup)
+                currentWaveProgress: currentWaveProgress,
+                tokens: tokens)
         }
 
-        var rowsByProject: [ProjectID: [NucleicSessionRow]] = [:]
-        for row in finalRows { rowsByProject[row.projectID, default: []].append(row) }
+        // Each project's pool in sidebar order. Through the memo, the previous pools with only the
+        // rebuilt and removed rows moved (`touched` names the pools that changed); otherwise — the
+        // reference path, a new host, a repeated session id — sorted in full.
+        let pools: [ProjectID: [NucleicSessionRow]]
+        var touched: Set<ProjectID>?
+        if let previous, previous.poolsAreExact, !repeatsSession {
+            let reordered = reorderedPools(
+                previous: previous, rebuilt: rebuilt, removed: removed, counting: &counting)
+            pools = reordered.pools
+            touched = reordered.touched
+        } else {
+            var grouped: [ProjectID: [NucleicSessionRow]] = [:]
+            for row in finalRows { grouped[row.projectID, default: []].append(row) }
+            pools = grouped.mapValues { sortedPool($0, counting: &counting) }
+        }
+
+        var projectEntries: [ProjectID: HostRowState.ProjectEntry] = [:]
         let projects = host.projects.map { project in
             let decoded: (value: NucleicProjectFacet?, diagnostic: NucleicFacetDiagnostic?) =
                 facetDecoder?.project(project)
@@ -413,9 +546,22 @@ public enum NucleicProjectionFold {
             if let diagnostic = decoded.diagnostic { diagnostics.append(diagnostic) }
             let facet = project.appFacets?[NucleicFacetNamespace.project] == nil
                 ? project.nucleicFacet(legacyFallback: true) : decoded.value
-            return NucleicProjectProjection(
-                project: project, facet: facet, hostID: host.id, hostLabel: host.hostLabel,
-                localHostID: localHostID, sessionPool: rowsByProject[project.id] ?? [])
+            // An untouched pool under the same project value and host-wide inputs projects the same.
+            let projection: NucleicProjectProjection
+            if rowsReusable, let touched, !touched.contains(project.id),
+                let entry = previous?.projects[project.id], entry.project == project
+            {
+                projection = entry.projection
+            } else {
+                projection = NucleicProjectProjection(
+                    project: project, facet: facet, hostID: host.id, hostLabel: host.hostLabel,
+                    localHostID: localHostID, orderedSessionPool: pools[project.id] ?? [])
+            }
+            if remembered != nil {
+                projectEntries[project.id] = HostRowState.ProjectEntry(
+                    project: project, projection: projection)
+            }
+            return projection
         }
         let projectByID = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
         var openSessions: [NucleicProjectionSessionKey: NucleicOpenSessionProjection] = [:]
@@ -426,6 +572,14 @@ public enum NucleicProjectionFold {
                 workerTree: workerTrees[row.id]!,
                 presentedApprovals: projectedApprovals[row.id] ?? [],
                 readiness: .ready)
+        }
+
+        if remembered != nil {
+            remembered?.next = HostRowState(
+                hostLabel: host.hostLabel, localHostID: localHostID, rows: rowEntries,
+                pools: pools, poolsAreExact: !repeatsSession, projects: projectEntries,
+                workerTemplates: workerTreeCache)
+            remembered?.delta = HostRowDelta(removed: removed, upserted: rebuilt)
         }
 
         return ReadyHostFold(
@@ -440,6 +594,97 @@ public enum NucleicProjectionFold {
             approvalsBySession: projectedApprovals,
             openSessions: openSessions,
             diagnostics: diagnostics)
+    }
+
+    /// The previous pools with the `removed` rows, and the rebuilt rows whose project or sidebar
+    /// key changed, taken out (one pass per touched pool); rebuilt rows with an unchanged key
+    /// replaced where they stand; and the rest binary-inserted at their place. Each pool stays
+    /// exactly the sorted pool (see `HostRowState`); a pool receiving many rows is re-sorted instead.
+    private static func reorderedPools(
+        previous: HostRowState,
+        rebuilt: [NucleicSessionRow],
+        removed: [SessionID],
+        counting: inout NucleicProjectionFoldMemo.Instrumentation?
+    ) -> (pools: [ProjectID: [NucleicSessionRow]], touched: Set<ProjectID>) {
+        var leaving: [ProjectID: Set<SessionID>] = [:]
+        var replacing: [ProjectID: [SessionID: NucleicSessionRow]] = [:]
+        var arriving: [ProjectID: [NucleicSessionRow]] = [:]
+        for id in removed {
+            guard let old = previous.rows[id]?.row else { continue }
+            leaving[old.projectID, default: []].insert(id)
+        }
+        for row in rebuilt {
+            if let old = previous.rows[row.sessionID]?.row {
+                if old.projectID == row.projectID,
+                    NucleicProjectProjection.hasSameSidebarKey(old, row)
+                {
+                    replacing[row.projectID, default: [:]][row.sessionID] = row
+                    continue
+                }
+                leaving[old.projectID, default: []].insert(row.sessionID)
+            }
+            arriving[row.projectID, default: []].append(row)
+        }
+
+        var pools = previous.pools
+        let touched = Set(leaving.keys).union(replacing.keys).union(arriving.keys)
+        for projectID in touched {
+            var pool = pools.removeValue(forKey: projectID) ?? []
+            let gone = leaving[projectID] ?? []
+            let replacements = replacing[projectID] ?? [:]
+            if !gone.isEmpty || !replacements.isEmpty {
+                var kept: [NucleicSessionRow] = []
+                kept.reserveCapacity(pool.count)
+                for row in pool where !gone.contains(row.sessionID) {
+                    kept.append(replacements[row.sessionID] ?? row)
+                }
+                pool = kept
+            }
+            let incoming = arriving[projectID] ?? []
+            if incoming.count > max(8, pool.count / 8) {
+                pool = sortedPool(pool + incoming, counting: &counting)
+            } else {
+                for row in incoming { insert(row, into: &pool, counting: &counting) }
+            }
+            if !pool.isEmpty { pools[projectID] = pool }
+        }
+        return (pools, touched)
+    }
+
+    /// Lower-bound binary insertion with the sidebar comparator: at most ⌈log₂(n + 1)⌉ comparisons.
+    private static func insert(
+        _ row: NucleicSessionRow,
+        into pool: inout [NucleicSessionRow],
+        counting: inout NucleicProjectionFoldMemo.Instrumentation?
+    ) {
+        var low = 0
+        var high = pool.count
+        while low < high {
+            let mid = (low + high) / 2
+            counting?.orderComparisons += 1
+            if NucleicProjectProjection.sidebarOrder(pool[mid], row) {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        pool.insert(row, at: low)
+        counting?.reinsertions += 1
+    }
+
+    private static func sortedPool(
+        _ pool: [NucleicSessionRow],
+        counting: inout NucleicProjectionFoldMemo.Instrumentation?
+    ) -> [NucleicSessionRow] {
+        guard counting != nil else { return pool.sorted(by: NucleicProjectProjection.sidebarOrder) }
+        var comparisons = 0
+        let sorted = pool.sorted {
+            comparisons += 1
+            return NucleicProjectProjection.sidebarOrder($0, $1)
+        }
+        counting?.orderComparisons += comparisons
+        counting?.poolSorts += 1
+        return sorted
     }
 
     /// Host-wide indexes equivalent to the Mac's `workerAnchor` ancestor lookup and
@@ -500,7 +745,25 @@ public enum NucleicProjectionFold {
         }
     }
 
-    private struct WorkerTreeTemplate {
+    /// One anchor's worker tree, shared by every row in that tree. Internal so a host's
+    /// `HostRowState` can carry it to the next fold.
+    ///
+    /// **Retention key.** `groups`, `progress`, `currentWaveProgress` and `tokenRollup` are pure
+    /// functions of `anchorSession`, `workers` and the token tallies, so a template is handed back
+    /// across folds (arrays and all) exactly when, for the same anchor on the same host:
+    ///
+    /// - `workers` is equal — the same worker ids in the same lineage order, and for each worker
+    ///   its whole `NucleicSessionRow` (status, disposition, pending approval and question counts,
+    ///   worker rollup counts, autoship failure/conflict, `orchestraBatch` and `orchestraSequence`
+    ///   placement with id, name, purpose, step and dependency, `createdAt`, `updatedAt`, title,
+    ///   host label, every other row field), its `parentSessionID`, `depth`, `runState` and
+    ///   `waitingOn` (the dependency's title); and
+    /// - `tokenRollup` is equal — the worker count and the tally sum (nil when the fold had no
+    ///   tallies).
+    ///
+    /// The key is the template's own inputs compared whole rather than a digest of them, so it
+    /// can't omit a field the arrangement, the run states or the wave read.
+    struct WorkerTreeTemplate {
         let anchorSession: NucleicProjectionSessionKey
         let workers: [NucleicWorkerNode]
         let groups: [NucleicWorkerGroup]
@@ -526,18 +789,24 @@ public enum NucleicProjectionFold {
         host: HydrangeaHostProjection,
         lineage: HostLineageIndex,
         rowsByID: [SessionID: NucleicSessionRow],
-        workerTokenTallies: [NucleicProjectionSessionKey: Int]?
-    ) -> WorkerTreeTemplate {
+        workerTokenTallies: [NucleicProjectionSessionKey: Int]?,
+        retained: WorkerTreeTemplate?
+    ) -> (template: WorkerTreeTemplate, built: Bool) {
         let nodes = makeNodes(
             ids: ids, anchor: anchorID, host: host, lineage: lineage, rowsByID: rowsByID)
-        return WorkerTreeTemplate(
+        let tokens = tokenRollup(nodes: nodes, tallies: workerTokenTallies)
+        if let retained, retained.workers == nodes, retained.tokenRollup == tokens {
+            return (retained, false)
+        }
+        let template = WorkerTreeTemplate(
             anchorSession: NucleicProjectionSessionKey(
                 hostID: host.id, sessionID: anchorID),
             workers: nodes,
             groups: NucleicWorkerGroup.arrange(nodes),
             progress: NucleicWorkerProgress(workers: nodes),
             currentWaveProgress: NucleicWorkerProgress.currentWave(nodes),
-            tokenRollup: tokenRollup(nodes: nodes, tallies: workerTokenTallies))
+            tokenRollup: tokens)
+        return (template, true)
     }
 
     private static func makeNodes(

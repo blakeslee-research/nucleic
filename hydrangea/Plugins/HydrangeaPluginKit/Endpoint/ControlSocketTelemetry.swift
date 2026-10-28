@@ -107,6 +107,10 @@ public struct ControlSocketTelemetryEvent: Sendable, Equatable {
   public var rejection: ControlSocketRejectionReason?
   public var elapsedMs: Double?
   public var detail: String?
+  /// The pid of the process on the other end of an accepted Unix socket, read at accept
+  /// (Darwin `LOCAL_PEERPID`, Linux `SO_PEERCRED`). Nil for TCP, and when the kernel no longer
+  /// knew the peer. Names the client of a connection that never sent a request.
+  public var peerPID: Int32?
 
   /// `key=value` pairs, fixed order, no free text beyond `detail` (which callers keep to a static
   /// word or a number).
@@ -115,6 +119,7 @@ public struct ControlSocketTelemetryEvent: Sendable, Equatable {
     if let connectionID { parts.append("conn=\(connectionID)") }
     if let transport { parts.append("transport=\(transport.rawValue)") }
     if let generation { parts.append("generation=\(generation)") }
+    if let peerPID { parts.append("peer_pid=\(peerPID)") }
     if let errorDomain { parts.append("error_domain=\(errorDomain)") }
     if let errorCode { parts.append("error_code=\(errorCode)") }
     if let errno { parts.append("errno=\(errno)") }
@@ -369,7 +374,8 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
     activeHandlers: Int? = nil,
     rejection: ControlSocketRejectionReason? = nil,
     elapsedMs: Double? = nil,
-    detail: String? = nil
+    detail: String? = nil,
+    peerPID: Int32? = nil
   ) -> ControlSocketTelemetryEvent {
     let mono = Int64(nowNanos() / 1_000_000)
     let event = lock.withLock { () -> ControlSocketTelemetryEvent in
@@ -389,7 +395,8 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
         seq: seq, monoMs: mono, kind: kind, phase: phase, connectionID: connectionID,
         transport: transport, generation: generation, errorDomain: errorDomain,
         errorCode: errorCode, errno: errno, activeConnections: activeConnections,
-        activeHandlers: activeHandlers, rejection: rejection, elapsedMs: elapsedMs, detail: detail)
+        activeHandlers: activeHandlers, rejection: rejection, elapsedMs: elapsedMs, detail: detail,
+        peerPID: peerPID)
       recent.append(event)
       if recent.count > Self.recentCapacity {
         recent.removeFirst(recent.count - Self.recentCapacity)
@@ -412,14 +419,16 @@ public final class ControlSocketTelemetry: @unchecked Sendable {
     generation: UInt64? = nil,
     activeConnections: Int? = nil,
     activeHandlers: Int? = nil,
-    elapsedMs: Double? = nil
+    elapsedMs: Double? = nil,
+    peerPID: Int32? = nil
   ) -> ControlSocketTelemetryEvent {
     let attribution = Self.attribute(error, phase: phase)
     return record(
       kind: attribution.kind, phase: phase, connectionID: connectionID, transport: transport,
       generation: generation, errorDomain: attribution.domain, errorCode: attribution.code,
       errno: attribution.errno, activeConnections: activeConnections,
-      activeHandlers: activeHandlers, rejection: attribution.rejection, elapsedMs: elapsedMs)
+      activeHandlers: activeHandlers, rejection: attribution.rejection, elapsedMs: elapsedMs,
+      peerPID: peerPID)
   }
 
   public func snapshot() -> ControlSocketTelemetrySnapshot {

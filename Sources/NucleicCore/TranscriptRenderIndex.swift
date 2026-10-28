@@ -52,6 +52,58 @@ public enum TranscriptRenderIndex {
     return !ProcessInfo.processInfo.arguments.contains("--disable-transcript-settled-snapshots")
   }
 
+  /// Why a settled-prefix seed was or was not supplied to a projection. A chat that logs
+  /// `settled_events=0` used to be indistinguishable between "no sidecar", "sidecar rejected",
+  /// "feature flag off" and "advanced detail suppressed it"; each now has its own case.
+  public enum SettledSeedOutcome: Sendable, Equatable, CustomStringConvertible {
+    /// A validated seed was installed.
+    case used(settledEvents: Int)
+    /// No sidecar, no settled stream, or no checkpoint to seed from. An ordinary cache miss.
+    case missing
+    /// The sidecar exists but failed its own validation (corrupt, unsupported schema, or stale
+    /// against the canonical file — including the writer having appended past the index).
+    case invalid(reason: String)
+    /// Advanced detail needs the exact canonical stream, so the view withholds the seed.
+    case debugSuppressed
+    /// The emergency rollout switch is off.
+    case flagDisabled
+    /// The sidecar is valid but cannot seed *this* in-memory history (it is ahead of it, or its
+    /// watermark event is not in it).
+    case rejected(reason: String)
+
+    public var description: String {
+      switch self {
+      case .used(let settledEvents): "used(settledEvents: \(settledEvents))"
+      case .missing: "missing"
+      case .invalid(let reason): "invalid(\(reason))"
+      case .debugSuppressed: "debugSuppressed"
+      case .flagDisabled: "flagDisabled"
+      case .rejected(let reason): "rejected(\(reason))"
+      }
+    }
+  }
+
+  /// The two reasons a valid sidecar is refused for a given in-memory history. Named once so the
+  /// throwing site and the outcome classifier cannot drift apart.
+  static let seedAheadOfMemoryReason = "render index is ahead of the in-memory history"
+  static let seedWatermarkMissingReason = "settled watermark is missing from the in-memory history"
+
+  /// A running chat's seed load: the history (nil unless `outcome` is `.used`) and why.
+  public struct SettledSeedLoad: Sendable {
+    public let history: SettledHistory?
+    public let outcome: SettledSeedOutcome
+  }
+
+  private static let performanceLog = Logger(
+    subsystem: "com.nucleic", category: "transcript-performance")
+
+  /// One `.notice` line per chat on the transcript-performance logger (`log stream --predicate
+  /// 'subsystem == "com.nucleic" && category == "transcript-performance"'`), naming the outcome.
+  public static func logSeedOutcome(_ outcome: SettledSeedOutcome, session: String, source: String) {
+    performanceLog.notice(
+      "settled_seed session=\(session, privacy: .public) source=\(source, privacy: .public) outcome=\(outcome.description, privacy: .public)")
+  }
+
   public struct Header: Sendable, Codable, Equatable {
     public let schemaVersion: Int
     public let transcriptID: SessionID
@@ -703,7 +755,7 @@ public enum TranscriptRenderIndex {
       guard let lastSequence = events.last?.seq else { return nil }
       let validation = try validate()
       guard validation.lastSequence <= lastSequence else {
-        throw IndexError.stale("render index is ahead of the in-memory history")
+        throw IndexError.stale(TranscriptRenderIndex.seedAheadOfMemoryReason)
       }
       guard let settled = try readSettledHistory(validation: validation),
         settled.watermarkSequence > 0
@@ -715,9 +767,45 @@ public enum TranscriptRenderIndex {
         if events[middle].seq < settled.watermarkSequence { lower = middle + 1 } else { upper = middle }
       }
       guard lower < events.count, events[lower].seq == settled.watermarkSequence else {
-        throw IndexError.stale("settled watermark is missing from the in-memory history")
+        throw IndexError.stale(TranscriptRenderIndex.seedWatermarkMissingReason)
       }
       return settled.hydratingToolPayloads(from: events)
+    }
+
+    /// `readSettledHistory(coveredBy:)` with the failure classified instead of thrown: the same
+    /// checks in the same order, so the validation rules are exactly that method's. Never throws;
+    /// a cancelled read is reported as `.invalid("cancelled")` (callers drop the result anyway).
+    public func loadSettledSeed(coveredBy events: [AgentEvent]) -> SettledSeedLoad {
+      guard TranscriptRenderIndex.settledHistoryEnabled else {
+        return SettledSeedLoad(history: nil, outcome: .flagDisabled)
+      }
+      do {
+        guard let settled = try readSettledHistory(coveredBy: events) else {
+          return SettledSeedLoad(history: nil, outcome: .missing)
+        }
+        return SettledSeedLoad(
+          history: settled, outcome: .used(settledEvents: settled.events.count))
+      } catch let error as IndexError {
+        switch error {
+        case .missing:
+          return SettledSeedLoad(history: nil, outcome: .missing)
+        case .stale(let reason)
+        where reason == TranscriptRenderIndex.seedAheadOfMemoryReason
+          || reason == TranscriptRenderIndex.seedWatermarkMissingReason:
+          return SettledSeedLoad(history: nil, outcome: .rejected(reason: reason))
+        case .stale(let reason):
+          return SettledSeedLoad(history: nil, outcome: .invalid(reason: "stale: \(reason)"))
+        case .corrupt(let reason):
+          return SettledSeedLoad(history: nil, outcome: .invalid(reason: "corrupt: \(reason)"))
+        case .unsupportedSchema(let version):
+          return SettledSeedLoad(
+            history: nil, outcome: .invalid(reason: "unsupported schema \(version)"))
+        }
+      } catch is CancellationError {
+        return SettledSeedLoad(history: nil, outcome: .invalid(reason: "cancelled"))
+      } catch {
+        return SettledSeedLoad(history: nil, outcome: .invalid(reason: "\(error)"))
+      }
     }
 
     /// Decode one complete canonical event by its indexed range and verify that the address

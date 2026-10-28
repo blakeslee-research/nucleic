@@ -237,7 +237,7 @@ public actor HydrangeaLockManager {
         let mine = heldPaths(by: session, in: domain)
         let needed = paths.subtracting(mine)
         if needed.isEmpty {
-            lockLog.info("LOCKTRACE acquire noop session=\(session.rawValue, privacy: .public) already-holds \(paths.sorted().joined(separator: ","), privacy: .public)")
+            lockLog.debug("LOCKTRACE acquire noop session=\(session.rawValue, privacy: .public) already-holds \(paths.sorted().joined(separator: ","), privacy: .public)")
             return .granted          // already holds everything requested
         }
         if isFree(needed, in: domain, for: session) {
@@ -248,7 +248,7 @@ public actor HydrangeaLockManager {
             // Immediate grants run update-on-grant too (LOCKING §4.5): the parent may have advanced
             // even with no waiting, so a freshly-granted session is never left on a stale parent.
             let outcome = await completeGrant(session, files: needed)
-            lockLog.info("LOCKTRACE acquire granted session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) files=\(needed.sorted().joined(separator: ","), privacy: .public)")
+            lockLog.debug("LOCKTRACE acquire granted session=\(session.rawValue, privacy: .public) domain=\(domain.ref, privacy: .public) files=\(needed.sorted().joined(separator: ","), privacy: .public)")
             emitLockEvent(session, .acquired(needed.sorted()))
             return outcome
         }
@@ -304,7 +304,14 @@ public actor HydrangeaLockManager {
             }
         }
         heldBySession[session] = remaining.isEmpty ? nil : remaining
-        lockLog.notice("LOCKTRACE release session=\(session.rawValue, privacy: .public) paths=\(dropped.map(\.path).sorted().joined(separator: ","), privacy: .public) remaining=\(remaining.count) fenced=\(requiredHeads.isEmpty ? 0 : 1)")
+        // A fenced release parks paths behind a fence — a transition worth keeping at notice. An
+        // unfenced one is the routine lifecycle path and is debug.
+        let releaseLine = "LOCKTRACE release session=\(session.rawValue) paths=\(dropped.map(\.path).sorted().joined(separator: ",")) remaining=\(remaining.count) fenced=\(requiredHeads.isEmpty ? 0 : 1)"
+        if requiredHeads.isEmpty {
+            lockLog.debug("\(releaseLine, privacy: .public)")
+        } else {
+            lockLog.notice("\(releaseLine, privacy: .public)")
+        }
         for d in Set(dropped.map(\.domain)) {
             appendLedger(
                 .released, domain: d, session: session,

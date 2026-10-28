@@ -82,6 +82,7 @@ struct TranscriptTableView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSScrollView, context: Context) {
+        UIUpdateCounters.hit(.tableUpdate)
         let coordinator = context.coordinator
         coordinator.isScrolledToBottom = $isScrolledToBottom
         // Hosted cells do not inherit SwiftUI environment from this view's hierarchy; the
@@ -260,6 +261,7 @@ struct TranscriptTableView: NSViewRepresentable {
             let idsChanged = newIDs != rowIDs
             let revisionChanged = appliedRevision != contentRevision
             guard idsChanged || revisionChanged else { return }
+            UIUpdateCounters.hit(.tableApply)
             appliedRevision = contentRevision
 
             var newRowsByID: [String: TranscriptTableRow] = [:]
@@ -619,8 +621,10 @@ struct TranscriptTableView: NSViewRepresentable {
             makeRootView: () -> AnyView
         ) {
             guard presentedRowID != rowID || presentedContentRevision != contentRevision else {
+                UIUpdateCounters.hit(.tableCellSkip)
                 return
             }
+            UIUpdateCounters.hit(.tableCellReplace)
             let rootView = makeRootView()
             presentedRowID = rowID
             presentedContentRevision = contentRevision

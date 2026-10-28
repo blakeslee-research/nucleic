@@ -889,3 +889,154 @@ import HydrangeaCore
     #expect(try TranscriptReader(url: f.transcript).readWithReport().report.isClean)
   }
 }
+
+/// The typed outcome of a running chat's settled-seed load (`Reader.loadSettledSeed`): each way a
+/// chat can end up with `settled_events=0` has its own fixture, so a soak log names the cause.
+/// `debugSuppressed` is produced by the view layer (advanced detail withholds the seed), not by
+/// the reader, so it is only checked for its rendering here.
+@Suite struct SettledSeedOutcomeTests {
+  private func event(_ kind: AgentEvent.Kind) -> AgentEvent {
+    AgentEvent(
+      sessionID: SessionID(rawValue: "index-session"), seq: 0,
+      at: Date(timeIntervalSince1970: 1_750_000_000), backend: .claudeCode,
+      nativeType: "test", kind: kind)
+  }
+
+  private func fixture() -> (url: URL, header: SessionHeader) {
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("nucleic-seed-outcome-\(UUID().uuidString)/transcript.jsonl")
+    let header = SessionHeader(
+      sessionID: SessionID(rawValue: "index-session"), backend: .claudeCode,
+      worktree: "/tmp/wt", createdAt: Date(timeIntervalSince1970: 1_750_000_000))
+    return (url, header)
+  }
+
+  /// Two finished turns, flushed with their sidecars; returns the canonical events.
+  private func writeSettledTranscript(to url: URL, header: SessionHeader) async throws
+    -> [AgentEvent]
+  {
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+    for label in ["one", "two"] {
+      try await writer.append(
+        event(.assistantText(TextChunk(messageID: label, text: "turn \(label)", isPartial: false))))
+      try await writer.append(event(.runFinished(RunFinished(outcome: .completed))))
+    }
+    try await writer.sync()
+    try await writer.close()
+    return try TranscriptReader(url: url).read().events
+  }
+
+  private func liveEvent(after events: [AgentEvent]) -> AgentEvent {
+    AgentEvent(
+      sessionID: events[0].sessionID, seq: events.last!.seq + 1,
+      at: Date(timeIntervalSince1970: 1_750_009_999), backend: .claudeCode, nativeType: "test",
+      kind: .assistantText(TextChunk(messageID: "live", text: "…", isPartial: true)))
+  }
+
+  @Test func aValidSidecarIsUsed() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    let history = try #require(load.history)
+    #expect(history.watermarkSequence > 0)
+    #expect(load.outcome == .used(settledEvents: history.events.count))
+    #expect(history.events.count > 0)
+  }
+
+  @Test func noSidecarOrNoEventsIsMissing() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    #expect(reader.loadSettledSeed(coveredBy: []).outcome == .missing)
+
+    // Only the settled stream gone: a valid index with no checkpoint to seed from.
+    try TranscriptRenderIndex.invalidateSettledHistory(for: url)
+    let noSettled = reader.loadSettledSeed(coveredBy: events)
+    #expect(noSettled.outcome == .missing)
+    #expect(noSettled.history == nil)
+
+    try TranscriptRenderIndex.invalidate(for: url)
+    #expect(reader.loadSettledSeed(coveredBy: events).outcome == .missing)
+  }
+
+  @Test func aCorruptSettledStreamIsInvalid() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    try Data("not a header\n".utf8).write(to: TranscriptRenderIndex.settledHistoryURL(for: url))
+    let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    #expect(load.history == nil)
+    guard case .invalid(let reason) = load.outcome else {
+      Issue.record("expected invalid, got \(load.outcome)")
+      return
+    }
+    #expect(reason.contains("corrupt"))
+  }
+
+  /// A running chat's writer appends to the canonical file ahead of its sidecar: the index then
+  /// no longer ends where the file does. Today that is an `invalid` seed (the validation rule is
+  /// unchanged); the outcome is what lets a soak see how often it happens.
+  @Test func aCanonicalFileAheadOfItsIndexIsInvalidStale() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data("\n".utf8))
+    try handle.close()
+    let load = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    #expect(load.history == nil)
+    guard case .invalid(let reason) = load.outcome else {
+      Issue.record("expected invalid, got \(load.outcome)")
+      return
+    }
+    #expect(reason.contains("canonical file size changed"))
+  }
+
+  @Test func aSidecarThatCannotSeedThisHistoryIsRejected() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settled = try #require(reader.loadSettledSeed(coveredBy: events).history)
+
+    // The index is ahead of an in-memory history that stops before it.
+    let behind = events.filter { $0.seq < settled.watermarkSequence }
+    #expect(
+      reader.loadSettledSeed(coveredBy: behind).outcome
+        == .rejected(reason: TranscriptRenderIndex.seedAheadOfMemoryReason))
+
+    // Covered, but the checkpoint's own event is not in the in-memory history.
+    let withoutWatermark = (events + [liveEvent(after: events)])
+      .filter { $0.seq != settled.watermarkSequence }
+    #expect(
+      reader.loadSettledSeed(coveredBy: withoutWatermark).outcome
+        == .rejected(reason: TranscriptRenderIndex.seedWatermarkMissingReason))
+  }
+
+  /// The emergency switch is read from the process environment, so this flips it for a moment
+  /// with no suspension point inside the window.
+  @Test func theRolloutSwitchIsReportedAsDisabled() {
+    let name = "NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS"
+    let previous = ProcessInfo.processInfo.environment[name]
+    setenv(name, "0", 1)
+    let load = TranscriptRenderIndex.Reader(
+      transcriptURL: URL(fileURLWithPath: "/nonexistent/transcript.jsonl"))
+      .loadSettledSeed(coveredBy: [])
+    if let previous { setenv(name, previous, 1) } else { unsetenv(name) }
+    #expect(load.outcome == .flagDisabled)
+    #expect(load.history == nil)
+  }
+
+  @Test func outcomesRenderForTheLog() {
+    typealias Outcome = TranscriptRenderIndex.SettledSeedOutcome
+    #expect(Outcome.used(settledEvents: 12).description == "used(settledEvents: 12)")
+    #expect(Outcome.missing.description == "missing")
+    #expect(Outcome.invalid(reason: "stale: x").description == "invalid(stale: x)")
+    #expect(Outcome.debugSuppressed.description == "debugSuppressed")
+    #expect(Outcome.flagDisabled.description == "flagDisabled")
+    #expect(Outcome.rejected(reason: "y").description == "rejected(y)")
+  }
+}
