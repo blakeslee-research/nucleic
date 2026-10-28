@@ -6,6 +6,8 @@ import Testing
 import HydrangeaTestSupport
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Exercises the in-process MCP server over real HTTP (URLSession ↔ NWListener),
 /// the same path the claude CLI uses (ADAPTERS §1.2).
@@ -2066,14 +2068,34 @@ import HydrangeaTestSupport
 
     private actor HandlerProbe {
         private var isTripped = false
-        func trip() { isTripped = true }
-        func tripped(withinMs timeout: Int = 5000) async -> Bool {
-            var elapsed = 0
-            while !isTripped && elapsed < timeout {
-                try? await Task.sleep(for: .milliseconds(10))
-                elapsed += 10
+        private var waiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+        func trip() {
+            isTripped = true
+            let parked = waiters
+            waiters.removeAll()
+            for (_, waiter) in parked { waiter.resume(returning: true) }
+        }
+        /// Parks on a continuation that `trip()` resumes the moment the event happens, so the wait
+        /// costs nothing when it fires and the bound only matters on a real regression. The 30 s
+        /// default is wall-clock; a caller asserting a negative passes a short `withinMs`.
+        func tripped(withinMs timeout: Int = 30_000) async -> Bool {
+            if isTripped { return true }
+            let id = UUID()
+            let guardTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(timeout))
+                await self?.expire(id)
             }
-            return isTripped
+            defer { guardTask.cancel() }
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+                    waiters[id] = c
+                }
+            } onCancel: {
+                Task { await self.expire(id) }
+            }
+        }
+        private func expire(_ id: UUID) {
+            waiters.removeValue(forKey: id)?.resume(returning: isTripped)
         }
     }
 

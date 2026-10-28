@@ -38,8 +38,8 @@ Lane B is now the **default** base-build policy lane. Where it lands:
 
 | Need | Why | Silently grantable? |
 |---|---|---|
-| **Full Disk Access** for `NucleicVMAgent` | removes "Data Access Blocked" | PPPC (MDM) or a TCC.db row |
-| **Network Volumes** for `NucleicVMAgent` | removes the virtioFS custom-mount prompt | PPPC (MDM) or a TCC.db row |
+| **Full Disk Access** for `HydrangeaVMAgent` | removes "Data Access Blocked" | PPPC (MDM) or a TCC.db row |
+| **Network Volumes** for `HydrangeaVMAgent` | removes the virtioFS custom-mount prompt | PPPC (MDM) or a TCC.db row |
 | **Notification suppression** (`com.apple.tips`, `com.apple.BTMNotificationAgent`) | removes Tips / "Multiple Extensions Added" | `notificationsettings` (MDM), or — as built today — disabling tipsd plus the seal-time `macvm-quiet-notifications.sh` pass (per-app off in usernoted's store + delivered store emptied) |
 | *(optional)* Screen Recording / Accessibility for the in-guest agent's legacy fallbacks | semantic AX / `screencapture` path | **Screen Recording can never be granted by any profile** — only a TCC.db row or a user click |
 

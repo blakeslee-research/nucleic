@@ -448,6 +448,52 @@ rebuild whenever a guest patch changes. Built locally, not in CI: the host frame
    - **Not published.** `ContainerEngine.vminitReference` still points at `-nucleic5`/`-nucleic6`;
      `-nucleic7` needs the owner's publish and a brand-neutral tag.
 
+23. **Host file-table guard before every vsock dial (`HostFileTableCapacity.swift` new,
+   `VZVirtualMachineInstance.swift`; host side).** `-[VZVirtioSocketDevice connectToPort:completionHandler:]`
+   calls `socketpair(2)` and, on any failure but EINTR (EMFILE/ENFILE included), runs
+   `Base::report_fixme_and_trap` — it deliberately traps the **whole host process** (EXC_BREAKPOINT).
+   virtio-fs holds one host descriptor per guest-cached file, so a busy guest can fill the system
+   table (`kern.maxfiles` = 245,760) in under a minute; the app died twice on 2026-10-25 (20:26:19 and
+   22:25:12) with the table at 95-100%, on a thread running `VZVirtualMachineInstance.connect`.
+   - **`HostFileTableCapacity.checkDialCapacity(sampler:logger:)`** (public, allocation-free; one
+     `sysctl(2)` for `kern.num_files` through a cached MIB, one `getrlimit(2)`, one
+     `proc_pidinfo(PROC_PIDLISTFDS)` size query for the process's descriptor count; `kern.maxfiles` and
+     `kern.maxfilesperproc` cached). Refuses when fewer than `minimumSystemMargin` = 8,192 system
+     entries are free or fewer than `minimumProcessMargin` = 1,024 descriptors are free under
+     `min(RLIMIT_NOFILE soft, kern.maxfilesperproc)`. Throws the typed, retryable
+     `HostFileTableExhausted` (scope, measured numbers); a sampler failure **fails open** with a logged
+     warning so a sysctl hiccup never blocks dials. Compiles on Linux (the live reading is Darwin-only
+     and reports a sample failure elsewhere).
+   - **`connect(port:deadline:deadlinePolicy:)`** runs the check on the VM queue immediately before
+     `vsock.connect`, failing the attempt with the error instead of calling Virtualization. Every host
+     dial (exec, `dialAgent`, `dial`, `freshChannelPing`) goes through `connect`. HydrangeaWorkspacesDarwin's
+     `MacVMInstance.connectAgent` (`MacVMAgentClient.swift`) applies the same probe to the macOS-guest
+     agent dial.
+   - **Upstream status:** not upstreamed; upstream has no capacity check and the trap is inside Apple's
+     closed Virtualization framework. A report to Apple (Feedback Assistant) is the real fix.
+   - **Tests:** `hydrangea/Tests/HydrangeaWorkspacesDarwinTests/HostFileTableCapacityTests.swift` (the
+     vendored package carries no test target).
+
+24. **`Sources/Containerization/UnixSocketRelay.swift` — relay pressure telemetry (observation only;
+   host side).** The relay is the host half of the guest -> host control and token-proxy path, so a
+   connect that fails here is the "Unix connect failure" the app-side admission counters never see.
+   Nothing in this patch changes what the relay accepts, dials or retries; it counts and logs.
+   - **`UnixSocketRelayTelemetry`** (new `package` type in the same file, owned by each relay as
+     `telemetry`): failure counters keyed by a closed set of kinds (`dial-failure`,
+     `socket-create-failure`, `connect-failure`, `relay-start-failure`); a `kind:errno` table capped at
+     `errnoCapacity` = 16 keys plus an `overflow` bucket (the errno comes from the error value —
+     `SocketError.withErrno`, `POSIXError`, or an `NSPOSIXErrorDomain` `NSError` — never from the
+     thread's `errno`); fixed-bound histograms (`boundsMs`, 1 ms to 300 s) for connect latency and relay
+     lifetime; started / completed / active / peak-active relay counts. `snapshot()` returns an
+     `Equatable` `UnixSocketRelayTelemetrySnapshot`.
+   - **Failure log line:** `relay-telemetry kind= phase= conn= vport= error_domain= errno=
+     elapsed_ms= active_relays=` at warning level, at most 5 lines per kind per 60 s window; the next
+     window's first line carries `suppressed_before=` when the previous one dropped lines.
+   - **Hooks:** `handleHostUnixConn` (guest dial), `handleGuestVsockConn` (host socket create, host
+     connect, `relay.start()`), and the relay-completion task (active count, lifetime).
+   - **Upstream status:** not upstreamed; additive. **Tests:** none yet — the vendored package carries
+     no test target, and the type is compile-checked by the macOS build only (parses on Linux).
+
 ## Re-vendoring a newer upstream commit
 
 1. `git clone` upstream (or copy `.build/checkouts/containerization` after bumping the URL pin
@@ -482,7 +528,11 @@ rebuild whenever a guest patch changes. Built locally, not in CI: the host frame
    — host side), and patch #21 (hydrangeaos_gate: the two `SandboxContext.proto` RPCs +
    regenerated stubs, both `HydrangeaGate.swift` files, the `ManagedProcess`/`ManagedContainer`/
    `Server+GRPC`/`Server` hooks, and the `Vminitd`/`VirtualMachineAgent`/`LinuxContainer`
-   client — spans `Sources/` AND `vminitd/`). After
+   client — spans `Sources/` AND `vminitd/`), and patch #23 (the new
+   `Sources/Containerization/HostFileTableCapacity.swift` + the capacity check in
+   `VZVirtualMachineInstance.connect` — host side; the matching guard in
+   `MacVMInstance.connectAgent` in `HydrangeaWorkspacesDarwin` lives outside this tree), and patch #24
+   (the `UnixSocketRelayTelemetry` type + its call sites in `UnixSocketRelay.swift`). After
    re-applying any `vminitd/` patch, rebuild + publish the custom init image
    with `make vminit-image` + `make vminit-image-push`, and bump `ContainerEngine.vminitReference`.
 5. Update the commit hash above and in the root `Package.swift` comment.

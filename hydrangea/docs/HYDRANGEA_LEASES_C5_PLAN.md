@@ -1359,7 +1359,7 @@ at the root: `swift build --target NucleicCore -j 2` and
 
 ### 8.16 What remains for C5 to be done
 
-- **P11 run-lease core built 2026-10-21 (§8.21).** Host composition must install a run-capable resolver and `configureRunLeases`; backend selection/UI remains a later slice. The app has an explicit borrower entry, not automatic remote-agent selection.
+- **P11 run-lease core built 2026-10-21 (§8.21).** ~~Host composition must install a run-capable resolver and `configureRunLeases`; backend selection/UI remains a later slice.~~ **Host provisioning closed 2026-10-24 (§8.22, 5e1912b94):** `hydrangead` installs the run-capable resolver and `configureRunLeases` behind an opt-in `leases` config stanza. The run UI is closed by owner decision 2026-10-23: only a daemon lends for runs, the app grantor never serves runs, and there is no app UI. The app keeps its explicit borrower entry, not automatic remote-agent selection. Residual: the offer carries no run/exec kind, so a daemon with `servesRuns` gives every lent container the relayed control socket and home (§8.22).
 - ~~**Trace rings**: the grantor's bounded ring of undelivered trace events, their ingest into the
   owner's trace under its fence, and their return to B7's redo on adoption.~~ **Closed 2026-10-20
   (§8.18):** the ring, the ack, the fenced ingest and the adoption return are built; what feeds the
@@ -1376,10 +1376,13 @@ at the root: `swift build --target NucleicCore -j 2` and
   `WorkspaceLeaseSpecResolver` and `Delegates.workspaceLeases`, the Mesh Viewer rows, the VM tools
   (`mac_vm_exec`/`linux_vm_exec`) through the same router, the gate coordinator feeding
   `noteLeaseTrace`~~ **Built 2026-10-21 (§8.20, uncommitted, Linux green, Darwin not run).** Still
-  open: the borrower's **per-project** setting (borrowing is per class for now; the project model
-  is outside this slice), the VM Monitor rows, a transcript spill note ("ran on Desk Mac: no free
-  slot here"), the grantor listing its *non-worktree* leases in the viewer (its table is private),
-  and per-peer `canServeWorkspaceLeases` from the client (the placement presumes it from the card).
+  open: ~~the borrower's **per-project** setting~~ **closed 2026-10-24 (3ec554ae6, §8.22)**, the VM
+  Monitor rows, a transcript spill note ("ran on Desk Mac: no free slot here"),
+  ~~the grantor listing its *non-worktree* leases in the viewer (its table is private)~~ **closed
+  2026-10-24 (6da523d63, `servedLeases()`, §8.22)**, and per-peer `canServeWorkspaceLeases` from the
+  client (the placement presumes it from the card). **VM-guest trace evidence (§8.20): launcher-level
+  evidence closed 2026-10-24 (72be88006, §8.22); the guest-agent feed and the kernel facets for VMs
+  wait for D4+M3.**
 - **Darwin CI** for P1 to P11 and the root `NucleicCore` type-check of the files in §8.15 and §8.21.
 
 ### 8.17 As built: a guest write replaced before the owner follows the write-back lane (2026-10-20, uncommitted)
@@ -1920,3 +1923,57 @@ without the regeneration flag passed all 13 tests. Convergence is 549 PASS / 0 D
 Darwin remains unrun (no VM or host execution authorized). From `hydrangea/`:
 `swift build -j 2` and `swift test -j 2 --no-parallel --filter 'Lease|Run|Lane|Parked|WorkspaceLeaseMessages'`.
 From the repository root: `swift build --target NucleicCore -j 2`.
+
+### 8.22 As built: per-project borrow, servedLeases, VM-guest launcher evidence, host provisioning (2026-10-24, committed on dev: 3ec554ae6, 6da523d63, 72be88006, 5e1912b94)
+
+Closes the §8.16 and §8.20 items that were left open, except the residuals named at the end. Wire:
+no new kind and no new key; `hydrangead-control/v1` and `workspace-lease/v1` are unchanged.
+
+- **Per-project borrow (3ec554ae6, §3.3).** `WorkspaceLeaseSettings.projectBorrows(_:in:)` and
+  `setProjectBorrows(_:_:in:)` over `nucleic.leases.borrow.project.<projectID>` (absent = on; off
+  writes `false`): a per-Mac `UserDefaults` setting like automatic failover, not a project field (no
+  GRDB migration). All three borrower paths honour it: `leaseOffer` throws `servingDisabled` before
+  anything is sent, and `shouldLeaseContainerExec` / `shouldLeaseVMExec` return false for an
+  opted-out project even when this Mac cannot run the class (no local owner for the session's
+  namespace = on). The project sheet carries "Let this project's chats use other devices'
+  workspaces" under the resuscitation toggle. **Owner decision 2026-10-23: keep both checks;** the
+  resuscitation opt-out still implies no borrowing (`leaseCandidates`' `standbySessions()` lookup).
+- **`servedLeases()` (6da523d63).** `HydrangeaLeaseGrantor.servedLeases()` returns every
+  grantor-table entry sorted by `grantedAt` (lease id as tie-break) as `HydrangeaServedLease` (lease,
+  session, borrower, state, `runningCount`, `hasLane`; `.active` and `.orphaned` read as active,
+  `.fenced` as warm for adoption); `leaseDiagnostics` maps it to full rows, so a command-only lease
+  now appears with its class, kind, architecture and grant time. Parked counts and held rows are
+  unchanged; the optional `.orphaned` viewer wording is not added.
+- **VM-guest launcher evidence (72be88006).** A leased VM has no gate, so B7 read it as unobserved.
+  `LeaseGuestTraceTap` gains a `LeaseGuestObservation` port and `ingest(observations:forGuest:)`
+  (source `shell`, never `kernel`; an exit becomes a `shellCommand` with code and duration, a write a
+  `fileWrite`, a connect follows the gate's address rules), and `host(guest:as:)` declares a
+  launcher-level **shellOnly** environment for a Linux or macOS VM, so B7 sees that a write happened
+  but never that none did, and keeps asking for `networkReach`. `WorkspaceLeaseServer` takes an
+  optional `observe` closure and reports an exec's start after the provider returns and its exit when
+  `wait()` returns (`ObservedExecHandle`, exit reported once); the run path is untouched. The app's
+  hosted-lease resolver notes hosted VMs by name and passes `observe` into the shared
+  `HydrangeaLeaseGuestTaps.shared.tap` (never a second `leaseGuestTraceTap()` call). **Also fixed:**
+  the tap's `ingest(gateEvents:)` called `traceEvents` without coverage, so a fully covered leased
+  guest still read as no facets and B7 asked; it now passes the remembered environment's coverage.
+  Tests: `LeaseGuestTraceTests` +7, `HydrangeaLeaseVMGuestTraceTests` 5.
+- **Host provisioning for run leases (5e1912b94; D1 plan §5).** `HydrangeadConfiguration.leases`
+  `{ serve: [WorkspaceClass] = [], guestBridgePort, servesRuns = false }`; with `serve` non-empty the
+  daemon builds a `WorkspaceLeaseServer` over its container provider with the
+  `PolicyWorkspaceLeaseSpecResolver`, wrapped when `servesRuns` in `RunWorkspaceLeaseSpecResolver`
+  (HydrangeaWorkspaces), which adds the relayed control socket at
+  `<runtimeDirectory>/ws/<name>.sock` (`sun_path` under 104 bytes or refused) and the agent-home
+  staging paths, refuses a VM run (`unsupportedClass`), and installs `configureRunLeases`. **Owner
+  decision 2026-10-23: lending is daemon opt-in only; the app grantor never serves runs; no app UI.**
+  A default config lends nothing.
+
+**Residuals.** The guest-agent feed and the kernel facets for VM leases wait for D4+M3 (a leased VM
+stays shellOnly, never covered, until then). The offer carries no run/exec kind (the `isRun`
+predicate defaults to true; a borrower-side run marker is the seam and a protocol change). Still
+open from §8.16: the VM Monitor rows, the transcript spill note and per-peer
+`canServeWorkspaceLeases`.
+
+Tests: Linux `HydrangeaLeaseDiagnostics|Lease` 268 tests in 62 suites; the lease filters 767/768 with
+the one failure a `HydrangeaLeaseTraceRing` load flake that passes alone; purity 180/8; convergence
+549/0. Darwin (owner's Mac): the SDK and lease filters pass and two consecutive full `make test` runs
+pass with zero failures.

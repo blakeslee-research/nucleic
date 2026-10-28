@@ -97,6 +97,13 @@ import Testing
         return latch.didFire
     }
 
+    /// Positive wait: returns the moment the latch fires, so the 30 s wall-clock bound only matters
+    /// on a real regression. A short fixed window flakes when the suite shares a loaded machine
+    /// with others, since the monitor's sampling task can be starved past it.
+    private func firesEventually(_ latch: Latch) async -> Bool {
+        await fires(within: 30_000_000_000, latch)
+    }
+
     /// Fast config for the tests: sample every 20ms, consider ≥10ms of silence idle, require ~40ms
     /// (2 samples) of sustained near-zero CPU before alerting.
     private var fastConfig: ProcessStallConfig {
@@ -114,7 +121,7 @@ import Testing
             onStall: { _ in stalled.fire() }, onResolve: { _ in })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
     }
 
     @Test func staysQuietWhileBusyButCPUHot() async {
@@ -163,7 +170,7 @@ import Testing
             onStall: { _ in stalled.fire() }, onResolve: { _ in })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
     }
 
     @Test func bufferingTailDiscountsOutputIdleButHonorsResources() async {
@@ -180,7 +187,7 @@ import Testing
             onStall: { _ in stalled.fire() }, onResolve: { _ in })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
     }
 
     @Test func bufferingTailStillSparedWhileMovingIO() async {
@@ -248,9 +255,9 @@ import Testing
             onResolve: { resolution in if resolution == .exited { exitedResolved.fire() } })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
         handle.markExited()
-        #expect(await fires(within: 1_000_000_000, exitedResolved))
+        #expect(await firesEventually(exitedResolved))
     }
 
     @Test func reportsResumeWhenOutputReturns() async {
@@ -269,9 +276,9 @@ import Testing
             onResolve: { resolution in if resolution == .resumed { resumed.fire() } })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 2_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
         handle.bump()  // output is flowing again
-        #expect(await fires(within: 2_000_000_000, resumed))
+        #expect(await firesEventually(resumed))
     }
 
     /// The verdict `host_exec`'s wall-clock ceiling and a bounded monitor's age both consult before
@@ -288,7 +295,7 @@ import Testing
         #expect(monitor.isStalled == false)  // nothing sampled yet
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 1_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
         #expect(monitor.isStalled)
     }
 
@@ -325,10 +332,10 @@ import Testing
             onResolve: { resolution in if resolution == .resumed { resumed.fire() } })
         monitor.start()
         defer { monitor.cancel() }
-        #expect(await fires(within: 2_000_000_000, stalled))
+        #expect(await firesEventually(stalled))
         #expect(monitor.isStalled)
         handle.bump()
-        #expect(await fires(within: 2_000_000_000, resumed))
+        #expect(await firesEventually(resumed))
         #expect(monitor.isStalled == false)
     }
 

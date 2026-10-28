@@ -3,6 +3,8 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Pins every VM name the app produces, byte for byte, across the C1 D3 seams: the manager now
 /// derives its names from an injected `WorkspaceNaming` (the app's is `.nucleic`), and launch-time
@@ -225,12 +227,12 @@ struct MacVMNamingGoldenTests {
     /// The VZ queue label: the host-supplied prefix plus the instance label, the same bytes as before.
     @Test func vzQueueLabelIsByteIdentical() {
         #if arch(arm64)
-        #expect(MacVMInstance.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
+        #expect(MacVMEngine.Configuration.productQueueLabelPrefix == "xyz.blakeslee.nucleic.macvm.")
         #expect(MacVMInstance.queueLabel(
-            prefix: MacVMInstance.productQueueLabelPrefix, label: "nucleic-mac-abcdef12")
+            prefix: MacVMEngine.Configuration.productQueueLabelPrefix, label: "nucleic-mac-abcdef12")
             == "xyz.blakeslee.nucleic.macvm.nucleic-mac-abcdef12")
         #expect(MacVMInstance.queueLabel(
-            prefix: MacVMInstance.productQueueLabelPrefix, label: "base-install")
+            prefix: MacVMEngine.Configuration.productQueueLabelPrefix, label: "base-install")
             == "xyz.blakeslee.nucleic.macvm.base-install")
         #endif
     }
@@ -388,7 +390,7 @@ struct MacVMNamingGoldenTests {
         #expect(app.baseImageProvisioner != nil)
         #expect(MacVMEngine(configuration: app).baseImageProvisioner is NucleicVMBaseImageProvisioner)
         #if arch(arm64)
-        #expect(MacVMInstance.productQueueLabelPrefix == app.queueLabelPrefix)
+        #expect(MacVMEngine.Configuration.productQueueLabelPrefix == app.queueLabelPrefix)
         #endif
 
         let bare = MacVMEngine.Configuration(
@@ -470,6 +472,28 @@ private extension WorkspaceExec {
         var copy = self
         copy.onPhase = onPhase
         return copy
+    }
+}
+
+extension MacVMEngine.Configuration {
+    /// A configuration with the app's product values for everything these tests don't set (the
+    /// engine's pre-D4+M3 defaults): its settings, branding, package catalog, assets, artifact
+    /// credential and base-image host, and its queue prefix unless one is given.
+    init(
+        storageRoot: URL, policy: @escaping @Sendable () -> WorkspacePolicy,
+        guestCredentials: @escaping @Sendable () -> VMGuestCredentials, activityReason: String,
+        queueLabelPrefix: String = Self.productQueueLabelPrefix,
+        baseImageProvisioner: (@Sendable (MacVMEngine) -> any VMBaseImageProvisioner)? = nil
+    ) {
+        self.init(
+            storageRoot: storageRoot, policy: policy, guestCredentials: guestCredentials,
+            activityReason: activityReason, queueLabelPrefix: queueLabelPrefix,
+            baseImageProvisioner: baseImageProvisioner, settings: Self.productSettings,
+            guestBranding: Self.productGuestBranding,
+            baseImageBranding: Self.productBaseImageBranding,
+            basePackages: Self.productBasePackages, assetLocator: MacVMEngine.nucleicAssetLocator,
+            artifactCredentials: NucleicArtifactCredentials(),
+            baseImageHost: { MacVMEngine.nucleicBaseImageHost(engine: $0) })
     }
 }
 #endif

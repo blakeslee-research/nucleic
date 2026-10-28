@@ -266,7 +266,7 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 >
 > 1. **Minimal control plane** — `VZMacGuestProvisioningOptions` creates the `agent` account and
 >    auto-login. The host-side surface types a bootstrap from Apple's safe VirtioFS automount; it
->    installs only durable sudo, hydrashell, `NucleicVMAgent.app`, and its LaunchAgent, then powers off.
+>    installs only durable sudo, hydrashell, `HydrangeaVMAgent.app`, and its LaunchAgent, then powers off.
 >    No custom mount, toolchain download, optional app, or TCC database write occurs here.
 > 2. **Mode A policy** — a second boot reaches the direct `MacVMInstance` over the new vsock agent.
 >    It derives the host-facing NAT gateway, starts the persisted local MDM identity/server, stages
@@ -297,7 +297,7 @@ recorded in the bundle's `bundle.json` and surfaced as "Installed guest macOS" i
 
 Apple's `Virtualization` framework exposes no host→guest exec API for Mac guests, so historically
 Nucleic reached the guest over **SSH on the NAT network**. That is **retired**: the entire host↔guest
-control plane is now **vsock**, through the native in-guest agent (`NucleicVMAgent`, port 2035 —
+control plane is now **vsock**, through the native in-guest agent (`HydrangeaVMAgent`, port 2035 —
 docs/MACOS_VM_NATIVE_AGENT.md). vsock is a private hypervisor channel — no IP, no sshd, no host-key
 churn, and crucially **no incoming-connection / local-network permission prompt** in the guest — which
 is exactly why it's a more fluid experience than SSH-over-NAT.
@@ -326,7 +326,7 @@ is exactly why it's a more fluid experience than SSH-over-NAT.
 
 ### 5.1 The base's agent surface
 
-Provisioning bakes an auto-login **`agent`** account whose Aqua session runs the `NucleicVMAgent`
+Provisioning bakes an auto-login **`agent`** account whose Aqua session runs the `HydrangeaVMAgent`
 LaunchAgent (vsock listener). Toolchain PATH is exported via `/etc/zshenv` so the agent's `/bin/zsh -c`
 exec resolves the toolchain without a login shell. The session repo is shared in over virtiofs (§6).
 The account has passwordless sudo via `/etc/sudoers.d/nucleic-agent`, allowing non-interactive agent
@@ -884,7 +884,7 @@ the **optional in-guest AX agent** (§12.5), both of which run inside the guest.
 
 **This section no longer applies to default computer use.** Host-side virtual IO (§12.2) needs no
 guest TCC at all. TCC matters only when you opt into the **semantic AX agent**
-(`MacVMSettings.axAgentEnabled`) — the in-guest `NucleicVMAgent` that adds Accessibility control by
+(`MacVMSettings.axAgentEnabled`) — the in-guest `HydrangeaVMAgent` that adds Accessibility control by
 reading/driving the guest with Apple's frameworks *inside* the VM, so it needs the guest's TCC grants.
 
 **Provisioning does NOT grant these, and cannot.** This section previously claimed the macOS 27

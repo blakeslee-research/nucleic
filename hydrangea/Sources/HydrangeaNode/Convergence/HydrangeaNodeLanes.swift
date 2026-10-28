@@ -78,6 +78,20 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// C5 workspace leases: the lease roles' view of the lanes (the leases to follow and serve
     /// for, and where lane progress is reported). Nil: this node has no leases.
     var leaseLanes: HydrangeaLeaseLanePort?
+    /// What a follower of a subject may do to files already on its disk. The default is
+    /// `LaneFollowerPolicy.default(for:)`: root lanes are non-destructive (the D4-D6 pause,
+    /// 2026-10-25), so a delete or an overwrite of an existing local file is parked as pending
+    /// reconcile; session and lease lanes are unchanged. Only root lanes read this today.
+    var followerPolicy: @Sendable (LaneSubject) -> LaneFollowerPolicy = {
+        LaneFollowerPolicy.default(for: $0)
+    }
+    /// The outbound byte budget lane frames are reserved on before they are produced, per
+    /// follower device. The default is the process budget every connection binds its backlog to,
+    /// so the lanes and the transports share one per-peer and one per-process cap.
+    var outboundBudget: OutboundByteBudget = .process
+    /// The op ring's byte bound (every payload byte it holds); the outbox tests shrink it so a
+    /// parked follower falls behind it.
+    var ringBytes: Int = LaneOpLog.defaultMaxChunkBytes
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -113,7 +127,8 @@ public struct HydrangeaLanePromotion: Sendable {
 /// host's "Standby Mac" is itself (B5), from its cursor when it has one.
 /// The lane is a git worktree of this host's checkout of the project once the lane's base is
 /// here (`LaneWorktree`), with an undo journal; the transcript goes into the mirror, which the
-/// 90 s coordinator then skips. Three missed keepalives (15 s) re-attach from the cursor; an
+/// 90 s coordinator then skips. Three missed keepalives (15 s, doubling to 120 s while re-attaches
+/// bring nothing) re-attach from the cursor; an
 /// unassigned session, or one whose owner or generation moved, loses its lane.
 /// An elected standby's lane is staged at the session's final path instead (B6 slice 2, the
 /// host's `standbyStaging`): it adopts into what is there, parking a local version against what it
@@ -131,6 +146,11 @@ public struct HydrangeaLanePromotion: Sendable {
 actor HydrangeaNodeLanes {
     static let scanInterval: TimeInterval = 2
     static let stallTimeout: TimeInterval = 15
+    /// The silence after which a follower re-attaches, having re-attached `strikes` times since
+    /// its last frame: 15, 30, 60, then 120 s.
+    static func stallAllowance(_ strikes: Int) -> TimeInterval {
+        stallTimeout * Double(1 << min(max(0, strikes), 3))
+    }
     static let endedRetry: TimeInterval = 30
     /// How long a served lane outlives its last follower, still capturing into its ring, so a
     /// follower back from a short partition resumes by cursor instead of a reset.
@@ -165,10 +185,26 @@ actor HydrangeaNodeLanes {
         var stagedNativeWrites = 0
         /// Staged lanes that made way for an arriving transfer of their session (B6).
         var stagedLanesYielded = 0
+        /// Deletes and overwrites a non-destructive root lane held back instead of applying.
+        var reconcilesParked = 0
+        /// Outbox admission (memory brief F): frames the outbox refused to admit (its window was
+        /// full, or the follower's peer or the process budget was spent), the times a follower
+        /// went from producing to parked on such a refusal, and the times a parked follower was
+        /// caught up again because its window drained or its budget freed.
+        var outboxRefusals = 0
+        var outboxParks = 0
+        var outboxReadmits = 0
+        /// Queued frames dropped unsent because their outbox was superseded by a re-attach,
+        /// detached, or its lane ended or stopped; their reservations went back to the budget.
+        var outboxFramesCancelled = 0
+        /// Pumps that left the native file unread because a parked follower's outbox was full.
+        var nativePollsDeferred = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
     private let worktrees = LaneWorktree()
+    /// Lanes whose worktree attach is in flight: it awaits git, so a second caller must not start another.
+    private var attachingWorktrees = Set<LaneSubject>()
     private var loopTask: Task<Void, Never>?
     private var wakeTask: Task<Void, Never>?
     private var tapTask: Task<Void, Never>?
@@ -202,16 +238,64 @@ actor HydrangeaNodeLanes {
         var peer: String
     }
 
+    /// A frame waiting in an outbox, with the bytes reserved for it on the follower's budget
+    /// before it was produced (nil for a frame nothing admitted: a header, keepalive or end).
+    private struct OutboxItem: Sendable {
+        var frame: LaneFrame
+        var reservation: ByteReservation?
+    }
+
+    /// One follower's frames, in production order, held by the actor (memory brief F): an
+    /// explicit FIFO rather than a stream, so a superseded outbox can drop what it still holds.
+    /// One drain task per generation takes items (`nextItem`), hands each to the sink, then
+    /// releases its reservation: by then the connection has charged the bytes to the same
+    /// account as in-flight (charge, then release).
     private struct Outbox {
-        var token: UUID
-        var continuation: AsyncStream<LaneFrame>.Continuation
+        /// Unique across the actor: a drain, a waiter or a budget grant names the outbox it
+        /// belongs to by it, and is ignored once a re-attach replaced that outbox.
+        var generation: UInt64
+        /// The follower device's share of `environment.outboundBudget`.
+        var account: OutboundByteAccount
+        /// Waiting for the drain: at most `outboxWindow` admitted frames, plus header-sized ones.
+        var items: [OutboxItem] = []
+        /// The drain, parked for the next item.
+        var waiter: CheckedContinuation<OutboxItem?, Never>?
+        /// An end frame is queued: the drain sends what is left and the outbox goes.
+        var closing = false
+        /// The last production for this follower was refused: it has frames left to produce
+        /// (`LanePublisher.isParked`) and is caught up when its window or budget frees.
+        var parked = false
+        /// A wait for budget after a refusal on the peer or process limit, and its grant once it
+        /// came, which the next admission for this follower spends first.
+        var budgetWait: Task<Void, Never>?
+        var granted: ByteReservation?
         /// Frames queued and handed to the sink, for `waitForOutbox` (C5 P8).
         var queued = 0
         var sent = 0
+        // Diagnostics only (`outboxDiagnostics`). Bytes are the frames' sealed payload
+        // (`sealedOps` + `traceTail`); a frame of events counts as a frame with no bytes, since
+        // sizing it would mean encoding it.
+        var queuedBytes = 0
+        var sentBytes = 0
+        var peakPendingBytes = 0
+        var peakPendingFrames = 0
+        var refusals = 0
+
+        /// What the frame in the sink still reserves (until the sink returns).
+        var inSinkReserved = 0
+
+        var pending: Int { queued - sent }
+        var waitingForBudget: Bool { budgetWait != nil }
+        /// Bytes still reserved for this follower: the frames waiting here, the one in the sink,
+        /// and an unspent grant.
+        var reservedBytes: Int {
+            items.reduce(0) { $0 + ($1.reservation?.bytes ?? 0) } + inSinkReserved + (granted?.bytes ?? 0)
+        }
     }
 
-    /// Callers waiting for an outbox (by token) to hand off its frames up to a count.
-    private var outboxWaiters: [UUID: [(count: Int, continuation: CheckedContinuation<Void, Never>)]] = [:]
+    /// Callers waiting for an outbox (by generation) to hand off its frames up to a count.
+    private var outboxWaiters: [UInt64: [(count: Int, continuation: CheckedContinuation<Void, Never>)]] = [:]
+    private var lastOutboxGeneration: UInt64 = 0
 
     private var served: [LaneSubject: Served] = [:]
     private var outboxes: [OutboxKey: Outbox] = [:]
@@ -246,6 +330,9 @@ actor HydrangeaNodeLanes {
         var branch: String?
         var attached = false
         var lastFrameAt: Date = .distantPast
+        /// Stall re-attaches since the last frame: each doubles the next silence allowed
+        /// (`stallTimeout` 15 s, then 30, 60, 120 s), so a slow owner is not flooded with replays.
+        var stallStrikes = 0
         var endedAt: Date?
         /// Whether the current attach asked for the transcript (a mirror existed then).
         var transcriptStreaming = false
@@ -384,8 +471,8 @@ actor HydrangeaNodeLanes {
             stream.flush?.cancel()
         }
         served.removeAll()
-        for outbox in outboxes.values { outbox.continuation.finish() }
-        outboxes.removeAll()
+        // Queued frames go back to the budget unsent; a closing outbox's end frame with them.
+        for key in Array(outboxes.keys) { removeOutbox(key) }
         for subject in Array(followed.keys) {
             if case .projectRoot(let namespace, let writer) = subject {
                 await flushRootMarker(namespace, writer: writer)
@@ -460,17 +547,25 @@ actor HydrangeaNodeLanes {
         }
         if served[subject] != nil {
             // Back within the grace: take in whatever changed since, so a replay reaches the tip.
+            // With a watcher that is what it collected meanwhile (nil after a rescan: the whole
+            // tree); only without one does every re-attach list the whole tree.
             served[subject]?.idleSince = nil
-            await flushNow(subject, scope: nil)
+            await flushNow(subject, scope: source == nil ? nil : takePending(subject))
         }
         if served[subject] == nil {
             await startServing(subject, path: path, ownerGeneration: ownerGeneration, key: key)
         }
         guard served[subject] != nil else { return }
+        // A re-attach supersedes the follower's outbox: what it still held is dropped and its
+        // bytes released, and the replay runs through the catch-up under admission instead.
         openOutbox(subject, peer: peer.deviceID, sink: sink)
-        let frames = served[subject]?.publisher.attach(
-            peer: peer.deviceID, request: request, now: environment.clock.now()) ?? []
-        enqueue(subject, peer: peer.deviceID, frames)
+        let peerID = peer.deviceID
+        if let made = produce(subject, { publisher, admit, now in
+            publisher.attach(peer: peerID, request: request, now: now, admit: admit)
+        }) {
+            enqueue(subject, peer: peerID, made.frames, made.gate)
+            settleAdmissions(subject, made.gate)
+        }
         if case .session(let sessionID) = subject {
             noteResets(subject)
             await pumpSession(sessionID)
@@ -483,14 +578,36 @@ actor HydrangeaNodeLanes {
         _ subject: LaneSubject, path: String, ownerGeneration: UInt64?, key: HydrangeaLaneKey
     ) async {
         await resolveSource()
+        // A root with an edit parked (D14): the disk holds what the lane must not carry, and the
+        // locks that parked it were lost with the process. Read them back first, so the seed
+        // keeps the lane's version of each parked path instead of the edit.
+        var retaining: [String: LaneEntry?] = [:]
+        if case .projectRoot(let namespace, _) = subject,
+            let locks = await implicitLocks(for: namespace)
+        {
+            retaining = await locks.restoredParked()
+            if let problem = await locks.restoreProblem {
+                await environment.log("lanes: \(Self.describe(subject)) parked edits: \(problem)")
+            }
+            if !retaining.isEmpty {
+                await environment.log(
+                    "lanes: \(Self.describe(subject)) keeps \(retaining.count) parked edit(s) out of its seed")
+            }
+        }
         let listing = await LaneCapturer.list(root: path)
         if served[subject] == nil, !stopped {
             guard let local = environment.localDeviceID() else { return }
             var publisher = LanePublisher(
                 subject: subject, writerDeviceID: local, ownerGeneration: ownerGeneration,
                 sealer: LaneSealer(key: key), capturer: LaneCapturer(root: path, key: key),
-                log: LaneOpLog(epoch: nextEpoch(), maxOps: environment.ringOps))
-            publisher.seed(listing)
+                log: LaneOpLog(
+                    epoch: nextEpoch(), maxOps: environment.ringOps,
+                    maxChunkBytes: environment.ringBytes))
+            // A degraded listing would reset every follower to a tree missing what it missed.
+            if case .refused(let reason) = publisher.seed(listing, retaining: retaining) {
+                await environment.log("lanes: not serving \(Self.describe(subject)) from \(path): seed refused (\(reason))")
+                return
+            }
             served[subject] = Served(
                 publisher: publisher, path: path, lastScan: environment.clock.now(),
                 lastValidated: environment.clock.now())
@@ -622,11 +739,14 @@ actor HydrangeaNodeLanes {
         // The tree holds whatever the guest wrote since the lane last applied: the reset must
         // remove what the new owner's lane lacks, so the replica's baseline is the tree as it is.
         var capturer = LaneCapturer(root: seen.replica.treeRoot.path, key: key)
-        capturer.seed(await LaneCapturer.list(root: seen.replica.treeRoot.path))
+        let seeded = capturer.seed(await LaneCapturer.list(root: seen.replica.treeRoot.path))
         guard let follow = followed[subject], follow.role == .lease, !follow.frozen,
             !follow.promoted, follow.owner != owner || follow.ownerGeneration != generation
         else { return }
-        follow.replica.adoptBaseline(capturer.entries.mapValues { $0 as LaneEntry? }, replacing: true)
+        // A degraded listing is no baseline: the replica keeps the one it has.
+        if case .seeded = seeded {
+            follow.replica.adoptBaseline(capturer.entries.mapValues { $0 as LaneEntry? }, replacing: true)
+        }
         followed[subject]?.owner = owner
         followed[subject]?.ownerGeneration = generation
         follow.replica.setOwnerGeneration(generation)
@@ -1072,10 +1192,13 @@ actor HydrangeaNodeLanes {
         if case .lease = ack.subject, served[ack.subject] != nil {
             writeBackAcks[ack.subject] = LaneCursor(epoch: ack.epoch, opSeq: ack.appliedOpSeq)
         }
-        let frames = served[ack.subject]?.publisher.receive(
-            ack, from: peer.deviceID, now: environment.clock.now()) ?? []
-        enqueue(ack.subject, peer: peer.deviceID, frames)
-        noteResets(ack.subject)
+        let peerID = peer.deviceID
+        // An ack is also what moves a parked follower on: the catch-up runs under admission.
+        guard let made = produce(ack.subject, { publisher, admit, now in
+            publisher.receive(ack, from: peerID, now: now, admit: admit)
+        }) else { return }
+        enqueue(ack.subject, peer: peerID, made.frames, made.gate)
+        settleAdmissions(ack.subject, made.gate)
     }
 
     /// A durable step on a session this host owns (B5 §3.5): every pending change goes out
@@ -1092,10 +1215,14 @@ actor HydrangeaNodeLanes {
         await flushNow(subject, scope: takePending(subject))
         await flushNow(subject, scope: nil)
         let sentSeq = await pumpSession(sessionID)
-        let frames = served[subject]?.publisher.fence(
-            stepIndex: stepIndex, transcriptSeq: transcriptSeq ?? sentSeq, checkpoint: checkpoint,
-            nativeCut: nativeCut, now: environment.clock.now()) ?? [:]
-        deliver(subject, frames)
+        // A follower that is not caught up (or not admitted) is owed the fence at its cut.
+        guard let made = produce(subject, { publisher, admit, now in
+            publisher.fence(
+                stepIndex: stepIndex, transcriptSeq: transcriptSeq ?? sentSeq,
+                checkpoint: checkpoint, nativeCut: nativeCut, now: now, admit: admit)
+        }) else { return }
+        deliver(subject, made.frames, made.gate)
+        settleAdmissions(subject, made.gate)
     }
 
     // Back-pressure pacing (the 2026-10-22 backlog-shed loop). A follower's connection holds its
@@ -1105,7 +1232,17 @@ actor HydrangeaNodeLanes {
     // fetch's 4-frame window), and at most about a window's worth per pump; what it leaves goes
     // out on the next pump, from the native tail's offset and the follower's transcript cursor.
     // The next pump comes as soon as a paced follower's outbox drains (`resumePacedPump`), so a
-    // fast link is not held to the 1 s tick. File ops, fences and keepalives are never held back.
+    // fast link is not held to the 1 s tick.
+    //
+    // Memory brief F (docs/INCIDENT_2026-10-23_CANARY_JETSAM.md, M1/M2): every frame the
+    // publisher produces is admitted first (`produce`). Admission reserves the frame's estimated
+    // bytes on the follower device's account of `environment.outboundBudget` and refuses when
+    // the peer or the process budget would pass its bulk limit, or when the outbox already holds
+    // `outboxWindow` frames (the latency bound). A refused follower is parked in the publisher
+    // (it produces nothing, moves nothing) and caught up again, from the ring in opSeq order,
+    // when its outbox drains (`outboxSent`) or its budget frees (`budgetWait`). A parked
+    // follower never holds up another: each one's admission is its own. Keepalives and end
+    // frames are not admitted (header-sized); keepalives go only to an empty outbox.
     static let outboxWindow = 4
     static let nativeBytesPerPump = outboxWindow * LaneNativeTail.maxAppendBytes
     static let transcriptEventsPerPump = outboxWindow * LanePublisher.maxEventsPerFrame
@@ -1126,17 +1263,24 @@ actor HydrangeaNodeLanes {
         var paced = false
         let location = await environment.delegate.nativeTranscript(sessionID)
         if location != nil, var native = served[subject]?.native {
-            // The native ops go to every follower alike, so the slowest outbox paces them.
-            let peers = served[subject]?.publisher.followers.keys.map { $0 } ?? []
-            if peers.contains(where: { outboxDepth(subject, peer: $0) > Self.outboxWindow }) {
+            // The native ops go to every follower alike (one tail, restarted on any reset), so
+            // they are read only while no parked follower's outbox is full: a follower that
+            // cannot take them would otherwise fall behind the ring and reset everyone's tail.
+            let parked = served[subject]?.publisher.parkedPeers ?? []
+            if !parked.isEmpty, parked.contains(where: { outboxSaturated(subject, peer: $0) }) {
                 paced = true
+                stats.nativePollsDeferred += 1
             } else {
                 let ops = native.poll(location, maxBytes: Self.nativeBytesPerPump)
                 served[subject]?.native = native
                 if Self.appendedBytes(ops) >= Self.nativeBytesPerPump { paced = true }
-                let frames = served[subject]?.publisher.publish(
-                    ops: ops, now: environment.clock.now()) ?? [:]
-                deliver(subject, frames)
+                if let made = produce(subject, { publisher, admit, now in
+                    publisher.publish(ops: ops, now: now, admit: admit)
+                }) {
+                    deliver(subject, made.frames, made.gate)
+                    if !made.gate.refused.isEmpty { paced = true }
+                    settleAdmissions(subject, made.gate)
+                }
             }
         }
         guard let cursors = served[subject]?.publisher.transcriptCursors, !cursors.isEmpty
@@ -1149,7 +1293,7 @@ actor HydrangeaNodeLanes {
         var highest: UInt64?
         var steps: [(seq: UInt64, step: StepCompleted)] = []
         for (peer, cursor) in cursors.sorted(by: { $0.key < $1.key }) {
-            if outboxDepth(subject, peer: peer) > Self.outboxWindow {
+            if outboxSaturated(subject, peer: peer) {
                 paced = true
                 highest = max(highest ?? 0, cursor.afterSeq)
                 continue
@@ -1172,13 +1316,18 @@ actor HydrangeaNodeLanes {
                 paced = true
             }
             guard served[subject] != nil else { return highest }
-            let frames = served[subject]?.publisher.transcriptFrames(
-                for: peer, events: events, revert: revert, now: environment.clock.now()) ?? []
-            enqueue(subject, peer: peer, frames)
-            if let seq = served[subject]?.publisher.transcriptCursors[peer]?.afterSeq {
-                highest = max(highest ?? 0, seq)
-            }
-            for event in events {
+            let toSend = events
+            guard let made = produce(subject, { publisher, admit, now in
+                publisher.transcriptFrames(
+                    for: peer, events: toSend, revert: revert, now: now, admit: admit)
+            }) else { return highest }
+            enqueue(subject, peer: peer, made.frames, made.gate)
+            // A refusal ends the run: the rest goes from the cursor once the outbox frees.
+            if !made.gate.refused.isEmpty { paced = true }
+            settleAdmissions(subject, made.gate)
+            let sentThrough = served[subject]?.publisher.transcriptCursors[peer]?.afterSeq
+            if let seq = sentThrough { highest = max(highest ?? 0, seq) }
+            for event in events where event.seq <= sentThrough ?? 0 {
                 if case .stepCompleted(let completed) = event.kind {
                     steps.append((event.seq, completed))
                 }
@@ -1211,12 +1360,19 @@ actor HydrangeaNodeLanes {
     /// step never holds the rest up; what does not fit goes on the next pump.
     private func pumpTraceTail(_ sessionID: SessionID) async {
         let subject = LaneSubject.session(sessionID: sessionID)
+        // Not admitted, so not produced into a full outbox either: a standby whose outbox is full
+        // takes the tail (from its last position) on the pump its drain brings.
         guard served[subject]?.publisher.wantsTraceTail == true,
+            served[subject]?.publisher.followers.contains(where: {
+                $0.value.role == .standby && outboxSaturated(subject, peer: $0.key)
+            }) == false,
             let tail = await environment.traceTail(sessionID), tail.sessionID == sessionID
         else { return }
+        // One bounded frame per standby per pump, produced without admission (outside the
+        // catch-up engine): counted in the outbox, not reserved.
         let frames = served[subject]?.publisher.traceTailFrames(
             tail, now: environment.clock.now()) ?? [:]
-        deliver(subject, frames)
+        deliver(subject, frames, nil)
     }
 
     // MARK: - Rolling checkpoints (B5 §3.5)
@@ -1345,8 +1501,20 @@ actor HydrangeaNodeLanes {
             }
             if case .session(let sessionID) = subject { await pumpSession(sessionID) }
             await tickImplicitLocks(subject)
-            let frames = served[subject]?.publisher.keepalives(now: environment.clock.now()) ?? [:]
-            deliver(subject, frames)
+            // A parked follower whose outbox has room and no budget wait out: catch it up now
+            // (its drain or grant normally does; this is the backstop).
+            for peer in served[subject]?.publisher.parkedPeers ?? []
+            where !outboxSaturated(subject, peer: peer) {
+                catchUp(OutboxKey(subject: subject, peer: peer))
+            }
+            // A keepalive only into an empty outbox: it never jumps a queued frame, and one
+            // waiting behind a full outbox would not tell the follower anything.
+            let frames = served[subject]?.publisher.keepalives(
+                now: environment.clock.now(),
+                eligible: { [outboxes] peer in
+                    outboxes[OutboxKey(subject: subject, peer: peer)].map { $0.pending == 0 } ?? false
+                }) ?? [:]
+            deliver(subject, frames, nil)
         }
     }
 
@@ -1433,16 +1601,29 @@ actor HydrangeaNodeLanes {
 
     private func capture(_ subject: LaneSubject, scope: Set<String>?) async {
         guard let path = served[subject]?.path else { return }
-        let listing = await LaneCapturer.list(root: path, scope: scope)
+        // One listing per served lane would otherwise run at once; the gate bounds them.
+        let listing = await LaneCaptureGate.shared.run {
+            await LaneCapturer.list(root: path, scope: scope)
+        }
         guard served[subject] != nil else { return }
         // Phase 4: a root lane streams a device-user edit only while this device holds the
         // path's implicit lock. An edit it cannot take stays out of the lane (parked).
         var withheld: Set<String> = []
         if case .projectRoot(let namespace, _) = subject,
-            let locks = await implicitLocks(for: namespace),
-            let changed = served[subject]?.publisher.changedPaths(listing), !changed.isEmpty
+            let locks = await implicitLocks(for: namespace)
         {
-            withheld = await locks.authorize(changed).parked
+            if let publisher = served[subject]?.publisher {
+                let changed = publisher.changedPaths(listing)
+                if !changed.isEmpty {
+                    withheld = await locks.authorize(
+                        changed, laneEntries: { paths in
+                            publisher.capturer.entries.filter { paths.contains($0.key) }
+                        }
+                    ).parked
+                }
+            }
+            // Every parked path stays out, those a restart brought back included.
+            withheld.formUnion(await locks.parkedPaths())
             guard served[subject] != nil else { return }
         }
         // A leased workspace's write-back lane keeps a guest version a forward frame replaced
@@ -1451,9 +1632,15 @@ actor HydrangeaNodeLanes {
             withheld.formUnion(leasePreserved[subject] ?? [])
             withheld.formUnion(leaseProvisional[subject] ?? [])
         }
-        let frames = served[subject]?.publisher.publish(
-            listing, withholding: withheld, now: environment.clock.now()) ?? [:]
-        deliver(subject, frames)
+        // Into the ring, then out to each follower its admission allows; a parked one takes the
+        // capture from the ring later, coalesced with whatever follows it.
+        let withholding = withheld
+        if let made = produce(subject, { publisher, admit, now in
+            publisher.publish(listing, withholding: withholding, now: now, admit: admit)
+        }) {
+            deliver(subject, made.frames, made.gate)
+            settleAdmissions(subject, made.gate)
+        }
         served[subject]?.flush = nil
         scheduleWake()
     }
@@ -1619,20 +1806,336 @@ actor HydrangeaNodeLanes {
         return data
     }
 
-    private func deliver(_ subject: LaneSubject, _ frames: [String: [LaneFrame]]) {
-        for (peer, list) in frames { enqueue(subject, peer: peer, list) }
+    // MARK: - Outboxes (memory brief F)
+
+    /// What a sealed frame's reservation settles to on top of its ciphertext: the envelope and
+    /// frame header around it.
+    static let frameHeaderBytes = 1024
+
+    /// What one production call admitted, per peer: a reservation for every frame the publisher
+    /// was allowed to produce, in the order it asked, and the first refusal and why. Built from
+    /// the outboxes before the call, so the publisher's `admit` touches nothing of the actor's
+    /// while `served` is being mutated.
+    private final class LaneAdmissions {
+        enum Refusal: Equatable {
+            /// The outbox already holds `outboxWindow` frames.
+            case window
+            /// The peer or the process budget would pass its bulk limit (or a wait for it is out).
+            case budget(bytes: Int)
+            /// The follower has no outbox to queue into.
+            case noOutbox
+        }
+
+        struct Peer {
+            var account: OutboundByteAccount
+            /// Frames the window still takes.
+            var room: Int
+            /// A budget wait's grant, spent first.
+            var granted: ByteReservation?
+            /// A budget wait is out: the budget would refuse (this account's requests queue).
+            var waiting: Bool
+            var admitted = 0
+        }
+
+        private(set) var peers: [String: Peer]
+        private var reservations: [String: [ByteReservation]] = [:]
+        private(set) var refused: [String: Refusal] = [:]
+        /// The largest bulk admission the budget can ever make; a bigger frame goes alone.
+        let bulkCap: Int
+
+        init(peers: [String: Peer], bulkCap: Int) {
+            self.peers = peers
+            self.bulkCap = bulkCap
+        }
+
+        /// `LanePublisher.Admission`: reserves `bytes` for `peer`'s next frame, or refuses.
+        func admit(_ peer: String, _ bytes: Int) -> Bool {
+            guard var state = peers[peer] else { return refuse(peer, .noOutbox) }
+            guard state.room > 0 else { return refuse(peer, .window) }
+            let wanted = max(0, bytes)
+            guard !state.waiting else { return refuse(peer, .budget(bytes: wanted)) }
+            var reservation: ByteReservation?
+            if let granted = state.granted {
+                state.granted = nil
+                if granted.bytes >= wanted {
+                    granted.settle(actual: wanted)
+                    reservation = granted
+                } else {
+                    granted.release()
+                }
+            }
+            if reservation == nil {
+                if wanted > bulkCap {
+                    // No bulk admission is ever this large: the frame goes once the account can
+                    // take the largest one, and grows past it (forced, and logged by the budget).
+                    reservation = state.account.tryReserve(bulkCap)
+                    reservation?.grow(by: wanted - bulkCap)
+                } else {
+                    reservation = state.account.tryReserve(wanted)
+                }
+            }
+            guard let reservation else {
+                peers[peer] = state
+                return refuse(peer, .budget(bytes: wanted))
+            }
+            state.room -= 1
+            state.admitted += 1
+            peers[peer] = state
+            reservations[peer, default: []].append(reservation)
+            return true
+        }
+
+        private func refuse(_ peer: String, _ why: Refusal) -> Bool {
+            if refused[peer] == nil { refused[peer] = why }
+            return false
+        }
+
+        /// The reservations for the first `count` frames produced for `peer`, in order. Any
+        /// beyond them (a frame admitted but not sealed) go back to the budget.
+        func take(_ peer: String, count: Int) -> [ByteReservation] {
+            let held = reservations.removeValue(forKey: peer) ?? []
+            for extra in held.dropFirst(count) { extra.release() }
+            return Array(held.prefix(count))
+        }
+
+        /// Releases every reservation no frame took, and hands back the unspent grants.
+        func finish() -> [String: ByteReservation] {
+            for (_, held) in reservations { for reservation in held { reservation.release() } }
+            reservations.removeAll()
+            return peers.compactMapValues(\.granted)
+        }
     }
 
-    private func enqueue(_ subject: LaneSubject, peer: String, _ frames: [LaneFrame]) {
+    /// The bulk admission ceiling of `environment.outboundBudget`.
+    private var bulkAdmissionCap: Int {
+        let budget = environment.outboundBudget
+        return max(0, min(
+            budget.peerLimit - budget.peerHeadroom, budget.processLimit - budget.processHeadroom))
+    }
+
+    /// Runs one producing call of `subject`'s publisher under admission: `body` gets the
+    /// publisher, the `admit` to pass it, and the time. Nil when the lane is not served.
+    private func produce<T>(
+        _ subject: LaneSubject,
+        _ body: (inout LanePublisher, LanePublisher.Admission, Date) -> T
+    ) -> (frames: T, gate: LaneAdmissions)? {
+        guard served[subject] != nil else { return nil }
+        var peers: [String: LaneAdmissions.Peer] = [:]
+        for (key, outbox) in outboxes where key.subject == subject && !outbox.closing {
+            peers[key.peer] = LaneAdmissions.Peer(
+                account: outbox.account, room: max(0, Self.outboxWindow - outbox.pending),
+                granted: outbox.granted, waiting: outbox.waitingForBudget)
+            outboxes[key]?.granted = nil
+        }
+        let gate = LaneAdmissions(peers: peers, bulkCap: bulkAdmissionCap)
+        let now = environment.clock.now()
+        let frames = body(&served[subject]!.publisher, gate.admit, now)
+        return (frames, gate)
+    }
+
+    /// After a producing call's frames were queued: unspent grants go back to their outbox,
+    /// unused reservations to the budget; a refused follower is parked (and waits for budget
+    /// when that is what refused it), an admitted one is no longer.
+    private func settleAdmissions(_ subject: LaneSubject, _ gate: LaneAdmissions) {
+        for (peer, grant) in gate.finish() {
+            let key = OutboxKey(subject: subject, peer: peer)
+            if outboxes[key] != nil, outboxes[key]?.granted == nil {
+                outboxes[key]?.granted = grant
+            } else {
+                grant.release()
+            }
+        }
+        for (peer, state) in gate.peers {
+            let key = OutboxKey(subject: subject, peer: peer)
+            guard var outbox = outboxes[key] else { continue }
+            if let refusal = gate.refused[peer] {
+                stats.outboxRefusals += 1
+                outbox.refusals += 1
+                if !outbox.parked {
+                    outbox.parked = true
+                    stats.outboxParks += 1
+                }
+                outboxes[key] = outbox
+                if case .budget(let bytes) = refusal { startBudgetWait(key, bytes: bytes) }
+            } else if outbox.parked, state.admitted > 0 {
+                outbox.parked = false
+                stats.outboxReadmits += 1
+                outboxes[key] = outbox
+            } else if outbox.parked, served[subject]?.publisher.isParked(peer) != true {
+                // Nothing left to produce (a later call took it): not parked any more.
+                outbox.parked = false
+                outboxes[key] = outbox
+            }
+            releaseIdleGrant(key)
+        }
+        // A reset (a budget reset among them) restarts the session's native tail.
+        noteResets(subject)
+    }
+
+    /// Waits on the follower's account for the bytes it was refused; the grant is spent on the
+    /// next admission and the follower caught up at once. One wait per outbox; cancelled with it.
+    private func startBudgetWait(_ key: OutboxKey, bytes: Int) {
+        guard !stopped, var outbox = outboxes[key], outbox.budgetWait == nil else { return }
+        let generation = outbox.generation
+        let account = outbox.account
+        let wanted = min(max(0, bytes), bulkAdmissionCap)
+        outbox.budgetWait = Task { [weak self] in
+            let grant = await account.reserve(wanted)
+            await self?.budgetGranted(key, generation: generation, grant)
+        }
+        outboxes[key] = outbox
+    }
+
+    private func budgetGranted(_ key: OutboxKey, generation: UInt64, _ grant: ByteReservation?) {
+        guard var outbox = outboxes[key], outbox.generation == generation else {
+            grant?.release()
+            return
+        }
+        outbox.budgetWait = nil
+        guard let grant else {
+            // The account was closed (or the wait cancelled): the next admission asks a live
+            // one, from the tick's backstop.
+            if outbox.account.isClosed {
+                outbox.account = environment.outboundBudget.account(peer: key.peer)
+            }
+            outboxes[key] = outbox
+            return
+        }
+        outbox.granted?.release()
+        outbox.granted = grant
+        outboxes[key] = outbox
+        catchUp(key)
+        releaseIdleGrant(key)
+        resumePacedPump(key)
+    }
+
+    /// A grant is kept only for a follower that still has something to produce.
+    private func releaseIdleGrant(_ key: OutboxKey) {
+        guard outboxes[key]?.granted != nil,
+            served[key.subject]?.publisher.isParked(key.peer) != true
+        else { return }
+        outboxes[key]?.granted?.release()
+        outboxes[key]?.granted = nil
+    }
+
+    /// Produces what a parked follower is owed, for as long as its admission allows.
+    private func catchUp(_ key: OutboxKey) {
+        guard !stopped, outboxes[key]?.closing == false,
+            served[key.subject]?.publisher.isParked(key.peer) == true
+        else { return }
+        let peer = key.peer
+        guard let made = produce(key.subject, { publisher, admit, now in
+            publisher.catchUp(peer: peer, now: now, admit: admit)
+        }) else { return }
+        enqueue(key.subject, peer: peer, made.frames, made.gate)
+        settleAdmissions(key.subject, made.gate)
+    }
+
+    private func deliver(
+        _ subject: LaneSubject, _ frames: [String: [LaneFrame]], _ gate: LaneAdmissions?
+    ) {
+        for (peer, list) in frames { enqueue(subject, peer: peer, list, gate) }
+    }
+
+    /// Queues `frames` for `peer`, each with the reservation `gate` made for it (in order). A
+    /// sealed frame's reservation settles to its real size; others keep their estimate.
+    private func enqueue(
+        _ subject: LaneSubject, peer: String, _ frames: [LaneFrame], _ gate: LaneAdmissions?
+    ) {
         let key = OutboxKey(subject: subject, peer: peer)
-        guard let outbox = outboxes[key] else { return }
-        outboxes[key]?.queued += frames.count
-        for frame in frames { outbox.continuation.yield(frame) }
+        let reservations = gate?.take(peer, count: frames.count) ?? []
+        guard outboxes[key] != nil else {
+            for reservation in reservations { reservation.release() }
+            return
+        }
+        for (index, frame) in frames.enumerated() {
+            let reservation = index < reservations.count ? reservations[index] : nil
+            if let sealed = frame.sealedOps {
+                reservation?.settle(
+                    actual: sealed.count + (frame.traceTail?.count ?? 0) + Self.frameHeaderBytes)
+            }
+            push(key, OutboxItem(frame: frame, reservation: reservation))
+        }
+    }
+
+    private func push(_ key: OutboxKey, _ item: OutboxItem) {
+        guard var outbox = outboxes[key] else {
+            item.reservation?.release()
+            return
+        }
+        outbox.queued += 1
+        outbox.queuedBytes += Self.outboxPayloadBytes(item.frame)
+        outbox.peakPendingBytes = max(outbox.peakPendingBytes, outbox.queuedBytes - outbox.sentBytes)
+        outbox.peakPendingFrames = max(outbox.peakPendingFrames, outbox.pending)
+        if let waiter = outbox.waiter {
+            // The drain is idle: hand the frame straight to it.
+            outbox.waiter = nil
+            outbox.inSinkReserved = item.reservation?.bytes ?? 0
+            outboxes[key] = outbox
+            waiter.resume(returning: item)
+        } else {
+            outbox.items.append(item)
+            outboxes[key] = outbox
+        }
+    }
+
+    /// The drain's next frame: nil once the outbox was superseded or removed, or it is closing
+    /// and empty. Waits while it is empty.
+    private func nextItem(_ key: OutboxKey, generation: UInt64) async -> OutboxItem? {
+        guard var outbox = outboxes[key], outbox.generation == generation else { return nil }
+        if !outbox.items.isEmpty {
+            // At most `outboxWindow` admitted frames (plus header-sized ones) wait here.
+            let item = outbox.items.removeFirst()
+            outbox.inSinkReserved = item.reservation?.bytes ?? 0
+            outboxes[key] = outbox
+            return item
+        }
+        if outbox.closing { return nil }
+        return await withCheckedContinuation { continuation in
+            outboxes[key]?.waiter = continuation
+        }
+    }
+
+    /// The payload bytes a frame holds in memory while it waits in an outbox.
+    private static func outboxPayloadBytes(_ frame: LaneFrame) -> Int {
+        (frame.sealedOps?.count ?? 0) + (frame.traceTail?.count ?? 0)
+    }
+
+    /// Every open outbox's depth, reservation and high-water marks, for the process footprint
+    /// line.
+    func outboxDiagnostics() -> [HydrangeaLaneOutboxSnapshot] {
+        outboxes.map { key, outbox in
+            HydrangeaLaneOutboxSnapshot(
+                lane: Self.outboxLaneLabel(key.subject), peer: String(key.peer.prefix(16)),
+                pendingFrames: outbox.pending,
+                pendingBytes: outbox.queuedBytes - outbox.sentBytes,
+                queuedBytes: outbox.queuedBytes, sentBytes: outbox.sentBytes,
+                peakPendingFrames: outbox.peakPendingFrames,
+                peakPendingBytes: outbox.peakPendingBytes,
+                reservedBytes: outbox.reservedBytes,
+                parked: outbox.parked || outbox.waitingForBudget,
+                admissionsRefused: outbox.refusals)
+        }
+    }
+
+    private static func outboxLaneLabel(_ subject: LaneSubject) -> String {
+        switch subject {
+        case .projectRoot(let projectUUID, _): "root:\(projectUUID.uuidString.prefix(8))"
+        case .session(let sessionID): "session:\(sessionID.rawValue.prefix(8))"
+        case .lease(let leaseID): "lease:\(leaseID.uuidString.prefix(8))"
+        }
     }
 
     /// Frames queued for `peer`'s outbox on `subject` and not yet taken by its sink.
     private func outboxDepth(_ subject: LaneSubject, peer: String) -> Int {
-        outboxes[OutboxKey(subject: subject, peer: peer)].map { $0.queued - $0.sent } ?? 0
+        outboxes[OutboxKey(subject: subject, peer: peer)]?.pending ?? 0
+    }
+
+    /// Whether `peer`'s outbox on `subject` would refuse its next frame: its window is full, or it
+    /// waits for budget.
+    private func outboxSaturated(_ subject: LaneSubject, peer: String) -> Bool {
+        guard let outbox = outboxes[OutboxKey(subject: subject, peer: peer)] else { return false }
+        return outbox.pending >= Self.outboxWindow || outbox.waitingForBudget
     }
 
     /// A paced session's outbox drained to half its window: pump it again now rather than at the
@@ -1652,42 +2155,72 @@ actor HydrangeaNodeLanes {
         resumingPumps.remove(sessionID)
     }
 
+    /// Opens `peer`'s outbox on `subject`, superseding any it had: the old one's queued frames
+    /// are dropped and their bytes released, its drain resumes with nothing, and at most the one
+    /// frame already in its sink still goes out (stale; the follower ignores ops at or below its
+    /// cursor). The new attach replays through the catch-up, under admission.
     private func openOutbox(
         _ subject: LaneSubject, peer: String, sink: @escaping @Sendable (LaneFrame) async -> Bool
     ) {
         let key = OutboxKey(subject: subject, peer: peer)
-        outboxes[key]?.continuation.finish()
-        let token = UUID()
-        let (stream, continuation) = AsyncStream<LaneFrame>.makeStream()
-        outboxes[key] = Outbox(token: token, continuation: continuation)
+        removeOutbox(key)
+        lastOutboxGeneration += 1
+        let generation = lastOutboxGeneration
+        outboxes[key] = Outbox(
+            generation: generation, account: environment.outboundBudget.account(peer: peer))
         Task { [weak self] in
-            for await frame in stream {
-                if await sink(frame) {
-                    await self?.outboxSent(key, token: token)
-                    continue
+            while let item = await self?.nextItem(key, generation: generation) {
+                let delivered = await sink(item.frame)
+                // Charge, then release: the connection's send has counted these bytes in flight
+                // on the same account by now.
+                item.reservation?.release()
+                guard delivered else {
+                    await self?.sinkClosed(key, generation: generation)
+                    break
                 }
-                await self?.sinkClosed(key, token: token)
-                break
+                await self?.outboxSent(
+                    key, generation: generation, bytes: Self.outboxPayloadBytes(item.frame))
             }
-            await self?.outboxEnded(token)
+            await self?.outboxEnded(key, generation: generation)
         }
     }
 
-    private func outboxSent(_ key: OutboxKey, token: UUID) {
-        guard outboxes[key]?.token == token, let sent = outboxes[key].map({ $0.sent + 1 }) else {
-            return
+    private func outboxSent(_ key: OutboxKey, generation: UInt64, bytes: Int) {
+        guard var outbox = outboxes[key], outbox.generation == generation else { return }
+        outbox.sent += 1
+        outbox.sentBytes += bytes
+        outbox.inSinkReserved = 0
+        outboxes[key] = outbox
+        let sent = outbox.sent
+        if var waiters = outboxWaiters[generation] {
+            for waiter in waiters where waiter.count <= sent { waiter.continuation.resume() }
+            waiters.removeAll { $0.count <= sent }
+            outboxWaiters[generation] = waiters.isEmpty ? nil : waiters
         }
-        outboxes[key]?.sent = sent
+        // The window has room again: a parked follower takes the next of what it is owed.
+        if !outbox.waitingForBudget, outbox.pending < Self.outboxWindow { catchUp(key) }
         resumePacedPump(key)
-        guard var waiters = outboxWaiters[token] else { return }
-        for waiter in waiters where waiter.count <= sent { waiter.continuation.resume() }
-        waiters.removeAll { $0.count <= sent }
-        outboxWaiters[token] = waiters.isEmpty ? nil : waiters
     }
 
-    /// The outbox is gone (finished, replaced or its sink closed): nobody waits on it any more.
-    private func outboxEnded(_ token: UUID) {
-        for waiter in outboxWaiters.removeValue(forKey: token) ?? [] { waiter.continuation.resume() }
+    /// The drain of an outbox generation is over. A closing outbox that drained goes; whoever
+    /// waited on that generation stops waiting.
+    private func outboxEnded(_ key: OutboxKey, generation: UInt64) {
+        if outboxes[key]?.generation == generation { removeOutbox(key) }
+        for waiter in outboxWaiters.removeValue(forKey: generation) ?? [] { waiter.continuation.resume() }
+    }
+
+    /// Removes `key`'s outbox: queued frames are dropped and their reservations released, the
+    /// budget wait cancelled, the drain resumed with nothing, and its waiters let go.
+    private func removeOutbox(_ key: OutboxKey) {
+        guard let outbox = outboxes.removeValue(forKey: key) else { return }
+        stats.outboxFramesCancelled += outbox.items.count
+        for item in outbox.items { item.reservation?.release() }
+        outbox.budgetWait?.cancel()
+        outbox.granted?.release()
+        outbox.waiter?.resume(returning: nil)
+        for waiter in outboxWaiters.removeValue(forKey: outbox.generation) ?? [] {
+            waiter.continuation.resume()
+        }
     }
 
     /// Waits until every frame queued so far for `subject` has been handed to its sinks.
@@ -1696,18 +2229,18 @@ actor HydrangeaNodeLanes {
             // Read afresh after every wait: an outbox replaced or closed meanwhile has no waiter.
             guard let outbox = outboxes[key], outbox.sent < outbox.queued else { continue }
             await withCheckedContinuation { continuation in
-                outboxWaiters[outbox.token, default: []].append((outbox.queued, continuation))
+                outboxWaiters[outbox.generation, default: []].append((outbox.queued, continuation))
             }
         }
     }
 
-    private func sinkClosed(_ key: OutboxKey, token: UUID) {
-        guard outboxes[key]?.token == token else { return }
+    private func sinkClosed(_ key: OutboxKey, generation: UInt64) {
+        guard outboxes[key]?.generation == generation else { return }
         detach(key.subject, peer: key.peer)
     }
 
     private func detach(_ subject: LaneSubject, peer: String) {
-        outboxes.removeValue(forKey: OutboxKey(subject: subject, peer: peer))?.continuation.finish()
+        removeOutbox(OutboxKey(subject: subject, peer: peer))
         served[subject]?.publisher.detach(peer: peer)
         // A lane with no follower is not watched: its owner pays nothing beyond phase 2.
         if served[subject]?.publisher.isEmpty == true, served[subject]?.idleSince == nil {
@@ -1716,13 +2249,31 @@ actor HydrangeaNodeLanes {
         refreshTapWatch()
     }
 
-    /// Tells every follower the stream is over, then drops it.
+    /// Tells every follower the stream is over, then drops it. What a follower's outbox still
+    /// held is dropped (its bytes released): the end frame goes next, and the outbox closes once
+    /// its drain has sent it.
     private func end(_ subject: LaneSubject, reason: LaneEndReason) {
         guard let stream = served[subject] else { return }
         for peer in stream.publisher.followers.keys {
-            enqueue(subject, peer: peer, [LaneFrame(
-                subject: subject, epoch: stream.publisher.cursor.epoch, frameSeq: 0,
-                ownerGeneration: stream.publisher.ownerGeneration, end: LaneEnd(reason: reason))])
+            let key = OutboxKey(subject: subject, peer: peer)
+            guard var outbox = outboxes[key] else { continue }
+            stats.outboxFramesCancelled += outbox.items.count
+            for item in outbox.items { item.reservation?.release() }
+            outbox.queued -= outbox.items.count
+            outbox.queuedBytes -= outbox.items.reduce(0) { $0 + Self.outboxPayloadBytes($1.frame) }
+            outbox.items.removeAll()
+            outbox.budgetWait?.cancel()
+            outbox.budgetWait = nil
+            outbox.granted?.release()
+            outbox.granted = nil
+            outbox.parked = false
+            outboxes[key] = outbox
+            push(key, OutboxItem(
+                frame: LaneFrame(
+                    subject: subject, epoch: stream.publisher.cursor.epoch, frameSeq: 0,
+                    ownerGeneration: stream.publisher.ownerGeneration, end: LaneEnd(reason: reason)),
+                reservation: nil))
+            outboxes[key]?.closing = true
         }
         tearDown(subject)
     }
@@ -1735,8 +2286,10 @@ actor HydrangeaNodeLanes {
             // Nobody streams this root any more: its implicit holds go back now.
             Task { [weak self] in await self?.releaseImplicitLocks(namespace) }
         }
-        for key in outboxes.keys where key.subject == subject {
-            outboxes.removeValue(forKey: key)?.continuation.finish()
+        // A closing outbox keeps draining its end frame; every other one goes now.
+        for key in Array(outboxes.keys)
+        where key.subject == subject && outboxes[key]?.closing != true {
+            removeOutbox(key)
         }
         refreshTapWatch()
     }
@@ -1917,8 +2470,9 @@ actor HydrangeaNodeLanes {
             await refreshWriteBackBaseline(subject)
             if !follow.attached {
                 await attach(subject)
-            } else if now.timeIntervalSince(follow.lastFrameAt) > Self.stallTimeout {
+            } else if now.timeIntervalSince(follow.lastFrameAt) > Self.stallAllowance(follow.stallStrikes) {
                 stats.stallReattaches += 1
+                followed[subject]?.stallStrikes = follow.stallStrikes + 1
                 await attach(subject)
             } else if case .session(let id) = subject, follow.role == .standby,
                 !follow.transcriptStreaming, await environment.mirror?.held(id) != nil
@@ -1956,7 +2510,9 @@ actor HydrangeaNodeLanes {
                 .appendingPathComponent(Self.directoryName("\(uuid.uuidString)-\(writer)"))
             replica = LaneReplica(
                 subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
-                options: LaneReplicaOptions(backupRoot: stateRoot.appendingPathComponent("backup")))
+                options: LaneReplicaOptions(
+                    backupRoot: stateRoot.appendingPathComponent("backup"),
+                    followerPolicy: environment.followerPolicy(subject)))
         case .lease(let leaseID):
             // A lease's write-back, into the session's own worktree (C5): a tree the owner edits,
             // so the replica adopts what it receives against the owner's published state (P8): a
@@ -1975,8 +2531,11 @@ actor HydrangeaNodeLanes {
             // Files already there (a root checkout, or a lane from an earlier run): the first
             // reset rewrites only what differs.
             var capturer = LaneCapturer(root: replica.treeRoot.path, key: key)
-            capturer.seed(await LaneCapturer.list(root: replica.treeRoot.path))
-            replica.seed(capturer.entries)
+            // A degraded listing seeds nothing: the replica stays unseeded rather than take a
+            // baseline missing what the listing missed.
+            if case .seeded = capturer.seed(await LaneCapturer.list(root: replica.treeRoot.path)) {
+                replica.seed(capturer.entries)
+            }
         }
         replica.setOwnerGeneration(wanted.ownerGeneration)
         guard followed[subject] == nil else { return false }
@@ -2031,6 +2590,7 @@ actor HydrangeaNodeLanes {
             return
         }
         followed[frame.subject]?.lastFrameAt = environment.clock.now()
+        followed[frame.subject]?.stallStrikes = 0
         var sealer = follow.sealer
         // An absent `keyGeneration` on a sealed frame is generation 1.
         if frame.sealedOps != nil || frame.traceTail != nil,
@@ -2113,6 +2673,21 @@ actor HydrangeaNodeLanes {
                 "lanes: \(Self.describe(frame.subject)) backed up local "
                     + receipt.backedUp.joined(separator: ", "))
         }
+        // A deferred apply (D6) is retried with every frame; it is logged when it begins or moves.
+        if let blocked = receipt.blocked, receipt.blockChanged {
+            await environment.log("lanes: \(Self.describe(frame.subject)) \(blocked.logLine)")
+        }
+        if let unblocked = receipt.unblocked {
+            await environment.log(
+                "lanes: \(Self.describe(frame.subject)) apply unblocked on \(unblocked.path)")
+        }
+        if !receipt.partial.isEmpty {
+            await environment.log(
+                "lanes: \(Self.describe(frame.subject)) kept local bytes of digest-only "
+                    + receipt.partial.keys.sorted().map { "\($0) (\(receipt.partial[$0]!))" }
+                    .joined(separator: ", "))
+        }
+        await noteReconciles(frame.subject, receipt.reconciles)
         if !receipt.touched.isEmpty { noteEchoes(follow.replica.treeRoot, receipt.touched) }
         await noteRootApplied(frame.subject, follow: follow, receipt: receipt)
         await recordLeaseParked(frame.subject, receipt.parked)
@@ -2155,6 +2730,20 @@ actor HydrangeaNodeLanes {
         }
     }
 
+    /// Every followed lane stopped at an apply it would not make (D6), for a viewer: the lane holds
+    /// its cursor there until the apply goes through or an operator discards it.
+    func laneApplyBlocks() -> [HydrangeaLaneApplyBlock] {
+        followed.compactMap { subject, follow -> HydrangeaLaneApplyBlock? in
+            guard let block = follow.replica.state.blocked else { return nil }
+            var writer: String?
+            if case .projectRoot(_, let device) = subject { writer = device }
+            return HydrangeaLaneApplyBlock(
+                lane: Self.describe(subject), projectUUID: follow.projectUUID, writerDeviceID: writer,
+                path: block.path, opSeq: block.opSeq, reason: block.reason, errno: block.errno,
+                since: block.since, duringReset: block.reset)
+        }.sorted { $0.lane < $1.lane }
+    }
+
     /// A lease lane applied frames: the grantor's checkout of the owner's lane moved (a command
     /// held at the exec barrier may run), or the owner's worktree took more of the write-back
     /// (an exit held for it may be reported).
@@ -2190,6 +2779,63 @@ actor HydrangeaNodeLanes {
         }
         guard !stamped.isEmpty else { return }
         await port.forwardApplied(session, cursor, stamped)
+    }
+
+    // MARK: - Pending reconcile (non-destructive root lanes)
+
+    /// The window a lane's pending-reconcile log lines are rate-limited over: the first
+    /// `reconcileLogBurst` held operations of each window get a line (path redacted to its last
+    /// two components), the rest are counted and summarised in one line when the window ends.
+    private struct ReconcileLogWindow {
+        var start: Date
+        var logged = 0
+        var suppressed = 0
+    }
+
+    private var reconcileLogWindows: [LaneSubject: ReconcileLogWindow] = [:]
+    static let reconcileLogBurst = 5
+    static let reconcileLogInterval: TimeInterval = 60
+
+    private func noteReconciles(_ subject: LaneSubject, _ held: [PendingReconcile]) async {
+        guard !held.isEmpty else { return }
+        stats.reconcilesParked += held.count
+        let now = environment.clock.now()
+        var window = reconcileLogWindows[subject] ?? ReconcileLogWindow(start: now)
+        var lines: [String] = []
+        if now.timeIntervalSince(window.start) >= Self.reconcileLogInterval {
+            if window.suppressed > 0 {
+                lines.append("\(window.suppressed) more operations held in the last window")
+            }
+            window = ReconcileLogWindow(start: now)
+        }
+        for item in held {
+            if window.logged < Self.reconcileLogBurst {
+                window.logged += 1
+                lines.append(item.logLine)
+            } else {
+                window.suppressed += 1
+            }
+        }
+        reconcileLogWindows[subject] = window
+        for line in lines { await environment.log("lanes: \(Self.describe(subject)) \(line)") }
+    }
+
+    /// Each followed root lane that holds operations back, for a viewer ("N files pending
+    /// reconcile on <host>"); lanes with none are left out.
+    func rootLanePendingReconciles() -> [HydrangeaRootLanePendingReconcile] {
+        followed.compactMap { subject, follow -> HydrangeaRootLanePendingReconcile? in
+            guard case .projectRoot(let namespace, let writer) = subject else { return nil }
+            let status = follow.replica.pendingReconcileStatus
+            guard !status.isEmpty else { return nil }
+            return HydrangeaRootLanePendingReconcile(
+                projectUUID: namespace, writerDeviceID: writer, count: status.count,
+                deletes: status.byOperation[.delete, default: 0]
+                    + status.byOperation[.resetOmission, default: 0]
+                    + status.byOperation[.renameSource, default: 0],
+                overwrites: status.byOperation[.overwrite, default: 0]
+                    + status.byOperation[.digestOnly, default: 0]
+                    + status.byOperation[.renameTarget, default: 0])
+        }.sorted { ($0.writerDeviceID, $0.projectUUID.uuidString) < ($1.writerDeviceID, $1.projectUUID.uuidString) }
     }
 
     // MARK: - Root lane marker (B5 root lanes)
@@ -2280,6 +2926,10 @@ actor HydrangeaNodeLanes {
             follow.replica.cursor != nil
         else { return }
         let lane = follow.replica.treeRoot
+        // The attach awaits git, and the actor runs other work meanwhile: the frame that completed
+        // the reset and the next tick must not both attach the same lane.
+        guard attachingWorktrees.insert(subject).inserted else { return }
+        defer { attachingWorktrees.remove(subject) }
         if LaneWorktree.isAttached(lane) {
             if await worktrees.head(lane) != base { _ = await worktrees.moveHead(lane, to: base) }
             return

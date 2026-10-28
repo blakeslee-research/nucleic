@@ -83,9 +83,12 @@ public struct NucleicSessionContentProjection: Sendable, Equatable {
     }
 }
 
-/// Stateful only for the independent content-version cache; row folding remains a pure function.
+/// Stateful only for its caches — the content-version cache and the per-host fold memo; row
+/// folding remains a pure function, and the memo returns exactly what it would.
 public struct NucleicProjectionEngine: Sendable {
     private let contentCache: ContentCache
+    /// Carried across every `fold(store:…)`, so a publish re-folds only the hosts that changed.
+    public let foldMemo = NucleicProjectionFoldMemo()
 
     /// `contentFoldObserver` is a test/metrics hook invoked only on an actual content fold.
     public init(contentFoldObserver: (@Sendable () -> Void)? = nil) {
@@ -100,7 +103,7 @@ public struct NucleicProjectionEngine: Sendable {
     ) -> NucleicProjection {
         NucleicProjectionFold.fold(
             rows: store, localHostID: localHostID, overlays: overlays,
-            workerTokenTallies: workerTokenTallies)
+            workerTokenTallies: workerTokenTallies, memo: foldMemo)
     }
 
     public func applying(

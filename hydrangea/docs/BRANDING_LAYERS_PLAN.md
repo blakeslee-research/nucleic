@@ -72,6 +72,10 @@ unbranded) **data** layer.
 
 - `guest/NucleicVMAgent/Sources/VMAgentCore/KeyMap.swift` — "Carbon" here = Apple's
   **Carbon framework** virtual key codes (HIToolbox), unrelated to branding.
+- `guest/NucleicVMAgent` keeps its directory name (and the KeyMap note above) although the agent it
+  builds was renamed in the C1 D4+M3 move (2026-10-23): it ships as `HydrangeaVMAgent.app`, bundle ID
+  `xyz.blakeslee.hydrangea.vmagent` (its Endpoint Security extension, when C4 adds it, is
+  `xyz.blakeslee.hydrangea.vmagent.es`). That is an SDK identity, not one of this plan's brands.
 - All of `third_party/` (containerization kernel configs, `archive.h`,
   `Capabilities.swift`) — vendored code, "carbon" is incidental.
 - Generic MVC "Controller" types are **not** the Control brand and stay as-is:

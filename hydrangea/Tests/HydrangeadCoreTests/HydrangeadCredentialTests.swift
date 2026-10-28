@@ -290,6 +290,61 @@ private let providerNames = ["claude", "codex", "grok"]
         #expect(h.provider.flow.credentialFile.refreshToken(stored) == "refresh-cli")
     }
 
+    @Test("each session gets its own home holding the login, and a copy the CLI refreshed in one is adopted and handed to the others")
+    func sessionHomes() async throws {
+        let h = try Harness("codex")
+        defer { h.cleanup() }
+        let kind = h.provider.kind
+        let a = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-a")))
+        let b = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-b")))
+        #expect(a != b)
+        #expect(a.deletingLastPathComponent().standardizedFileURL == h.oauth.sessionHomesDirectory(kind).standardizedFileURL)
+        #expect(a.path.hasPrefix(h.store.directory.path + "/session-homes/"))
+        #expect(!a.path.hasPrefix(h.store.homeDirectory(kind).path))
+        let fileA = a.appendingPathComponent("auth.json")
+        let fileB = b.appendingPathComponent("auth.json")
+        #expect(try String(contentsOf: fileA, encoding: .utf8) == h.store.read(kind))
+        let attributes = try FileManager.default.attributesOfItem(atPath: fileA.path)
+        #expect(((attributes[.posixPermissions] as? Int) ?? 0) & 0o777 == 0o600)
+        // The CLI in session A rotates its token in its home, later than the stored login.
+        let rotated = try CredentialFixtures.login(
+            h.provider, access: "cli-a", refresh: "refresh-cli-a", at: h.clock.now.addingTimeInterval(500))
+        try rotated.write(to: fileA, atomically: true, encoding: .utf8)
+        h.clock.advance(4000)
+        // Adopted, so nothing is sent; session B's copy follows, so it never spends the old token.
+        #expect(await h.oauth.ensureFresh(kind) == .current)
+        #expect(h.transport.requests.isEmpty)
+        #expect(h.store.read(kind) == rotated)
+        #expect(try String(contentsOf: fileB, encoding: .utf8) == rotated)
+        #expect(try String(contentsOf: fileA, encoding: .utf8) == rotated)
+    }
+
+    @Test("a refresh the daemon makes rewrites every session home, and discarding one session's homes leaves the others")
+    func refreshRewritesSessionHomes() async throws {
+        let h = try Harness("grok")
+        defer { h.cleanup() }
+        let kind = h.provider.kind
+        let a = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-a")))
+        let b = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-b")))
+        h.respond(access: "1", refresh: "refresh-1")
+        h.clock.advance(4000)
+        #expect(await h.oauth.ensureFresh(kind) == .refreshed)
+        let codec = h.provider.flow.credentialFile
+        for home in [a, b] {
+            let copy = try String(contentsOf: home.appendingPathComponent("auth.json"), encoding: .utf8)
+            #expect(codec.refreshToken(copy) == "refresh-1")
+        }
+        h.oauth.discardHomes(of: SessionID(rawValue: "S-a"))
+        #expect(!FileManager.default.fileExists(atPath: a.path))
+        #expect(FileManager.default.fileExists(atPath: b.appendingPathComponent("auth.json").path))
+        // An id that cannot name a directory gets no home; a separator cannot climb out.
+        #expect(h.oauth.sessionHomeDirectory(kind, session: SessionID(rawValue: "..")) == nil)
+        #expect(h.oauth.sessionHomeDirectory(kind, session: SessionID(rawValue: "../x"))?.lastPathComponent == ".._x")
+        // A kind with no login hands out no home.
+        h.store.remove(kind)
+        #expect(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-c")) == nil)
+    }
+
     @Test("the timer makes the same pass with no run asking")
     func timer() async throws {
         let h = try Harness("claude")
@@ -380,6 +435,75 @@ private let providerNames = ["claude", "codex", "grok"]
         #expect(await port.freshAccessToken(.codexAuth) == nil)
         #expect(await port.freshAccessToken(.grokAuth) != nil)
         #expect(await port.subscriptionPlan(.codexAuth) == "pro")
+    }
+
+    @Test("in a session container, Codex and Grok are pointed at the session's mounted home, and a stored key still outranks it")
+    func containerHomes() async throws {
+        let directory = CredentialFixtures.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (port, store) = port(directory)
+        let oauth = try #require(port.oauth)
+        let placement = HydrangeadSessionPlacement(
+            configuration: HydrangeadConfiguration(
+                stateDirectory: directory.path,
+                runtimeDirectory: directory.appendingPathComponent("run").path),
+            credentialHome: { kind, session in await oauth.home(for: kind, session: session) })
+        func spec(_ backend: BackendID, _ id: String) async -> ContainerSpec {
+            let session = SessionID(rawValue: id)
+            return placement.containerSpec(
+                for: session, worktree: "/w", backend: backend,
+                home: await placement.credentialHome(for: backend, session: session))
+        }
+        for (name, backend, variable, kind, key, keyVariable) in [
+            ("codex", BackendID.codexExec, "CODEX_HOME", CredentialKind.codexAuth, CredentialKind.openAIAPIKey, "OPENAI_API_KEY"),
+            ("codex", .codex, "CODEX_HOME", .codexAuth, .openAIAPIKey, "OPENAI_API_KEY"),
+            ("grok", .grok, "GROK_HOME", .grokAuth, .xaiAPIKey, "XAI_API_KEY"),
+        ] {
+            try CredentialFixtures.seed(store, try CredentialFixtures.provider(name))
+            let container = await spec(backend, "S-\(backend.rawValue)")
+            let guest = HydrangeadSessionPlacement.credentialHomeGuestPath(kind)
+            #expect(guest == "/run/hydrangea/credentials/\(kind.rawValue)")
+            let env = try await port.agentEnvironment(for: backend, placement: .container(container))
+            #expect(env == [variable: guest])
+            // The mount behind the guest path is the session's home with the stored login in it.
+            let mount = try #require(container.mounts.first { $0.container == guest })
+            #expect(!mount.readOnly)
+            #expect(
+                try String(contentsOfFile: mount.host + "/auth.json", encoding: .utf8) == store.read(kind))
+            // A container with no such mount (created before the login) gets nothing.
+            #expect(
+                try await port.agentEnvironment(
+                    for: backend, placement: CredentialFixtures.containerPlacement
+                ).isEmpty)
+            // A stored API key outranks the login, as in the CLI.
+            try Data("sk-\(name)\n".utf8).write(to: store.credentialURL(key))
+            #expect(
+                try await port.agentEnvironment(for: backend, placement: .container(container))
+                    == [keyVariable: "sk-\(name)"])
+            try FileManager.default.removeItem(at: store.credentialURL(key))
+            // A login that needs a new sign-in is served as nothing.
+            try store.setStatus(
+                .init(
+                    state: .needsLogin, refreshedAt: nil,
+                    attemptedAt: Date().timeIntervalSince1970 + 3600, detail: "rejected"),
+                kind: kind)
+            #expect(
+                try await port.agentEnvironment(for: backend, placement: .container(container))
+                    .isEmpty)
+            store.remove(kind)
+        }
+        // A Claude session's container mounts no home, and its token travels as before.
+        try CredentialFixtures.seed(store, try CredentialFixtures.provider("claude"), access: "box")
+        let claude = await spec(.claudeCode, "S-claude")
+        #expect(claude.mounts.count == 1)
+        #expect(
+            try await port.agentEnvironment(for: .claudeCode, placement: .container(claude))
+                == ["CLAUDE_CODE_OAUTH_TOKEN": "access-box"])
+        // A Codex run in a Grok session's container is not pointed at Grok's home.
+        try CredentialFixtures.seed(store, try CredentialFixtures.provider("grok"))
+        let grok = await spec(.grok, "S-grok-only")
+        #expect(
+            try await port.agentEnvironment(for: .codexExec, placement: .container(grok)).isEmpty)
     }
 
     @Test("a port with no OAuth store still serves static keys and nothing for the logins")
@@ -504,5 +628,51 @@ private let providerNames = ["claude", "codex", "grok"]
                 _ = try HydrangeadConfigurationTests.decode(bad)
             }
         }
+    }
+}
+
+extension HydrangeadOAuthRefreshTests {
+    @Test("session homes sit in a tree beside the daemon's home, so Codex's own sessions/ rollouts never meet them, and each kind keeps its own")
+    func sessionHomesLiveOutsideTheDaemonHome() async throws {
+        let codex = try Harness("codex")
+        defer { codex.cleanup() }
+        let kind = codex.provider.kind
+        let daemonHome = codex.store.homeDirectory(kind).standardizedFileURL
+        let homes = codex.oauth.sessionHomesDirectory(kind).standardizedFileURL
+        #expect(homes.path == codex.store.directory.standardizedFileURL.path + "/session-homes/" + daemonHome.lastPathComponent)
+        #expect(!homes.path.hasPrefix(daemonHome.path + "/"))
+        let session = try #require(await codex.oauth.home(for: kind, session: SessionID(rawValue: "S-x")))
+        #expect(session.standardizedFileURL.path.hasPrefix(homes.path + "/"))
+        // The daemon's CLI writes its rollouts under its own home's sessions/; the pass over the
+        // session homes neither reads that directory as a session home nor disturbs it.
+        let rollouts = daemonHome.appendingPathComponent("sessions/2026/10/rollout.jsonl")
+        try FileManager.default.createDirectory(
+            at: rollouts.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: rollouts)
+        codex.clock.advance(4000)
+        codex.respond(access: "1", refresh: "refresh-1")
+        #expect(await codex.oauth.ensureFresh(kind) == .refreshed)
+        #expect(FileManager.default.fileExists(atPath: rollouts.path))
+        #expect(
+            !FileManager.default.fileExists(
+                atPath: daemonHome.appendingPathComponent("sessions/2026/10/auth.json").path))
+        codex.oauth.discardHomes(of: SessionID(rawValue: "S-x"))
+        #expect(FileManager.default.fileExists(atPath: rollouts.path))
+        #expect(!FileManager.default.fileExists(atPath: session.path))
+    }
+
+}
+
+extension HydrangeadOAuthRefreshTests {
+    @Test("removing a kind's credential removes its session homes too, so no login outlives a mesh-wide delete")
+    func removeClearsSessionHomes() async throws {
+        let h = try Harness("codex")
+        defer { h.cleanup() }
+        let kind = h.provider.kind
+        let session = try #require(await h.oauth.home(for: kind, session: SessionID(rawValue: "S-r")))
+        #expect(FileManager.default.fileExists(atPath: session.appendingPathComponent("auth.json").path))
+        h.store.remove(kind)
+        #expect(!FileManager.default.fileExists(atPath: h.oauth.sessionHomesDirectory(kind).path))
+        #expect(h.store.read(kind) == nil)
     }
 }

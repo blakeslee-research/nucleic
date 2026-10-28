@@ -6,6 +6,11 @@ import Darwin
 #elseif canImport(Glibc)
 import Glibc
 #endif
+#if canImport(os)
+import os
+#endif
+
+private let laneReplicaLog = Logger(subsystem: "com.nucleic", category: "lanes")
 
 /// A step fence a follower accepted: its lane had applied every op through `laneOpSeq` when it
 /// took it, so the checkpoint (or native cut, or bare turn boundary) and the lane are one cut.
@@ -67,6 +72,22 @@ public struct LaneReplicaState: Codable, Sendable, Equatable {
     /// a lane directory left by an earlier run) and not yet confirmed by a reset: a protected
     /// replica backs any of them up before the first reset changes it.
     public var seededPaths: [String]?
+    /// Operations a non-destructive replica (`LaneReplicaOptions.followerPolicy`) refused to
+    /// execute: the lane's newest intent per path, pre-image untouched on disk. Nil when none (and
+    /// always for a destructive replica), so such a replica's `lane.json` is unchanged.
+    public var pendingReconcile: PendingReconcileLog?
+    /// Paths whose bytes on disk the lane never wrote, which a non-destructive replica
+    /// (`LaneReplicaOptions.followerPolicy`) parked rather than overwrote: a seeded file that
+    /// differed at a reset, an overwrite refused as a local edit, a digest-only write onto a file
+    /// the replica did not put there. `entries` keeps the pre-image the disk holds for them, so the
+    /// unmodified-copy rule cannot tell them from the lane's own writes; this set can, and it holds
+    /// until the lane writes the path (or finds nothing there), or the disk is seen to hold the
+    /// lane's newest intended version. Nil when empty (and always for a destructive replica), so
+    /// such a replica's `lane.json` is unchanged.
+    public var unwrittenPaths: [String]?
+    /// The apply the lane is stopped at (D6): its pre-image could not be backed up, or the change
+    /// itself failed. Nil when nothing is blocked, so a healthy replica's `lane.json` is unchanged.
+    public var blocked: LaneApplyBlock?
 
     public init(subject: LaneSubject) {
         self.subject = subject
@@ -77,6 +98,13 @@ public struct LaneReplicaState: Codable, Sendable, Equatable {
 
     public var cursor: LaneCursor? { epoch.map { LaneCursor(epoch: $0, opSeq: appliedOpSeq) } }
     public var treeID: String { LaneEntry.treeID(entries) }
+    /// Why each partial path is held by digest only: "unavailable" (the owner could not read it)
+    /// or "oversized" (over the owner's size limit). Derived from `entries`, never stored.
+    public var partialReasons: [String: String] {
+        Dictionary(uniqueKeysWithValues: partialPaths.map { path in
+            (path, entries[path].map(LaneReplica.partialReason) ?? "oversized")
+        })
+    }
 }
 
 /// What handling one frame did, and what the follower should do next.
@@ -103,6 +131,19 @@ public struct LaneReceipt: Sendable, Equatable {
     /// Paths an adopting replica (`LaneReplicaOptions.parkRoot`) left as they were, the lane's
     /// version set aside instead of written.
     public var parked: [LaneParked] = []
+    /// Operations a non-destructive replica (`LaneReplicaOptions.followerPolicy`) held back in
+    /// this frame instead of deleting or overwriting a local file.
+    public var reconciles: [PendingReconcile] = []
+    /// The apply this frame stopped at (D6): the lane holds its cursor before it and retries it
+    /// with every frame. Nil when the frame left nothing blocked.
+    public var blocked: LaneApplyBlock?
+    /// Whether `blocked` is new with this frame (a different path or op than the last block).
+    public var blockChanged = false
+    /// A block this frame cleared: the apply went through.
+    public var unblocked: LaneApplyBlock?
+    /// Paths this frame took by digest only (D13), with the reason ("oversized", "unavailable"):
+    /// the tree kept whatever it had there.
+    public var partial: [String: String] = [:]
 }
 
 /// One path an adopting replica did not write (C5 P8, B5 §10): the tree's own version differed both
@@ -145,11 +186,30 @@ public struct LaneReplicaOptions: Sendable, Equatable {
     /// baseline (`adoptBaseline`) to its own last published state, which makes the comparison
     /// three-way. Parking takes precedence over `backupRoot` for the paths it parks.
     public var parkRoot: URL?
+    /// What the replica may do to a file already on its disk (`LaneFollowerPolicy`). The default
+    /// keeps every caller's behaviour; a root-lane follower is opened `.nonDestructive` (D4-D6
+    /// pause, 2026-10-25): it still receives and stages the lane, and still writes paths that do
+    /// not exist locally, but a delete or an overwrite of an existing path is parked as
+    /// ``PendingReconcile`` instead. Not combined with `parkRoot`, which has its own conflict rule.
+    ///
+    /// The applied marker under `.nonDestructive`: a parked op *is consumed* (`appliedOpSeq`
+    /// moves past it, so the owner's ring trims and no cursor resume replays it), `entries` keeps
+    /// the pre-image the disk still holds, and the lane's intent lives only in the pending set. A
+    /// later op on the same path is judged against the disk again and either applies (the path
+    /// is free) or replaces the pending record. A completed reset recomputes the whole set from
+    /// its listing and the disk. Nothing re-executes a parked op by itself: that takes a reset on
+    /// a replica opened `.destructive` (opening a replica `.destructive` over a persisted pending
+    /// set drops its epoch so that reset happens).
+    public var followerPolicy: LaneFollowerPolicy
 
-    public init(journal: Bool = false, backupRoot: URL? = nil, parkRoot: URL? = nil) {
+    public init(
+        journal: Bool = false, backupRoot: URL? = nil, parkRoot: URL? = nil,
+        followerPolicy: LaneFollowerPolicy = .destructive
+    ) {
         self.journal = journal
         self.backupRoot = backupRoot
         self.parkRoot = parkRoot
+        self.followerPolicy = followerPolicy
     }
 }
 
@@ -195,6 +255,20 @@ public final class LaneReplica: @unchecked Sendable {
         var base: String?
         var treeID: String?
         var complete = false
+        /// Part indexes received, the index that carried `last`, and every tree ID the parts
+        /// named: the reset is only trusted when these prove the listing arrived whole.
+        var seenParts: Set<Int> = []
+        var lastPart: Int?
+        var partTreeIDs: Set<String> = []
+
+        /// Whether the parts form `0...lastPart` and the assembled tree is the one the owner
+        /// declared (`reset.manifestID`, which the parts' tree ID must repeat).
+        var verified: Bool {
+            guard let lastPart, lastPart >= 0, seenParts == Set(0...lastPart),
+                partTreeIDs.count == 1, partTreeIDs.first == reset.manifestID
+            else { return false }
+            return LaneEntry.treeID(entries) == reset.manifestID
+        }
     }
 
     private struct PendingFence {
@@ -209,24 +283,47 @@ public final class LaneReplica: @unchecked Sendable {
     /// Resets completed since this replica was opened, and resumes that needed none, for the
     /// drills' "the first heal resumed by cursor, the second reset" checks.
     public private(set) var resetsCompleted = 0
+    /// Resets dropped because the assembled listing was incomplete, duplicated or forged.
+    public private(set) var resetsRejected = 0
     /// Every chunk this replica received in a frame, counted once per frame it rode in.
     public private(set) var chunksReceived = 0
     private var touched: [String: String?] = [:]
     private var backedUp: [String] = []
-    private var backupStamp: String?
+    /// Paths taken by digest only since the frame began (`LaneReceipt.partial`).
+    private var partialNoted: [String: String] = [:]
+    /// The pre-images a reset's first phase verified, consumed by its second (nil outside one).
+    private var resetPrepared: [String: LanePrepared]?
+    /// Backups made for an apply that then blocked, so a retry of the same, unchanged file does
+    /// not copy it again; dropped once the block clears.
+    private var retainedBackups: [String: LaneBackupRecord] = [:]
+    /// Operator discards of paths a blocked reset could not change: the reset completes with
+    /// them held as pending reconcile instead.
+    private var discardedResetPaths: Set<String> = []
+    /// The file system calls an apply makes and LaneBackup's copies go through (a fault seam).
+    let fileSystem: any LaneFileSystem
+    /// A local file over this is "different" without being hashed, and backed up.
+    var maxDigestBytes: UInt64 = LaneCapturer.defaultMaxFileBytes
+    /// A reset that stopped in its second phase, found at open (`apply-intent.json`); the replica
+    /// dropped its epoch so the next attach resets, and every pre-image it changed is under the
+    /// named backups.
+    public private(set) var recoveredIntent: LaneApplyIntent?
     private var parked: [LaneParked] = []
     private var parkStamp: String?
+    /// Operations held back since the frame began (`LaneReceipt.reconciles`).
+    private var newlyPending: [PendingReconcile] = []
     /// The op (or reset position) being applied, for `LaneParked.opSeq`.
     private var applyingOpSeq: UInt64 = 0
 
     public init(
         subject: LaneSubject, treeRoot: URL, stateRoot: URL, cache: LaneChunkCache,
-        options: LaneReplicaOptions = LaneReplicaOptions()
+        options: LaneReplicaOptions = LaneReplicaOptions(),
+        fileSystem: any LaneFileSystem = LiveLaneFileSystem()
     ) {
         self.treeRoot = treeRoot
         self.stateRoot = stateRoot
         self.cache = cache
         self.options = options
+        self.fileSystem = fileSystem
         let fm = FileManager.default
         try? fm.createDirectory(at: treeRoot, withIntermediateDirectories: true)
         try? fm.createDirectory(at: stateRoot, withIntermediateDirectories: true)
@@ -240,11 +337,39 @@ public final class LaneReplica: @unchecked Sendable {
         }
         journal = options.journal
             ? LaneUndoJournal(directory: stateRoot.appendingPathComponent("undo")) : nil
+        if options.followerPolicy == .destructive, state.pendingReconcile != nil {
+            // Parked ops were consumed from the stream: only a reset puts them right.
+            state.pendingReconcile = nil
+            state.epoch = nil
+        }
+        if options.followerPolicy == .destructive { state.unwrittenPaths = nil }
+        let intentURL = stateRoot.appendingPathComponent(Self.intentName)
+        if let data = try? Data(contentsOf: intentURL) {
+            // A reset stopped between its first change and its end: lane.json still describes the
+            // tree before it, so only a fresh reset says what is there now.
+            let intent = try? JSONDecoder().decode(LaneApplyIntent.self, from: data)
+            recoveredIntent = intent
+            state.epoch = nil
+            laneReplicaLog.warning(
+                "LANEAPPLY \(treeRoot.path, privacy: .public): a reset stopped half-way (epoch \(intent?.epoch ?? 0, privacy: .public), op \(intent?.opSeq ?? 0, privacy: .public)); resetting again. Pre-images in \(intent?.backups.joined(separator: ", ") ?? "?", privacy: .public)")
+            persist()
+            try? fm.removeItem(at: intentURL)
+        }
     }
+
+    static let intentName = "apply-intent.json"
 
     public var cursor: LaneCursor? { state.cursor }
     public var treeID: String { state.treeID }
     public var isResetting: Bool { pendingReset != nil }
+    /// What this replica holds back (nothing for a destructive one).
+    public var pendingReconcileStatus: PendingReconcileStatus {
+        state.pendingReconcile?.status ?? PendingReconcileStatus()
+    }
+    /// The detailed pending records, by path.
+    public var pendingReconciles: [PendingReconcile] {
+        (state.pendingReconcile?.records.values).map { $0.sorted { $0.path < $1.path } } ?? []
+    }
     /// Whether the lane needs its tree read from disk before the first reset (`seed(_:)`).
     public var needsSeed: Bool { state.epoch == nil && state.entries.isEmpty }
 
@@ -331,10 +456,14 @@ public final class LaneReplica: @unchecked Sendable {
         touched.removeAll()
         backedUp.removeAll()
         parked.removeAll()
+        newlyPending.removeAll()
+        partialNoted.removeAll()
         var receipt = handle(frame, sealer: sealer, ready: ready)
         receipt.touched = touched
         receipt.backedUp = backedUp
         receipt.parked = parked
+        receipt.reconciles = newlyPending
+        receipt.partial = partialNoted
         return receipt
     }
 
@@ -380,10 +509,21 @@ public final class LaneReplica: @unchecked Sendable {
                 chunksReceived += 1
             }
             if let part = batch.snapshot, var pending = pendingReset {
+                if part.part < 0 || pending.lastPart != nil
+                    || !pending.seenParts.insert(part.part).inserted
+                {
+                    // A repeated index or a part after the last: the stream drifted.
+                    rejectReset(&receipt)
+                    return receipt
+                }
                 pending.entries.merge(part.entries) { _, new in new }
                 if part.base != nil { pending.base = part.base }
                 pending.treeID = part.treeID
-                if part.last { pending.complete = true }
+                pending.partTreeIDs.insert(part.treeID)
+                if part.last {
+                    pending.complete = true
+                    pending.lastPart = part.part
+                }
                 pendingReset = pending
             }
             let floor = pendingReset?.reset.opSeq ?? state.appliedOpSeq
@@ -406,10 +546,13 @@ public final class LaneReplica: @unchecked Sendable {
         }
         if !progressed && batch == nil {
             receipt.keepalive = true
-            // A fence waiting on the transcript may be ready now.
-            drainFences(&receipt, ready: ready)
-            if receipt.accepted != nil { persist() }
-            return receipt
+            // A blocked apply is retried with every frame, the keepalive included.
+            if state.blocked == nil {
+                // A fence waiting on the transcript may be ready now.
+                drainFences(&receipt, ready: ready)
+                if receipt.accepted != nil { persist() }
+                return receipt
+            }
         }
 
         var missing = Set<String>()
@@ -448,6 +591,10 @@ public final class LaneReplica: @unchecked Sendable {
     ) {
         if let pending = pendingReset {
             guard pending.complete else { return }
+            guard pending.verified else {
+                rejectReset(&receipt)
+                return
+            }
             let needed = pending.entries.compactMap { path, entry -> [String]? in
                 if let current = state.entries[path], current.sameContent(as: entry) { return nil }
                 return entry.chunks
@@ -455,8 +602,10 @@ public final class LaneReplica: @unchecked Sendable {
             missing = Set(needed.filter { !cache.contains($0) })
             guard missing.isEmpty else { return }
             finishReset(pending, &receipt)
-            if receipt.reattach { return }
+            // A blocked reset holds everything after it: the ops resume from its position.
+            if receipt.reattach || receipt.blocked != nil { return }
         }
+        var stopped = false
         while let op = pendingOps[state.appliedOpSeq + 1] {
             let lacking = op.chunkIDs.filter { !cache.contains($0) }
             if !lacking.isEmpty {
@@ -470,12 +619,21 @@ public final class LaneReplica: @unchecked Sendable {
             case .missing(let ids):
                 missing.formUnion(ids)
                 return
+            case .blocked(let block):
+                // Deferred (D6): the op stays pending and the cursor before it, so the ack
+                // repeats the old position and the next frame tries again.
+                noteBlock(block, &receipt)
+                stopped = true
             }
+            if stopped { break }
             pendingOps[state.appliedOpSeq + 1] = nil
             state.appliedOpSeq += 1
             receipt.opsApplied += 1
+            clearBlock(&receipt)
         }
-        if missing.isEmpty, let lowest = pendingOps.keys.min(), lowest > state.appliedOpSeq + 1 {
+        if !stopped, missing.isEmpty, let lowest = pendingOps.keys.min(),
+            lowest > state.appliedOpSeq + 1
+        {
             // A hole no frame on this connection will fill: replay from the cursor.
             receipt.reattach = true
             return
@@ -496,8 +654,9 @@ public final class LaneReplica: @unchecked Sendable {
             let fence = pendingFences[index]
             if !fence.treeChecked {
                 pendingFences[index].treeChecked = true
+                // A tree with parked ops is not the lane's by design: it cannot be verified.
                 if let expected = fence.treeID, fence.accepted.laneOpSeq == state.appliedOpSeq,
-                    expected != state.treeID
+                    state.pendingReconcile == nil, expected != state.treeID
                 {
                     receipt.reattach = true
                     receipt.resetRequired = true
@@ -532,33 +691,92 @@ public final class LaneReplica: @unchecked Sendable {
         return cut.sha256.isEmpty || HydrangeaLaneKey.digest(data) == cut.sha256.lowercased()
     }
 
+    /// Drops a reset that did not verify: the tree is untouched and the owner is asked for a
+    /// fresh listing.
+    private func rejectReset(_ receipt: inout LaneReceipt) {
+        pendingReset = nil
+        resetsRejected += 1
+        receipt.reattach = true
+        receipt.resetRequired = true
+    }
+
+    /// Completes a verified reset in two phases (D6). The first changes nothing: it finds what
+    /// stands in the way and backs up and verifies the pre-image of every path the reset removes
+    /// or overwrites; any failure leaves the reset pending, the tree and the state as they were,
+    /// and the lane blocked. The second, announced by `apply-intent.json`, makes the changes; a
+    /// change that fails there blocks too, with every pre-image it reached already backed up.
     private func finishReset(_ pending: PendingReset, _ receipt: inout LaneReceipt) {
         var written = 0
         applyingOpSeq = pending.reset.opSeq
-        for path in state.entries.keys.sorted() where pending.entries[path] == nil {
-            let parkedBefore = parked.count
-            remove(path)
-            if parked.count == parkedBefore { written += 1 }
-        }
-        for path in pending.entries.keys.sorted() {
+        let removals = state.entries.keys.sorted().filter { pending.entries[$0] == nil }
+        let writes = pending.entries.keys.sorted().filter { path in
+            guard let current = state.entries[path] else { return true }
             let entry = pending.entries[path]!
-            if let current = state.entries[path], current.sameContent(as: entry),
-                current.chunks != nil || entry.chunks == nil
-            {
-                state.entries[path] = entry
+            return !(current.sameContent(as: entry) && (current.chunks != nil || entry.chunks == nil))
+        }
+        let prepared: [String: LanePrepared]
+        do {
+            prepared = try prepareReset(pending, removals: removals, writes: writes)
+        } catch let failure as PathFailure {
+            noteBlock(blockedApply(failure.path, failure.error, reset: true), &receipt)
+            return
+        } catch {
+            return
+        }
+        if !removals.isEmpty || !writes.isEmpty {
+            let intent = LaneApplyIntent(
+                epoch: pending.epoch, opSeq: pending.reset.opSeq, manifestID: pending.reset.manifestID,
+                backups: prepared.values.compactMap { $0.backup?.directory }.sorted(), started: Date())
+            guard writeIntent(intent) else {
+                noteBlock(LaneApplyBlock(
+                    path: Self.intentName, opSeq: pending.reset.opSeq,
+                    reason: "the reset's apply intent could not be written", reset: true), &receipt)
+                return
+            }
+        }
+        resetPrepared = prepared
+        defer { resetPrepared = nil }
+        // Non-destructive: the listing is judged against the disk afresh, so the set is rebuilt;
+        // paths it holds keep the pre-image the disk has, not the listing's entry.
+        let preImages = state.entries
+        let heldFrom = newlyPending.count
+        if options.followerPolicy == .nonDestructive { state.pendingReconcile = nil }
+        for path in removals {
+            if discardedResetPaths.contains(path) {
+                holdDiscarded(path, .resetOmission, intended: nil)
                 continue
             }
-            let parkedBefore = parked.count
-            if case .missing(let ids) = apply(entry.op(at: path)) {
+            let parkedBefore = parked.count + newlyPending.count
+            if let block = remove(path, reason: .resetOmission) {
+                stopReset(block, &receipt)
+                return
+            }
+            if parked.count + newlyPending.count == parkedBefore { written += 1 }
+        }
+        for path in writes {
+            let entry = pending.entries[path]!
+            if discardedResetPaths.contains(path) {
+                holdDiscarded(path, .overwrite, intended: entry.digest)
+                continue
+            }
+            let parkedBefore = parked.count + newlyPending.count + partialNoted.count
+            switch apply(entry.op(at: path)) {
+            case .missing(let ids):
                 // A chunk in the cache did not assemble to the digest: ask for it afresh.
                 receipt.reattach = true
                 receipt.resetRequired = true
                 for id in ids { cache.remove(id) }
                 return
+            case .blocked(let block):
+                stopReset(block, &receipt)
+                return
+            case .applied:
+                break
             }
-            if parked.count == parkedBefore { written += 1 }
+            if parked.count + newlyPending.count + partialNoted.count == parkedBefore { written += 1 }
         }
         state.entries = pending.entries
+        for item in newlyPending[heldFrom...] { state.entries[item.path] = preImages[item.path] }
         state.partialPaths = pending.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
             .keys.sorted()
         state.epoch = pending.epoch
@@ -570,6 +788,155 @@ public final class LaneReplica: @unchecked Sendable {
         receipt.filesWritten += written
         receipt.completedReset = true
         pendingOps = pendingOps.filter { $0.key > state.appliedOpSeq }
+        discardedResetPaths.removeAll()
+        clearBlock(&receipt)
+        // The intent goes only once lane.json holds what the reset did.
+        persist()
+        try? FileManager.default.removeItem(at: stateRoot.appendingPathComponent(Self.intentName))
+    }
+
+    private struct PathFailure: Error {
+        var path: String
+        var error: Error
+    }
+
+    /// A reset's first phase: every path it will remove or overwrite (in a destructive replica;
+    /// a non-destructive one backs up each overwrite itself and removes nothing) is looked at
+    /// before anything is copied, then backed up and verified. Changes nothing in the tree.
+    private func prepareReset(
+        _ pending: PendingReset, removals: [String], writes: [String]
+    ) throws -> [String: LanePrepared] {
+        guard options.followerPolicy == .destructive else { return [:] }
+        var changing: [String] = []
+        for path in removals where !discardedResetPaths.contains(path) {
+            if options.parkRoot != nil, collides(path, with: nil) { continue }
+            changing.append(path)
+        }
+        let removed = changing
+        var emptied: Set<String> = []
+        for path in writes where !discardedResetPaths.contains(path) {
+            let entry = pending.entries[path]!
+            // A digest-only entry changes nothing on disk (D13).
+            if entry.kind == .file, entry.chunks == nil { continue }
+            if options.parkRoot != nil, collides(path, with: entry) { continue }
+            // A directory the reset's own removals empty (a/b removed, file a written) is pruned
+            // before the write; whether it really went is the write's to find.
+            if removed.contains(where: { $0.hasPrefix(path + "/") }) { emptied.insert(path) }
+            changing.append(path)
+        }
+        // Everything in the way is found before anything is copied.
+        for path in changing {
+            do {
+                _ = try inspect(path)
+            } catch LaneBackupError.directoryInTheWay where emptied.contains(path) {
+                continue
+            } catch {
+                throw PathFailure(path: path, error: error)
+            }
+        }
+        var prepared: [String: LanePrepared] = [:]
+        for path in changing where !emptied.contains(path) {
+            do { prepared[path] = try backUp(path) } catch { throw PathFailure(path: path, error: error) }
+        }
+        return prepared
+    }
+
+    /// A change in a reset's second phase failed: the tree is part-way, so the epoch goes (only a
+    /// reset says what is there now) while the reset stays pending and is retried.
+    private func stopReset(_ block: LaneApplyBlock, _ receipt: inout LaneReceipt) {
+        var block = block
+        block.reset = true
+        block.opSeq = applyingOpSeq
+        noteBlock(block, &receipt)
+        state.epoch = nil
+    }
+
+    private func writeIntent(_ intent: LaneApplyIntent) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(intent) else { return false }
+        return (try? data.write(to: stateRoot.appendingPathComponent(Self.intentName), options: .atomic))
+            != nil
+    }
+
+    /// Records `block` as where the lane stands, keeping when it began if it is the same block.
+    private func noteBlock(_ block: LaneApplyBlock, _ receipt: inout LaneReceipt) {
+        var block = block
+        if let prior = state.blocked, prior.path == block.path, prior.opSeq == block.opSeq,
+            prior.reset == block.reset
+        {
+            block.since = prior.since
+        } else {
+            receipt.blockChanged = true
+        }
+        state.blocked = block
+        receipt.blocked = block
+    }
+
+    /// An apply went through: a block before it is over, and so are the backups kept for it.
+    private func clearBlock(_ receipt: inout LaneReceipt) {
+        retainedBackups.removeAll()
+        guard let prior = state.blocked else { return }
+        state.blocked = nil
+        receipt.unblocked = prior
+    }
+
+    private func blockedApply(_ path: String, _ error: Error, reset: Bool = false) -> LaneApplyBlock {
+        let reason: String
+        let code: Int32?
+        switch error {
+        case let failure as LaneBackupError:
+            reason = failure.description
+            code = failure.errno
+        case let failure as LaneFileError:
+            reason = "\(failure.operation) failed: \(String(cString: strerror(failure.code)))"
+            code = failure.code
+        default:
+            reason = "\(error)"
+            code = nil
+        }
+        return LaneApplyBlock(path: path, opSeq: applyingOpSeq, reason: reason, errno: code, reset: reset)
+    }
+
+    private func holdDiscarded(
+        _ path: String, _ operation: PendingReconcile.Operation, intended: String?
+    ) {
+        hold(
+            path, operation, intended: intended,
+            reason: "an operator discarded a blocked apply; local copy kept", cause: .backupFailed)
+    }
+
+    /// The operator's way past a blocked apply (D6): the local copy stays as it is and the lane's
+    /// intent for the path is kept as pending reconcile (cause `.backupFailed`), as a
+    /// non-destructive replica holds it. A blocked op is consumed (the cursor moves past it); a
+    /// blocked reset completes with the path held on its next retry (the next frame), and its
+    /// block stays until then. Returns the block discarded; nil when nothing is blocked.
+    @discardableResult
+    public func discardBlockedApply() -> LaneApplyBlock? {
+        guard let block = state.blocked else { return nil }
+        if block.reset {
+            discardedResetPaths.insert(block.path)
+            return block
+        }
+        if block.opSeq == state.appliedOpSeq + 1 {
+            applyingOpSeq = block.opSeq
+            var operation = PendingReconcile.Operation.overwrite
+            var intended: String?
+            switch pendingOps[block.opSeq] {
+            case .delete?: operation = .delete
+            case .rename?: operation = .renameSource
+            case .write(_, _, _, let digest, _)?: intended = digest
+            case .symlink(_, let target)?: intended = HydrangeaLaneKey.digest(Data(target.utf8))
+            default: break
+            }
+            holdDiscarded(block.path, operation, intended: intended)
+            pendingOps[block.opSeq] = nil
+            state.appliedOpSeq = block.opSeq
+        }
+        state.blocked = nil
+        retainedBackups.removeAll()
+        persist()
+        return block
     }
 
     // MARK: - Rollback (B5 §3.6)
@@ -640,7 +1007,9 @@ public final class LaneReplica: @unchecked Sendable {
 
     // MARK: - Apply
 
-    private enum ApplyResult { case applied(Int), missing([String]) }
+    /// `blocked`: the apply was deferred (D6), nothing at the path changed, and the caller holds
+    /// the cursor before it.
+    private enum ApplyResult { case applied(Int), missing([String]), blocked(LaneApplyBlock) }
 
     private func apply(_ op: LaneOp) -> ApplyResult {
         switch op {
@@ -648,18 +1017,22 @@ public final class LaneReplica: @unchecked Sendable {
             let entry = LaneEntry(
                 kind: .file, executable: executable, size: size, digest: digest, chunks: chunks)
             guard let chunks else {
+                if options.followerPolicy == .nonDestructive,
+                    holdWrite(path, entry, operation: .digestOnly)
+                {
+                    return .applied(0)
+                }
                 if collides(path, with: entry) {
                     park(path, entry: entry, data: nil)
                     return .applied(0)
                 }
-                prepare(path)
-                remove(path, prepared: true)
+                // D13: the lane cannot send these bytes (over the owner's size limit, or
+                // unreadable there), so whatever the tree holds at the path stays; a path with
+                // nothing there is only marked.
                 state.entries[path] = entry
-                if !state.partialPaths.contains(path) {
-                    state.partialPaths.append(path)
-                    state.partialPaths.sort()
-                }
-                return .applied(1)
+                resolvePending(path)
+                markPartial(path, entry)
+                return .applied(0)
             }
             var data = Data(capacity: Int(size))
             for id in chunks {
@@ -670,14 +1043,25 @@ public final class LaneReplica: @unchecked Sendable {
                 for id in chunks { cache.remove(id) }
                 return .missing(chunks)
             }
+            if options.followerPolicy == .nonDestructive,
+                holdWrite(path, entry, operation: .overwrite)
+            {
+                return .applied(0)
+            }
             if collides(path, with: entry) {
                 park(path, entry: entry, data: data)
                 return .applied(0)
             }
-            prepare(path)
-            guard write(data, to: path, executable: executable) else { return .applied(0) }
+            guard safeURL(path) != nil else { return .applied(0) }
+            do { try prepare(path) } catch { return .blocked(blockedApply(path, error)) }
+            do {
+                try writeFile(data, to: path, executable: executable)
+            } catch {
+                return .blocked(blockedApply(path, error))
+            }
             state.entries[path] = entry
             state.partialPaths.removeAll { $0 == path }
+            resolvePending(path)
             touched[path] = digest
             return .applied(1)
         case .symlink(let path, let target):
@@ -685,45 +1069,72 @@ public final class LaneReplica: @unchecked Sendable {
             let linked = LaneEntry(
                 kind: .symlink, size: UInt64(target.utf8.count),
                 digest: HydrangeaLaneKey.digest(Data(target.utf8)), target: target)
+            if options.followerPolicy == .nonDestructive,
+                holdWrite(path, linked, operation: .overwrite)
+            {
+                return .applied(0)
+            }
             if collides(path, with: linked) {
                 park(path, entry: linked, data: nil)
                 return .applied(0)
             }
-            prepare(path)
+            do { try prepare(path) } catch { return .blocked(blockedApply(path, error)) }
             let temp = url.deletingLastPathComponent()
                 .appendingPathComponent(".lane-\(UUID().uuidString)")
             let fm = FileManager.default
             try? fm.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard (try? fm.createSymbolicLink(atPath: temp.path, withDestinationPath: target)) != nil
-            else { return .applied(0) }
-            if posixRename(temp.path, url.path) != 0 {
-                try? fm.removeItem(at: temp)
-                return .applied(0)
+            do {
+                try fileSystem.createSymbolicLink(temp.path, target: target)
+            } catch {
+                return .blocked(blockedApply(path, error))
+            }
+            do {
+                try fileSystem.rename(temp.path, to: url.path)
+            } catch {
+                try? fileSystem.remove(temp.path)
+                return .blocked(blockedApply(path, error))
             }
             let digest = HydrangeaLaneKey.digest(Data(target.utf8))
             state.entries[path] = LaneEntry(
                 kind: .symlink, size: UInt64(target.utf8.count), digest: digest, target: target)
+            resolvePending(path)
             touched[path] = digest
             return .applied(1)
         case .delete(let path):
-            remove(path)
+            if options.followerPolicy == .nonDestructive {
+                return .applied(holdRemoval(path, operation: .delete) ? 0 : 1)
+            }
+            if let block = remove(path) { return .blocked(block) }
             return .applied(1)
         case .rename(let from, let to):
             guard let source = safeURL(from), let destination = safeURL(to),
                 let entry = state.entries[from]
             else { return .applied(0) }
+            if options.followerPolicy == .nonDestructive,
+                holdRename(from: from, to: to, entry: entry)
+            {
+                return .applied(0)
+            }
             if options.parkRoot != nil,
                 collides(from, with: nil) || collides(to, with: entry)
                     || !FileManager.default.fileExists(atPath: source.path)
             {
                 return adoptRename(from: from, to: to, entry: entry)
             }
-            prepare(from)
-            prepare(to)
+            do { try prepare(from) } catch { return .blocked(blockedApply(from, error)) }
+            do { try prepare(to) } catch { return .blocked(blockedApply(to, error)) }
             try? FileManager.default.createDirectory(
                 at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            guard posixRename(source.path, destination.path) == 0 else { return .applied(0) }
+            do {
+                try fileSystem.rename(source.path, to: destination.path)
+            } catch let failure as LaneFileError where failure.code == ENOENT {
+                // The source is gone already: nothing here to lose, and no retry would bring it
+                // back (the next fence's tree check finds the difference).
+                return .applied(0)
+            } catch {
+                return .blocked(blockedApply(from, error))
+            }
             state.entries[from] = nil
             state.entries[to] = entry
             touched[from] = .some(nil)
@@ -751,32 +1162,269 @@ public final class LaneReplica: @unchecked Sendable {
         }
     }
 
-    /// Before a path changes: its pre-image into the journal, and, in a protected tree, a local
-    /// version that is not what this replica last put there moved aside.
-    private func prepare(_ path: String) {
+    /// Before a path changes: in a protected tree, a local version that is not what this replica
+    /// last put there backed up and verified (`backUp`), then the pre-image into the journal.
+    /// Throws, having changed nothing, when the pre-image cannot be kept or something stands at
+    /// the path that the lane must not replace (a directory, a FIFO).
+    @discardableResult
+    private func prepare(_ path: String) throws -> LanePrepared {
+        let prepared = try backUp(path)
         journal?.preserve(path, entry: state.entries[path], root: treeRoot)
-        guard let backupRoot = options.backupRoot, let url = safeURL(path) else { return }
-        let fm = FileManager.default
-        guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return }
-        let seeded = state.seededPaths?.contains(path) == true
+        return prepared
+    }
+
+    /// What is at `path` before it changes: nil when nothing is. Throws when it cannot be looked
+    /// at, when something other than a file or a symlink stands there, or when its bytes are in
+    /// the cloud and a backup would have to read them.
+    private func inspect(_ path: String) throws -> LaneFileStatus? {
+        guard let url = safeURL(path) else { return nil }
+        let status: LaneFileStatus
+        do {
+            status = try fileSystem.lstat(url.path)
+        } catch let failure as LaneFileError where failure.code == ENOENT || failure.code == ENOTDIR {
+            return nil
+        } catch {
+            throw LaneBackupError.unreadable((error as? LaneFileError)?.code ?? EIO)
+        }
+        switch status.kind {
+        case .directory: throw LaneBackupError.directoryInTheWay
+        case .other: throw LaneBackupError.notAFile
+        case .regular, .symlink: break
+        }
+        if status.dataless, options.backupRoot != nil { throw LaneBackupError.dataless }
+        return status
+    }
+
+    /// In a protected tree (`backupRoot`), sets aside the local version of `path` when it is not
+    /// what this replica last put there (a seeded path, or one it never wrote, always counts).
+    /// Whether it is is decided from a streamed digest, never by loading the file; a local file
+    /// over `maxDigestBytes` counts as different without being read. A backup made for an apply
+    /// that then blocked is reused while the file is unchanged.
+    private func backUp(_ path: String) throws -> LanePrepared {
+        if let cached = resetPrepared?[path] { return cached }
+        guard let status = try inspect(path) else { return LanePrepared() }
+        guard let backupRoot = options.backupRoot, let url = safeURL(path) else {
+            return LanePrepared(status: status)
+        }
         let known = state.entries[path]
-        var differs = seeded || known == nil
-        if !differs, let known {
-            if attributes[.type] as? FileAttributeType == .typeSymbolicLink {
-                differs = (try? fm.destinationOfSymbolicLink(atPath: url.path)) != known.target
-            } else if let data = fm.contents(atPath: url.path) {
-                differs = HydrangeaLaneKey.digest(data) != known.digest
+        var differs = seededPath(path) || known == nil
+        let retained = retainedBackups[path].flatMap {
+            $0.size == status.size && $0.sourceMtime == status.mtime ? $0 : nil
+        }
+        var localDigest: String?
+        if !differs || retained != nil {
+            if status.kind == .symlink {
+                let target: String
+                do {
+                    target = try fileSystem.readlink(url.path)
+                } catch {
+                    throw LaneBackupError.unreadable((error as? LaneFileError)?.code ?? EIO)
+                }
+                localDigest = HydrangeaLaneKey.digest(Data(target.utf8))
+                if !differs, let known { differs = known.kind != .symlink || known.target != target }
+            } else if status.size <= maxDigestBytes {
+                let digest = try LaneBackup.digest(of: url.path, fileSystem: fileSystem)
+                localDigest = digest
+                if !differs, let known { differs = known.kind != .file || known.digest != digest }
+            } else {
+                differs = true
             }
         }
-        guard differs else { return }
-        let stamp = backupStamp ?? {
-            let value = String(Int(Date().timeIntervalSince1970 * 1000))
-            backupStamp = value
-            return value
-        }()
-        let target = backupRoot.appendingPathComponent(stamp).appendingPathComponent(path)
-        try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if (try? fm.copyItem(at: url, to: target)) != nil { backedUp.append(path) }
+        guard differs else { return LanePrepared(status: status) }
+        if let retained, localDigest == nil || localDigest == retained.digest {
+            return LanePrepared(status: status, backup: retained)
+        }
+        let record = try LaneBackup.preserve(
+            path: path, from: treeRoot, into: backupRoot, opSeq: applyingOpSeq,
+            fileSystem: fileSystem)
+        retainedBackups[path] = record
+        backedUp.append(path)
+        return LanePrepared(status: status, backup: record)
+    }
+
+    /// A path held by digest only (D13), with why.
+    private func markPartial(_ path: String, _ entry: LaneEntry) {
+        if !state.partialPaths.contains(path) {
+            state.partialPaths.append(path)
+            state.partialPaths.sort()
+        }
+        partialNoted[path] = Self.partialReason(entry)
+    }
+
+    static func partialReason(_ entry: LaneEntry) -> String {
+        entry.isUnavailable ? "unavailable" : "oversized"
+    }
+
+    // MARK: - Non-destructive apply (`LaneFollowerPolicy.nonDestructive`)
+
+    private enum Occupant { case file, symlink, directory }
+
+    /// What is at `url` now, a symlink (even a dangling one) as itself; nil when nothing is. Read
+    /// from the disk, never from `state.entries`.
+    private func occupant(at url: URL) -> Occupant? {
+        let fm = FileManager.default
+        if (try? fm.destinationOfSymbolicLink(atPath: url.path)) != nil { return .symlink }
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return nil }
+        return isDirectory.boolValue ? .directory : .file
+    }
+
+    /// Parks one refused operation: the disk and `entries` stay as they are.
+    private func hold(
+        _ path: String, _ operation: PendingReconcile.Operation, intended: String?, reason: String,
+        cause: PendingReconcile.Cause? = nil
+    ) {
+        let item = PendingReconcile(
+            path: path, operation: operation, reason: reason,
+            epoch: pendingReset?.epoch ?? state.epoch, ownerGeneration: state.ownerGeneration,
+            opSeq: applyingOpSeq, intendedDigest: intended, cause: cause)
+        var log = state.pendingReconcile ?? PendingReconcileLog()
+        log.park(item)
+        state.pendingReconcile = log
+        newlyPending.append(item)
+        if cause == .localEdit { markUnwritten(path) }
+    }
+
+    private func isUnwritten(_ path: String) -> Bool { state.unwrittenPaths?.contains(path) == true }
+
+    private func markUnwritten(_ path: String) {
+        guard !isUnwritten(path) else { return }
+        state.unwrittenPaths = (state.unwrittenPaths ?? []) + [path]
+    }
+
+    /// The lane's newest intent for `path` was applied or needs nothing: no longer pending, and
+    /// whatever is on disk there is the lane's again (or nothing).
+    private func resolvePending(_ path: String) {
+        if state.unwrittenPaths != nil {
+            state.unwrittenPaths?.removeAll { $0 == path }
+            if state.unwrittenPaths?.isEmpty == true { state.unwrittenPaths = nil }
+        }
+        guard var log = state.pendingReconcile else { return }
+        log.resolve(path)
+        state.pendingReconcile = log.isEmpty ? nil : log
+    }
+
+    /// A write of `entry` at `path`. True: nothing is written, because the path already exists
+    /// locally (parked, or already holding exactly this, which resolves it). False: the path is
+    /// free, a pure add, and the caller goes on to write it.
+    private func holdWrite(
+        _ path: String, _ entry: LaneEntry, operation: PendingReconcile.Operation
+    ) -> Bool {
+        guard let url = safeURL(path), occupant(at: url) != nil else { return false }
+        let local = operation == .digestOnly ? nil : Self.localVersion(url)
+        if let local, local.kind == entry.kind, local.digest == entry.digest {
+            state.entries[path] = entry
+            state.partialPaths.removeAll { $0 == path }
+            resolvePending(path)
+            return true
+        }
+        if operation == .overwrite {
+            // The unmodified-copy rule (owner decision 2026-10-25): an untouched local copy, with
+            // its pre-image safely backed up, is overwritten; anything else is held.
+            // A path the lane never wrote is unmodified only once the disk holds the lane's newest
+            // intended version again (the follower reverted its edit): `entries` holds the
+            // pre-image the disk had, which says nothing about who wrote it.
+            let unmodified: Bool
+            if isUnwritten(path) {
+                unmodified = local != nil
+                    && state.pendingReconcile?.records[path]?.intendedDigest == local?.digest
+            } else {
+                unmodified = Self.isUnmodified(
+                    url, known: state.entries[path], seeded: seededPath(path))
+            }
+            guard unmodified else {
+                hold(
+                    path, operation, intended: entry.digest,
+                    reason: "lane wrote a path whose local copy was edited; local copy kept",
+                    cause: .localEdit)
+                return true
+            }
+            guard backUpPreImage(path, url) else {
+                hold(
+                    path, operation, intended: entry.digest,
+                    reason: "pre-overwrite backup unavailable; local copy kept",
+                    cause: .backupFailed)
+                return true
+            }
+            return false
+        }
+        hold(
+            path, operation, intended: entry.digest,
+            reason: "lane holds the file by digest only (over the size limit); local copy kept")
+        if !isUnwritten(path),
+            !Self.isUnmodified(url, known: state.entries[path], seeded: seededPath(path))
+        {
+            markUnwritten(path)
+        }
+        return true
+    }
+
+    private func seededPath(_ path: String) -> Bool { state.seededPaths?.contains(path) == true }
+
+    /// Whether what is at `url` is exactly what the replica last put there: a file or symlink of the
+    /// recorded kind and digest, not a path the replica only read off the disk at seed time. The
+    /// file is hashed through a mapped view, never loaded whole; one over the capture size limit
+    /// or of a different size than recorded is "different" without being read.
+    private static func isUnmodified(_ url: URL, known: LaneEntry?, seeded: Bool) -> Bool {
+        guard !seeded, let known else { return false }
+        let fm = FileManager.default
+        if let target = try? fm.destinationOfSymbolicLink(atPath: url.path) {
+            return known.kind == .symlink
+                && HydrangeaLaneKey.digest(Data(target.utf8)) == known.digest
+        }
+        guard known.kind == .file, known.size <= LaneCapturer.defaultMaxFileBytes,
+            let attributes = try? fm.attributesOfItem(atPath: url.path),
+            attributes[.type] as? FileAttributeType == .typeRegular,
+            (attributes[.size] as? NSNumber)?.uint64Value == known.size
+        else { return false }
+        // An empty file cannot be mapped.
+        guard known.size > 0 else { return HydrangeaLaneKey.digest(Data()) == known.digest }
+        guard let mapped = try? Data(contentsOf: url, options: .alwaysMapped) else { return false }
+        return HydrangeaLaneKey.digest(mapped) == known.digest
+    }
+
+    /// Copies the pre-image of `path` under the backup root through `LaneBackup` (a verified copy
+    /// in its own `<ms>-<opSeq>-<uuid8>/<path>` directory, so two pre-images of one path are both
+    /// kept), unconditionally: `prepare` skips a copy that matches what the replica wrote, which is
+    /// exactly the case this rule overwrites. False when there is no backup root or the copy did
+    /// not verify, so the caller does not overwrite.
+    private func backUpPreImage(_ path: String, _ url: URL) -> Bool {
+        guard let backupRoot = options.backupRoot,
+            (try? LaneBackup.preserve(
+                path: path, from: treeRoot, into: backupRoot, opSeq: applyingOpSeq,
+                fileSystem: fileSystem)) != nil
+        else { return false }
+        backedUp.append(path)
+        return true
+    }
+
+    /// A removal of `path`. True: it exists locally and is parked. False: nothing there to
+    /// remove, so only the replica's bookkeeping is cleared (no pruning, no disk write).
+    private func holdRemoval(_ path: String, operation: PendingReconcile.Operation) -> Bool {
+        if let url = safeURL(path), occupant(at: url) != nil {
+            hold(
+                path, operation, intended: nil,
+                reason: operation == .resetOmission
+                    ? "reset listing omits a path that exists locally"
+                    : "lane deleted a path that exists locally")
+            return true
+        }
+        state.entries[path] = nil
+        state.partialPaths.removeAll { $0 == path }
+        resolvePending(path)
+        return false
+    }
+
+    /// A rename: moving an existing source deletes its path, so it is parked whole, source and
+    /// target (the target is recorded even when free, since its add is not executed either). A
+    /// source that is not on disk moves nothing: the rename goes on and fails as it always did.
+    private func holdRename(from: String, to: String, entry: LaneEntry) -> Bool {
+        guard let source = safeURL(from), occupant(at: source) != nil else { return false }
+        hold(from, .renameSource, intended: nil, reason: "lane renamed a path that exists locally")
+        hold(
+            to, .renameTarget, intended: entry.digest,
+            reason: "lane renamed a path onto this one; the rename was not applied")
+        return true
     }
 
     // MARK: - Adopt-as-baseline (C5 P8)
@@ -872,7 +1520,7 @@ public final class LaneReplica: @unchecked Sendable {
                 data = joined
             }
         }
-        remove(from)
+        if let block = remove(from) { return .blocked(block) }
         if collides(to, with: entry) {
             park(to, entry: entry, data: data)
             return .applied(1)
@@ -882,8 +1530,13 @@ public final class LaneReplica: @unchecked Sendable {
             return apply(.symlink(path: to, target: entry.target ?? ""))
         case .file:
             guard let data else { return apply(entry.op(at: to)) }
-            prepare(to)
-            guard write(data, to: to, executable: entry.executable) else { return .applied(0) }
+            guard safeURL(to) != nil else { return .applied(0) }
+            do { try prepare(to) } catch { return .blocked(blockedApply(to, error)) }
+            do {
+                try writeFile(data, to: to, executable: entry.executable)
+            } catch {
+                return .blocked(blockedApply(to, error))
+            }
             state.entries[to] = entry
             state.partialPaths.removeAll { $0 == to }
             touched[to] = entry.digest
@@ -892,40 +1545,71 @@ public final class LaneReplica: @unchecked Sendable {
     }
 
     private func write(_ data: Data, to path: String, executable: Bool) -> Bool {
-        guard let url = safeURL(path) else { return false }
-        let fm = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        let temp = directory.appendingPathComponent(".lane-\(UUID().uuidString)")
-        guard fm.createFile(
-            atPath: temp.path, contents: data,
-            attributes: [.posixPermissions: executable ? 0o755 : 0o644])
-        else { return false }
-        // A rename never leaves a half-written file at `path`, and replaces a symlink rather
-        // than writing through it.
-        guard posixRename(temp.path, url.path) == 0 else {
-            try? fm.removeItem(at: temp)
-            return false
-        }
-        return true
+        (try? writeFile(data, to: path, executable: executable)) != nil
     }
 
-    private func remove(_ path: String, prepared: Bool = false) {
-        if !prepared, collides(path, with: nil) {
-            park(path, entry: nil, data: nil)
-            return
+    /// Writes `data` at `path` through a temp file and a rename, the failing call's errno kept.
+    private func writeFile(_ data: Data, to path: String, executable: Bool) throws {
+        guard let url = safeURL(path) else {
+            throw LaneFileError(code: EINVAL, operation: "write", path: path)
         }
-        if !prepared { prepare(path) }
-        state.entries[path] = nil
-        state.partialPaths.removeAll { $0 == path }
-        guard let url = safeURL(path) else { return }
-        if FileManager.default.fileExists(atPath: url.path)
-            || (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil
-        {
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let temp = directory.appendingPathComponent(".lane-\(UUID().uuidString)")
+        do {
+            try fileSystem.createFile(
+                temp.path, contents: data, permissions: executable ? 0o755 : 0o644, exclusive: true)
+        } catch {
+            try? fileSystem.remove(temp.path)
+            throw error
+        }
+        // A rename never leaves a half-written file at `path`, and replaces a symlink rather
+        // than writing through it.
+        do {
+            try fileSystem.rename(temp.path, to: url.path)
+        } catch {
+            try? fileSystem.remove(temp.path)
+            throw error
+        }
+    }
+
+    /// Removes `path` (a file or a symlink: never recursively). Returns the block when it could
+    /// not: the pre-image could not be backed up, a directory or something else not a file stands
+    /// there, or the unlink failed. Nothing changed then, `entries` included.
+    @discardableResult
+    private func remove(_ path: String, reason: PendingReconcile.Operation = .delete)
+        -> LaneApplyBlock?
+    {
+        if options.followerPolicy == .nonDestructive {
+            // Whatever the caller, a non-destructive replica never removes a path that exists.
+            _ = holdRemoval(path, operation: reason)
+            return nil
+        }
+        if collides(path, with: nil) {
+            park(path, entry: nil, data: nil)
+            return nil
+        }
+        let prepared: LanePrepared
+        do { prepared = try prepare(path) } catch { return blockedApply(path, error) }
+        guard let url = safeURL(path) else {
+            state.entries[path] = nil
+            state.partialPaths.removeAll { $0 == path }
+            return nil
+        }
+        if prepared.status != nil {
+            do {
+                try fileSystem.remove(url.path)
+            } catch let failure as LaneFileError where failure.code == ENOENT {
+                // Gone since it was looked at: what the removal wanted.
+            } catch {
+                return blockedApply(path, error)
+            }
             touched[path] = .some(nil)
         }
-        try? FileManager.default.removeItem(at: url)
+        state.entries[path] = nil
+        state.partialPaths.removeAll { $0 == path }
         prune(url.deletingLastPathComponent())
+        return nil
     }
 
     /// Removes directories a removal left empty, up to the lane root.

@@ -40,24 +40,4 @@ struct NucleicArtifactCredentials: WorkspaceRegistryCredentials {
     }
 }
 
-/// The app's single-blob artifact pull (the Linux VM's artifact cache calls it by this name): the
-/// SDK's ``OCIBlobArtifact`` with the app's credential precedence.
-enum OCIArtifact {
-    typealias FetchError = OCIBlobArtifact.FetchError
-
-    static func resolveLayerDigest(imageRef: String, explicitToken: String? = nil) async throws -> String {
-        try await OCIBlobArtifact.resolveLayerDigest(
-            imageRef: imageRef,
-            credential: NucleicArtifactCredentials(explicitToken: explicitToken).credential(for: imageRef))
-    }
-
-    @discardableResult
-    static func fetchSingleBlob(imageRef: String, to dest: URL, explicitToken: String? = nil) async throws
-        -> String
-    {
-        try await OCIBlobArtifact.fetchSingleBlob(
-            imageRef: imageRef, to: dest,
-            credential: NucleicArtifactCredentials(explicitToken: explicitToken).credential(for: imageRef))
-    }
-}
 #endif

@@ -1,0 +1,13 @@
+{"comm":"make","dropped":0,"path":"/usr/bin/make","pid":410,"ppid":400,"seq":1,"type":"exec"}
+{"comm":"cc","dropped":0,"op":"openForWrite","path":"/work/repo/a.o","pid":411,"ppid":410,"seq":2,"type":"write"}
+{"comm":"cc","dropped":0,"op":"truncate","path":"/work/repo/a.o","pid":411,"ppid":410,"seq":3,"type":"write"}
+{"comm":"cc","dropped":0,"op":"create","path":"/work/repo/b.o","pid":411,"ppid":410,"seq":4,"type":"write"}
+{"comm":"rm","dropped":0,"op":"unlink","path":"/work/repo/old.o","pid":412,"ppid":410,"seq":5,"type":"write"}
+{"comm":"rmdir","dropped":0,"op":"rmdir","path":"/work/repo/tmp","pid":412,"ppid":410,"seq":6,"type":"write"}
+{"comm":"ln","dropped":0,"op":"symlink","path":"/work/repo/latest","pid":413,"ppid":410,"seq":7,"to":"build/out","type":"write"}
+{"comm":"ln","dropped":0,"op":"link","path":"/work/repo/hard","pid":413,"ppid":410,"seq":8,"to":"/work/repo/a.o","type":"write"}
+{"comm":"mv","dropped":0,"op":"rename","path":"/work/repo/draft.txt","pid":414,"ppid":410,"seq":9,"to":"/work/repo/final.txt","type":"write"}
+{"comm":"cc","dropped":5,"op":"create","path":"/work/repo/c.o","pid":411,"ppid":410,"seq":12,"type":"write"}
+{"comm":"curl","path":"10.0.0.1:443","pid":415,"ppid":410,"seq":13,"type":"connect"}
+{"comm":"chmod","dropped":5,"op":"chmod","path":"/work/repo/a.o","pid":416,"ppid":410,"seq":14,"type":"write"}
+{"comm":"cc","dropped":5,"op":"create","path":"/work/repo/d

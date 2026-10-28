@@ -1,10 +1,12 @@
 #if os(macOS)
 import CryptoKit
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Nucleic's half of the macOS base-image golden corpus (`hydrangea/fixtures/macos-base/v1/`,
 /// hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md §2.3.2). The SDK's `MacOSBaseGoldenCorpusTests`
@@ -166,29 +168,33 @@ struct MacOSBaseImageGoldenTests {
     /// and the LaunchAgent written when an agent build ships none, for a fixed account name.
     @Test func theProvisionerScriptsAreUnchanged() throws {
         try Self.pin(
-            Self.text(MacVMEngine.provisionBootstrapScript(user: "agent", mountTag: nil)),
+            Self.text(MacVMEngine.provisionBootstrapScript(
+                user: "agent", mountTag: nil, guest: .nucleic)),
             as: "provision-bootstrap.sh")
         try Self.pin(
             Self.text(MacVMEngine.provisionBootstrapScript(
-                user: "agent", mountTag: MacVMEngine.macOSShareTag(index: 0))),
+                user: "agent", mountTag: VMGuestBranding.nucleic.macOSMountTag(index: 0),
+                guest: .nucleic)),
             as: "provision-bootstrap-remount.sh")
         try Self.pin(
             Self.text(MacVMEngine.minimalAgentBootstrapScript(
-                user: "agent", branding: MacVMEngine.baseImageBranding)),
+                user: "agent", guest: .nucleic, branding: MacVMEngine.baseImageBranding)),
             as: "minimal-agent-bootstrap.sh")
         try Self.pin(
-            Self.text(MacVMEngine.minimalAgentLaunchAgentPlist + "\n"),
+            Self.text(
+                MacVMEngine.minimalAgentLaunchAgentPlist(VMGuestBranding.nucleic.agent) + "\n"),
             as: "minimal-agent-launch-agent.plist")
         try Self.pin(
             Self.encode([
                 "baseMinimalAgentSurfaceName": MacVMEngine.baseMinimalAgentSurfaceName,
                 "baseProvisionSurfaceName": MacVMEngine.baseProvisionSurfaceName,
-                "bootstrapScriptName": MacVMEngine.bootstrapScriptName,
+                "bootstrapScriptName": MacVMEngine.bootstrapScriptName(.nucleic),
                 // The staged CA root's name (`minimalAgentCACertName` before M2 read the branding).
                 "minimalAgentCACertName": MacVMEngine.baseImageBranding.artifactFileNames.caCertificate,
-                "minimalAgentTrustSettingsName": MacVMEngine.minimalAgentTrustSettingsName,
-                "provisionMountPoint": MacVMEngine.provisionMountPoint,
-                "provisionShareName": MacVMEngine.provisionShareName,
+                "minimalAgentTrustSettingsName":
+                    MacVMEngine.minimalAgentTrustSettingsName(.nucleic),
+                "provisionMountPoint": VMGuestBranding.nucleic.provisionMountPoint,
+                "provisionShareName": VMGuestBranding.nucleic.provisionShareName,
             ]),
             as: "provisioner-names.json")
     }
@@ -208,14 +214,17 @@ struct MacOSBaseImageGoldenTests {
 
     /// What the OCR approval and consent loops look for on screen, and what they grant.
     @Test func theConsentGrantTargetsAreUnchanged() throws {
+        let branding = MacVMEngine.baseImageBranding
         try Self.pin(
             Self.encode(ConsentGrantTargets(
-                approvalLexicon: MacVMEngine.approvalLexicon.sorted(),
-                builtInMDMPolicyProfileNames: MacVMEngine.builtInMDMPolicyProfileNames,
-                consentShareName: MacVMEngine.consentShareName,
+                approvalLexicon: MacVMEngine.approvalLexicon(branding).sorted(),
+                builtInMDMPolicyProfileNames: MacVMEngine.builtInMDMPolicyProfileNames(.nucleic),
+                consentShareName: MacVMEngine.consentShareName(.nucleic),
                 deviceManagementPaneCandidates: MacVMEngine.deviceManagementPaneCandidates,
-                enrollmentProfileDisplayName: MacVMEngine.ProfileTarget.enrollment.displayName,
-                enrollmentProfileKeyword: MacVMEngine.ProfileTarget.enrollment.keyword,
+                enrollmentProfileDisplayName: MacVMEngine.ProfileTarget.enrollment(branding)
+                    .displayName,
+                enrollmentProfileKeyword: MacVMEngine.ProfileTarget.enrollment(branding)
+                    .keyword,
                 passwordPlaceholders: MacVMEngine.passwordPlaceholders,
                 policyGrantServices: MacVMEngine.policyGrantServices,
                 recoveryLexicon: MacVMEngine.recoveryLexicon.sorted(),
@@ -236,7 +245,8 @@ struct MacOSBaseImageGoldenTests {
             (text: "Enroll", box: enroll),
         ]
         #expect(MacVMEngine.uamdmApprovalAction(in: sheet, branding: other) == .install(enroll))
-        #expect(MacVMEngine.uamdmApprovalAction(in: sheet) != .install(enroll))
+        #expect(MacVMEngine.uamdmApprovalAction(
+            in: sheet, branding: MacVMEngine.baseImageBranding) != .install(enroll))
     }
 
     struct PPPCGrant: Codable, Equatable {
@@ -257,10 +267,13 @@ struct MacOSBaseImageGoldenTests {
     /// that runs the quiet-notification seal script.
     @Test func thePolicyAndQuietNotificationPayloadsAreUnchanged() throws {
         let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
-            bundleResourceURL: nil, devRepoRoot: Self.repoRoot))
+            in: MacVMEngine.nucleicMDMPolicyProfileDirectories(
+                bundleResourceURL: nil, devRepoRoot: Self.repoRoot),
+            guest: .nucleic))
         let profiles = try MacVMEngine.policyProfiles(
             urls.map { try Data(contentsOf: $0) },
-            agentCodeRequirement: #"identifier "golden.agent" and anchor apple generic"#)
+            agentCodeRequirement: #"identifier "golden.agent" and anchor apple generic"#,
+            agentBundleIdentifier: VMGuestBranding.nucleic.agent.bundleIdentifier)
         #expect(profiles.count == 2)
         // The PPPC rewrite re-serializes the plist, so its bytes are the serializer's; what the
         // pipeline chooses is the entries, pinned as JSON.

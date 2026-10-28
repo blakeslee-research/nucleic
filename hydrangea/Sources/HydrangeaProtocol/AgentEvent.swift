@@ -757,6 +757,14 @@ public struct StepDurabilityMarker: Sendable, Codable, Equatable {
     }
 }
 
+extension AgentEvent {
+    /// Disk decoders only (`TranscriptLineDecoder`): set to a `@Sendable (String) -> Void`, it
+    /// makes an unknown kind tag decode as `raw` (the callback receives the tag) instead of
+    /// throwing. Wire decoders never set it, so a peer still refuses kinds it cannot understand.
+    public static let tolerateUnknownKindsKey = CodingUserInfoKey(
+        rawValue: "com.nucleic.agentEvent.tolerateUnknownKinds")!
+}
+
 // MARK: - Kind Codable
 // Wire shape: {"type":"assistantText", ...payload fields merged at the same level}.
 // Payload key sets are disjoint from "type", so encoding the payload into the same
@@ -796,6 +804,15 @@ extension AgentEvent.Kind: Codable {
             // `recentEvents`, a `TranscriptChunk`) it rides in. So a kind added after the fleet
             // shipped (`stepStarted`/`stepCompleted`, A4) reaches only peers that advertised it;
             // the host downconverts it to `raw` for the rest (`ConnectionHandler`).
+            // A transcript on disk is the exception: step kinds are written there ungated, so a
+            // disk decoder opts in to keeping the line as `raw` rather than losing the history.
+            if let unknownKind = decoder.userInfo[AgentEvent.tolerateUnknownKindsKey]
+                as? @Sendable (String) -> Void
+            {
+                unknownKind(tag)
+                self = .raw(Raw(native: try JSONValue(from: decoder)))
+                return
+            }
             throw DecodingError.dataCorruptedError(
                 forKey: .type, in: container, debugDescription: "Unknown event kind \(tag)")
         }

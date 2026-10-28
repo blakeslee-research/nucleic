@@ -13,6 +13,27 @@ public actor KnowledgeStoreManager {
     /// through every call site.
     public static let shared = KnowledgeStoreManager()
 
+    private let writeVerdictLock = NSLock()
+    private nonisolated(unsafe) var writeVerdict: DataRootFormatVersion.Verdict = .writable
+
+    public nonisolated var writesEnabled: Bool {
+        writeVerdictLock.lock()
+        defer { writeVerdictLock.unlock() }
+        return !writeVerdict.isReadOnly
+    }
+
+    public nonisolated func setDataRootVerdict(_ verdict: DataRootFormatVersion.Verdict) {
+        writeVerdictLock.lock()
+        defer { writeVerdictLock.unlock() }
+        writeVerdict = verdict
+    }
+
+    private nonisolated func requireWritesEnabled() throws {
+        writeVerdictLock.lock()
+        defer { writeVerdictLock.unlock() }
+        try writeVerdict.requireWritable()
+    }
+
     private var root: URL?
     private var stores: [ProjectID: KnowledgeStore] = [:]
 
@@ -54,6 +75,7 @@ public actor KnowledgeStoreManager {
 
     /// The store for `projectID`, opening (and migrating) it on first use.
     public func store(for projectID: ProjectID) throws -> KnowledgeStore {
+        try requireWritesEnabled()
         if let existing = stores[projectID] { return existing }
         let store = try KnowledgeStore(databasePath: databasePath(for: projectID))
         stores[projectID] = store
@@ -94,21 +116,31 @@ public actor KnowledgeStoreManager {
     /// runs as part of deleting a project, and a knowledge file that refuses to unlink must not
     /// abort that.
     public func removeStore(for projectID: ProjectID) async {
+        guard writesEnabled else { return }
         if let store = stores.removeValue(forKey: projectID) {
             // Close before unlinking: a detached close would race the delete, leaving SQLite
             // writing WAL/shm files back into a directory we just removed.
             try? await store.close()
         }
-        try? FileManager.default.removeItem(at: directory(for: projectID))
+        try? FileManager.default.removeItem(at: projectDirectory(for: projectID))
     }
 
     /// `<data root>/projects/<projectID>/knowledge.sqlite`.
     public func databasePath(for projectID: ProjectID) -> String {
-        directory(for: projectID).appendingPathComponent("knowledge.sqlite").path
+        projectDirectory(for: projectID).appendingPathComponent("knowledge.sqlite").path
     }
 
-    private func directory(for projectID: ProjectID) -> URL {
-        if let root = root ?? Self.processRootDirectory {
+    /// The project's data directory: instance root, then the process root, then `NucleicPaths`.
+    public func projectDirectory(for projectID: ProjectID) -> URL {
+        Self.projectDirectory(for: projectID, instanceRoot: root, processRoot: Self.processRootDirectory)
+    }
+
+    /// The same resolution with both roots given, so a test can see the shipped default without
+    /// touching the process-global root.
+    public static func projectDirectory(
+        for projectID: ProjectID, instanceRoot: URL?, processRoot: URL?
+    ) -> URL {
+        if let root = instanceRoot ?? processRoot {
             return root
                 .appendingPathComponent("projects", isDirectory: true)
                 .appendingPathComponent(projectID.rawValue, isDirectory: true)

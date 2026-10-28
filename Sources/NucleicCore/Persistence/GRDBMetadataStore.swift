@@ -14,18 +14,22 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
 
     /// Opens (and migrates) the store. `path == nil` → an in-memory queue (tests);
     /// a path → a WAL-mode `DatabasePool` under `Application Support/Nucleic`.
-    public init(path: String?) throws {
+    /// Read-only disk opens skip migrations, including the newer-schema migration check.
+    public init(path: String?, readOnly: Bool = false) throws {
         if let path {
-            try FileManager.default.createDirectory(
-                at: URL(fileURLWithPath: path).deletingLastPathComponent(),
-                withIntermediateDirectories: true)
+            if !readOnly {
+                try FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: path).deletingLastPathComponent(),
+                    withIntermediateDirectories: true)
+            }
             var config = Configuration()
+            config.readonly = readOnly
             config.prepareDatabase { try $0.execute(sql: "PRAGMA foreign_keys = ON") }
             writer = try DatabasePool(path: path, configuration: config)
         } else {
             writer = try DatabaseQueue()
         }
-        try Self.migrator.migrate(writer)
+        if !readOnly { try Self.migrator.migrate(writer) }
     }
 
     // MARK: - Schema (RUNTIME §4; device table deferred to M4)

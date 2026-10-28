@@ -15,7 +15,9 @@
 // Run signed with signing/spike.entitlements; not shipped.
 
 import Foundation
-import NucleicMDM
+import HydrangeaWorkspacesMDM
+// Nucleic's base-image branding (`MacOSBaseImageBranding.nucleic`) is the app's.
+import NucleicCore
 
 func parseArgs(_ args: [String]) -> (cmd: String, opts: [String: String]) {
     var cmd = "serve"

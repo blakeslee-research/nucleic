@@ -23,7 +23,7 @@
 #      sourced by those shells; /etc/zshenv always is.
 #   6. Warms the iOS simulator.
 #   7. COMPUTER USE: installs cliclick at /usr/local/bin and enables auto-login for the agent (so a
-#      headless boot has an Aqua session), and installs the NATIVE IN-GUEST AGENT (NucleicVMAgent.app
+#      headless boot has an Aqua session), and installs the NATIVE IN-GUEST AGENT (HydrangeaVMAgent.app
 #      + its LaunchAgent) when the app is staged alongside this script — see
 #      docs/MACOS_VM_NATIVE_AGENT.md. It grants NO TCC: the default computer-use path is host-side
 #      virtual IO (framebuffer + virtual HID), which needs nothing from the guest, and SIP stays on.
@@ -45,7 +45,7 @@ AGENT_USER="agent"
 AGENT_HOME="$(/usr/bin/dscl . -read "/Users/$AGENT_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}' || true)"
 AGENT_HOME="${AGENT_HOME:-/Users/$AGENT_USER}"
 
-# Where this script itself is staged. Everything the host stages for us (hydrashell, NucleicVMAgent.app,
+# Where this script itself is staged. Everything the host stages for us (hydrashell, HydrangeaVMAgent.app,
 # install-packages.sh, user-apps/) sits beside it, so this is the anchor for those lookups.
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -430,7 +430,7 @@ echo "  ✓ required Homebrew toolchains resolve in the provisioning shell."
 # node/npm/python/xcodebuild resolve there too. A base with no staged hash is therefore NOT a usable
 # base: this phase HARD-FAILS the provision rather than quietly producing a guest whose exec surface
 # is dead. The universal hydrashell binary is a build artifact (HYDRASHELL.md §8); stage it next to this script
-# the way NucleicVMAgent.app is staged.
+# the way HydrangeaVMAgent.app is staged.
 echo "▸ [5⅓] Installing hydrashell (the Hydrangea agent shell) …"
 HYDRASHELL_SRC=""
 for cand in \
@@ -644,7 +644,7 @@ fi
 # delivers FDA/Network Volumes via a PPPC profile instead; it can never grant Screen Recording.)
 echo "  ▸ [7c] TCC pre-grants: handled by the Lane B policy-grants pass, not this toolchain script."
 
-# ── 7d: the NATIVE IN-GUEST AGENT (NucleicVMAgent.app + LaunchAgent + TCC) ────────────────────────
+# ── 7d: the NATIVE IN-GUEST AGENT (HydrangeaVMAgent.app + LaunchAgent + TCC) ────────────────────────
 # The preferred computer-use path (docs/MACOS_VM_NATIVE_AGENT.md): a small signed .app, run as a
 # per-user LaunchAgent in the auto-login Aqua session, that the host reaches over VSOCK (no SSH) and
 # that drives the guest with Apple's frameworks directly — AXUIElement (semantic observe/control,
@@ -654,20 +654,20 @@ echo "  ▸ [7c] TCC pre-grants: handled by the Lane B policy-grants pass, not t
 #
 # Build it on the HOST with scripts/build-vm-agent.sh and stage dist/* (the .app + the LaunchAgent
 # plist) next to this script, in the agent home, or in the shared workspace.
-echo "  ▸ [7d] Installing the native in-guest agent (NucleicVMAgent.app) …"
-AGENT_APP_DEST="/Applications/NucleicVMAgent.app"
-AGENT_LA_PLIST="/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist"
-AGENT_BUNDLE_ID="xyz.blakeslee.nucleic.vmagent"
+echo "  ▸ [7d] Installing the native in-guest agent (HydrangeaVMAgent.app) …"
+AGENT_APP_DEST="/Applications/HydrangeaVMAgent.app"
+AGENT_LA_PLIST="/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist"
+AGENT_BUNDLE_ID="xyz.blakeslee.hydrangea.vmagent"
 AGENT_APP_SRC=""
 for cand in \
-  "$SCRIPT_DIR/NucleicVMAgent.app" \
-  "$AGENT_HOME/NucleicVMAgent.app" \
-  "$SHARED_WORKSPACE/NucleicVMAgent.app"; do
+  "$SCRIPT_DIR/HydrangeaVMAgent.app" \
+  "$AGENT_HOME/HydrangeaVMAgent.app" \
+  "$SHARED_WORKSPACE/HydrangeaVMAgent.app"; do
   [ -d "$cand" ] && { AGENT_APP_SRC="$cand"; break; }
 done
 
 if [ -z "$AGENT_APP_SRC" ]; then
-  echo "    ⚠ NucleicVMAgent.app not staged — SKIPPING the native agent. Computer use will fall back"
+  echo "    ⚠ HydrangeaVMAgent.app not staged — SKIPPING the native agent. Computer use will fall back"
   echo "      to the SSH + cliclick path (no ax_* semantic actions, and NO computer-use at all on a"
   echo "      macOS 26 guest whose screenshots are blank). To add it: on the host run"
   echo "      scripts/build-vm-agent.sh, stage its dist/* next to this script, and re-run."
@@ -698,9 +698,9 @@ else
   if ! sudo /usr/bin/codesign -v "$AGENT_APP_DEST" 2>/dev/null; then
     echo "    ⚠ installed agent bundle failed codesign verification — re-copying via a local stage …" >&2
     AGENT_STAGE="$(mktemp -d)"
-    if sudo /bin/cp -Rp "$AGENT_APP_SRC" "$AGENT_STAGE/NucleicVMAgent.app"; then
+    if sudo /bin/cp -Rp "$AGENT_APP_SRC" "$AGENT_STAGE/HydrangeaVMAgent.app"; then
       sudo rm -rf "$AGENT_APP_DEST"
-      sudo /usr/bin/ditto "$AGENT_STAGE/NucleicVMAgent.app" "$AGENT_APP_DEST" || true
+      sudo /usr/bin/ditto "$AGENT_STAGE/HydrangeaVMAgent.app" "$AGENT_APP_DEST" || true
       sudo xattr -dr com.apple.quarantine "$AGENT_APP_DEST" 2>/dev/null || true
     fi
     sudo rm -rf "$AGENT_STAGE"
@@ -716,7 +716,7 @@ else
   # fails to spawn with EX_CONFIG. Normalise so the install is right whatever the copy inherited.
   sudo /usr/sbin/chown -R root:wheel "$AGENT_APP_DEST" || true
   sudo /bin/chmod -R u=rwX,go=rX "$AGENT_APP_DEST" || true
-  if ! sudo -u "$AGENT_USER" /bin/test -x "$AGENT_APP_DEST/Contents/MacOS/NucleicVMAgent"; then
+  if ! sudo -u "$AGENT_USER" /bin/test -x "$AGENT_APP_DEST/Contents/MacOS/HydrangeaVMAgent"; then
     echo "    ✗ $AGENT_APP_DEST is not executable by $AGENT_USER — the agent would never launch." >&2
     ls -le "$AGENT_APP_DEST/Contents/MacOS" >&2 || true
     exit 1
@@ -730,7 +730,7 @@ else
   fi
 
   # LaunchAgent: Aqua-session-only, RunAtLoad + KeepAlive (staged copy preferred, generated else).
-  AGENT_LA_SRC="$(dirname "$AGENT_APP_SRC")/xyz.blakeslee.nucleic.vmagent.plist"
+  AGENT_LA_SRC="$(dirname "$AGENT_APP_SRC")/xyz.blakeslee.hydrangea.vmagent.plist"
   if [ -f "$AGENT_LA_SRC" ]; then
     sudo cp "$AGENT_LA_SRC" "$AGENT_LA_PLIST"
   else
@@ -740,10 +740,10 @@ else
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent</string>
+        <string>/Applications/HydrangeaVMAgent.app/Contents/MacOS/HydrangeaVMAgent</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -752,11 +752,11 @@ else
     <key>LimitLoadToSessionType</key>
     <string>Aqua</string>
     <key>AssociatedBundleIdentifiers</key>
-    <string>xyz.blakeslee.nucleic.vmagent</string>
+    <string>xyz.blakeslee.hydrangea.vmagent</string>
     <key>StandardOutPath</key>
-    <string>/tmp/nucleic-vmagent.log</string>
+    <string>/tmp/hydrangea-vmagent.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/nucleic-vmagent.log</string>
+    <string>/tmp/hydrangea-vmagent.log</string>
 </dict>
 </plist>
 PLIST
@@ -775,8 +775,8 @@ echo ""
 echo "  ── Computer use runs HOST-SIDE (framebuffer + virtual HID) and needs nothing from the guest ──"
 echo "  If the in-guest agent is unreachable after this base is live, check, in the guest:"
 echo "    • agent is auto-logged-in:    an Aqua/desktop session is active (not the login window)"
-echo "    • agent is running:           tail /tmp/nucleic-vmagent.log"
-echo "    • native agent alive (7d):    cat /tmp/nucleic-vmagent.log — should show 'starting on"
+echo "    • agent is running:           tail /tmp/hydrangea-vmagent.log"
+echo "    • native agent alive (7d):    cat /tmp/hydrangea-vmagent.log — should show 'starting on"
 echo "                                  vsock port 2035' and readiness true×3 (if the app was staged)"
 echo "  ──────────────────────────────────────────────────────────────────────────────────────────────"
 

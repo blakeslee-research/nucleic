@@ -253,7 +253,7 @@ shopt -u nullglob
 
 # ── macOS-VM service: in-guest agent + provisioner + base policy ─────────────────────────
 # The one-click "Build base image" (Settings ▸ Virtual Machines) provisions the golden base fully:
-# it stages the native NucleicVMAgent.app (computer use over vsock) and scripts/provision-macos-guest.sh
+# it stages the native HydrangeaVMAgent.app (computer use over vsock) and scripts/provision-macos-guest.sh
 # into the guest. Bake them and the required MDM policy profiles into Resources/macvm so the shipped
 # app needs neither a source checkout nor a Swift toolchain at runtime. The agent is mandatory:
 # recipe-v8 Mode A reaches the guest through its vsock exec surface before full provisioning, and the
@@ -274,12 +274,12 @@ cp "$ROOT/scripts/macvm-quiet-notifications.sh" "$MACVM_RES/"
 cp "$ROOT/scripts/macos-notification-fix/nucleic-vmagent-fda.mobileconfig" "$MACVM_RES/"
 cp "$ROOT/scripts/macos-notification-fix/nucleic-suppress-notifications.mobileconfig" "$MACVM_RES/"
 if NUCLEIC_VMAGENT_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-vm-agent.sh" "$VMAGENT_OUT" >/dev/null 2>&1 \
-   && [ -d "$VMAGENT_OUT/NucleicVMAgent.app" ]; then
-  cp -R "$VMAGENT_OUT/NucleicVMAgent.app" "$MACVM_RES/"
-  cp "$VMAGENT_OUT/xyz.blakeslee.nucleic.vmagent.plist" "$MACVM_RES/" 2>/dev/null || true
-  echo "  • embedded NucleicVMAgent.app + provisioner (macOS VM computer use)"
+   && [ -d "$VMAGENT_OUT/HydrangeaVMAgent.app" ]; then
+  cp -R "$VMAGENT_OUT/HydrangeaVMAgent.app" "$MACVM_RES/"
+  cp "$VMAGENT_OUT/xyz.blakeslee.hydrangea.vmagent.plist" "$MACVM_RES/" 2>/dev/null || true
+  echo "  • embedded HydrangeaVMAgent.app + provisioner (macOS VM computer use)"
 else
-  echo "  ✗ NucleicVMAgent.app is required for recipe-v8 MDM bootstrap but could not be built." >&2
+  echo "  ✗ HydrangeaVMAgent.app is required for recipe-v8 MDM bootstrap but could not be built." >&2
   echo "    Install the Swift toolchain or inspect scripts/build-vm-agent.sh, then repackage." >&2
   exit 1
 fi
@@ -623,7 +623,7 @@ sign_one "$POWER_HELPER"
 # --deep --strict verify passes and, for a real identity, its designated requirement is STABLE across
 # builds (the guest's pre-granted TCC rows key on it; an ad-hoc DR changes every build — see
 # scripts/build-vm-agent.sh). sign_one is a no-op when the agent wasn't built into the bundle.
-sign_one "$CONTENTS/Resources/macvm/NucleicVMAgent.app"
+sign_one "$CONTENTS/Resources/macvm/HydrangeaVMAgent.app"
 
 # The embedded hydrashell binaries (HYDRASHELL.md §7.5/§7.7/§8) are bare Mach-Os — notarization rejects
 # unsigned nested code, so sign both explicitly: the Resources/macvm copy (staged into the guest and

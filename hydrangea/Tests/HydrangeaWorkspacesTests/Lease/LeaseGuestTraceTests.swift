@@ -147,6 +147,161 @@ struct LeaseGuestTraceTests {
         }
     }
 
+    // MARK: Gate events carry the guest's declared coverage
+
+    @Test("a leased guest's gate events carry the coverage its environment declared, not no facets")
+    func gateEventsCarryDeclaredCoverage() async throws {
+        let recorder = Recorder()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in recorder.record(id, events) })
+        tap.host(container: "lease-owner-box", as: LeaseHostedWorkspace(
+            leaseID: leaseID, owner: owner, workspaceClass: .scratchContainer, guestWorktree: "/work/tree"))
+        let declared = HydrangeaTraceCoverage([.processExec, .fileWrites, .network])
+        tap.ingest(
+            environment: HydrangeaTraceEnvironment(
+                environment: HydrangeaTraceEnvironmentRef(.container, id: "x"), coverage: declared,
+                gate: "gate: observe"),
+            forContainer: "lease-owner-box")
+        _ = tap.ingest(gateEvents: [gate(.exec, "/bin/ls")])
+        try await waitFor { recorder.all.count == 2 }
+        let events = recorder.all
+        guard events.count == 2, case .processExec = events[1].body else {
+            Issue.record("expected the environment and an exec: \(events.map(\.body))")
+            return
+        }
+        #expect(events[1].attribution.coverage == declared)
+        #expect(events[1].attribution.source == .known(.kernel))
+    }
+
+    @Test("gate events of a guest that has declared nothing keep the empty coverage")
+    func gateEventsWithoutAnEnvironment() {
+        let events = mapped([gate(.exec, "/bin/ls")])
+        #expect(events.first?.attribution.coverage == HydrangeaTraceCoverage([]))
+    }
+
+    // MARK: Launcher-observed guests
+
+    private func vm(_ cls: WorkspaceClass = .linuxVM, worktree: String? = "/work/tree")
+        -> LeaseHostedWorkspace
+    {
+        LeaseHostedWorkspace(leaseID: leaseID, owner: owner, workspaceClass: cls, guestWorktree: worktree)
+    }
+
+    private func observe(_ observations: [LeaseGuestObservation], coverage: HydrangeaTraceCoverage = .shellOnly)
+        -> [HydrangeaTraceEvent]
+    {
+        observations.compactMap {
+            LeaseGuestTraceTap.traceEvent(
+                $0, named: "vm-1", workspace: vm(), host: "grantor", fallbackMs: 5, coverage: coverage)
+        }
+    }
+
+    @Test("an exec's exit is a shell command with its code and duration, its start maps to no event")
+    func execObservations() {
+        let events = observe([
+            .execStarted(id: "e1", argv: ["make", "all"], cwd: "/work/tree", atMs: 100),
+            .execExited(id: "e1", argv: ["make", "all"], cwd: "/work/tree", exitCode: 2, durationMs: 40, atMs: 140),
+        ])
+        #expect(events.count == 1)
+        guard case .shellCommand(let command)? = events.first?.body else {
+            Issue.record("expected a shell command: \(events.map(\.body))")
+            return
+        }
+        #expect(command.argv == ["make", "all"] && command.cwd == "/work/tree")
+        #expect(command.exitCode == 2 && command.durationMs == 40)
+        #expect(events[0].atMs == 140)
+        #expect(events[0].sessionID == owner)
+        #expect(events[0].attribution.environment == HydrangeaTraceEnvironmentRef(.linuxVM, id: "vm-1"))
+    }
+
+    @Test("a write and a connect map through the gate's scope and address rules, from the shell, never the kernel")
+    func writeAndConnectObservations() {
+        let events = observe([
+            .fileWrite(path: "/work/tree/out.o"), .fileWrite(path: "/tmp/scratch"),
+            .connect(target: "tcp4 93.184.216.34:443", port: 443),
+            .connect(target: "tcp4 127.0.0.1:8080"),
+        ])
+        #expect(events.count == 4)
+        #expect(events.allSatisfy { $0.attribution.source == .known(.shell) })
+        #expect(events.allSatisfy { $0.attribution.coverage == .shellOnly })
+        #expect(events.allSatisfy { $0.atMs == 5 }, "an untimed observation takes the tap's clock")
+        guard case .fileWrite(let inTree) = events[0].body, case .fileWrite(let local) = events[1].body,
+            case .networkConnect(let remote) = events[2].body, case .networkConnect(let loopback) = events[3].body
+        else {
+            Issue.record("unexpected bodies: \(events.map(\.body))")
+            return
+        }
+        #expect(inTree.scope == .known(.worktree) && inTree.op == .known(.redirect))
+        #expect(local.scope == .known(.containerLocal))
+        #expect(remote.address == "93.184.216.34" && remote.port == 443)
+        #expect(remote.scope == .known(.unknown), "an address the launcher cannot place stays unknown")
+        #expect(loopback.scope == .known(.loopback))
+    }
+
+    @Test("a VM guest is declared shell-only when hosted; a container waits for its gate")
+    func hostGuestDeclaresLauncherEnvironment() async throws {
+        let recorder = Recorder()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in recorder.record(id, events) })
+        tap.host(guest: "box", as: LeaseHostedWorkspace(
+            leaseID: UUID(), owner: owner, workspaceClass: .scratchContainer))
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(recorder.all.isEmpty, "no environment is invented for a container")
+
+        tap.host(guest: "vm-1", as: vm(.macOSVM))
+        try await waitFor { recorder.all.count == 1 }
+        guard case .environment(let environment)? = recorder.all.first?.body else {
+            Issue.record("expected the launcher environment: \(recorder.all.map(\.body))")
+            return
+        }
+        #expect(environment.coverage == .shellOnly && environment.coverage.level == .shellOnly)
+        #expect(environment.environment == HydrangeaTraceEnvironmentRef(.macVM, id: "vm-1"))
+        #expect(environment.roots == [.init(path: "/work/tree", scope: .known(.worktree))])
+        #expect(!tap.isHosting(container: "nobody"))
+    }
+
+    @Test("observations: the environment leads, the events follow in order, an unhosted guest contributes nothing")
+    func ingestObservations() async throws {
+        let recorder = Recorder()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in recorder.record(id, events) })
+        #expect(!tap.ingest(observations: [.fileWrite(path: "/x")], forGuest: "vm-1"), "not hosted")
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(recorder.count == 0)
+
+        tap.host(guest: "vm-1", as: vm())
+        #expect(tap.ingest(observations: [
+            .execExited(id: "e", argv: ["ls"], cwd: "/work/tree", exitCode: 0, atMs: 10),
+            .fileWrite(path: "/work/tree/a", atMs: 11),
+            .connect(target: "tcp4 1.2.3.4:443", atMs: 12),
+        ], forGuest: "vm-1"))
+        try await waitFor { recorder.all.count == 4 }
+        let kinds = recorder.all.map { event -> String in
+            switch event.body {
+            case .environment: return "environment"
+            case .shellCommand: return "shellCommand"
+            case .fileWrite: return "fileWrite"
+            case .networkConnect: return "connect"
+            default: return "other"
+            }
+        }
+        #expect(kinds == ["environment", "shellCommand", "fileWrite", "connect"])
+        #expect(recorder.all.dropFirst().allSatisfy { $0.attribution.coverage == .shellOnly })
+    }
+
+    @Test("a guest-agent environment replaces the launcher's, and its coverage rides the events after it")
+    func declaredEnvironmentWins() async throws {
+        let recorder = Recorder()
+        let tap = LeaseGuestTraceTap(host: { "grantor" }, sink: { id, events in recorder.record(id, events) })
+        tap.host(guest: "vm-1", as: vm())
+        let declared = HydrangeaTraceCoverage([.shellCommands, .processExec, .fileWrites])
+        let agent = HydrangeaTraceEnvironment(
+            environment: vm().environment(named: "vm-1"), coverage: declared, gate: "agent: active")
+        #expect(tap.ingest(observations: [.environment(agent), .fileWrite(path: "/work/tree/a", atMs: 1)],
+                           forGuest: "vm-1"))
+        try await waitFor { recorder.all.contains { if case .fileWrite = $0.body { return true }; return false } }
+        let write = recorder.all.last
+        #expect(write?.attribution.coverage == declared)
+        #expect(write?.attribution.source == .known(.shell))
+    }
+
     private func waitFor(_ condition: @escaping @Sendable () -> Bool) async throws {
         for _ in 0..<200 {
             if condition() { return }

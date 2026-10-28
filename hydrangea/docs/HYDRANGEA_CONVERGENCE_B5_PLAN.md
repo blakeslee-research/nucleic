@@ -1913,3 +1913,45 @@ nested exclusion, coalescing with stat-after-window, overflow burst, consumer-be
 fan-out, unsubscribe leaves nothing, report pacing, check-ignore batching and `--stdin -z`, byte
 helpers), `LinuxInotifySharedReaderTests`, `HydrangeaNodeConvergenceSharedWatchTests`. Darwin:
 `TreeWatchRegistryDarwinTests`. App: `TreeWatchDiagnosticsTests` (Darwin-only target).
+
+## 13. LaneCapturer scope cost (2026-10-24, committed in 0be5f01d8)
+
+**Why.** Canary 1020 wrote three CPU-runaway reports (9.6, 5.6 and 5.3 cores; 16–17 worker threads at
+about 0.9 cores each, one set spinning about 45 minutes) with one stack: `LaneCapturer.list` →
+`walk` → `String.hasPrefix` / `_stringCompareSlow` / `NSPathStore2` / the NFC normalizer. `walk`,
+the fallback when `git ls-files` fails or exceeds its 120 s timeout, tested every enumerated file
+against the whole scope (files × scope comparisons) on NSString-bridged paths and stat-ed each file
+before the scope check, while one capture per served lane ran in parallel.
+
+**What changed (output identical to before in every case).**
+- **`LaneScopeMatcher`.** The scope is held as a `Set` and each path's ancestor chain is tested, so
+  the cost is the path's depth, with answers identical to the old predicate (trailing-slash and
+  Unicode entries included). `capture` and `changedPaths` build one per call.
+- **`walk`.** Converts enumerated paths to native strings once, checks scope before any `stat`, and
+  skips an out-of-scope subtree that is not an ancestor of a scope path. It calls
+  `skipDescendants()` only on directories: on Darwin `NSDirectoryEnumerator.skipDescendants()` on a
+  regular file aborts the rest of that directory's enumeration (found by the macOS run; the
+  existing `.git`-file branch had the same hazard).
+- **`list`.** Sends the scope to `git ls-files` in chunks of at most 64 KiB (`ls-files` has no
+  `--pathspec-from-file`) under one 120 s budget. More than 8 chunks or a failed chunk falls back to
+  a single unscoped `ls-files` filtered in memory by the same matcher, logged once (`LANELIST`,
+  category `lanes`); only if that fails does it walk.
+- **`LaneCaptureGate`** (default 3, shared) bounds simultaneous captures in
+  `HydrangeaNodeLanes.capture`.
+
+**Tests.** `LaneCapturerScopeTests` (13): the matcher and walk equal the old predicate and old walk
+across edge cases and symlinks; scope before stat and out-of-scope subtrees not entered; an
+out-of-scope file does not hide in-scope siblings; cost bounds (matcher under 2 s, walk under 3 s
+where the old code took about 10 s and 11 s); chunking; a 5,000-pathspec list goes through git (an
+ignored in-scope file is excluded, which a walk would list); an oversized scope and a failing git
+fall back as designed; the gate admits at most N. A 20,800-file tree with a 5,000-path scope walks
+in 0.19 s (was 11.2 s). `HydrangeaConvergenceTests` 90/90, purity 180/8. Darwin: the
+`LaneCapturer|Lane` filter passes 13/13 after the `skipDescendants` fix.
+
+**Related lanes fix (df6733f79).** Two `HydrangeaNodeLanesL1Tests` failed deterministically on macOS
+only: `removeAsideCopies` compared path lengths to decide how far up to delete, and under
+`/var/folders` `contentsOfDirectory(at:)` returns `/private/var` URLs, so the climb deleted the
+namespace root itself. It now compares resolved, standardized paths and stops when the parent is no
+longer beneath the resolved root. The applied-marker test polls `git ls-tree` until the marker
+lands (`tick()` starts the marker write in a detached task that `settle()` does not await) and
+surfaces `recordLaneApplied` errors instead of `try?`. Product canonicalization was not at fault.

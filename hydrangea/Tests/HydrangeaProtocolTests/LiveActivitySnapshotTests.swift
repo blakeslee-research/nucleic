@@ -13,7 +13,8 @@ import Testing
         backend: BackendID = .claudeCode, title: String = "T", project: String = "ProjA",
         approvals: Int = 0, questions: Int? = nil,
         firstApprovalID: String? = nil, firstApprovalIsHighRisk: Bool? = nil,
-        diff: DiffStat? = nil, updated: TimeInterval = 1_700_000_000
+        diff: DiffStat? = nil, updated: TimeInterval = 1_700_000_000,
+        workerOf: String? = nil
     ) -> SessionSummary {
         SessionSummary(
             sessionID: SessionID(rawValue: id), projectID: "p1", projectName: project,
@@ -22,7 +23,42 @@ import Testing
             pendingQuestionCount: questions,
             firstApprovalID: firstApprovalID.map(ApprovalID.init(rawValue:)),
             firstApprovalIsHighRisk: firstApprovalIsHighRisk,
-            updatedAt: Date(timeIntervalSince1970: updated))
+            updatedAt: Date(timeIntervalSince1970: updated),
+            workerParentSessionID: workerOf.map(SessionID.init(rawValue:)),
+            workerRootSessionID: workerOf.map(SessionID.init(rawValue:)))
+    }
+
+    @Test func workersFoldIntoTheirSupervisorRow() throws {
+        // A blocked subagent has no row of its own: the supervisor's row carries the need, with no
+        // inline Allow/Deny (the glance can't say which subagent is asking).
+        let snap = try #require(LiveActivitySnapshot.build(from: [
+            summary("sup", status: .running),
+            summary("w1", status: .awaitingApproval, approvals: 2,
+                    firstApprovalID: "ap-w", workerOf: "sup"),
+            summary("w2", status: .running, workerOf: "sup"),
+        ]))
+        #expect(snap.lines.map(\.id) == ["sup"])
+        #expect(snap.runningCount == 1)
+        #expect(snap.needsYouCount == 1)
+        #expect(snap.approvalCount == 2)
+        let line = try #require(snap.lines.first)
+        #expect(line.kind == "needsInput")
+        #expect(line.detail == "2 to approve")
+        #expect(line.approvalID == nil)
+
+        // A worker that merely stopped between turns is not the user's to resolve.
+        let idle = try #require(LiveActivitySnapshot.build(from: [
+            summary("sup", status: .running),
+            summary("w", status: .awaitingInput, workerOf: "sup"),
+        ]))
+        #expect(idle.needsYouCount == 0)
+        #expect(idle.lines.first?.kind == "running")
+
+        // A blocked worker keeps its supervisor on the glance even after the supervisor's own turn ended.
+        #expect(LiveActivitySnapshot.build(from: [
+            summary("sup", status: .finished),
+            summary("w", status: .awaitingApproval, approvals: 1, workerOf: "sup"),
+        ])?.lines.map(\.id) == ["sup"])
     }
 
     @Test func jsonShapeMatchesContentState() throws {

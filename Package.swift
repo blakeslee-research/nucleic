@@ -216,6 +216,8 @@ let darwinOnlyTargets: [Target] = [
             hydrangea("HydrangeaProtocol"),
             hydrangea("HydrangeaRuntime"),
             hydrangea("HydrangeaWorkspaceRuntime"),
+            // The VM engine's portable value types (D4+M3 move), for `@testable` internals.
+            hydrangea("HydrangeaWorkspaces"),
             hydrangea("HydrangeaToolServer"),
             // The macOS container engine (C1 W5 move); an empty module elsewhere.
             .product(
@@ -277,13 +279,24 @@ let darwinOnlyTargets: [Target] = [
     // end-to-end on Apple's `Virtualization` framework — clone the golden base, boot the guest,
     // `ssh` a command in, and stream stdout (the `mac_vm_exec` agent path); `NUCLEIC_MACVM_BUILD_BASE=1`
     // runs the one-time macOS install instead. Run signed with signing/spike.entitlements; not shipped.
-    .executableTarget(name: "macvm-spike", dependencies: ["NucleicCore"]),
+    .executableTarget(
+        name: "macvm-spike",
+        dependencies: [
+            "NucleicCore", hydrangea("HydrangeaWorkspaces"),
+            // The VM engine itself (the D4+M3 move); an empty module elsewhere.
+            .product(
+                name: "HydrangeaWorkspacesDarwin", package: "hydrangea",
+                condition: .when(platforms: [.macOS])),
+        ]),
     // Standalone de-risking + ops harness for the MDM plane (docs/MACOS_VM_MDM.md §7 P0): stands
-    // up the real `NucleicMDMServer` with a fresh local CA, emits the enrollment profile + CA cert
-    // + `mdm-enroll.sh` to a directory, queues the notification-fix profiles, and logs every
-    // protocol exchange — used to validate the load-bearing assumptions (no-APNs drain, UAMDM,
-    // SCEP interop) against one throwaway guest. Not shipped.
-    .executableTarget(name: "mdm-spike", dependencies: ["NucleicMDM"]),
+    // up the SDK's `MDMServer` (HydrangeaWorkspacesMDM) under the app's branding with a fresh local
+    // CA, emits the enrollment profile + CA cert + `mdm-enroll.sh` to a directory, queues the
+    // notification-fix profiles, and logs every protocol exchange — used to validate the
+    // load-bearing assumptions (no-APNs drain, UAMDM, SCEP interop) against one throwaway guest.
+    // Not shipped. The app's `MacOSBaseImageBranding.nucleic` is NucleicCore's since the D4+M3
+    // move retired the NucleicMDM shim.
+    .executableTarget(
+        name: "mdm-spike", dependencies: ["NucleicCore", hydrangea("HydrangeaWorkspacesMDM")]),
     projectionTarget,
     .testTarget(
         name: "NucleicRemoteProjectionTests",
@@ -402,7 +415,7 @@ let packageDependencies: [Package.Dependency] = [
         // The Noise/CBOR crypto on Linux (docs/HYDRANGEA_RUNNER.md §9): swift-crypto is the
         // cross-platform CryptoKit — HydrangeaProtocol imports it only where CryptoKit is absent
         // (`#if canImport(CryptoKit)`), and the SDK's HydrangeaProtocolTests Noise/enrollment
-        // vectors pin the two backends byte-for-byte. NucleicMDM links it directly. Already in the
+        // vectors pin the two backends byte-for-byte (HydrangeaWorkspacesMDM links it). Already in the
         // graph transitively (containerization → grpc-swift), so this adds no new
         // resolution.
         .package(url: "https://github.com/apple/swift-crypto.git", from: "3.0.0"),
@@ -497,17 +510,6 @@ let nucleicLiveViewsTestsTarget: Target = .testTarget(
     dependencies: ["NucleicLiveViews", hydrangea("HydrangeaProtocol")])
 
 let crossPlatformTargets: [Target] = [
-        // The host-side MDM plane (docs/MACOS_VM_MDM.md) is the SDK's HydrangeaWorkspacesMDM
-        // (C1 plan §2.3, slice M1; its tests and golden corpus run in the SDK package). This is
-        // the app's shim over it: it re-exports the module, holds Nucleic's
-        // MacOSBaseImageBranding, and keeps the pre-move entry points for NucleicCore's
-        // provisioning-time (Mode A) and live-clone (Mode B) glue until M2.
-        .target(
-            name: "NucleicMDM",
-            dependencies: [
-                hydrangea("HydrangeaWorkspacesMDM"),
-                hydrangea("HydrangeaWorkspaces"),
-            ]),
         .target(
             name: "NucleicCore",
             dependencies: [
@@ -539,7 +541,6 @@ let crossPlatformTargets: [Target] = [
                 // The platform sources behind the node's host-condition delegate (power, lid,
                 // thermal, disk): IOKit on the Mac, sysfs on a Linux runner.
                 hydrangea("HydrangeaHostSensing"),
-                "NucleicMDM",
                 // Unified projection (SDK design §10): the schema-blind row/content stores and the
                 // product fold the app's viewer surfaces read instead of deriving rows themselves.
                 hydrangea("HydrangeaProjectionStore"),
@@ -642,32 +643,9 @@ let package = Package(
 func computeNucleicCoreExcludes() -> [String] {
     // The container engine and its helpers moved into the SDK's HydrangeaWorkspacesDarwin (C1 W5
     // move), and the manager into HydrangeaWorkspaces; their app product files compile everywhere
-    // behind `#if canImport(Containerization)` / `#if !os(Linux)`.
+    // behind `#if canImport(Containerization)` / `#if !os(Linux)`. The VM engine and its base
+    // pipeline followed (the D4+M3 move); only the VM policy actor is still Apple-only here.
     let appleOnlyEngineFiles = [
-        "MacVM/MacVMAgentClient.swift",
-        "MacVM/MacVMEngine.swift",
-        "MacVM/MacVMEngine+Base.swift",
-        "MacVM/MacVMEngine+Computer.swift",
-        "MacVM/MacVMEngine+ComputerAgent.swift",
-        "MacVM/MacVMEngine+ConsentGrant.swift",
-        "MacVM/MacVMEngine+GitCredentials.swift",
-        "MacVM/MacVMEngine+HostPaths.swift",
-        "MacVM/MacVMEngine+InstallApps.swift",
-        "MacVM/MacVMEngine+InstallPackages.swift",
-        "MacVM/MacVMEngine+MDM.swift",
-        "MacVM/MacVMEngine+MDMDiagnostics.swift",
-        "MacVM/MacVMEngine+MDMPolicyPass.swift",
-        "MacVM/MacVMEngine+PolicyGrants.swift",
-        "MacVM/MacVMEngine+Readiness.swift",
-        "MacVM/MacVMEngine+LinuxArtifactCache.swift",
-        "MacVM/MacVMEngine+LinuxBase.swift",
-        "MacVM/MacVMEngine+LinuxConfig.swift",
-        "MacVM/MacVMEngine+LinuxProvision.swift",
-        "MacVM/MacVMEngine+Provision.swift",
-        "MacVM/MacVMEngine+Provision27.swift",
-        "MacVM/MacVMEngine+Reprovision.swift",
-        "MacVM/MacVMEngine+ShellDrain.swift",
-        "MacVM/MacVMExecChannel.swift",
         "MacVM/MacVMManager.swift",
     ]
     let windowsOnlyDirs = ["Windows", "Container/Windows"]

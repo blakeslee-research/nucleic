@@ -5,6 +5,11 @@ import HydrangeaRuntime
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+
+/// Listener lifecycle and the orphaned-handler path, at notice level and public in the unified log
+/// (the proxy's own sink is the host's auth log, which does not persist what it logs at info).
+private let claudeTokenProxyLifecycleLog = LifecycleLog(category: "claude-token-proxy")
+
 /// A loopback token-injecting reverse proxy for Claude's API traffic.
 ///
 /// The problem it solves: the host keeps the rotating refresh token broker-only and hands a session
@@ -182,6 +187,9 @@ public actor ClaudeTokenProxy {
     /// The upload pump's queue label for a host that names none of its own.
     public static let defaultUploadPumpQueueLabel = "claude-token-proxy.upload-pump"
     private var controlTransport: ControlSocketServer?
+    /// Names this proxy in the lifecycle lines, so a handler that fires after its proxy is gone
+    /// can be matched with the start and stop that came before it.
+    private let lifecycleTag = String(UUID().uuidString.prefix(8))
     private static let bufferedInputBudget = ProxyBufferedInputBudget()
 
     /// Proxy-specific Phase-1 limits. `maximumRequestBytes` includes the HTTP head in the shared
@@ -261,6 +269,11 @@ public actor ClaudeTokenProxy {
             await Self.writeSimpleResponse(400, "Bad Request", to: writer)
             return
         }
+        // The health route answers before anything else: no token read, no upstream.
+        if Self.isHealthRoute(path: request.path) {
+            await Self.writeHealthResponse(method: request.method, generation: healthGeneration, to: writer)
+            return
+        }
         guard request.body.count <= limitPolicy.maximumRequestBodyBytes else {
             await Self.writeRejectionResponse(
                 limitPolicy.transport.requestTooLargeResponse, to: writer)
@@ -289,12 +302,78 @@ public actor ClaudeTokenProxy {
         await Self.writeResponse(response, to: writer, log: log)
     }
 
+    // MARK: - Health route
+
+    /// The local health route (A3 of docs/INCIDENT_2026-10-23_CANARY_JETSAM.md). It sits outside the
+    /// Anthropic API namespace, is answered before the token provider and the upstream are
+    /// touched, and carries no credential in or out. A 200 proves one thing: a request framed by
+    /// this listener reached this proxy and was answered. It says nothing about provider auth, the
+    /// token broker or the upstream, and a probe must never read it as such.
+    public static let healthPath = "/__proxy/health"
+    /// The `service` member of a health answer.
+    public static let healthServiceName = "claude-token-proxy"
+    /// The `version` member: the health answer's own schema version.
+    public static let healthSchemaVersion = 1
+
+    /// Whether `path` (query and fragment ignored) names the health route.
+    static func isHealthRoute(path: String) -> Bool {
+        let end = path.firstIndex(where: { $0 == "?" || $0 == "#" }) ?? path.endIndex
+        return path[..<end] == healthPath
+    }
+
+    /// The Unix listener's generation, or 0 when only a TCP (host-run) listener or none is up.
+    var healthGeneration: UInt64 { controlTransport?.unixListenerState()?.generation ?? 0 }
+
+    /// The answer to a health request: exactly service, version and generation.
+    static func healthResponse(
+        method: String, generation: UInt64
+    ) -> (status: Int, reason: String, contentType: String, body: Data) {
+        switch method {
+        case "GET", "HEAD":
+            let json =
+                "{\"service\":\"\(healthServiceName)\",\"version\":\(healthSchemaVersion),"
+                + "\"generation\":\(generation)}"
+            return (200, "OK", "application/json", Data(json.utf8))
+        default:
+            return (405, "Method Not Allowed", "text/plain", Data("Method Not Allowed".utf8))
+        }
+    }
+
+    private static func writeHealthResponse(
+        method: String, generation: UInt64, to writer: ByteWriter
+    ) async {
+        let framed = healthResponse(method: method, generation: generation)
+        let head =
+            "HTTP/1.1 \(framed.status) \(framed.reason)\r\nContent-Type: \(framed.contentType)\r\n"
+            + "Content-Length: \(framed.body.count)\r\nCache-Control: no-store\r\n"
+            + "Connection: close\r\n\r\n"
+        await writer.write(Data(head.utf8))
+        if method != "HEAD" { await writer.write(framed.body) }
+    }
+
     /// Live transport entry point. NIO has already framed the request head; consume its body one
     /// chunk at a time so there is exactly one pending inbound read and enforce the body-only cap
     /// independently of the transport's total-request ceiling.
     private func serve(
         _ incoming: ControlSocketRequest, writer: ControlSocketResponseWriter
     ) async {
+        // The health route answers before the input budget, the token provider and the upstream:
+        // it proves the listener can frame a request and answer it, nothing more. A body the
+        // probe sent is never read; the connection closes after the answer.
+        if Self.isHealthRoute(path: incoming.path) {
+            let framed = Self.healthResponse(method: incoming.method, generation: healthGeneration)
+            try? await writer.writeHead(
+                status: framed.status, reason: framed.reason,
+                headers: [
+                    ("Content-Type", framed.contentType),
+                    ("Content-Length", String(framed.body.count)),
+                    ("Cache-Control", "no-store"),
+                    ("Connection", "close"),
+                ])
+            if incoming.method != "HEAD" { try? await writer.writeBody(framed.body) }
+            await writer.finish(close: true)
+            return
+        }
         let declaredBodyBytes = incoming.headers["content-length"].flatMap(Int.init)
         if let declaredBodyBytes,
             declaredBodyBytes < 0 || declaredBodyBytes > limitPolicy.maximumRequestBodyBytes
@@ -689,6 +768,7 @@ public actor ClaudeTokenProxy {
     private func transportServer() -> ControlSocketServer {
         if let controlTransport { return controlTransport }
         let log = self.log
+        let tag = lifecycleTag
         let transport = ControlSocketServer(
             policy: limitPolicy.transport,
             onPressure: {
@@ -697,6 +777,23 @@ public actor ClaudeTokenProxy {
             }
         ) { [weak self] request, writer in
             guard let self else {
+                // The listener outlived its proxy, which its owner must never allow (it holds the
+                // proxy until the listener's stop has finished). Count the broken invariant and
+                // answer with a status rather than a bare EOF: nothing of a response has been
+                // written yet, so a 503 is still legal framing. The write is bounded, then the
+                // connection closes.
+                let failures = ClaudeTokenProxy.orphanedHandlerInvariant.record()
+                claudeTokenProxyLifecycleLog.notice(
+                    site: "orphaned-handler",
+                    "claude token proxy \(tag) was released while its listener still served "
+                        + "a \(request.method) request (invariant failure \(failures) in this "
+                        + "process); answering 503 and closing the connection")
+                try? await ClaudeTokenProxy.withDeadline(
+                    ClaudeTokenProxy.orphanedResponseDeadline, error: .streamIdleTimeout
+                ) {
+                    try await ClaudeTokenProxy.writeSimpleResponse(
+                        503, "Service Unavailable", to: writer)
+                }
                 await writer.finish(close: true)
                 return
             }
@@ -706,26 +803,102 @@ public actor ClaudeTokenProxy {
         return transport
     }
 
+    /// How long an orphaned handler may spend writing its 503 before it just closes.
+    static let orphanedResponseDeadline: Duration = .seconds(2)
+
+    /// Process-wide count of requests a listener admitted after its proxy was gone.
+    static let orphanedHandlerInvariant = InvariantFailureCounter()
+
+    final class InvariantFailureCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+
+        /// Count one failure; returns the running total.
+        func record() -> Int { lock.withLock { count += 1; return count } }
+
+        var total: Int { lock.withLock { count } }
+    }
+
+    /// The Unix listener as its owner verifies it: the socket bound at start and what is at the
+    /// path now. Nil when no Unix listener is installed.
+    public func unixListenerState() -> ControlSocketUnixListenerState? {
+        controlTransport?.unixListenerState()
+    }
+
+    /// The live transport, for tests that must outlive the proxy.
+    var transportForTesting: ControlSocketServer? { controlTransport }
+
     /// Start a loopback TCP listener for a host run. Returns the bound ephemeral port; point `claude`
     /// at `http://127.0.0.1:<port>` via `ANTHROPIC_BASE_URL`.
     @discardableResult
     public func start(host: String = "127.0.0.1") async throws -> UInt16 {
-        try await transportServer().startTCP(host: host)
+        do {
+            let port = try await transportServer().startTCP(host: host)
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start", "claude token proxy \(lifecycleTag) listening on \(host):\(port)")
+            return port
+        } catch {
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start-failed",
+                "claude token proxy \(lifecycleTag) failed to listen on \(host): "
+                    + describeSocketError(error))
+            throw error
+        }
     }
 
     /// Start an `AF_UNIX` listener at `path` (the host end of a container's relayed proxy socket).
-    public func start(unixSocketPath path: String) async throws {
+    /// Returns the listener as bound: its socket's device and inode, which the owner records so it
+    /// can later prove the file at the path is still this listener's.
+    @discardableResult
+    public func start(unixSocketPath path: String) async throws -> ControlSocketUnixListenerState {
         #if os(Windows)
         throw ProxyError.listenerFailed("the unix-socket token proxy does not exist on Windows")
         #else
-        _ = try await transportServer().startUnix(path: path)
+        do {
+            let transport = transportServer()
+            _ = try await transport.startUnix(path: path)
+            guard let state = transport.unixListenerState(), state.path == path,
+                state.boundIdentity != nil
+            else {
+                throw ProxyError.listenerFailed("the listener at \(path) has no bound socket identity")
+            }
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start",
+                "claude token proxy \(lifecycleTag) listening at \(path): generation "
+                    + "\(state.generation), socket "
+                    + "\(state.boundIdentity.map(String.init(describing:)) ?? "unknown")")
+            return state
+        } catch {
+            claudeTokenProxyLifecycleLog.notice(
+                site: "start-failed",
+                "claude token proxy \(lifecycleTag) failed to listen at \(path): "
+                    + describeSocketError(error))
+            throw error
+        }
         #endif
     }
 
     /// Tear down every listener and every admitted proxy request. Idempotent.
     public func stop() {
+        let state = controlTransport?.unixListenerState()
+        claudeTokenProxyLifecycleLog.notice(
+            site: "stop",
+            "claude token proxy \(lifecycleTag) stopping; listener "
+                + (controlTransport == nil ? "was already gone" : "closed")
+                + (state.map {
+                    " (unix generation \($0.generation), "
+                        + ($0.ownsPath ? "path still its socket" : "path no longer its socket") + ")"
+                } ?? ""))
         controlTransport?.stop()
         controlTransport = nil
+    }
+
+    /// ``stop()``, then wait until the listener has closed and given its path back, including a
+    /// bind still in flight. An owner replacing this listener at the same path awaits this first.
+    public func stopAndWait() async {
+        let transport = controlTransport
+        stop()
+        await transport?.unixListenerStopped()
     }
 }
 

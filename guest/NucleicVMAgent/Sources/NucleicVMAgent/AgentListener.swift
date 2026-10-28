@@ -14,7 +14,7 @@ enum AgentError: Error, CustomStringConvertible {
 
 /// Timestamped line to stderr — the LaunchAgent routes it to the agent's log file.
 func agentLog(_ message: String) {
-    FileHandle.standardError.write(Data("[NucleicVMAgent] \(message)\n".utf8))
+    FileHandle.standardError.write(Data("[HydrangeaVMAgent] \(message)\n".utf8))
 }
 
 /// Owns the AF_VSOCK listening socket and the blocking accept loop. One `ConnectionHandler` thread

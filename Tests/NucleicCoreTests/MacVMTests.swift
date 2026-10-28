@@ -7,6 +7,8 @@ import Testing
 import UniformTypeIdentifiers
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// Unit coverage for the pure/logic surface of the macOS-VM subsystem (docs/MACOS_VM.md). The VZ
 /// runtime itself (install / boot / SSH) needs Apple silicon + a provisioned base and is exercised by
@@ -36,7 +38,7 @@ import UniformTypeIdentifiers
         let vz = NSError(domain: "VZErrorDomain", code: 12, userInfo: [
             NSLocalizedDescriptionKey: "The virtual machine failed to restore with error “invalid argument”."
         ])
-        let reason = MacVMEngine.restoreFailureReason(vz)
+        let reason = MacVMEngine.restoreFailureReason(vz, productName: "Nucleic")
         #expect(reason.contains("12"))
         #expect(reason.lowercased().contains("rejected"))
 
@@ -45,7 +47,7 @@ import UniformTypeIdentifiers
         let io = NSError(domain: NSCocoaErrorDomain, code: 260, userInfo: [
             NSLocalizedDescriptionKey: "The file couldn’t be opened because it doesn’t exist."
         ])
-        let ioReason = MacVMEngine.restoreFailureReason(io)
+        let ioReason = MacVMEngine.restoreFailureReason(io, productName: "Nucleic")
         #expect(ioReason.contains("couldn’t be opened"))
         #expect(!ioReason.contains("VZErrorDomain"))
         #expect(!ioReason.isEmpty)
@@ -91,18 +93,18 @@ import UniformTypeIdentifiers
         ])
 
         let osChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.1 (Build 26B12)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.1 (Build 26B12)",
             currentAppBuild: "1.0 (100)")
         #expect(osChanged.contains("code 12: invalid argument"))
         #expect(osChanged.contains("26A428") && osChanged.contains("26B12"))
 
         let appChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.0 (Build 26A428)",
             currentAppBuild: "1.0 (101)")
         #expect(appChanged.contains("Nucleic was updated"))
 
         let nothingChanged = MacVMEngine.restoreFailureReason(
-            vz, savedUnder: manifest, currentHostOSVersion: "Version 27.0 (Build 26A428)",
+            vz, savedUnder: manifest, productName: "Nucleic", currentHostOSVersion: "Version 27.0 (Build 26A428)",
             currentAppBuild: "1.0 (100)")
         #expect(!nothingChanged.contains("likely because"))
     }
@@ -229,8 +231,8 @@ import UniformTypeIdentifiers
     }
 
     @Test func macShareTagsAreStableShortAndDirectMountPolicyHonorsOptOut() {
-        #expect(MacVMEngine.macOSShareTag(index: 0) == "nucleic-mount-0")
-        #expect(MacVMEngine.macOSShareTag(index: 123).utf8.count < 36)
+        #expect(VMGuestBranding.nucleic.macOSMountTag(index: 0) == "nucleic-mount-0")
+        #expect(VMGuestBranding.nucleic.macOSMountTag(index: 123).utf8.count < 36)
         #expect(MacVMEngine.directMacOSMount(
             MacVMSpec.Mount(host: "/Users/me/proj", name: "workspace", readOnly: false)))
         #expect(!MacVMEngine.directMacOSMount(
@@ -1541,7 +1543,7 @@ import UniformTypeIdentifiers
             "sudo /sbin/mount_virtiofs 'nucleic-mount-1' '/Volumes/nucleic-provision'"))
         #expect(script.contains("[ -f '/Volumes/nucleic-provision/provision-macos-guest.sh' ]"))
         #expect(script.contains("SHARE='/Volumes/nucleic-provision'"))
-        #expect(!MacVMEngine.provisionMountPoint.contains(" "))
+        #expect(!VMGuestBranding.nucleic.provisionMountPoint.contains(" "))
         // The provisioner runs FROM that path (so its own $0-derived lookups are space-free too) and
         // is told which share to signal the host through.
         #expect(script.contains("NUCLEIC_PROVISION_SHARE=\"$SHARE\""))
@@ -1639,7 +1641,7 @@ import UniformTypeIdentifiers
         }
         // Keyed by BUNDLE ID (client_type 0 = allowed by bundle id), ALLOWED (auth_value 2), into the
         // SYSTEM TCC.db, always with NAMED columns (the schema gains columns across OS releases).
-        #expect(script.contains("xyz.blakeslee.nucleic.vmagent"))
+        #expect(script.contains("xyz.blakeslee.hydrangea.vmagent"))
         #expect(script.contains("/Library/Application Support/com.apple.TCC/TCC.db"))
         #expect(script.contains("INSERT OR REPLACE INTO access"))
         #expect(script.contains(",0,2,3,1,"))  // client_type,auth_value,auth_reason,auth_version
@@ -1804,7 +1806,9 @@ import UniformTypeIdentifiers
     @Test func baseReadinessScriptExercisesTheProductionPath() throws {
         // The probe share is built by ONE helper, shared with the VM configuration, so the script and
         // the attached device can't drift (the virtiofs tag is the mount's index in that array).
-        let mount = MacVMEngine.consentProbeMount(hostDirectory: "/var/folders/zz/T/nucleic-consent-1")
+        let mount = MacVMEngine.consentProbeMount(
+            hostDirectory: "/var/folders/zz/T/nucleic-consent-1", user: MacVMSettings.sshUser,
+            guest: .nucleic)
         let mountPoint = MacVMEngine.macOSMountPoint(mount)
         let mountScript = try #require(
             MacVMEngine.hostPathRecreationScript(os: .macOS, mounts: [mount]))
@@ -1815,7 +1819,8 @@ import UniformTypeIdentifiers
         #expect(script.contains("sudo /sbin/mount_virtiofs 'nucleic-mount-0' '\(mountPoint)'"))
         // …at an explicit guest mountpoint, NOT the host's per-run temp path (which would mount a
         // device inside the guest's own /var/folders TMPDIR tree — the reason `guestPath` exists).
-        #expect(mountPoint == MacVMEngine.consentProbeGuestPath)
+        #expect(mountPoint == MacVMEngine.consentProbeGuestPath(
+            user: MacVMSettings.sshUser, guest: .nucleic))
         #expect(!script.contains("/var/folders"))
         // …and the readiness READ must target that same mountpoint. Reading the automount instead
         // (which doesn't trip the network-volume consent gate) is precisely the vacuous probe that
@@ -1824,9 +1829,9 @@ import UniformTypeIdentifiers
         #expect(script.contains("/bin/ls '\(mountPoint)' >/dev/null 2>&1"))
         #expect(!script.contains("/bin/ls '\(MacVMEngine.macOSShareRoot)"))
         // Each leg reports its own marker, so a partial failure names what broke.
-        #expect(script.contains(MacVMEngine.ReadinessMarker.mounted))
-        #expect(script.contains(MacVMEngine.ReadinessMarker.hydrashell))
-        #expect(script.contains(MacVMEngine.ReadinessMarker.exec))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).mounted))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).hydrashell))
+        #expect(script.contains(MacVMEngine.ReadinessMarker(.nucleic).exec))
         #expect(script.contains(MacVMEngine.guestHydrashellPath))
     }
 
@@ -1971,7 +1976,7 @@ import UniformTypeIdentifiers
         #expect(script.contains("ditto_preserves_symlinks_in()"))
         #expect(script.contains(#"/bin/ln -s nucleic-probe-target "$probe/link""#))
         #expect(script.contains(#"sudo /bin/cp -Rp "$src" "$dest""#))
-        #expect(script.contains(#"sudo /usr/bin/ditto "$AGENT_STAGE/NucleicVMAgent.app""#))
+        #expect(script.contains(#"sudo /usr/bin/ditto "$AGENT_STAGE/HydrangeaVMAgent.app""#))
 
         // A copier that silently dropped Xcode's links would leave an Xcode that looks installed and
         // fails much later, so a link-less required bundle is fatal — as is no agent bundle at all.
@@ -2380,7 +2385,7 @@ import UniformTypeIdentifiers
     @Test func minimalAgentBootstrapDoesOnlyPreMDMControlPlaneWork() throws {
         let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
         #expect(script.contains("/usr/local/bin/hydrashell"))
-        #expect(script.contains("/Applications/NucleicVMAgent.app"))
+        #expect(script.contains("/Applications/HydrangeaVMAgent.app"))
         #expect(script.contains("sysadminctl -autologin set"))
         #expect(!script.contains("run_required sudo /usr/sbin/sysadminctl"))
         #expect(script.contains("next-boot agent probe will verify it"))
@@ -2394,10 +2399,10 @@ import UniformTypeIdentifiers
         #expect(!script.contains("mount_virtiofs"))
         #expect(!script.contains("INSERT OR REPLACE INTO access"))
 
-        let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist.utf8)
+        let plist = Data(MacVMEngine.minimalAgentLaunchAgentPlist(VMGuestBranding.nucleic.agent).utf8)
         let parsed = try PropertyListSerialization.propertyList(
             from: plist, options: [], format: nil) as? [String: Any]
-        #expect(parsed?["Label"] as? String == "xyz.blakeslee.nucleic.vmagent")
+        #expect(parsed?["Label"] as? String == "xyz.blakeslee.hydrangea.vmagent")
     }
 
     /// A reentrant run inherited umask 077 from the Terminal shell, so `cp -R` installed a root-only
@@ -2406,19 +2411,19 @@ import UniformTypeIdentifiers
     @Test func minimalAgentBootstrapInstallsAnExecutableRunningAgent() throws {
         let script = MacVMEngine.minimalAgentBootstrapScript(user: "agent")
         let umask = try #require(script.range(of: "umask 022"))
-        let copy = try #require(script.range(of: "/bin/cp -R \"$SHARE/NucleicVMAgent.app\""))
+        let copy = try #require(script.range(of: "/bin/cp -R \"$SHARE/HydrangeaVMAgent.app\""))
         #expect(umask.lowerBound < copy.lowerBound)
 
         let bootout = try #require(script.range(of: "launchctl bootout"))
         #expect(bootout.lowerBound < copy.lowerBound)
 
         let chmod = try #require(
-            script.range(of: "chmod -R u=rwX,go=rX /Applications/NucleicVMAgent.app"))
+            script.range(of: "chmod -R u=rwX,go=rX /Applications/HydrangeaVMAgent.app"))
         #expect(copy.upperBound < chmod.lowerBound)
-        #expect(script.contains("chown -R root:wheel /Applications/NucleicVMAgent.app"))
+        #expect(script.contains("chown -R root:wheel /Applications/HydrangeaVMAgent.app"))
         #expect(script.contains(
-            "sudo -u \"agent\" /bin/test -x /Applications/NucleicVMAgent.app/Contents/MacOS/NucleicVMAgent"))
-        #expect(script.contains("codesign -v /Applications/NucleicVMAgent.app"))
+            "sudo -u \"agent\" /bin/test -x /Applications/HydrangeaVMAgent.app/Contents/MacOS/HydrangeaVMAgent"))
+        #expect(script.contains("codesign -v /Applications/HydrangeaVMAgent.app"))
 
         // Loaded is not running: the script waits for `state = running` and fails otherwise.
         let bootstrap = try #require(script.range(of: "launchctl bootstrap"))
@@ -2804,7 +2809,7 @@ import UniformTypeIdentifiers
     /// invent text — only choose among readings Vision itself proposed — and must keep Vision's own
     /// order when the lexicon says nothing.
     @Test func recognitionPrefersTheReadingWithKnownVocabulary() {
-        let lexicon = MacVMEngine.approvalLexicon
+        let lexicon = MacVMEngine.approvalLexicon(MacVMEngine.baseImageBranding)
         #expect(MacVMEngine.bestCandidate(among: ["EnroII", "Enroll", "Enrol"], lexicon: lexicon)
             == "Enroll")
         #expect(MacVMEngine.bestCandidate(
@@ -2875,7 +2880,7 @@ import UniformTypeIdentifiers
             Self.syntheticCapture(["Nucleic MDM Enrollment", "Enroll", "Password"]),
             "could not synthesize a capture to recognize")
         let recognition = await MacVMEngine.recognizeTextLines(
-            inCapture: capture, lexicon: MacVMEngine.approvalLexicon)
+            inCapture: capture, lexicon: MacVMEngine.approvalLexicon(MacVMEngine.baseImageBranding))
         #expect(recognition.failure == nil, "recognizer reported: \(recognition.failure ?? "")")
         #expect(!recognition.lines.isEmpty, "the recognizer returned no observations at all")
         let joined = recognition.lines.map(\.text).joined(separator: " ")
@@ -3146,7 +3151,7 @@ import UniformTypeIdentifiers
         let urls = try #require(MacVMEngine.builtInMDMPolicyProfileURLs(
             bundleResourceURL: nil, devRepoRoot: repoRoot))
         let original = try urls.map { try Data(contentsOf: $0) }
-        let requirement = #"identifier "xyz.blakeslee.nucleic.vmagent" and cdhash H"1234""#
+        let requirement = #"identifier "xyz.blakeslee.hydrangea.vmagent" and cdhash H"1234""#
         let rewritten = try MacVMEngine.policyProfiles(
             original, agentCodeRequirement: requirement)
         #expect(rewritten[1] == original[1]) // notification policy has no PPPC requirement
@@ -3236,7 +3241,7 @@ import UniformTypeIdentifiers
         try FileManager.default.createDirectory(
             at: sourcePolicies, withIntermediateDirectories: true)
 
-        let names = MacVMEngine.builtInMDMPolicyProfileNames
+        let names = MacVMEngine.builtInMDMPolicyProfileNames(.nucleic)
         #expect(names == [
             "nucleic-vmagent-fda.mobileconfig",
             "nucleic-suppress-notifications.mobileconfig",
@@ -3315,7 +3320,7 @@ import UniformTypeIdentifiers
             provisioned: true, agent: false, grants: true), os: .macOS))
         #expect(MacVMEngine.baseIsUsable(status(provisioned: true, agent: false), os: .linux))
         #expect(!MacVMEngine.baseIsUsable(status(provisioned: false, agent: false), os: .linux))
-        #expect(MacVMEngine.macOSProvisioningRecipe == 20)
+        #expect(MacVMEngine.macOSProvisioningRecipe == 21)
     }
 
     /// Clone-time admission duplicates the current-recipe publication invariant: neither a stale
@@ -3454,4 +3459,119 @@ import UniformTypeIdentifiers
             #expect(await engine.currentBaseProgress() == nil, "progress is cleared")
         }
     }
+
+    /// Recipe 21 renamed the guest agent, so a macOS clone cut from an older base (or from before
+    /// clones recorded a recipe at all) still runs the old agent identity and must be re-cut on its
+    /// next boot. Linux clones are not keyed on the macOS recipe.
+    @Test func cloneFromAnOlderRecipeOrWithNoneIsStale() {
+        let current = MacVMEngine.macOSProvisioningRecipe
+        #expect(MacVMEngine.cloneIsStale(MacVMBaseStatus(), os: .macOS), "no recorded recipe")
+        #expect(MacVMEngine.cloneIsStale(
+            MacVMBaseStatus(provisioningRecipe: current - 1), os: .macOS))
+        #expect(MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: 20), os: .macOS))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: current), os: .macOS))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(), os: .linux))
+        #expect(!MacVMEngine.cloneIsStale(MacVMBaseStatus(provisioningRecipe: 1), os: .linux))
+    }
+
+    /// A fresh clone records the recipe it was cut under, so it is never re-cut for staleness on its
+    /// next boot.
+    @Test func aFreshCloneRecordsTheCurrentRecipe() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory
+            .appendingPathComponent("macvm-clonestamp-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let base = MacVMBundle(root: root.appendingPathComponent("base", isDirectory: true))
+        try fm.createDirectory(at: base.root, withIntermediateDirectories: true)
+        for url in [
+            base.hardwareModelURL, base.machineIdentifierURL, base.auxiliaryStorageURL,
+            base.diskImageURL,
+        ] {
+            try Data("x".utf8).write(to: url)
+        }
+        let engine = MacVMEngine(storageRoot: root)
+        let clone = MacVMBundle(root: root.appendingPathComponent("clone", isDirectory: true))
+        _ = try await engine.cloneBase(base, to: clone, os: .macOS)
+        let stamped = await engine.readBaseStatus(clone)
+        #expect(stamped.provisioningRecipe == MacVMEngine.macOSProvisioningRecipe)
+        #expect(stamped.os == .macOS)
+        #expect(!MacVMEngine.cloneIsStale(stamped, os: .macOS))
+    }
+}
+
+// MARK: - The engine's branded helpers with the app's branding
+
+// The base pipeline's static helpers take the guest and base-image branding explicitly since the
+// D4+M3 move (an SDK engine names no product). These tests pin the app's behaviour, so they call them
+// through these spellings, which pass `VMGuestBranding.nucleic` and `MacVMEngine.baseImageBranding`.
+// `MacOSBaseImageGoldenTests` calls the branded forms directly.
+extension MacVMEngine {
+    static func uamdmApprovalAction(
+        in lines: [(text: String, box: CGRect)], profile: ProfileTarget? = nil
+    ) -> UAMDMApprovalAction {
+        uamdmApprovalAction(in: lines, profile: profile, branding: baseImageBranding)
+    }
+
+    static func verifyTextRecognition() async -> String? {
+        await verifyTextRecognition(branding: baseImageBranding)
+    }
+
+    static func mdmPolicyPassMount(hostDirectory: String) -> MacVMSpec.Mount {
+        mdmPolicyPassMount(hostDirectory: hostDirectory, guest: .nucleic)
+    }
+
+    static func policyGrantsRemoteBody(
+        scriptBase64: String, csreqHex: String?, requireCsreq: Bool, user: String, verifyOnly: Bool
+    ) -> String {
+        policyGrantsRemoteBody(
+            scriptBase64: scriptBase64, csreqHex: csreqHex, requireCsreq: requireCsreq, user: user,
+            verifyOnly: verifyOnly, guest: .nucleic)
+    }
+
+    static func builtInMDMPolicyProfileURLs(bundleResourceURL: URL?, devRepoRoot: URL?) -> [URL]? {
+        builtInMDMPolicyProfileURLs(
+            in: nucleicMDMPolicyProfileDirectories(
+                bundleResourceURL: bundleResourceURL, devRepoRoot: devRepoRoot),
+            guest: .nucleic)
+    }
+
+    static func screenshotCommand() -> String { screenshotCommand(guest: .nucleic) }
+
+    static func linuxLaunchBinaryCommand(
+        candidates: [String], url: String? = nil, args: [String] = []
+    ) -> String {
+        linuxLaunchBinaryCommand(
+            candidates: candidates, url: url, args: args,
+            desktopUser: VMGuestBranding.nucleic.guestPaths.linuxDesktopUser)
+    }
+
+    static func baseReadinessScript(mountPoint: String, mountScript: String) -> String {
+        baseReadinessScript(mountPoint: mountPoint, mountScript: mountScript, guest: .nucleic)
+    }
+
+    static func policyProfiles(_ profiles: [Data], agentCodeRequirement: String) throws -> [Data] {
+        try policyProfiles(
+            profiles, agentCodeRequirement: agentCodeRequirement,
+            agentBundleIdentifier: VMGuestBranding.nucleic.agent.bundleIdentifier)
+    }
+
+    #if arch(arm64)
+    static func provisionBootstrapScript(user: String, mountTag: String?) -> String {
+        provisionBootstrapScript(user: user, mountTag: mountTag, guest: .nucleic)
+    }
+
+    static func minimalAgentBootstrapScript(user: String) -> String {
+        minimalAgentBootstrapScript(user: user, guest: .nucleic, branding: baseImageBranding)
+    }
+
+    static func hostPathRecreationScript(
+        os: GuestOS, mounts: [MacVMSpec.Mount], forceRemount: Bool = false
+    ) -> String? {
+        hostPathRecreationScript(os: os, mounts: mounts, guest: .nucleic, forceRemount: forceRemount)
+    }
+
+    static func bootstrapCacheName(initScript: Data?) -> String {
+        bootstrapCacheName(initScript: initScript, guest: .nucleic)
+    }
+    #endif
 }

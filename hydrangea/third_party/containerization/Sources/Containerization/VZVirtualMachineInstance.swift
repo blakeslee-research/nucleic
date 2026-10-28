@@ -569,6 +569,19 @@ extension VZVirtualMachineInstance: VirtualMachineInstance {
                         attempt.fail(ContainerizationError(.invalidArgument, message: "no vsock device"))
                         return
                     }
+                    // [Nucleic vendored patch] #23: Virtualization traps the whole process when it
+                    // cannot create the connection's socket pair (file table full); refuse the dial
+                    // with a retryable error instead. Fails open if the probe itself can't read.
+                    do {
+                        try HostFileTableCapacity.checkDialCapacity(logger: self.logger)
+                    } catch {
+                        self.logger?.warning(
+                            "refusing vsock dial: host file table too full",
+                            metadata: ["port": "\(port)", "error": "\(error)"]
+                        )
+                        attempt.fail(error)
+                        return
+                    }
                     vsock.connect(toPort: port) { result in
                         switch result {
                         case .success(let connection):

@@ -212,7 +212,12 @@ public final class LANDialChannel: FrameChannel, @unchecked Sendable {
         })
     }
 
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        backlog.bind(account)
+    }
+
     public func close() {
+        backlog.close()
         connection.cancel()
         continuation.finish()
     }

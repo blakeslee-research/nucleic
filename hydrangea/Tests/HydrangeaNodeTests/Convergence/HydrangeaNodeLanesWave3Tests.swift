@@ -32,6 +32,17 @@ import HydrangeaProtocol
             ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message], in: path)
     }
 
+    /// Waits, on real time and bounded, until the standby has finished attaching a worktree (its
+    /// HEAD and index are set, which is after the lane's `.git` link appears).
+    private func waitForWorktreeAttach(_ mesh: Mesh, timeout: Duration = .seconds(30)) async -> Bool {
+        let deadline = ContinuousClock.now + timeout
+        while await mesh.standby.stats.worktreesAttached == 0 {
+            guard ContinuousClock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return true
+    }
+
     // MARK: - Git-worktree lanes
 
     @Test func aCommittedLaneIsAWorktreeOfTheStandbysCheckoutThatFollowsTheBase() async throws {
@@ -40,6 +51,9 @@ import HydrangeaProtocol
         let repo = try #require(mesh.standbyRepo)
         await mesh.advance(0)
         #expect(await mesh.standbyMatchesOwner())
+        // The attach runs git inside the frame handler that completed the reset, after the
+        // cursor the settle samples has moved: on a slow git it is still in flight here.
+        #expect(await waitForWorktreeAttach(mesh))
         let lane = try #require(await mesh.standby.replica(Mesh.subject)).treeRoot
         #expect(LaneWorktree.isAttached(lane))
         let ownerHead = try await git(["rev-parse", "HEAD"], in: mesh.worktree)
@@ -369,9 +383,10 @@ import HydrangeaProtocol
     // MARK: - Root lanes
 
     @Test func aMaterializedCheckoutFollowsItsRootSourcesRootLaneAndBacksUpLocalEdits() async throws {
+        // Verifies the destructive mode the owner paused on 2026-10-25 (D4-D6): the backup path.
         let mesh = try await Mesh.make(files: [
             "README.md": Data("# root\n".utf8), "keep.txt": Data("same\n".utf8),
-        ])
+        ], standbyFollowerPolicy: .destructive)
         defer { mesh.cleanup() }
         let namespace = Mesh.projectUUID
         let subject = LaneSubject.projectRoot(projectUUID: namespace, writerDeviceID: Mesh.ownerID)

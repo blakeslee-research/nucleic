@@ -37,7 +37,7 @@ base64-NDJSON split with a partial-trailing-line skip. Live `linux_vm_exec` feed
 N4 baking hydrashell into the guest rootfs. **M5's macOS-VM path (§7.5) is implemented and FORCED: hydrashell is
 the only shell the exec surface runs (locked, 2026-07-23) — no zsh fallback, no per-request
 override.** The macOS guest agent
-(`NucleicVMAgent`) gained the same `shell-events` drain op — `VMAgentCore.ShellSpool` reads
+(`HydrangeaVMAgent`) gained the same `shell-events` drain op — `VMAgentCore.ShellSpool` reads
 `~/Library/Caches/nucleic-hydrashell/*.jsonl` (per-user, since the agent runs as `agent`, not root), the
 `Ops+ShellDrain` handler returns them base64/NDJSON and truncates after a successful send
 (at-least-once), and `AgentListener` routes it alongside `exec`. `Ops+Exec` runs every command under
@@ -62,7 +62,7 @@ side: the M4 drain helper generalized to
 polled after `mac_vm_exec` too (the drain wire is guest-OS-agnostic, so it needed no new host protocol
 code). Provisioning (`provision-macos-guest.sh`) installs the staged hydrashell (required), mirrors the
 toolchain PATH into `/etc/profile.d` for `hydrashell -l`, and sets the agent login shell.
-Verified: the `NucleicVMAgent` package builds and `VMAgentCoreTests` pass
+Verified: the `HydrangeaVMAgent` package builds and `VMAgentCoreTests` pass
 incl. the drain (concatenate + non-`.jsonl` skip, missing-dir → empty, oversize-file-left-for-next-poll)
 and the hydrashell-only refusal.
 The exec op's streaming engine was subsequently rebuilt as `ExecSession` (VMAgentCore, one poll loop,
@@ -775,7 +775,7 @@ is — the event model is the same, the liveness is a property of the transport.
 | --- | --- |
 | Sandbox / runner / `linux_container` | **Directly** HTTP over the vsock-relayed unix socket `/run/nucleic/control.sock` (`NUCLEIC_SHELL_SOCKET`). hydrashell is a native binary, so unlike the Node shims it needs no loopback bridge; this removes a Node cold-start per command and works even if `control-bridge.js` is down. Fallback: `NUCLEIC_SHELL_HOOK_URL` via the existing `127.0.0.1:9099` bridge. |
 | Linux VM | Phase 1: spool to `NUCLEIC_SHELL_SPOOL` (`/var/spool/nucleic-hydrashell/*.jsonl`); the existing `nucleic-linux-agent` gains a tiny `shell-events` drain op the host polls after each exec. Phase 2 (optional): agent exposes a local socket forwarding to its vsock channel. |
-| macOS VM | Same spool-and-drain via `NucleicVMAgent` (new wire op alongside exec in `AgentWire.swift`). |
+| macOS VM | Same spool-and-drain via `HydrangeaVMAgent` (new wire op alongside exec in `AgentWire.swift`). |
 | **macOS host** (§7.7) | **Direct loopback POST — the simplest surface of all.** No vsock, no bridge, no spool: hydrashell is a child of the app on the same machine as the listener, so it posts straight to `http://127.0.0.1:<port>/shell-event`. Session-scoped spawns (`host_exec`, host monitors) use that run's own approval server (`MCPApprovalServer.start(host: "127.0.0.1")`, `ClaudeCodeBackend.swift:815-825`) — the same `controlHost`/`port`/`token` triple the hydrangeaOS host-run branch already passes to `hookEnv` (`:1066-1072`). App-scoped spawns (Build/Run, Terminal) have no session server; see §7.7.3. |
 
 Auth is the existing per-session bearer token (`NUCLEIC_HOOK_TOKEN`); unknown tokens get

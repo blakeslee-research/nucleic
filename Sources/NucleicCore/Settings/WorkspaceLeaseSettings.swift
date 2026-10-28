@@ -57,6 +57,30 @@ public enum WorkspaceLeaseSettings {
         defaults.set(on, forKey: borrowKey(workspaceClass))
     }
 
+    /// The per-project borrow override (C5 §3.3): `nucleic.leases.borrow.project.<projectID>`.
+    /// Unlike the per-class switches it is on unless explicitly turned off; off means none of
+    /// the project's chats borrow another device's workspace. A per-Mac choice.
+    public static let projectBorrowPrefix = "nucleic.leases.borrow.project."
+
+    public static func projectBorrowKey(_ id: ProjectID) -> String {
+        projectBorrowPrefix + id.rawValue
+    }
+
+    public static func projectBorrows(_ id: ProjectID, in defaults: UserDefaults = .standard) -> Bool {
+        defaults.object(forKey: projectBorrowKey(id)) == nil ? true : defaults.bool(forKey: projectBorrowKey(id))
+    }
+
+    /// Turning it back on removes the key, so an on project leaves nothing behind.
+    public static func setProjectBorrows(
+        _ on: Bool, _ id: ProjectID, in defaults: UserDefaults = .standard
+    ) {
+        if on {
+            defaults.removeObject(forKey: projectBorrowKey(id))
+        } else {
+            defaults.set(false, forKey: projectBorrowKey(id))
+        }
+    }
+
     /// The master borrow switch: on unless it was explicitly turned off.
     public static func masterAllowsBorrowing(in defaults: UserDefaults = .standard) -> Bool {
         defaults.object(forKey: borrowMasterKey) == nil ? true : defaults.bool(forKey: borrowMasterKey)

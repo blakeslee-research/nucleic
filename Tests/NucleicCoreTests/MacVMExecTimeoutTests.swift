@@ -2,6 +2,8 @@ import Foundation
 import Testing
 
 @testable import NucleicCore
+// The VM engine and its base pipeline (the D4+M3 move): their internal helpers under test.
+@testable import HydrangeaWorkspacesDarwin
 
 /// The `mac_vm_exec` wait must be BOUNDED: a guest command that never exits (a foregrounded server, a
 /// stdin-blocked process, or the agent's own `… | tail` that buffers until an EOF that never comes)

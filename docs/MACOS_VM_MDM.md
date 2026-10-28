@@ -38,7 +38,7 @@ The notification investigation surfaced a wall: on the sealed base **SIP is on
 and there is no MDM**, and that combination makes three whole classes of guest
 configuration unreachable from any shell — even root:
 
-- **PPPC / TCC grants** (e.g. Full Disk Access for `NucleicVMAgent`) — the system
+- **PPPC / TCC grants** (e.g. Full Disk Access for `HydrangeaVMAgent`) — the system
   `TCC.db` is unreadable and unwritable with SIP on, and `tccutil` can only reset.
 - **Per-app notification policy** — no supported CLI; the store is TCC-protected.
 - Many other privacy, security, and restriction settings.
@@ -221,7 +221,7 @@ Nucleic already has every transport MDM needs:
         │  enroll step (root): trust CA root → pin /etc/hosts → open enrollment profile     │
         │  computer-use surface: System Settings ▸ Device Management ▸ Install ▸ password   │
         │  mdmclient (Apple)  ── installs baked PKCS#12 identity; UAMDM after approval ──    │
-        │  NucleicVMAgent     ── exec-channel nudge → mdmclient checks in and polls ──       │
+        │  HydrangeaVMAgent   ── exec-channel nudge → mdmclient checks in and polls ──       │
         └───────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -251,7 +251,7 @@ Nucleic already has every transport MDM needs:
   identity). The server verifies it against the local CA — this is the auth
   boundary instead of TLS client certs (awkward with `NWListener`).
 - **PPPC identity binding:** the checked-in profile is a template. Immediately before Mode A queues
-  it, the engine runs `codesign -d -r-` against the exact `NucleicVMAgent.app` staged into this base
+  it, the engine runs `codesign -d -r-` against the exact `HydrangeaVMAgent.app` staged into this base
   and rewrites the FDA and Network Volumes `CodeRequirement` values. This keeps packaged Developer ID
   builds strict while allowing an ad-hoc development build to authorize its actual installed binary.
 - **Command queue semantics:** after `TokenUpdate`, the device PUTs an `Idle`
@@ -298,7 +298,7 @@ Nucleic already has every transport MDM needs:
 Delivered as Mode A payloads, already authored and `plutil`-clean:
 
 - `nucleic-vmagent-fda.mobileconfig` — Full Disk Access and Network Volumes for
-  `xyz.blakeslee.nucleic.vmagent`. Its checked-in Developer ID requirement is a template rewritten
+  `xyz.blakeslee.hydrangea.vmagent`. Its checked-in Developer ID requirement is a template rewritten
   at staging to the exact installed agent requirement → removes **Data Access Blocked** and the
   VirtioFS permission prompt while keeping SIP on.
 - `nucleic-suppress-notifications.mobileconfig` — disables notifications for

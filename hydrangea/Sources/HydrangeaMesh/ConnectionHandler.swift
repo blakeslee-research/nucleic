@@ -129,6 +129,9 @@ actor ConnectionHandler {
     //    `outboundBacklogHardLimit` it is closed regardless, the memory backstop. The client
     //    reconnects and resyncs, which costs a reconnect instead of the host's memory.
     static let snapshotDeferBacklogBytes = 2 * 1024 * 1024
+    private static let mebibyte = 1024 * 1024
+    /// The length prefix every channel adds to a sealed frame, counted in its backlog.
+    private static let lengthPrefixBytes = 4
     static let snapshotFlushInterval: Duration = .milliseconds(200)
     /// How often the backlog watch samples the channel while the backlog is up.
     static let backlogWatchInterval: Duration = .milliseconds(100)
@@ -136,6 +139,20 @@ actor ConnectionHandler {
     private let outboundBacklogHardLimit: Int
     private let outboundStallWindow: Duration
     private let bulkHighWater: Int
+    // The byte allowance this connection charges. Bulk producers (`streamTranscript`) reserve from
+    // `account` before encoding a batch; every control send is checked against it (`send`) and a
+    // connection that would pass the peer's 256 MiB or the process's 1 GiB is shed. `account` is
+    // anonymous until the handshake authenticates the device, then shared by all that device's
+    // connections and transports.
+    private let budget: OutboundByteBudget
+    private var account: OutboundByteAccount
+    /// The largest transcript batch reserved up front: a frame is at most this long. Clamped to
+    /// the budget's bulk limits so a small injected budget still admits (and so gates) a batch.
+    private var transcriptBatchEstimate: Int {
+        let bulkLimit = min(
+            budget.peerLimit - budget.peerHeadroom, budget.processLimit - budget.processHeadroom)
+        return max(0, min(WireFraming.maxFrameSize, bulkLimit))
+    }
     /// Where paused bulk streams resume: half the high-water mark, so a link hovering at the mark
     /// does not wake and park its streams (and log) once per frame.
     private var bulkLowWater: Int { bulkHighWater / 2 }
@@ -204,9 +221,16 @@ actor ConnectionHandler {
         refusesV2Offers: Bool = false,
         outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit,
         outboundStallWindow: Duration = SyncHost.defaultOutboundBacklogStallWindow,
-        bulkHighWater: Int = SyncHost.defaultBulkBacklogHighWater
+        bulkHighWater: Int = SyncHost.defaultBulkBacklogHighWater,
+        budget: OutboundByteBudget = .process
     ) {
         self.connection = connection
+        self.budget = budget
+        // Until the handshake names the device, this connection's bytes count in the process total
+        // on an anonymous account (`handshake()` re-binds it to the device's shared one).
+        let anonymous = budget.anonymousAccount()
+        self.account = anonymous
+        connection.bindOutboundAccount(anonymous)
         self.transport = connection.transport
         self.bridge = bridge
         self.identity = identity
@@ -279,6 +303,8 @@ actor ConnectionHandler {
         liveViews?.shutdown(); liveViews = nil
         withdrawIntelligenceWorker()
         await host?.unregister(self, deviceID: deviceID)
+        // Closing the channel drops its write queue and releases whatever it still charged to
+        // `account`; a stream parked on `account.reserve` was cancelled above and resolved nil.
         connection.close()
     }
 
@@ -361,6 +387,12 @@ actor ConnectionHandler {
         if preamble.mode == .reconnect, secure.remoteStaticKey != expectedStatic {
             throw WireError(code: .unauthorized, message: "device key mismatch")
         }
+        // The peer is authenticated: charge its device's shared allowance from here on (pending
+        // bytes move off the anonymous account). Bound only now, so an unauthenticated preamble
+        // naming someone else's device ID cannot spend that device's budget.
+        let deviceAccount = budget.account(peer: deviceID)
+        account = deviceAccount
+        connection.bindOutboundAccount(deviceAccount)
         return secure
     }
 
@@ -1348,12 +1380,33 @@ actor ConnectionHandler {
             } else if outboundBulkIsPaused() {
                 return false
             }
+            // Reserve the batch's bytes before it is encoded: inline, a full allowance defers the
+            // rest of the stream exactly as back-pressure does; deferred, the stream waits its
+            // turn (FIFO) for the peer and process allowances to drain.
+            let reservation: ByteReservation
+            if waits {
+                guard let granted = await account.reserve(transcriptBatchEstimate) else {
+                    if !closed, !shedForBacklog {
+                        shed(
+                            backlog: connection.outboundBacklogBytes ?? 0,
+                            reason: "outbound budget closed")
+                    }
+                    return true
+                }
+                guard !closed, !shedForBacklog else { return true }
+                reservation = granted
+            } else {
+                guard let granted = account.tryReserve(transcriptBatchEstimate) else { return false }
+                reservation = granted
+            }
             let end = events.index(
                 stream.start, offsetBy: TranscriptChunk.maxEventsPerBatch,
                 limitedBy: events.endIndex) ?? events.endIndex
             send(.transcriptChunk(TranscriptChunk(
                 requestID: req.requestID, sessionID: req.sessionID,
                 batchIndex: stream.batchIndex, events: Array(events[stream.start..<end]))))
+            // `send` has handed the sealed frame to the channel, which charged its exact bytes.
+            reservation.release()
             stream.batchIndex += 1
             stream.start = end
             await Task.yield()  // don't starve other connections on a long transcript
@@ -1686,6 +1739,20 @@ actor ConnectionHandler {
         guard let session, !shedForBacklog else { return }
         guard let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect)
         else { return }
+        // Control admission: this frame (length prefix included) must fit under the full peer and
+        // process limits. Otherwise it is dropped and the connection shed, which keeps the cap
+        // strict; the client reconnects and resyncs.
+        let framed = frame.count + Self.lengthPrefixBytes
+        if !account.admitsControl(framed) {
+            queuedBytesByKind[Self.kindName(msg), default: 0] += framed
+            let peerOver = framed > budget.peerLimit - account.charged
+            shed(
+                backlog: connection.outboundBacklogBytes ?? 0,
+                reason: peerOver
+                    ? "peer budget \(budget.peerLimit / Self.mebibyte) MiB"
+                    : "process budget \(budget.processLimit / Self.mebibyte) MiB")
+            return
+        }
         connection.send(frame)
         guard let backlog = connection.outboundBacklogBytes else { return }
         bytesSentSinceSample += frame.count
@@ -1953,4 +2020,49 @@ actor ConnectionHandler {
 extension ConnectionHandler: Equatable, Hashable {
     nonisolated static func == (lhs: ConnectionHandler, rhs: ConnectionHandler) -> Bool { lhs.id == rhs.id }
     nonisolated func hash(into hasher: inout Hasher) { hasher.combine(id) }
+}
+
+/// One connection's outbound queue as the footprint line sees it: read-only, built from the
+/// accounting the back-pressure guards already keep, never fed back into them.
+public struct ConnectionBacklogSnapshot: Sendable, Equatable {
+    /// The peer's short device fingerprint and the transport's description, as the back-pressure
+    /// log lines name it.
+    public var peer: String
+    /// Bytes the transport reports unwritten (`outboundBacklogBytes`); nil when the channel
+    /// cannot tell and so has no back-pressure.
+    public var backlogBytes: Int?
+    /// Bytes the channel reports for diagnostics only (`diagnosticBufferedBytes`), e.g. the relay
+    /// socket's send buffer. For relay-room channels this is the shared room socket's figure.
+    public var diagnosticBufferedBytes: Int?
+    /// Bytes sent per message kind since the backlog last stood at the watch floor or below.
+    public var bytesByKind: [String: Int]
+    public var bulkPaused: Bool
+    public var shed: Bool
+    /// The channel's transport, when it names one.
+    public var transport: SyncTransportHint?
+
+    public init(
+        peer: String, backlogBytes: Int? = nil, diagnosticBufferedBytes: Int? = nil,
+        bytesByKind: [String: Int] = [:], bulkPaused: Bool = false, shed: Bool = false,
+        transport: SyncTransportHint? = nil
+    ) {
+        self.peer = peer
+        self.backlogBytes = backlogBytes
+        self.diagnosticBufferedBytes = diagnosticBufferedBytes
+        self.bytesByKind = bytesByKind
+        self.bulkPaused = bulkPaused
+        self.shed = shed
+        self.transport = transport
+    }
+}
+
+extension ConnectionHandler {
+    /// This connection's outbound queue right now (diagnostics only).
+    func backlogDiagnostics() -> ConnectionBacklogSnapshot {
+        ConnectionBacklogSnapshot(
+            peer: logPeer, backlogBytes: connection.outboundBacklogBytes,
+            diagnosticBufferedBytes: connection.diagnosticBufferedBytes,
+            bytesByKind: queuedBytesByKind, bulkPaused: bulkPaused, shed: shedForBacklog,
+            transport: connection.transport)
+    }
 }

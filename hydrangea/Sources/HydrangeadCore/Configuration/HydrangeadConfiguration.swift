@@ -282,6 +282,45 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         }
     }
 
+    /// What this daemon lends to other devices of the mesh (C5 workspace leases). Off by default: a
+    /// daemon lends nothing until an operator names the classes, and a lent workspace runs only
+    /// commands unless `servesRuns` also lets it host an agent. The classes are `WorkspaceClass`
+    /// raw values (`sessionContainer`, `scratchContainer`, ...); `host` is never lendable, and a
+    /// class this host has no provider for (any VM, or a container without the host-kernel rung)
+    /// is not served. The section is optional and so is every field in it.
+    public struct Leases: Codable, Sendable, Equatable {
+        /// The classes lent. Empty: nothing is lent and no lease server is built.
+        public var serve: [WorkspaceClass] = []
+        /// The loopback port the guest's bridge forwards the control socket to for a run lease;
+        /// nil takes `workspaces.controlBridgePort`.
+        public var guestBridgePort: UInt16?
+        /// Whether a lent container may host an agent run (the borrower's agent CLI runs in it; its
+        /// tools and approvals stay on the borrower). Needs a non-empty `serve`.
+        public var servesRuns: Bool = false
+
+        public init(
+            serve: [WorkspaceClass] = [], guestBridgePort: UInt16? = nil, servesRuns: Bool = false
+        ) {
+            self.serve = serve
+            self.guestBridgePort = guestBridgePort
+            self.servesRuns = servesRuns
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            serve = try c.decodeIfPresent([WorkspaceClass].self, forKey: .serve) ?? []
+            guestBridgePort = try c.decodeIfPresent(UInt16.self, forKey: .guestBridgePort)
+            servesRuns = try c.decodeIfPresent(Bool.self, forKey: .servesRuns) ?? false
+            if serve.contains(.host) {
+                throw HydrangeadConfigurationError.invalid(
+                    "leases.serve", WorkspaceClass.host.rawValue)
+            }
+            if guestBridgePort == 0 {
+                throw HydrangeadConfigurationError.invalid("leases.guestBridgePort", "0")
+            }
+        }
+    }
+
     /// The host-kernel rung's knobs (D1 slice 3, C1 plan §4.3.1). All of them are inert on a host
     /// that stays on the shell-only rung; rung 2 needs uid 0 with `CAP_MAC_ADMIN`, so a daemon
     /// running as an ordinary user never acts on them.
@@ -363,6 +402,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var workspaces: Workspaces
     public var plugins: Plugins
     public var credentials: Credentials
+    public var leases: Leases
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
@@ -372,7 +412,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
         control: Control = Control(), sessions: Sessions = Sessions(),
         workspaces: Workspaces = Workspaces(), plugins: Plugins = Plugins(),
-        credentials: Credentials = Credentials()
+        credentials: Credentials = Credentials(), leases: Leases = Leases()
     ) {
         self.version = Self.currentVersion
         self.hostName = hostName
@@ -389,6 +429,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         self.workspaces = workspaces
         self.plugins = plugins
         self.credentials = credentials
+        self.leases = leases
     }
 
     public init(from decoder: any Decoder) throws {
@@ -418,7 +459,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
                 ?? Workspaces(),
             plugins: try c.decodeIfPresent(Plugins.self, forKey: .plugins) ?? Plugins(),
             credentials: try c.decodeIfPresent(Credentials.self, forKey: .credentials)
-                ?? Credentials())
+                ?? Credentials(),
+            leases: try c.decodeIfPresent(Leases.self, forKey: .leases) ?? Leases())
         try validate()
     }
 

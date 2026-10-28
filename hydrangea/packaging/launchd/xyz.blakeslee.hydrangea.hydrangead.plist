@@ -40,6 +40,18 @@
     <integer>60</integer>
     <key>ProcessType</key>
     <string>Background</string>
+    <!-- launchd's default soft limit is 256 descriptors. The daemon raises its soft limit at start
+         (FileDescriptorLimit) up to the hard limit, so both are set to the value it asks for. -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
     <key>StandardOutPath</key>
     <string>/var/log/hydrangead.log</string>
     <key>StandardErrorPath</key>

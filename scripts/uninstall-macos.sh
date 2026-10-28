@@ -155,7 +155,7 @@ done
 
 [ "$APPLY" -eq 1 ] && sleep 3 || true
 
-for proc in nucleic-power-helper nucleicd NucleicVMAgent; do
+for proc in nucleic-power-helper nucleicd HydrangeaVMAgent NucleicVMAgent; do
   if pgrep -x "$proc" >/dev/null 2>&1 || pgrep -f "$proc" >/dev/null 2>&1; then
     if [ "$APPLY" -eq 1 ]; then
       pkill -f "$proc" 2>/dev/null || true

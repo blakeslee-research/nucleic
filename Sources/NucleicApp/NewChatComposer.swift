@@ -604,7 +604,9 @@ struct NewChatComposer: View {
                 ChatInputField(
                     text: $draft,
                     placeholder: ephemeralMode ? "Start a scratch chat…" : "Start a new chat…",
-                    submitMode: submitMode, isEnabled: ephemeralMode || selectedSummary != nil,
+                    submitMode: submitMode,
+                    isEnabled: (ephemeralMode || selectedSummary != nil)
+                        && store.dataRootReadOnlyNotice == nil,
                     height: $composerHeight, onSend: { start(background: $0) },
                     onAttach: { attachments.append(contentsOf: $0) },
                     onDropTargetedChanged: { composerDropTargeted = $0 },
@@ -621,6 +623,7 @@ struct NewChatComposer: View {
                     modelOverride: composerModelOverride,
                     autoFocus: floating)
                     .frame(height: entryFrameHeight)
+                    .help(store.dataRootReadOnlyNotice ?? "")
                     .padding(8)
                     .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
                     // A persistent lavender ring cues a Nucleic Control project. When Orchestra
@@ -648,7 +651,8 @@ struct NewChatComposer: View {
                         SubmitKeyIcon(mode: submitMode)
                     }
                     .buttonStyle(.plain)
-                    .help(routedRouteAvailable ? submitMode.detail : routedResolution.reason)
+                    .help(store.dataRootReadOnlyNotice
+                        ?? (routedRouteAvailable ? submitMode.detail : routedResolution.reason))
                     .disabled(!canStart)
                     Divider()
                     PromptStashDropButton(canStash: hasStashableDraft, onStash: stashDraft)
@@ -1566,6 +1570,9 @@ struct NewChatComposer: View {
     /// attachment-only first message is allowed — the references become its body). Same rule
     /// wherever the project lives; the start verb carries attachments to a peer Mac too.
     private var canStart: Bool {
+        // A data root a newer build advanced is read-only here: no new chat can be written.
+        // Also covers the deep-link auto-submit, which keys off this same predicate.
+        guard store.dataRootReadOnlyNotice == nil else { return false }
         guard routedRouteAvailable else { return false }
         guard displayedStartSelection(composerOverride: composerModelOverride?.selection) != nil
                 || pendingAutomaticSelectionRequest != nil else { return false }

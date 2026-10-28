@@ -55,6 +55,12 @@ public enum NucleicPaths {
         #endif
     }
 
+    /// The on-disk format marker (``DataRootFormatVersion``). Always directly under the fixed
+    /// ``dataRoot`` so every channel sharing the root reads the same file.
+    public static var dataRootFormatMarkerURL: URL {
+        dataRoot.appendingPathComponent(DataRootFormatVersion.markerFileName)
+    }
+
     /// Short-lived endpoint files (unix sockets on Darwin, the rendezvous file on Windows).
     /// Kept short on purpose: the AF_UNIX `sun_path` cap is ~104 bytes, so only the
     /// `Nucleic/run/<name>.sock` tail may live here — see `ApprovalServerRegistry`.

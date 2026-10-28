@@ -616,6 +616,9 @@ extension AppStore {
         guard let worktree = await sessionWorktree(session) else {
             throw WorkspaceLeaseRefusalError(.unsupportedClass)
         }
+        guard leaseProjectBorrows(projectUUID: worktree.projectUUID) else {
+            throw WorkspaceLeaseRefusalError(.servingDisabled)
+        }
         return try WorkspaceLeaseOfferBuilder(
             borrow: WorkspaceLeaseSettings.borrowPolicy(), architecture: Self.hostArch
         ).offer(
@@ -625,13 +628,28 @@ extension AppStore {
     }
 
     /// The grantors an offer may go to, best first: the node's placement over the peers' presence.
-    /// A session whose project leaves resuscitation out (the per-project opt-out the borrower's
-    /// setting shares until it has its own) borrows nothing.
+    /// A session whose project leaves resuscitation out borrows nothing (kept alongside the
+    /// project's own borrow switch, `leaseProjectBorrows`).
     func leaseCandidates(for offer: WorkspaceLeaseOffer) async -> [String] {
         guard let node = hydrangeaNode,
             let session = await standbySessions().first(where: { $0.sessionID == offer.sessionID })
         else { return [] }
         return await node.leaseGrantorCandidates(for: offer.spec, session: session)
+    }
+
+    /// Whether the project owning the Hydrangea namespace `projectUUID` lets its chats borrow
+    /// (`WorkspaceLeaseSettings.projectBorrows`). A namespace no local project owns has no
+    /// override, so it borrows by default.
+    func leaseProjectBorrows(projectUUID: UUID, in defaults: UserDefaults = .standard) -> Bool {
+        guard let project = projects.first(where: {
+            convergenceProject($0, bindings: []).projectUUID == projectUUID
+        }) else { return true }
+        return WorkspaceLeaseSettings.projectBorrows(project.id, in: defaults)
+    }
+
+    func leaseProjectBorrows(session: SessionID, in defaults: UserDefaults = .standard) async -> Bool {
+        guard let worktree = await sessionWorktree(session) else { return true }
+        return leaseProjectBorrows(projectUUID: worktree.projectUUID, in: defaults)
     }
 
     /// Spill-over (§3.1): a command runs on a leased workspace when this Mac cannot run it, or is
@@ -640,6 +658,7 @@ extension AppStore {
         guard WorkspaceLeaseSettings.borrows(exec.spec.role), hydrangeaNode != nil else {
             return false
         }
+        guard await leaseProjectBorrows(session: exec.session) else { return false }
         if !runtimeHost.workspaceExecAdapter.servesContainers { return true }
         return (HostMemoryPressure.shared.level ?? .low) >= .high
     }
@@ -651,6 +670,7 @@ extension AppStore {
         guard WorkspaceLeaseSettings.borrows(exec.guestOS.workspaceClass), hydrangeaNode != nil else {
             return false
         }
+        guard await leaseProjectBorrows(session: exec.session) else { return false }
         if exec.localRefused || !MacVMManager.isSupported { return true }
         return (HostMemoryPressure.shared.level ?? .low) >= .high
     }
@@ -698,7 +718,10 @@ extension AppStore {
             tap: leaseGuestTraceTap())
         return WorkspaceLeaseServer(
             leasableClasses: classes, resolver: resolver, provider: { providers[$0] },
-            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) })
+            checkout: { [weak self] session in await self?.hydrangeaNode?.leaseCheckout(of: session) },
+            observe: { guest, observations in
+                HydrangeaLeaseGuestTaps.shared.tap?.ingest(observations: observations, forGuest: guest)
+            })
     }
 }
 
@@ -707,6 +730,13 @@ extension AppStore {
     /// exists.
     public func leaseDiagnostics() async -> HydrangeaLeaseDiagnostics {
         await hydrangeaNode?.leaseDiagnostics() ?? HydrangeaLeaseDiagnostics()
+    }
+
+    /// The root lanes this Mac follows that hold deletes and overwrites back as pending reconcile
+    /// (the D4-D6 pause: root-lane followers are non-destructive by default), for the Mesh Viewer.
+    /// Empty before the node exists and when nothing is parked.
+    public func rootLanePendingReconciles() async -> [HydrangeaRootLanePendingReconcile] {
+        await hydrangeaNode?.rootLanePendingReconciles() ?? []
     }
 }
 
@@ -721,7 +751,9 @@ struct HydrangeaHostedLeaseResolver: WorkspaceLeaseSpecResolver {
     {
         let resolution = try await base.resolve(spec, for: offer)
         if let name = resolution.spec.logicalName {
-            tap.host(container: name, as: LeaseHostedWorkspace(
+            // A container is named by its gate; a VM has none, so the tap also declares the
+            // shell-only environment its launcher can vouch for (B7 still asks about the rest).
+            tap.host(guest: name, as: LeaseHostedWorkspace(
                 leaseID: offer.leaseID, owner: offer.sessionID,
                 workspaceClass: resolution.spec.workspaceClass,
                 guestWorktree: resolution.guestWorktreePath))

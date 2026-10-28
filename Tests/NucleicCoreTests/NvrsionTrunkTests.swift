@@ -487,7 +487,7 @@ struct NvrsionTrunkTests {
         #expect(body.contains(NvrsionTrunk.coauthorTrailer))
 
         // The primary checkout is untouched — still on `feature` — and `main` is NOT held by the
-        // dedicated promote worktree (it's detached), so the user can freely check `main` out in the
+        // promotion's private worktree (detached, and removed afterwards), so the user can freely check `main` out in the
         // primary. This is the property the whole fix turns on.
         #expect(try await repo.run(["rev-parse", "--abbrev-ref", "HEAD"]).stdout
             .trimmingCharacters(in: .whitespacesAndNewlines) == "feature")
@@ -495,7 +495,7 @@ struct NvrsionTrunkTests {
         #expect(repo.read("a.txt", in: repo.root) == "from A\n")
 
         // Re-promoting with no new trunk work is a no-op (the trunk was resynced onto the new base),
-        // exercising the reuse path of the detached promote worktree.
+        // exercising the read-only fast path (D9: no worktree is reused or left behind).
         try await repo.run(["checkout", "feature"])  // park off base again
         #expect(await trunk.promote(
             root: repo.root, trunkPath: trunkPath, trunkBranch: trunkBranch, base: "main",

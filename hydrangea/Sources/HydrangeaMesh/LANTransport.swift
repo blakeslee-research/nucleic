@@ -154,7 +154,13 @@ public final class LANChannel: FrameChannel, @unchecked Sendable {
         })
     }
 
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        backlog.bind(account)
+    }
+
     public func close() {
+        // NW may never run .contentProcessed for sends cancelled with the connection.
+        backlog.close()
         connection.cancel()
         continuation.finish()
     }

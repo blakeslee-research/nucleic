@@ -1,4 +1,4 @@
-# NucleicVMAgent
+# HydrangeaVMAgent
 
 The **native in-guest automation agent** for Nucleic's macOS VMs — design and rationale in
 [docs/MACOS_VM_NATIVE_AGENT.md](../../docs/MACOS_VM_NATIVE_AGENT.md). It runs inside the guest as a
@@ -20,7 +20,7 @@ the same binary builds against older SDKs; SwiftPM has no per-target platform fl
 ```sh
 # On the host (needs Swift; sign stably or TCC grants break on rebuild):
 NUCLEIC_VMAGENT_SIGN_IDENTITY="Developer ID Application: …" ../../scripts/build-vm-agent.sh
-# → dist/NucleicVMAgent.app + dist/xyz.blakeslee.nucleic.vmagent.plist
+# → dist/HydrangeaVMAgent.app + dist/xyz.blakeslee.hydrangea.vmagent.plist
 
 # Stage dist/* next to scripts/provision-macos-guest.sh inside the guest and run the provisioner —
 # Phase 7d installs the app, the LaunchAgent, and the three TCC grants (Accessibility, PostEvent,
@@ -32,4 +32,4 @@ The host side (`MacVMAgentClient` in `Sources/NucleicCore/MacVM/`) probes the ag
 agent is strictly additive. Wire constants are mirrored between `VMAgentCore.AgentWire` (here) and
 `MacVMAgentWire` (host); keep them in lockstep.
 
-Agent log inside the guest: `/tmp/nucleic-vmagent.log`.
+Agent log inside the guest: `/tmp/hydrangea-vmagent.log`.

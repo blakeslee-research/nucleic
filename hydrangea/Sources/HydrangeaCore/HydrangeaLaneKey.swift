@@ -46,6 +46,22 @@ public struct HydrangeaLaneKey: Sendable {
         hex(SHA256.hash(data: bytes))
     }
 
+    /// `digest(_:)` fed in pieces: the same hex for the same bytes however they are cut, so a
+    /// file too large to hold is hashed without loading it whole.
+    public struct StreamingDigest {
+        private var hasher = SHA256()
+
+        public init() {}
+
+        public mutating func update(_ bytes: Data) {
+            hasher.update(data: bytes)
+        }
+
+        public func finalize() -> String {
+            HydrangeaLaneKey.hex(hasher.finalize())
+        }
+    }
+
     private static func hex<Bytes: Sequence>(_ bytes: Bytes) -> String where Bytes.Element == UInt8 {
         bytes.map { String(format: "%02x", $0) }.joined()
     }

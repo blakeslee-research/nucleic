@@ -2,7 +2,7 @@
 
 A Darwin host runs the daemon shell-only, as a service account, with the same control socket and
 pairing as on Linux. There is no rung 2 on Darwin (the host-kernel engine is Linux-only), and the
-daemon's `--check` says so.
+daemon's `--check` says so. The plist sets `NumberOfFiles` to 65536 in both `SoftResourceLimits` and `HardResourceLimits`, because launchd's default soft limit of 256 is too few descriptors for the daemon.
 
 **Status: written and parsed, not run on macOS.** D1 slice 7 was validated on Linux only. The
 plist is well-formed XML and every path in it agrees with `config.json` here (a test pins both);

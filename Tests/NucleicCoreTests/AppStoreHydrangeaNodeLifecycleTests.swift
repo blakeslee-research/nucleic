@@ -252,7 +252,9 @@ struct AppStoreHydrangeaNodeLifecycleTests {
 
         await fixture.store.leaveMesh()
 
-        #expect(await runtime.pairedStore.isTombstoned(deviceID))
+        #expect(
+            await runtime.pairedStore.isTombstoned(deviceID),
+            nodeDiagnostics(fixture, runtime))
         #expect(await !fixture.hasMirror(sessionID: sessionID))
         #expect(try await !fixture.hasCasts(deviceID: deviceID))
         #expect(await hydrangeaEventually {
@@ -274,7 +276,8 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
 
-        let first = try #require(runtime.clientRuntime(generation: 1))
+        let first = try #require(
+            runtime.clientRuntime(generation: 1), nodeDiagnostics(fixture, runtime))
         // Keep the stream open past `stop()` so the ghost emission below is actually *delivered*
         // and has to be rejected on generation, rather than swallowed by a finished stream.
         first.keepPresenceStreamOpenOnStop()
@@ -323,7 +326,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         let fixture = try await AppStoreHydrangeaFixture()
         defer { fixture.cleanup() }
         await fixture.store.startSyncServer()
-        let client = try #require(runtime.clientRuntime())
+        let client = try #require(runtime.clientRuntime(), nodeDiagnostics(fixture, runtime))
 
         client.stagePairing(macDevice("mac-a", label: "Mac A", pairedAt: 1))
         try await fixture.store.joinMesh(with: "nucleic://pair/a")
@@ -422,7 +425,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
 
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
-        let client = try #require(runtime.clientRuntime())
+        let client = try #require(runtime.clientRuntime(), nodeDiagnostics(fixture, runtime))
 
         // Liveness reaches the app only through the node's presence fold — the same path the
         // gate-A case pins.
@@ -495,7 +498,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
 
         await fixture.store.startSyncServer(additionalListeners: [AppLifecycleListener()])
-        let client = try #require(runtime.clientRuntime())
+        let client = try #require(runtime.clientRuntime(), nodeDiagnostics(fixture, runtime))
 
         // Everything the ready case has *except* readiness: live, acknowledging dispatch, and
         // advertising a runner card that can create projects from the clone URL.
@@ -544,7 +547,7 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         await fixture.store.activateConflictArbitration()
         await fixture.store.startSyncServer()
         let node = try #require(fixture.store.hydrangeaNode)
-        let durability = try #require(runtime.durability())
+        let durability = try #require(runtime.durability(), nodeDiagnostics(fixture, runtime))
         await runtime.clock.waitUntilSleeping(2)
 
         #expect(runtime.durabilityFactoryCount() == 1)
@@ -1608,5 +1611,31 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         case .chat(let requestID), .project(let requestID): requestID
         default: nil
         }
+    }
+
+    /// Attached to the `#require`/`#expect`s that read what the node built from the probe's fake
+    /// dependencies. When one comes back empty the message separates the two explanations:
+    /// - H1, the binding or override was lost: `isBound`, `overridePresent` or `installedIsThisProbe`
+    ///   is false, so the node was built from the live dependencies and `durabilityFactoryCount`
+    ///   and `clientRuntimes` stay 0 without any error.
+    /// - H2, `startSyncServer` returned early: the three are true, yet `hydrangeaNode` is nil or
+    ///   `lastError` names the step that failed.
+    private func nodeDiagnostics(
+        _ fixture: AppStoreHydrangeaFixture,
+        _ runtime: AppHydrangeaNodeRuntime
+    ) -> Comment {
+        let store = fixture.store
+        return Comment(rawValue: """
+            node diagnostics: lastError=\(store.lastError ?? "nil"), \
+            isBound=\(runtime.isBound(store)), \
+            overridePresent=\(AppStore.hydrangeaNodeServerDependenciesOverride != nil), \
+            installedIsThisProbe=\(AppHydrangeaNodeRuntime.installedProbe === runtime), \
+            hydrangeaNodeBuilt=\(store.hydrangeaNode != nil), \
+            durabilityFactoryCount=\(runtime.durabilityFactoryCount()), \
+            clientRuntimeCount=\(runtime.clientRuntimeCount()). \
+            H1 (binding/override lost) if isBound, overridePresent or installedIsThisProbe is \
+            false; H2 (startSyncServer returned early) if all three are true and lastError is set \
+            or hydrangeaNodeBuilt is false.
+            """)
     }
 }

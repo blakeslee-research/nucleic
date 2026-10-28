@@ -1,0 +1,196 @@
+import Foundation
+import HydrangeaMesh
+import HydrangeaProtocol
+
+// Always-on, read-only totals of everything this node queues for a peer, for the process
+// footprint line (docs/INCIDENT_2026-10-23_CANARY_JETSAM.md, WS7). Nothing here paces, gates or
+// sheds: it only reads counters the lanes, the connections and the relay socket keep.
+
+/// One lane outbox (one follower of one lane): what waits for its sink, and its high-water marks.
+public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
+    /// `session:<8 hex>`, `root:<8 hex>` or `lease:<8 hex>`.
+    public var lane: String
+    /// The follower's device ID, shortened to 16 characters.
+    public var peer: String
+    public var pendingFrames: Int
+    /// Sealed payload bytes (`sealedOps` + `traceTail`) queued and not yet handed to the sink.
+    /// A frame of transcript events counts as a frame but adds no bytes.
+    public var pendingBytes: Int
+    public var queuedBytes: Int
+    public var sentBytes: Int
+    public var peakPendingFrames: Int
+    public var peakPendingBytes: Int
+    /// Bytes reserved on the follower's outbound budget for this outbox's frames (memory brief
+    /// F): the frames waiting, the one in the sink, and an unspent budget grant.
+    public var reservedBytes: Int
+    /// The follower has frames left to produce that admission refused: its window was full or
+    /// its budget spent. It is caught up once either frees.
+    public var parked: Bool
+    /// Productions for this follower that admission refused, since the outbox opened.
+    public var admissionsRefused: Int
+
+    public init(
+        lane: String, peer: String, pendingFrames: Int, pendingBytes: Int, queuedBytes: Int = 0,
+        sentBytes: Int = 0, peakPendingFrames: Int = 0, peakPendingBytes: Int = 0,
+        reservedBytes: Int = 0, parked: Bool = false, admissionsRefused: Int = 0
+    ) {
+        self.lane = lane
+        self.peer = peer
+        self.pendingFrames = pendingFrames
+        self.pendingBytes = pendingBytes
+        self.queuedBytes = queuedBytes
+        self.sentBytes = sentBytes
+        self.peakPendingFrames = peakPendingFrames
+        self.peakPendingBytes = peakPendingBytes
+        self.reservedBytes = reservedBytes
+        self.parked = parked
+        self.admissionsRefused = admissionsRefused
+    }
+}
+
+/// One snapshot of the node's outbound queues. Build it with ``HydrangeaNode/queueDiagnostics()``,
+/// or with ``make(outboxes:connections:topCount:)`` from fakes.
+public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
+    /// How many entries the `top…` lists keep.
+    public static let defaultTopCount = 5
+
+    public var laneOutboxCount = 0
+    public var laneOutboxPendingFrames = 0
+    public var laneOutboxPendingBytes = 0
+    /// The largest `peakPendingBytes` any open outbox has reached (not a sum).
+    public var laneOutboxPeakBytes = 0
+    public var connectionCount = 0
+    /// Connections whose channel reports a write backlog (the others have no back-pressure).
+    public var connectionsReportingBacklog = 0
+    /// Σ transport-reported unwritten bytes across connections.
+    public var connectionBacklogBytes = 0
+    /// Relay-room channels all report the one shared room socket's buffer, so this is the largest
+    /// such figure rather than a sum; channels with their own socket add to it.
+    public var transportBufferedBytes = 0
+    public var shedConnections = 0
+    public var pausedConnections = 0
+    /// Bytes sent per message kind, summed across the connections' tallies, largest first.
+    public var bytesByKind: [KindBytes] = []
+    public var topLanes: [HydrangeaLaneOutboxSnapshot] = []
+    public var topPeers: [PeerBytes] = []
+    /// Σ bytes the lane outboxes hold reserved on the outbound budget, and the outboxes whose
+    /// follower is parked on a refused admission (memory brief F).
+    public var laneOutboxReservedBytes = 0
+    public var laneOutboxesParked = 0
+
+    public struct KindBytes: Sendable, Equatable {
+        public var kind: String
+        public var bytes: Int
+        public init(kind: String, bytes: Int) {
+            self.kind = kind
+            self.bytes = bytes
+        }
+    }
+
+    public struct PeerBytes: Sendable, Equatable {
+        public var peer: String
+        public var bytes: Int
+        public var transport: String?
+        public init(peer: String, bytes: Int, transport: String? = nil) {
+            self.peer = peer
+            self.bytes = bytes
+            self.transport = transport
+        }
+    }
+
+    public init() {}
+
+    /// Every queued byte the node accounts for: lane outboxes, connection backlogs and the
+    /// transports' own buffers.
+    public var totalQueuedBytes: Int {
+        laneOutboxPendingBytes + connectionBacklogBytes + transportBufferedBytes
+    }
+
+    public static func make(
+        outboxes: [HydrangeaLaneOutboxSnapshot], connections: [ConnectionBacklogSnapshot],
+        topCount: Int = defaultTopCount
+    ) -> HydrangeaQueueDiagnostics {
+        var result = HydrangeaQueueDiagnostics()
+        result.laneOutboxCount = outboxes.count
+        for outbox in outboxes {
+            result.laneOutboxPendingFrames += outbox.pendingFrames
+            result.laneOutboxPendingBytes += outbox.pendingBytes
+            result.laneOutboxPeakBytes = max(result.laneOutboxPeakBytes, outbox.peakPendingBytes)
+            result.laneOutboxReservedBytes += outbox.reservedBytes
+            if outbox.parked { result.laneOutboxesParked += 1 }
+        }
+        // Ties break by name so the line is stable between samples.
+        result.topLanes = Array(
+            outboxes.filter { $0.pendingBytes > 0 || $0.pendingFrames > 0 }
+                .sorted { ($0.pendingBytes, $0.pendingFrames, $1.lane, $1.peer)
+                    > ($1.pendingBytes, $1.pendingFrames, $0.lane, $0.peer) }
+                .prefix(topCount))
+
+        result.connectionCount = connections.count
+        var kinds: [String: Int] = [:]
+        var peers: [PeerBytes] = []
+        var sharedRelayBuffered = 0
+        for connection in connections {
+            var own = 0
+            if let backlog = connection.backlogBytes {
+                result.connectionsReportingBacklog += 1
+                result.connectionBacklogBytes += backlog
+                own += backlog
+            }
+            if let buffered = connection.diagnosticBufferedBytes {
+                if connection.transport == .relay {
+                    sharedRelayBuffered = max(sharedRelayBuffered, buffered)
+                } else {
+                    result.transportBufferedBytes += buffered
+                }
+                // A channel that reports its own backlog (a relay room's per-peer share) is
+                // charged that; the diagnostic figure is the shared socket total, which only
+                // stands in for it when the channel cannot tell.
+                if connection.backlogBytes == nil { own += buffered }
+            }
+            if connection.shed { result.shedConnections += 1 }
+            if connection.bulkPaused { result.pausedConnections += 1 }
+            for (kind, bytes) in connection.bytesByKind { kinds[kind, default: 0] += bytes }
+            if own > 0 {
+                peers.append(PeerBytes(
+                    peer: connection.peer, bytes: own, transport: connection.transport?.rawValue))
+            }
+        }
+        result.transportBufferedBytes += sharedRelayBuffered
+        result.bytesByKind = kinds.map { KindBytes(kind: $0.key, bytes: $0.value) }
+            .sorted { ($0.bytes, $1.kind) > ($1.bytes, $0.kind) }
+        result.topPeers = Array(
+            peers.sorted { ($0.bytes, $1.peer) > ($1.bytes, $0.peer) }.prefix(topCount))
+        return result
+    }
+
+    /// `key=value` fields for the footprint line, all counts in bytes or items. The top lists
+    /// follow as `topLanes=[…]`, `topPeers=[…]` and `kinds=[…]`, each `none` when empty.
+    public var summary: String {
+        let lanes = topLanes.isEmpty ? "none" : topLanes.map {
+            "\($0.lane)>\($0.peer.prefix(8)):\($0.pendingBytes)B/\($0.pendingFrames)f"
+        }.joined(separator: ",")
+        let peers = topPeers.isEmpty ? "none" : topPeers.map {
+            "\($0.peer):\($0.bytes)B"
+        }.joined(separator: ",")
+        let kinds = bytesByKind.isEmpty ? "none" : bytesByKind.prefix(HydrangeaQueueDiagnostics.defaultTopCount)
+            .map { "\($0.kind)=\($0.bytes)" }.joined(separator: ",")
+        return "outboxes=\(laneOutboxCount) outboxFrames=\(laneOutboxPendingFrames) "
+            + "outboxBytes=\(laneOutboxPendingBytes) outboxPeakBytes=\(laneOutboxPeakBytes) "
+            + "conns=\(connectionCount) connBacklogBytes=\(connectionBacklogBytes) "
+            + "transportBufferedBytes=\(transportBufferedBytes) shed=\(shedConnections) "
+            + "paused=\(pausedConnections) queuedBytes=\(totalQueuedBytes) "
+            + "topLanes=[\(lanes)] topPeers=[\(peers)] kinds=[\(kinds)] "
+            + "outboxReservedBytes=\(laneOutboxReservedBytes) outboxesParked=\(laneOutboxesParked)"
+    }
+}
+
+extension HydrangeaNode {
+    /// The node's outbound queues right now: lane outboxes, connection backlogs and the
+    /// transports' buffers. Empty before the lanes and the server have started.
+    public func queueDiagnostics() async -> HydrangeaQueueDiagnostics {
+        let outboxes = await laneService?.outboxDiagnostics() ?? []
+        let connections = await committedServer?.host.connectionBacklogDiagnostics() ?? []
+        return HydrangeaQueueDiagnostics.make(outboxes: outboxes, connections: connections)
+    }
+}

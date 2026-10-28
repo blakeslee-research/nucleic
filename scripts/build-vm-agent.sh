@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Build guest/NucleicVMAgent into a signed NucleicVMAgent.app bundle, ready to be baked into the
+# Build guest/NucleicVMAgent into a signed HydrangeaVMAgent.app bundle, ready to be baked into the
 # macOS-VM golden base image (docs/MACOS_VM_NATIVE_AGENT.md §11).
 #
 #   ./scripts/build-vm-agent.sh [output-dir]        # default output: guest/NucleicVMAgent/dist
@@ -19,7 +19,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PKG_DIR="$REPO_ROOT/guest/NucleicVMAgent"
 OUT_DIR="${1:-$PKG_DIR/dist}"
-APP="$OUT_DIR/NucleicVMAgent.app"
+APP="$OUT_DIR/HydrangeaVMAgent.app"
 IDENTITY="${NUCLEIC_VMAGENT_SIGN_IDENTITY:-}"
 
 # Per-mount scratch dir (keyed on the guest package's own path) so a build off the VM's
@@ -27,18 +27,18 @@ IDENTITY="${NUCLEIC_VMAGENT_SIGN_IDENTITY:-}"
 bash "$REPO_ROOT/scripts/lib/guard-swift-cache.sh" "$PKG_DIR"
 SCRATCH_ARGS="$(bash "$REPO_ROOT/scripts/lib/build-scratch.sh" "$PKG_DIR")"
 
-echo "▸ Building NucleicVMAgent (release) …"
+echo "▸ Building HydrangeaVMAgent (release) …"
 swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release
-BIN="$(swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release --show-bin-path)/NucleicVMAgent"
+BIN="$(swift build $SCRATCH_ARGS --package-path "$PKG_DIR" -c release --show-bin-path)/HydrangeaVMAgent"
 [ -x "$BIN" ] || { echo "✗ build produced no binary at $BIN" >&2; exit 1; }
 
 echo "▸ Assembling $APP …"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$PKG_DIR/Packaging/Info.plist" "$APP/Contents/Info.plist"
-cp "$BIN" "$APP/Contents/MacOS/NucleicVMAgent"
+cp "$BIN" "$APP/Contents/MacOS/HydrangeaVMAgent"
 # The LaunchAgent plist rides along so the provisioner can install it from one staged directory.
-cp "$PKG_DIR/Packaging/xyz.blakeslee.nucleic.vmagent.plist" "$OUT_DIR/"
+cp "$PKG_DIR/Packaging/xyz.blakeslee.hydrangea.vmagent.plist" "$OUT_DIR/"
 
 echo "▸ Signing …"
 if [ -n "$IDENTITY" ]; then

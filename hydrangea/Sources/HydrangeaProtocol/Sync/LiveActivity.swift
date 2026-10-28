@@ -91,31 +91,56 @@ extension LiveActivitySnapshot {
     /// exactly — same attention-first ordering, counts, churn totals, per-row detail — so a pushed
     /// update while locked reads identically to the local update the phone would have made.
     public static func build(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
-        let live = sessions.filter { !$0.archived }
+        // Orchestra workers never get a row of their own: the supervising chat owns them, and what
+        // they need from the user is folded onto the supervisor (`blockedWorkerRequests`).
+        let blocked = blockedWorkerRequests(in: sessions)
+        let live = sessions.filter { !$0.archived && $0.workerParentSessionID == nil }
         let running = live.filter {
             $0.status == .running || $0.status == .provisioning || $0.status == .queued
         }
-        let needsYou = live.filter(sessionNeedsYou)
+        let needsYou = live.filter { sessionNeedsYou($0, blockedWorkers: blocked) }
         guard !running.isEmpty || !needsYou.isEmpty else { return nil }
 
         let active = live
             .filter {
                 $0.status == .running || $0.status == .provisioning || $0.status == .queued
-                    || sessionNeedsYou($0)
+                    || sessionNeedsYou($0, blockedWorkers: blocked)
             }
             .sorted { lhs, rhs in
-                let l = rank(lhs), r = rank(rhs)
+                let l = rank(lhs, blockedWorkers: blocked), r = rank(rhs, blockedWorkers: blocked)
                 return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
             }
 
         return LiveActivitySnapshot(
             runningCount: running.count,
             needsYouCount: needsYou.count,
-            approvalCount: active.reduce(0) { $0 + $1.pendingApprovalCount },
+            approvalCount: active.reduce(0) {
+                $0 + $1.pendingApprovalCount + (blocked[$1.sessionID] ?? 0)
+            },
             filesChanged: active.reduce(0) { $0 + ($1.diffStat?.filesChanged ?? 0) },
             linesAdded: active.reduce(0) { $0 + ($1.diffStat?.added ?? 0) },
             linesRemoved: active.reduce(0) { $0 + ($1.diffStat?.removed ?? 0) },
-            lines: active.prefix(maxLines).map(line(for:)))
+            lines: active.prefix(maxLines).map {
+                line(for: $0, blockedWorkers: blocked[$0.sessionID] ?? 0)
+            })
+    }
+
+    /// For each supervising chat, how many requests its Orchestra workers have raised for the user
+    /// (a pending approval or question). A blocked worker has no glance row of its own, so this is
+    /// what lets the supervisor's row read as "needs you". A worker credits both its direct spawner
+    /// and its lineage root, matching the chats that present its requests. Mirrors the phone's
+    /// `RemoteStore.blockedWorkerCounts`.
+    static func blockedWorkerRequests(in sessions: [SessionSummary]) -> [SessionID: Int] {
+        var counts: [SessionID: Int] = [:]
+        for worker in sessions where worker.workerParentSessionID != nil && !worker.archived {
+            guard worker.pendingApprovalCount > 0 || worker.status == .awaitingApproval else { continue }
+            let requests = max(worker.pendingApprovalCount, 1)
+            for supervisor in Set([worker.workerParentSessionID, worker.workerRootSessionID].compactMap { $0 })
+            where supervisor != worker.sessionID {
+                counts[supervisor, default: 0] += requests
+            }
+        }
+        return counts
     }
 
     /// The terminal "all clear / Done" glance: the sessions that just finished, shown as `.done`
@@ -127,14 +152,14 @@ extension LiveActivitySnapshot {
     /// the work was discarded or archived), in which case the host ends the glance immediately.
     public static func done(from sessions: [SessionSummary]) -> LiveActivitySnapshot? {
         let done = sessions
-            .filter { !$0.archived }
+            .filter { !$0.archived && $0.workerParentSessionID == nil }
             .filter { $0.status == .finished || ($0.status == .awaitingInput && $0.disposition == .completed) }
             .sorted { lhs, rhs in
                 let l = rank(lhs), r = rank(rhs)
                 return l == r ? lhs.updatedAt > rhs.updatedAt : l < r
             }
             .prefix(maxLines)
-            .map(line(for:))
+            .map { line(for: $0) }
         guard !done.isEmpty else { return nil }
         return LiveActivitySnapshot(
             runningCount: 0, needsYouCount: 0, approvalCount: 0,
@@ -142,7 +167,10 @@ extension LiveActivitySnapshot {
     }
 
     /// "Needs you" vs background work — mirrors the phone's `SessionStatus.needsYou(_:)`.
-    private static func sessionNeedsYou(_ s: SessionSummary) -> Bool {
+    private static func sessionNeedsYou(
+        _ s: SessionSummary, blockedWorkers: [SessionID: Int] = [:]
+    ) -> Bool {
+        if (blockedWorkers[s.sessionID] ?? 0) > 0 { return true }
         switch s.status {
         case .awaitingApproval: return true
         // A `.waitingBackground` turn isn't blocked on you — it's waiting on an armed monitor —
@@ -154,7 +182,9 @@ extension LiveActivitySnapshot {
     }
 
     /// Attention-first ordering — mirrors the phone's `StatusStyle.sortRank`.
-    private static func rank(_ s: SessionSummary) -> Int {
+    private static func rank(_ s: SessionSummary, blockedWorkers: [SessionID: Int] = [:]) -> Int {
+        // A supervisor whose worker is blocked on the user ranks with the sessions waiting on them.
+        if (blockedWorkers[s.sessionID] ?? 0) > 0, s.status != .awaitingApproval { return 1 }
         switch s.status {
         case .awaitingApproval: return 0
         case .awaitingInput: return s.disposition == .completed ? 4 : 1
@@ -164,7 +194,7 @@ extension LiveActivitySnapshot {
         }
     }
 
-    private static func line(for s: SessionSummary) -> Line {
+    private static func line(for s: SessionSummary, blockedWorkers: Int = 0) -> Line {
         // Carry the approval id/risk only for a session awaiting a *tool approval* — the row the
         // glance renders inline Allow/Deny on. An `AskUserQuestion` block (pendingQuestionCount set)
         // is excluded: it needs an answer selection the glance can't collect, so it deep-links to the
@@ -176,8 +206,11 @@ extension LiveActivitySnapshot {
             title: s.title.isEmpty ? s.projectName : s.title,
             project: s.projectName,
             backend: backendTag(s.backend),
-            kind: kind(for: s),
-            detail: detail(for: s),
+            // A supervisor whose worker is blocked on the user reads as waiting on them, not
+            // "Working…". No inline Allow/Deny: the glance can't say which subagent is asking.
+            kind: blockedWorkers > 0 && s.status != .awaitingApproval ? "needsInput" : kind(for: s),
+            detail: blockedWorkers > 0 && s.pendingApprovalCount == 0
+                ? "\(blockedWorkers) to approve" : detail(for: s),
             approvalID: approvalID,
             approvalIsHighRisk: approvalID == nil ? nil : s.firstApprovalIsHighRisk)
     }

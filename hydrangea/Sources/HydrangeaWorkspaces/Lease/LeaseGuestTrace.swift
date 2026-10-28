@@ -149,7 +149,9 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
         var remaining: [HydrangeaGateEvent] = []
         var byGuest: [String: [HydrangeaGateEvent]] = [:]
         var order: [String] = []
-        let snapshot = lock.withLock { hosted }
+        let (snapshot, coverages) = lock.withLock {
+            (hosted, environments.mapValues { $0.0.coverage })
+        }
         for event in events {
             if snapshot[event.containerID] != nil {
                 if byGuest[event.containerID] == nil { order.append(event.containerID) }
@@ -160,8 +162,11 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
         }
         for name in order {
             guard let workspace = snapshot[name], let batch = byGuest[name] else { continue }
+            // The coverage the guest's `environment` declared: the summarizer intersects it with
+            // each event's own, so the default (no facets) would read a leased guest as blind.
             let mapped = Self.traceEvents(
-                batch, named: name, workspace: workspace, host: observer(), fallbackMs: nowMs())
+                batch, named: name, workspace: workspace, host: observer(), fallbackMs: nowMs(),
+                coverage: coverages[name] ?? HydrangeaTraceCoverage([]))
             send(name: name, workspace: workspace, events: mapped)
         }
         return remaining
@@ -256,7 +261,8 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
                 body = .credentialRead(HydrangeaTraceCredentialRead(
                     path: event.target, via: .known(.kernel)))
             case .connect:
-                body = .networkConnect(connect(event))
+                body = .networkConnect(connect(
+                    target: event.target, port: event.port, hostname: event.resolution?.hostname))
             case .mount, .unknown:
                 return nil
             }
@@ -307,14 +313,16 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
 
     /// A connect's address as the gate formats it (`tcp4 1.2.3.4:443`). A scope this build cannot
     /// decide stays `unknown`, which B7 reads as reaching the network.
-    private static func connect(_ event: HydrangeaGateEvent) -> HydrangeaTraceNetworkConnect {
-        let text = event.target.trimmingCharacters(in: .whitespaces)
+    fileprivate static func connect(
+        target: String, port eventPort: UInt32?, hostname: String?
+    ) -> HydrangeaTraceNetworkConnect {
+        let text = target.trimmingCharacters(in: .whitespaces)
         let parts = text.split(separator: " ", maxSplits: 1).map(String.init)
         let head = parts.first ?? ""
         let rest = parts.count > 1 ? parts[1] : nil
         let family: HydrangeaTraceNetworkConnect.Family
         var address: String?
-        var port: Int? = event.port.map(Int.init)
+        var port: Int? = eventPort.map(Int.init)
         switch head {
         case "tcp4":
             family = .tcp4
@@ -340,6 +348,113 @@ public final class LeaseGuestTraceTap: @unchecked Sendable {
         else { scope = .unknown }
         return HydrangeaTraceNetworkConnect(
             family: .known(family), address: address, port: port,
-            hostname: event.resolution?.hostname, scope: .known(scope))
+            hostname: hostname, scope: .known(scope))
+    }
+}
+
+// MARK: Launcher-observed guests
+
+/// What the grantor's own launcher (or, later, a guest agent) saw of a leased guest that has no
+/// gate: a VM. It is a pure value, so the lease fake mesh drives the tap without a VM.
+///
+/// Everything a source reports is positive evidence of source `shell`, never `kernel`: the
+/// launcher sees the commands it starts and what a guest agent tells it, and cannot show that
+/// nothing else happened. What a source can prove is declared by its `environment`.
+public enum LeaseGuestObservation: Sendable, Equatable {
+    /// A leased command began. The trace records a command by its completion, so a start is
+    /// announced for the source's own ordering and maps to no event.
+    case execStarted(id: String, argv: [String], cwd: String, atMs: UInt64? = nil)
+    case execExited(
+        id: String, argv: [String], cwd: String, exitCode: Int, durationMs: Int? = nil,
+        atMs: UInt64? = nil)
+    /// A write the source saw: a redirect target a guest agent reported, say.
+    case fileWrite(path: String, atMs: UInt64? = nil)
+    /// A connect, formatted as the gate formats it (`tcp4 1.2.3.4:443`).
+    case connect(target: String, port: UInt32? = nil, atMs: UInt64? = nil)
+    /// The source's coverage and roots. Remembered, and sent ahead of the guest's next events.
+    case environment(HydrangeaTraceEnvironment)
+}
+
+extension LeaseGuestTraceTap {
+    /// The environment of a guest only its launcher observes: the shell facet and no other, so a
+    /// write the launcher saw is a positive fact but silence is never read as "nothing happened".
+    /// B7 therefore still asks about the network and the writes outside the checkout.
+    public static func launcherEnvironment(
+        for workspace: LeaseHostedWorkspace, named name: String
+    ) -> HydrangeaTraceEnvironment {
+        HydrangeaTraceEnvironment(
+            environment: workspace.environment(named: name), coverage: .shellOnly,
+            gate: "launcher: shell only",
+            roots: workspace.guestWorktree.map { [.init(path: $0, scope: .known(.worktree))] } ?? [])
+    }
+
+    /// `guest` now serves `workspace`'s lease. A VM has no gate, so its launcher-level environment
+    /// is declared at once; a container's comes from its gate (`ingest(environment:forContainer:)`).
+    public func host(guest name: String, as workspace: LeaseHostedWorkspace) {
+        host(container: name, as: workspace)
+        switch workspace.workspaceClass {
+        case .linuxVM, .macOSVM:
+            ingest(environment: Self.launcherEnvironment(for: workspace, named: name), forContainer: name)
+        case .host, .sessionContainer, .controlContainer, .scratchContainer:
+            break
+        }
+    }
+
+    /// A launcher's or guest agent's observations of `guest`, in order. The events go to the lease
+    /// feed under the lease's owner, with the guest's `environment` ahead of them; the coverage on
+    /// each is the one the guest declared (shell only when it declared none). False when `guest`
+    /// hosts no lease: the observations are not the host's to file.
+    @discardableResult
+    public func ingest(observations: [LeaseGuestObservation], forGuest guest: String) -> Bool {
+        guard let workspace = hostedWorkspace(container: guest) else { return false }
+        var events: [HydrangeaTraceEvent] = []
+        for observation in observations {
+            if case .environment(let environment) = observation {
+                ingest(environment: environment, forContainer: guest)
+                continue
+            }
+            let coverage = lock.withLock { environments[guest]?.0.coverage } ?? .shellOnly
+            if let event = Self.traceEvent(
+                observation, named: guest, workspace: workspace, host: observer(),
+                fallbackMs: nowMs(), coverage: coverage)
+            {
+                events.append(event)
+            }
+        }
+        if !events.isEmpty { send(name: guest, workspace: workspace, events: events) }
+        return true
+    }
+
+    /// The trace event of one observation; nil for a start and for an `environment`.
+    static func traceEvent(
+        _ observation: LeaseGuestObservation, named name: String, workspace: LeaseHostedWorkspace,
+        host: String, fallbackMs: UInt64, coverage: HydrangeaTraceCoverage
+    ) -> HydrangeaTraceEvent? {
+        let body: HydrangeaTraceBody
+        let atMs: UInt64?
+        switch observation {
+        case .execStarted, .environment:
+            return nil
+        case .execExited(let id, let argv, let cwd, let exitCode, let durationMs, let at):
+            body = .shellCommand(HydrangeaTraceShellCommand(
+                argv: argv, cwd: cwd, exitCode: exitCode, durationMs: durationMs,
+                shellID: "launcher:\(id)"))
+            atMs = at
+        case .fileWrite(let path, let at):
+            body = .fileWrite(HydrangeaTraceFileWrite(
+                path: path, op: .known(.redirect),
+                scope: .known(fileScope(path: path, worktree: workspace.guestWorktree))))
+            atMs = at
+        case .connect(let target, let port, let at):
+            body = .networkConnect(connect(target: target, port: port, hostname: nil))
+            atMs = at
+        }
+        return HydrangeaTraceEvent(
+            seq: 0, generation: 0, atMs: atMs ?? fallbackMs, sessionID: workspace.owner,
+            attribution: HydrangeaTraceAttribution(
+                turn: nil, step: unplaced, host: host,
+                environment: workspace.environment(named: name), source: .known(.shell),
+                coverage: coverage),
+            body: body)
     }
 }

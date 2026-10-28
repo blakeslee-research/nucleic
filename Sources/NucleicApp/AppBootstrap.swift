@@ -25,6 +25,7 @@ enum AppBootstrap {
         })
         CPURunawayReporter.shared.start(watcherCounts: { AppStore.treeWatchDiagnosticsLine() })
         MainThreadSaturationReporter.shared.start()
+        ProcessFootprintReporter.shared.start(queues: { await store.hydrangeaQueueDiagnostics() })
         Task { await hydrate(store: store) }
     }
 

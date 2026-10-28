@@ -228,12 +228,16 @@ public extension HydrangeaNode {
     /// Removes the aside copies of `paths`, and the stamp directories that held only them.
     internal static func removeAsideCopies(root: URL, paths: Set<String>) {
         let fm = FileManager.default
+        // `contentsOfDirectory` may hand back the symlink-resolved form of `root` (`/private/var`
+        // for `/var` on macOS), so the climb compares resolved paths, never lengths.
+        let resolvedRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
         for path in paths {
             for copy in asideCopies(root: root, path: path) {
                 try? fm.removeItem(at: copy)
                 // Empty folders up to (not including) the namespace root.
                 var parent = copy.deletingLastPathComponent()
-                while parent.path.count > root.path.count,
+                while parent.resolvingSymlinksInPath().standardizedFileURL.path.hasPrefix(
+                        resolvedRoot + "/"),
                     (try? fm.contentsOfDirectory(atPath: parent.path))?.isEmpty == true
                 {
                     try? fm.removeItem(at: parent)
@@ -535,17 +539,8 @@ extension HydrangeaNode {
         return ImplicitPathLocks(
             port: port, now: { clock.now() },
             park: { paths in
-                // "Captured and parked": the local version is copied beside the convergence state,
-                // and the path stays out of the lane until its lock is granted.
-                let stamp = Int(clock.now().timeIntervalSince1970 * 1000)
-                for path in paths.sorted() {
-                    let source = URL(fileURLWithPath: rootPath).appendingPathComponent(path)
-                    let target = parkedRoot.appendingPathComponent("\(stamp)", isDirectory: true)
-                        .appendingPathComponent(path)
-                    try? FileManager.default.createDirectory(
-                        at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    try? FileManager.default.copyItem(at: source, to: target)
-                }
+                // The path stays out of the lane until its lock is granted (D14: the parked set
+                // is in `parked.json`, so it stays out across a restart too).
                 log.append(
                     subsystem: .durability,
                     message: "convergence: parked \(paths.count) edit(s) waiting on another holder's lock",
@@ -555,6 +550,61 @@ extension HydrangeaNode {
                 // Granted (the edit streams) or discarded: the aside copies no longer stand for
                 // a waiting edit.
                 HydrangeaNode.removeAsideCopies(root: parkedRoot, paths: paths)
-            })
+            },
+            aside: { paths in
+                // "Captured and parked": each local version is copied beside the convergence state
+                // by the verified pre-image writer. A copy that cannot be verified does not stop
+                // the parking (withholding destroys nothing here), but it is logged and kept on
+                // the record.
+                let tree = URL(fileURLWithPath: rootPath)
+                var found: [String: ParkedAside] = [:]
+                for path in paths.sorted() {
+                    do {
+                        let record = try LaneBackup.preserve(
+                            path: path, from: tree, into: parkedRoot, opSeq: 0, now: clock.now())
+                        found[path] = ParkedAside(location: record.location, localDigest: record.digest)
+                    } catch LaneBackupError.unreadable(let code) where code == ENOENT || code == ENOTDIR {
+                        // The edit deleted the path: there is no version to keep.
+                        found[path] = ParkedAside()
+                    } catch {
+                        found[path] = ParkedAside(failure: "\(error)")
+                        log.append(
+                            subsystem: .durability,
+                            message: "convergence: parked edit of \(path) has no verified aside copy: \(error)",
+                            at: clock.now())
+                    }
+                }
+                return found
+            },
+            localVersion: { path in
+                // A restart compares the checkout with the lane's version the way the capture reads
+                // a file: the content digest, a symlink's by its target, and the executable bit.
+                let full = URL(fileURLWithPath: rootPath).appendingPathComponent(path).path
+                let files = LiveLaneFileSystem()
+                do {
+                    let status = try files.lstat(full)
+                    switch status.kind {
+                    case .symlink:
+                        let target = try files.readlink(full)
+                        return .present(
+                            digest: HydrangeaLaneKey.digest(Data(target.utf8)), executable: false,
+                            symlink: true)
+                    case .regular:
+                        if status.dataless { return .unreadable }
+                        return .present(
+                            digest: try LaneBackup.digest(of: full, fileSystem: files),
+                            executable: status.permissions & 0o111 != 0, symlink: false)
+                    case .directory, .other:
+                        return .unreadable
+                    }
+                } catch let error as LaneFileError where error.code == ENOENT || error.code == ENOTDIR {
+                    return .absent
+                } catch let error as LaneBackupError where error.errno == ENOENT || error.errno == ENOTDIR {
+                    return .absent
+                } catch {
+                    return .unreadable
+                }
+            },
+            store: ParkedEditStore(directory: parkedRoot))
     }
 }

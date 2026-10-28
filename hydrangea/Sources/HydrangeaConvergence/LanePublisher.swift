@@ -15,6 +15,11 @@ public struct LanePublisherStats: Sendable, Equatable {
     /// Trace tail frames sent to standbys (B5 lane tail), and the events they carried.
     public var traceTailFrames = 0
     public var traceTailEvents = 0
+    /// Resets of a parked follower that fell behind what the ring can replay (counted in
+    /// `resets` too).
+    public var budgetResets = 0
+    /// Frames the admission seam refused; the follower stayed parked where it was.
+    public var admissionsRefused = 0
 
     public init() {}
 }
@@ -58,6 +63,26 @@ struct LaneChunkLedger: Sendable {
 public struct LanePublisher: Sendable {
     public static let keepaliveInterval: TimeInterval = 5
 
+    /// Whether `peer` may be sent a frame of about `estimatedBytes` now; the node reserves the
+    /// bytes on the peer's budget when it says yes. Asked once per frame, before the frame is
+    /// sealed: a no produces nothing and moves nothing, and the follower stays parked where it
+    /// was until a later `catchUp`.
+    public typealias Admission = (_ peer: String, _ estimatedBytes: Int) -> Bool
+
+    /// What a batch frame's estimate adds to its payload: envelope, frame header, JSON slack.
+    public static let frameOverheadEstimate = 64 * 1024
+    /// What a frame without sealed ops (events, a revert) adds to its measured payload.
+    public static let unsealedFrameOverheadEstimate = 4 * 1024
+    /// Missing chunk IDs one follower may have queued; more are dropped, and a later ack names
+    /// them again.
+    public static let maxQueuedMissingChunks = 262_144
+    /// Fences owed to one follower that is not caught up; the oldest give way.
+    public static let maxOwedFences = 64
+
+    /// Per follower, everything not yet produced is derived on demand by `catchUp`, in this
+    /// order: the parts of a reset, then the chunks its acks named missing, then the ring's ops
+    /// after `producedOpSeq` with the fences owed to it at their cut. Captures made while it is
+    /// parked are not queued for it: it takes them from the ring later, coalesced, in opSeq order.
     public struct Follower: Sendable {
         public let peer: String
         public var role: LaneFollowRole
@@ -72,7 +97,119 @@ public struct LanePublisher: Sendable {
         public var transcript: LaneTranscriptCursor?
         /// What a standby was last sent of the session's open trace tail; nil before the first.
         public var traceTail: LaneTraceTail.Position?
+        /// The last op produced for this follower (handed to the node to send). It trails the
+        /// ring's tip while the follower is parked.
+        public internal(set) var producedOpSeq: UInt64 = 0
         var sent = LaneChunkLedger()
+        /// The reset whose parts are still to go out, one admitted frame at a time.
+        var pendingReset: PendingReset?
+        /// The frame that carried the newest reset's last part: an ack from before it speaks of
+        /// the tree the reset replaced.
+        var resetLastFrameSeq: UInt64?
+        var missing = MissingChunks()
+        var inFlight = ChunksInFlight()
+        var owedFences: [OwedFence] = []
+
+        /// Whether a part of a reset is still to go out.
+        public var isResetting: Bool { pendingReset != nil }
+        /// Chunks its acks named missing and that were not resent yet.
+        public var queuedMissingChunks: Int { missing.count }
+        /// Fences recorded for it and not yet produced.
+        public var owedFenceCount: Int { owedFences.count }
+    }
+
+    /// A reset in progress: the shadow's listing as it stood at `reset.opSeq`, in parts under the
+    /// frame cap. `next` is the first part not yet produced.
+    struct PendingReset: Sendable {
+        var reset: LaneReset
+        var treeID: String
+        var base: String?
+        var parts: [[String: LaneEntry]]
+        /// Each part's estimated plaintext size, for its admission.
+        var sizes: [Int]
+        var next = 0
+    }
+
+    /// A step fence recorded for a follower that was not caught up when it was cut, produced
+    /// when the follower's ops reach `laneOpSeq`.
+    struct OwedFence: Sendable {
+        var laneOpSeq: UInt64
+        var transcriptSeq: UInt64?
+        var checkpoint: AgentStepCheckpoint?
+        var nativeCut: NativeCut?
+        /// The owner's tree ID at the cut, not when the fence finally goes out.
+        var treeID: String
+    }
+
+    /// The chunk IDs a follower named missing, oldest first, without repeats and bounded.
+    struct MissingChunks: Sendable {
+        private var order: [String] = []
+        private var head = 0
+        private var members = Set<String>()
+
+        var isEmpty: Bool { members.isEmpty }
+        var count: Int { members.count }
+        var pending: ArraySlice<String> { order[head...] }
+
+        func contains(_ id: String) -> Bool { members.contains(id) }
+
+        /// False when the queue is full: the ID is dropped, for a later ack to name again.
+        mutating func append(_ id: String) -> Bool {
+            guard members.count < LanePublisher.maxQueuedMissingChunks else { return false }
+            if members.insert(id).inserted { order.append(id) }
+            return true
+        }
+
+        mutating func removeFirst(_ count: Int) {
+            let end = min(head + count, order.count)
+            for id in order[head..<end] { members.remove(id) }
+            head = end
+            if head >= 4_096, head * 2 >= order.count {
+                order.removeFirst(head)
+                head = 0
+            }
+        }
+
+        mutating func removeAll() {
+            order.removeAll()
+            head = 0
+            members.removeAll()
+        }
+    }
+
+    /// The chunks of frames produced for a follower that its acks have not reached yet: an ack
+    /// older than the frame that carries a chunk cannot mean that chunk was lost.
+    struct ChunksInFlight: Sendable {
+        private var frames: [(frameSeq: UInt64, ids: [String])] = []
+        private var head = 0
+        private var sentAt: [String: UInt64] = [:]
+
+        func isInFlight(_ id: String, after frameSeq: UInt64) -> Bool {
+            (sentAt[id] ?? 0) > frameSeq
+        }
+
+        mutating func note(_ ids: [String], frameSeq: UInt64) {
+            guard !ids.isEmpty else { return }
+            frames.append((frameSeq, ids))
+            for id in ids { sentAt[id] = frameSeq }
+            while sentAt.count > LanePublisher.maxQueuedMissingChunks, head < frames.count {
+                dropFirst()
+            }
+        }
+
+        mutating func acked(through frameSeq: UInt64) {
+            while head < frames.count, frames[head].frameSeq <= frameSeq { dropFirst() }
+            if head >= 1_024, head * 2 >= frames.count {
+                frames.removeFirst(head)
+                head = 0
+            }
+        }
+
+        private mutating func dropFirst() {
+            let frame = frames[head]
+            head += 1
+            for id in frame.ids where sentAt[id] == frame.frameSeq { sentAt[id] = nil }
+        }
     }
 
     /// Events per frame: bounds a frame however many events a busy turn appends at once.
@@ -116,9 +253,26 @@ public struct LanePublisher: Sendable {
     }
     public var treeID: String { capturer.treeID }
 
-    /// Sets the shadow from the tree without emitting ops: a new epoch's starting point.
-    public mutating func seed(_ listing: LaneListing) {
-        capturer.seed(listing)
+    /// Sets the shadow from the tree without emitting ops: a new epoch's starting point. A
+    /// degraded listing is refused (`LaneCapturer.seed`), and the shadow left as it was.
+    /// `retaining` names the paths whose edit is parked and the lane's entry for each (nil: a file
+    /// only the edit created); see `LaneCapturer.seed`.
+    @discardableResult
+    public mutating func seed(
+        _ listing: LaneListing, retaining: [String: LaneEntry?] = [:]
+    ) -> LaneSeedOutcome {
+        capturer.seed(listing, retaining: retaining)
+    }
+
+    /// Whether the owner cannot vouch for its whole tree: the last listing was degraded, or some
+    /// path is uncertain. Nothing is removed on its account; the node logs and counts it.
+    public var isDegraded: Bool { degradedReason != nil }
+
+    /// Why `isDegraded`, or nil.
+    public var degradedReason: String? {
+        if let reason = capturer.degradedReason { return reason }
+        guard let first = capturer.uncertain.min() else { return nil }
+        return "\(capturer.uncertain.count) uncertain paths (first \(first))"
     }
 
     /// Paths this host's own lane follower just wrote (digest) or removed (nil) in the tree this
@@ -132,10 +286,13 @@ public struct LanePublisher: Sendable {
 
     // MARK: - Attach
 
-    /// A follower attached, or attached again. A cursor the ring still reaches is replayed;
-    /// anything else (no cursor, another epoch, fell out of the ring) is reset.
+    /// A follower attached, or attached again. A cursor the ring still reaches resumes there:
+    /// the follower is produced through its cursor, and the replay runs through `catchUp` under
+    /// `admit` (a header alone when nothing was admitted or nothing is left). Anything else (no
+    /// cursor, another epoch, fell out of the ring) is reset, its parts admitted the same way.
     public mutating func attach(
-        peer: String, request: LaneFollowRequest, now: Date
+        peer: String, request: LaneFollowRequest, now: Date,
+        admit: Admission = { _, _ in true }
     ) -> [LaneFrame] {
         var follower = Follower(
             peer: peer, role: request.role.effective, wantsCheckpoints: request.wantsCheckpoints,
@@ -143,95 +300,111 @@ public struct LanePublisher: Sendable {
         // Frame numbering continues across re-attaches, so a follower can tell old from new.
         follower.frameSeq = followers[peer]?.frameSeq ?? 0
         if follower.role == .standby { follower.transcript = request.transcript }
-        followers[peer] = follower
         if let cursor = request.cursor, log.canReplay(from: cursor),
             let records = log.records(after: cursor.opSeq)
         {
             stats.cursorResumes += 1
-            followers[peer]?.ackedOpSeq = cursor.opSeq
-            var chunks: [String: Data] = [:]
-            for id in Set(records.flatMap(\.op.chunkIDs)) {
-                if let bytes = log.chunk(id) ?? capturer.chunkBytes(id) { chunks[id] = bytes }
-            }
-            let frames = frames(for: peer, records: records, chunks: chunks, now: now)
+            follower.ackedOpSeq = cursor.opSeq
+            follower.producedOpSeq = cursor.opSeq
             // A follower at a replayable cursor applied every op before it, so it holds the
             // chunks of every path the replay does not touch; a lost one is named in an ack.
-            for entry in capturer.entries.values {
-                for id in entry.chunks ?? [] { followers[peer]?.sent.insert(id) }
+            let touched = Set(records.flatMap(\.op.paths))
+            for (path, entry) in capturer.entries where !touched.contains(path) {
+                for id in entry.chunks ?? [] { follower.sent.insert(id) }
             }
+            followers[peer] = follower
+            let frames = catchUp(peer: peer, now: now, admit: admit)
             return frames.isEmpty ? [header(for: peer, now: now)] : frames
         }
-        return reset(peer: peer, now: now)
+        followers[peer] = follower
+        return reset(peer: peer, now: now, admit: admit)
     }
 
     public mutating func detach(peer: String) {
         followers[peer] = nil
     }
 
-    /// Sends `peer` a reset: the shadow's listing at the ring's tip, split across frames under
-    /// the cap. No chunk bytes travel with it; the follower names what its cache lacks.
-    public mutating func reset(peer: String, now: Date) -> [LaneFrame] {
+    /// Resets `peer`: the shadow's listing at the ring's tip, split across frames under the cap
+    /// and produced lazily, one admitted part at a time (`catchUp`); no op goes to it until the
+    /// last part is out. No chunk bytes travel with it; the follower names what its cache lacks.
+    /// An uncertain path goes without its chunk list (digest only), so the follower keeps the
+    /// bytes it has rather than ask for ones the owner may not be able to read.
+    public mutating func reset(
+        peer: String, now: Date, admit: Admission = { _, _ in true }
+    ) -> [LaneFrame] {
         guard followers[peer] != nil else { return [] }
+        beginReset(peer)
+        return catchUp(peer: peer, now: now, admit: admit)
+    }
+
+    private mutating func beginReset(_ peer: String) {
         stats.resets += 1
         followers[peer]?.sent.removeAll()
-        followers[peer]?.resetOpSeq = log.lastOpSeq
-        let entries = capturer.entries
+        followers[peer]?.missing.removeAll()
+        let pending = resetSnapshot()
+        followers[peer]?.resetOpSeq = pending.reset.opSeq
+        followers[peer]?.pendingReset = pending
+    }
+
+    /// The shadow's listing at the ring's tip, in parts.
+    private func resetSnapshot() -> PendingReset {
+        var entries = capturer.entries
+        for path in capturer.uncertain { entries[path]?.chunks = nil }
         let treeID = LaneEntry.treeID(entries)
         let reset = LaneReset(
             manifestID: treeID, writerDeviceID: writerDeviceID, opSeq: log.lastOpSeq,
             base: capturer.base)
         var parts: [[String: LaneEntry]] = [[:]]
-        var size = 0
+        var sizes = [0]
         for path in entries.keys.sorted() {
             let entry = entries[path]!
             let cost = 200 + path.utf8.count + (entry.chunks?.count ?? 0) * 70
-            if size + cost > LaneSealer.plaintextBudget, !parts[parts.count - 1].isEmpty {
+            if sizes[sizes.count - 1] + cost > LaneSealer.plaintextBudget,
+                !parts[parts.count - 1].isEmpty
+            {
                 parts.append([:])
-                size = 0
+                sizes.append(0)
             }
             parts[parts.count - 1][path] = entry
-            size += cost
+            sizes[sizes.count - 1] += cost
         }
-        var frames: [LaneFrame] = []
-        for (index, part) in parts.enumerated() {
-            let batch = LaneBatch(snapshot: LaneSnapshotPart(
-                entries: part, base: capturer.base, part: index, last: index == parts.count - 1,
-                treeID: treeID))
-            guard let frame = frame(
-                for: peer, batch: batch, reset: index == 0 ? reset : nil, now: now)
-            else { return [] }
-            frames.append(frame)
-        }
-        return frames
+        return PendingReset(
+            reset: reset, treeID: treeID, base: capturer.base, parts: parts, sizes: sizes)
     }
 
     // MARK: - Publish
 
-    /// Captures `listing`'s scope and fans the ops out to every caught-up follower. Returns the
-    /// frames per peer; empty when nothing really changed.
+    /// Captures `listing`'s scope into the ring, then catches every follower up under `admit`.
+    /// Returns the frames per peer (empty for a parked one); empty when nothing really changed.
     public mutating func publish(
-        _ listing: LaneListing, withholding: Set<String> = [], now: Date
+        _ listing: LaneListing, withholding: Set<String> = [], now: Date,
+        admit: Admission = { _, _ in true }
     ) -> [String: [LaneFrame]] {
         let capture = capturer.capture(listing, withholding: withholding)
         guard !capture.isEmpty else { return [:] }
         let records = log.append(capture.ops, newChunks: capture.newChunks)
+        let fresh = Fresh(records: records, chunks: capture.chunks)
         var out: [String: [LaneFrame]] = [:]
         for peer in followers.keys.sorted() {
-            out[peer] = frames(for: peer, records: records, chunks: capture.chunks, now: now)
+            out[peer] = catchUp(peer: peer, now: now, fresh: fresh, admit: admit)
         }
         return out
     }
 
     /// Ops that are not a tree diff (the native resume file's appends and resets): logged in the
-    /// ring like any capture, so a cursor replay carries them, and fanned out to every follower.
+    /// ring like any capture, so a cursor replay carries them, then every follower is caught up
+    /// under `admit`. The node paces how much it reads for them across all followers alike
+    /// (one native tail for all, restarted on any reset), so it should poll only when no
+    /// follower `isParked`.
     public mutating func publish(
-        ops: [LaneOp], now: Date
+        ops: [LaneOp], now: Date, admit: Admission = { _, _ in true }
     ) -> [String: [LaneFrame]] {
         guard !ops.isEmpty else { return [:] }
         let records = log.append(ops)
+        let fresh = Fresh(records: records, chunks: [:])
         var out: [String: [LaneFrame]] = [:]
         for peer in followers.keys.sorted() {
-            out[peer] = frames(for: peer, records: records, chunks: [:], now: now)
+            out[peer] = catchUp(peer: peer, now: now, fresh: fresh, admit: admit)
         }
         return out
     }
@@ -245,17 +418,22 @@ public struct LanePublisher: Sendable {
 
     /// Transcript frames for `peer`: a revert first when the owner's revert epoch is not the one
     /// the follower holds (it truncates to `revert.throughSeq`, then takes the events after it),
-    /// then `events` in frames of at most `maxEventsPerFrame`. Moves the follower's position to
-    /// the last event sent.
+    /// then `events` in frames of at most `maxEventsPerFrame`, each admitted at its measured size
+    /// before it is produced; the first refusal ends the run. Moves the follower's position to
+    /// the last event sent, so what was refused goes on a later call from there.
     public mutating func transcriptFrames(
-        for peer: String, events: [AgentEvent], revert: LaneTranscriptRevert?, now: Date
+        for peer: String, events: [AgentEvent], revert: LaneTranscriptRevert?, now: Date,
+        admit: Admission = { _, _ in true }
     ) -> [LaneFrame] {
         guard let cursor = followers[peer]?.transcript else { return [] }
         var frames: [LaneFrame] = []
         var held = cursor.afterSeq
         var epoch = cursor.revertEpoch
         if let revert {
-            guard let frame = frame(for: peer, batch: nil, revert: revert, now: now) else { return [] }
+            let estimate = Self.unsealedFrameOverheadEstimate + Self.encodedSize(revert)
+            guard admitted(peer, estimate, admit),
+                let frame = frame(for: peer, batch: nil, revert: revert, now: now)
+            else { return [] }
             frames.append(frame)
             held = min(held, revert.throughSeq)
             epoch = revert.revertEpoch
@@ -264,8 +442,11 @@ public struct LanePublisher: Sendable {
         var start = 0
         while start < fresh.count {
             let slice = Array(fresh[start..<min(start + Self.maxEventsPerFrame, fresh.count)])
+            let estimate = Self.unsealedFrameOverheadEstimate + Self.encodedSize(slice)
+            guard admitted(peer, estimate, admit),
+                let frame = frame(for: peer, batch: nil, events: slice, now: now)
+            else { break }
             start += slice.count
-            guard let frame = frame(for: peer, batch: nil, events: slice, now: now) else { break }
             frames.append(frame)
             held = slice.last?.seq ?? held
         }
@@ -301,67 +482,366 @@ public struct LanePublisher: Sendable {
         return out
     }
 
-    /// A step fence (B5 §3.5): call after a `publish` that flushed the tree, so every op up to the
-    /// cut has already gone out. One frame per follower carries the cut's lane position, the
-    /// transcript position, the checkpoint or native cut (for followers that want them), and the
-    /// owner's tree ID for the drift check.
+    /// A step fence (B5 §3.5): call after a `publish` that flushed the tree. One frame per
+    /// follower carries the cut's lane position, the transcript position, the checkpoint or
+    /// native cut (for followers that want them), and the owner's tree ID at the cut for the
+    /// drift check. A caught-up follower gets it at once (if admitted); for any other it is owed,
+    /// and produced exactly when its ops reach the cut (right after a reset's last part, for a
+    /// cut at or below the reset). Only the newest `maxOwedFences` are kept owed.
     public mutating func fence(
         stepIndex: Int?, transcriptSeq: UInt64?, checkpoint: AgentStepCheckpoint?,
-        nativeCut: NativeCut?, now: Date
+        nativeCut: NativeCut?, now: Date, admit: Admission = { _, _ in true }
     ) -> [String: [LaneFrame]] {
         stats.fences += 1
+        let owed = OwedFence(
+            laneOpSeq: log.lastOpSeq, transcriptSeq: transcriptSeq, checkpoint: checkpoint,
+            nativeCut: nativeCut, treeID: capturer.treeID)
         var out: [String: [LaneFrame]] = [:]
-        let batch = LaneBatch(treeID: capturer.treeID)
         for peer in followers.keys.sorted() {
-            let wants = followers[peer]!.wantsCheckpoints
-            if let frame = frame(
-                for: peer, batch: batch, checkpoint: wants ? checkpoint : nil,
-                nativeCut: wants ? nativeCut : nil, checkpointLaneOpSeq: log.lastOpSeq,
-                checkpointTranscriptSeq: transcriptSeq, now: now)
-            {
-                out[peer] = [frame]
+            followers[peer]?.owedFences.append(owed)
+            if let count = followers[peer]?.owedFences.count, count > Self.maxOwedFences {
+                followers[peer]?.owedFences.removeFirst(count - Self.maxOwedFences)
             }
+            let frames = catchUp(peer: peer, now: now, admit: admit)
+            if !frames.isEmpty { out[peer] = frames }
         }
         return out
     }
 
     // MARK: - Acks
 
-    /// A follower's ack: its cursor, and chunks its cache lacks. Missing chunks are resent from
-    /// the ring or re-read from the tree; one that no longer exists anywhere resets the follower.
-    public mutating func receive(_ ack: LaneAck, from peer: String, now: Date) -> [LaneFrame] {
+    /// A follower's ack: its cursor, and chunks its cache lacks. A missing chunk is queued for
+    /// resending (once: one already queued, or in a frame the ack predates, is not queued
+    /// again), and goes out from `catchUp`, read from the ring or re-read from the tree one
+    /// admitted batch at a time; one that no longer exists anywhere resets the follower. Returns
+    /// what `catchUp` admits now, so an ack is also what moves a parked follower on.
+    public mutating func receive(
+        _ ack: LaneAck, from peer: String, now: Date, admit: Admission = { _, _ in true }
+    ) -> [LaneFrame] {
         guard var follower = followers[peer], ack.epoch == log.epoch else { return [] }
         follower.ackedOpSeq = max(follower.ackedOpSeq, ack.appliedOpSeq)
-        followers[peer] = follower
-        if ack.missingChunks.isEmpty {
+        follower.inFlight.acked(through: ack.frameSeq)
+        // An ack from before the newest reset's last part speaks of the tree it replaced.
+        let current = follower.pendingReset == nil
+            && follower.resetLastFrameSeq.map { ack.frameSeq >= $0 } ?? true
+        if current, ack.missingChunks.isEmpty {
             if let resetOpSeq = follower.resetOpSeq, ack.appliedOpSeq >= resetOpSeq {
                 // The listing applied: the follower holds every chunk it names.
-                followers[peer]?.resetOpSeq = nil
+                follower.resetOpSeq = nil
                 for entry in capturer.entries.values {
-                    for id in entry.chunks ?? [] { followers[peer]?.sent.insert(id) }
+                    for id in entry.chunks ?? [] { follower.sent.insert(id) }
                 }
             }
-            return []
-        }
-        var chunks: [String: Data] = [:]
-        for id in ack.missingChunks {
-            guard let bytes = log.chunk(id) ?? capturer.chunkBytes(id) else {
-                return reset(peer: peer, now: now)
+        } else if current {
+            for id in ack.missingChunks
+            where !follower.missing.contains(id)
+                && !follower.inFlight.isInFlight(id, after: ack.frameSeq)
+            {
+                // Full: the rest is dropped, and named again by a later ack.
+                guard follower.missing.append(id) else { break }
             }
-            chunks[id] = bytes
         }
-        return frames(for: peer, records: [], chunks: chunks, now: now, force: true)
+        followers[peer] = follower
+        return catchUp(peer: peer, now: now, admit: admit)
+    }
+
+    // MARK: - Catch-up
+
+    /// Whether `peer` has anything left to produce: a reset part, missing chunks, ops past
+    /// `producedOpSeq`, or an owed fence. The node runs `catchUp` for it once its budget frees.
+    public func isParked(_ peer: String) -> Bool {
+        guard let follower = followers[peer] else { return false }
+        return follower.pendingReset != nil || !follower.missing.isEmpty
+            || follower.producedOpSeq < log.lastOpSeq || !follower.owedFences.isEmpty
+    }
+
+    /// Every follower that `isParked`, in peer order.
+    public var parkedPeers: [String] { followers.keys.sorted().filter(isParked) }
+
+    /// Produces what `peer` is owed, in order, for as long as `admit` says yes: the parts of a
+    /// pending reset, then the chunks its acks named missing, then the ring's ops after
+    /// `producedOpSeq`, with each owed fence right after the op at its cut. A follower behind
+    /// what the ring can replay (evicted, or past an op too big to keep) is reset, explicitly
+    /// (`stats.budgetResets`). The first refusal stops it, leaving everything else for a later
+    /// call.
+    public mutating func catchUp(
+        peer: String, now: Date, admit: Admission = { _, _ in true }
+    ) -> [LaneFrame] {
+        catchUp(peer: peer, now: now, fresh: nil, admit: admit)
+    }
+
+    /// The records a `publish` just appended and the bytes its capture read: a follower caught up
+    /// to just before them takes them from here even when the ring already evicted some.
+    private struct Fresh {
+        var records: [LaneOpRecord]
+        var chunks: [String: Data]
+    }
+
+    private enum Step {
+        /// Frames produced; there may be more.
+        case frames([LaneFrame])
+        /// State moved without a frame (a reset begun, unreadable chunks dropped).
+        case progressed
+        /// Admission refused (or nothing could be produced): stop, after these frames.
+        case stopped([LaneFrame])
+    }
+
+    private mutating func catchUp(
+        peer: String, now: Date, fresh: Fresh?, admit: Admission
+    ) -> [LaneFrame] {
+        var out: [LaneFrame] = []
+        var window: [LaneOpRecord] = []
+        while let follower = followers[peer] {
+            let step: Step
+            if follower.pendingReset != nil {
+                step = resetPart(peer, now: now, admit: admit)
+            } else if !follower.missing.isEmpty {
+                step = missingChunks(peer, now: now, fresh: fresh, admit: admit)
+            } else if let fence = follower.owedFences.first,
+                fence.laneOpSeq <= follower.producedOpSeq
+            {
+                step = owedFence(peer, now: now, admit: admit)
+            } else if follower.producedOpSeq < log.lastOpSeq {
+                step = records(peer, now: now, fresh: fresh, window: &window, admit: admit)
+            } else {
+                break
+            }
+            switch step {
+            case .frames(let frames): out += frames
+            case .progressed: continue
+            case .stopped(let frames):
+                out += frames
+                return out
+            }
+        }
+        return out
+    }
+
+    /// The next part of `peer`'s pending reset. A reset none of whose parts went out yet starts
+    /// over from the tip, so the ops captured since need no replay.
+    private mutating func resetPart(_ peer: String, now: Date, admit: Admission) -> Step {
+        guard var pending = followers[peer]?.pendingReset else { return .progressed }
+        if pending.next == 0, pending.reset.opSeq != log.lastOpSeq {
+            pending = resetSnapshot()
+            followers[peer]?.resetOpSeq = pending.reset.opSeq
+            followers[peer]?.pendingReset = pending
+        }
+        let index = pending.next
+        let last = index == pending.parts.count - 1
+        let batch = LaneBatch(snapshot: LaneSnapshotPart(
+            entries: pending.parts[index], base: pending.base, part: index, last: last,
+            treeID: pending.treeID))
+        guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit),
+            let frame = frame(
+                for: peer, batch: batch, reset: index == 0 ? pending.reset : nil, now: now)
+        else { return .stopped([]) }
+        if last {
+            followers[peer]?.pendingReset = nil
+            followers[peer]?.producedOpSeq = pending.reset.opSeq
+            followers[peer]?.resetLastFrameSeq = frame.frameSeq
+        } else {
+            pending.next += 1
+            followers[peer]?.pendingReset = pending
+        }
+        return .frames([frame])
+    }
+
+    /// One admitted batch of the chunks `peer` named missing, oldest first. These go whatever
+    /// the ledger says: the follower just said it lacks them.
+    private mutating func missingChunks(
+        _ peer: String, now: Date, fresh: Fresh?, admit: Admission
+    ) -> Step {
+        guard let follower = followers[peer] else { return .stopped([]) }
+        var chunks: [String: Data] = [:]
+        var bytes = 0
+        var consumed = 0
+        for id in follower.missing.pending {
+            guard let data = chunkData(id, fresh: fresh) else {
+                // An uncertain path's chunk: a reset would leave it out again, and loop. The
+                // follower keeps what it has until the path reads.
+                if capturer.isUncertain(chunk: id) {
+                    consumed += 1
+                    continue
+                }
+                beginReset(peer)
+                return .progressed
+            }
+            let cost = Self.chunkCost(id, data)
+            if bytes + cost > LaneSealer.plaintextBudget, !chunks.isEmpty { break }
+            chunks[id] = data
+            bytes += cost
+            consumed += 1
+        }
+        guard !chunks.isEmpty else {
+            followers[peer]?.missing.removeFirst(consumed)
+            return .progressed
+        }
+        let batch = LaneBatch(chunks: chunks)
+        guard admitted(peer, Self.estimate(batch), admit),
+            let frame = emit(batch, to: peer, now: now)
+        else { return .stopped([]) }
+        followers[peer]?.missing.removeFirst(consumed)
+        return .frames([frame])
+    }
+
+    /// The oldest fence owed to `peer`, its ops all produced.
+    private mutating func owedFence(_ peer: String, now: Date, admit: Admission) -> Step {
+        guard let follower = followers[peer], let fence = follower.owedFences.first else {
+            return .progressed
+        }
+        let wants = follower.wantsCheckpoints
+        let checkpoint = wants ? fence.checkpoint : nil
+        let nativeCut = wants ? fence.nativeCut : nil
+        let estimate = Self.frameOverheadEstimate + Self.encodedSize(checkpoint)
+            + Self.encodedSize(nativeCut)
+        guard admitted(peer, estimate, admit),
+            let frame = frame(
+                for: peer, batch: LaneBatch(treeID: fence.treeID), checkpoint: checkpoint,
+                nativeCut: nativeCut, checkpointLaneOpSeq: fence.laneOpSeq,
+                checkpointTranscriptSeq: fence.transcriptSeq, now: now)
+        else { return .stopped([]) }
+        followers[peer]?.owedFences.removeFirst()
+        return .frames([frame])
+    }
+
+    /// The next run of the ring's ops after `peer`'s `producedOpSeq`, with the chunks it is not
+    /// known to hold, bounded to one batch of bytes read and ending at the next owed fence's
+    /// cut. An op whose chunks alone overflow a batch is preceded by chunk-only batches, one per
+    /// call, so the bytes read stay bounded however big the file.
+    private mutating func records(
+        _ peer: String, now: Date, fresh: Fresh?, window: inout [LaneOpRecord],
+        admit: Admission
+    ) -> Step {
+        guard let follower = followers[peer] else { return .stopped([]) }
+        let produced = follower.producedOpSeq
+        let next = produced + 1
+        func covers(_ records: [LaneOpRecord]) -> Bool {
+            guard let first = records.first?.opSeq, let last = records.last?.opSeq else {
+                return false
+            }
+            return first <= next && last >= next
+        }
+        if let fresh, covers(fresh.records) {
+            window = fresh.records
+        } else if !covers(window) {
+            guard let replay = log.records(after: produced) else {
+                // Fell behind what the ring replays: a reset, explicitly, not a hole.
+                stats.budgetResets += 1
+                beginReset(peer)
+                return .progressed
+            }
+            window = replay
+        }
+        guard let first = window.first?.opSeq, covers(window) else { return .stopped([]) }
+        let cut = follower.owedFences.first { $0.laneOpSeq > produced }?.laneOpSeq
+        let budget = LaneSealer.plaintextBudget
+        var run: [LaneOpRecord] = []
+        var chunks: [String: Data] = [:]
+        var bytes = 0
+        // Alone an op overflows a batch: its chunks go ahead of it, in chunk-only batches.
+        func ahead(_ mine: [String: Data]) -> Step {
+            let batch = LaneBatch(chunks: mine)
+            guard admitted(peer, Self.estimate(batch), admit),
+                let frame = emit(batch, to: peer, now: now)
+            else { return .stopped([]) }
+            return .frames([frame])
+        }
+        runLoop: for record in window[Int(next - first)...] {
+            let opBytes = LaneSealer.approximateSize(of: record)
+            // An op whose header alone is near the budget still leaves room for its chunks.
+            let opShare = min(opBytes, budget / 2)
+            var mine: [String: Data] = [:]
+            var mineBytes = 0
+            for id in record.op.chunkIDs
+            where mine[id] == nil && chunks[id] == nil && !follower.sent.contains(id) {
+                // A chunk no source holds is left out: the follower names it, and the ack
+                // resets it if it is gone everywhere.
+                guard let data = chunkData(id, fresh: fresh) else { continue }
+                let cost = Self.chunkCost(id, data)
+                if bytes + mineBytes + cost + opShare > budget {
+                    if !run.isEmpty { break runLoop }
+                    if mine.isEmpty { mine[id] = data }
+                    return ahead(mine)
+                }
+                mine[id] = data
+                mineBytes += cost
+            }
+            if !run.isEmpty, bytes + mineBytes + opBytes > budget { break }
+            if run.isEmpty, !mine.isEmpty, mineBytes + opBytes > budget { return ahead(mine) }
+            run.append(record)
+            chunks.merge(mine) { kept, _ in kept }
+            bytes += mineBytes + opBytes
+            if record.opSeq == cut { break }
+        }
+        guard !run.isEmpty else { return .stopped([]) }
+        var frames: [LaneFrame] = []
+        for batch in LaneSealer.split(run, chunks: chunks) {
+            guard admitted(peer, Self.estimate(batch), admit),
+                let frame = emit(batch, to: peer, now: now)
+            else { return .stopped(frames) }
+            frames.append(frame)
+        }
+        return .frames(frames)
+    }
+
+    /// Seals `batch` into `peer`'s next frame and records what it carries.
+    private mutating func emit(_ batch: LaneBatch, to peer: String, now: Date) -> LaneFrame? {
+        guard let frame = frame(for: peer, batch: batch, now: now) else { return nil }
+        let ids = batch.chunks.keys.sorted()
+        for id in ids { followers[peer]?.sent.insert(id) }
+        followers[peer]?.inFlight.note(ids, frameSeq: frame.frameSeq)
+        if let last = batch.ops.last?.opSeq, last > followers[peer]?.producedOpSeq ?? 0 {
+            followers[peer]?.producedOpSeq = last
+        }
+        stats.opsSent += batch.ops.count
+        stats.chunksSent += batch.chunks.count
+        return frame
+    }
+
+    private func chunkData(_ id: String, fresh: Fresh?) -> Data? {
+        fresh?.chunks[id] ?? log.chunk(id) ?? capturer.chunkBytes(id)
+    }
+
+    private mutating func admitted(_ peer: String, _ bytes: Int, _ admit: Admission) -> Bool {
+        if admit(peer, bytes) { return true }
+        stats.admissionsRefused += 1
+        return false
+    }
+
+    /// A chunk's share of a batch: its bytes and its entry in the header.
+    private static func chunkCost(_ id: String, _ data: Data) -> Int {
+        data.count + id.utf8.count + 32
+    }
+
+    /// A batch frame's admission estimate: chunk bytes (with their header entries), each op's
+    /// header share, and `frameOverheadEstimate`.
+    static func estimate(_ batch: LaneBatch) -> Int {
+        var bytes = frameOverheadEstimate
+        for (id, data) in batch.chunks { bytes += chunkCost(id, data) }
+        for record in batch.ops { bytes += LaneSealer.approximateSize(of: record) }
+        return bytes
+    }
+
+    private static func encodedSize<T: Encodable>(_ value: T?) -> Int {
+        guard let value, let data = try? JSONEncoder().encode(value) else { return 0 }
+        return data.count
     }
 
     // MARK: - Keepalive
 
-    /// A header-only frame for every follower nothing was sent to for `interval`.
+    /// A header-only frame for every follower nothing was sent to for `interval` and that
+    /// `eligible` names (the node: those whose outbox is empty, so a keepalive never jumps a
+    /// queued frame). None for one whose reset has not sent its first part: a header in an
+    /// epoch it does not hold would only make it attach again.
     public mutating func keepalives(
-        now: Date, interval: TimeInterval = keepaliveInterval
+        now: Date, interval: TimeInterval = keepaliveInterval,
+        eligible: (_ peer: String) -> Bool = { _ in true }
     ) -> [String: [LaneFrame]] {
         var out: [String: [LaneFrame]] = [:]
         for (peer, follower) in followers.sorted(by: { $0.key < $1.key })
-        where now.timeIntervalSince(follower.lastFrameAt) >= interval {
+        where now.timeIntervalSince(follower.lastFrameAt) >= interval
+            && follower.pendingReset?.next != 0 && eligible(peer)
+        {
             stats.keepalives += 1
             out[peer] = [header(for: peer, now: now)]
         }
@@ -369,31 +849,6 @@ public struct LanePublisher: Sendable {
     }
 
     // MARK: - Frames
-
-    /// `records` for `peer`, with the chunks it is not known to hold (all of `chunks` when
-    /// `force`), split under the cap.
-    private mutating func frames(
-        for peer: String, records: [LaneOpRecord], chunks: [String: Data], now: Date,
-        force: Bool = false
-    ) -> [LaneFrame] {
-        guard let follower = followers[peer] else { return [] }
-        var needed: [String: Data] = [:]
-        let named = force ? Set(chunks.keys) : Set(records.flatMap(\.op.chunkIDs))
-        for id in named where force || !follower.sent.contains(id) {
-            if let bytes = chunks[id] ?? log.chunk(id) ?? capturer.chunkBytes(id) {
-                needed[id] = bytes
-            }
-        }
-        var frames: [LaneFrame] = []
-        for batch in LaneSealer.split(records, chunks: needed) {
-            guard let frame = frame(for: peer, batch: batch, now: now) else { break }
-            for id in batch.chunks.keys { followers[peer]?.sent.insert(id) }
-            stats.opsSent += batch.ops.count
-            stats.chunksSent += batch.chunks.count
-            frames.append(frame)
-        }
-        return frames
-    }
 
     private mutating func header(for peer: String, now: Date) -> LaneFrame {
         frame(for: peer, batch: nil, now: now)!

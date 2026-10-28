@@ -712,7 +712,8 @@ extension FakeAgents {
             naming: .init(prefix: "hydtest"))
         let placement = HydrangeadSessionPlacement(configuration: configuration)
         let id = SessionID(rawValue: "AAAAAAAA-1111-2222-3333-444444444444")
-        let spec = placement.containerSpec(for: id, worktree: "/srv/work/repo")
+        let spec = placement.containerSpec(
+            for: id, worktree: "/srv/work/repo", backend: .codexExec, home: nil)
         #expect(spec.name == configuration.naming.workspaceNaming.sessionContainer(for: id))
         #expect(spec.name == "hydtest-aaaaaaaa")
         #expect(spec.image == configuration.workspaces.image)
@@ -724,6 +725,109 @@ extension FakeAgents {
         #expect(socket?.hostPath == "/run/hydrangead/ws/hydtest-aaaaaaaa.sock")
         #expect((socket?.hostPath.utf8.count ?? 999) < 104, "sun_path")
         #expect(spec.relayedControlSocketPath == socket?.hostPath)
+    }
+
+    /// A placement whose login homes are the daemon's OAuth store's.
+    static func homePlacement(_ daemon: HydrangeadDaemon, _ configuration: HydrangeadConfiguration)
+        -> HydrangeadSessionPlacement
+    {
+        let oauth = daemon.oauthCredentials
+        return HydrangeadSessionPlacement(
+            configuration: configuration,
+            credentialHome: { kind, session in await oauth.home(for: kind, session: session) },
+            discardCredentialHomes: { session in oauth.discardHomes(of: session) })
+    }
+
+    @Test("a Codex or Grok session's container mounts that session's own login home read-write at the kind's guest path; a Claude session mounts none")
+    func placementMountsTheSessionsLoginHome() async throws {
+        let (daemon, configuration, root) = try Self.fixture(agents: try FakeAgents.Directory())
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let store = configuration.credentialStore
+        for name in ["claude", "codex", "grok"] {
+            try CredentialFixtures.seed(store, try CredentialFixtures.provider(name))
+        }
+        let oauth = daemon.oauthCredentials
+        let placement = Self.homePlacement(daemon, configuration)
+        let worktree = "/srv/work/repo"
+        let work = ContainerSpec.Mount(host: worktree, container: worktree, readOnly: false)
+        func spec(_ id: String, _ backend: BackendID) async -> ContainerSpec {
+            let session = SessionID(rawValue: id)
+            return placement.containerSpec(
+                for: session, worktree: worktree, backend: backend,
+                home: await placement.credentialHome(for: backend, session: session))
+        }
+        func home(_ kind: CredentialKind, _ id: String) throws -> String {
+            try #require(oauth.sessionHomeDirectory(kind, session: SessionID(rawValue: id))).path
+        }
+        #expect(HydrangeadSessionPlacement.credentialHomeGuestPath(.codexAuth) == "/run/hydrangea/credentials/codex-auth")
+        #expect(HydrangeadSessionPlacement.credentialHomeGuestPath(.grokAuth) == "/run/hydrangea/credentials/grok-auth")
+
+        let codexA = await spec("S-codex-a", .codexExec)
+        let codexB = await spec("S-codex-b", .codex)
+        #expect(
+            codexA.mounts == [
+                work,
+                .init(host: try home(.codexAuth, "S-codex-a"), container: "/run/hydrangea/credentials/codex-auth", readOnly: false),
+            ])
+        #expect(
+            codexB.mounts == [
+                work,
+                .init(host: try home(.codexAuth, "S-codex-b"), container: "/run/hydrangea/credentials/codex-auth", readOnly: false),
+            ])
+        #expect(codexA.mounts[1].host != codexB.mounts[1].host, "each session has its own home")
+        // The home holds the stored login, owner-only.
+        let file = codexA.mounts[1].host + "/auth.json"
+        #expect(try String(contentsOfFile: file, encoding: .utf8) == store.read(.codexAuth))
+        let attributes = try FileManager.default.attributesOfItem(atPath: file)
+        #expect(((attributes[.posixPermissions] as? Int) ?? 0) & 0o777 == 0o600)
+
+        let grok = await spec("S-grok", .grok)
+        #expect(
+            grok.mounts == [
+                work,
+                .init(host: try home(.grokAuth, "S-grok"), container: "/run/hydrangea/credentials/grok-auth", readOnly: false),
+            ])
+        #expect(await spec("S-claude", .claudeCode).mounts == [work])
+        #expect(!FileManager.default.fileExists(atPath: oauth.sessionHomesDirectory(.claudeOAuth).path))
+
+        // With no login there is no home and no mount; a placement with no OAuth store mounts none.
+        store.remove(.codexAuth)
+        #expect(await spec("S-codex-c", .codexExec).mounts == [work])
+        let bare = HydrangeadSessionPlacement(configuration: configuration)
+        #expect(await bare.credentialHome(for: .grok, session: SessionID(rawValue: "S-grok")) == nil)
+
+        // Discarding a session's homes leaves the others'.
+        placement.discardCredentialHomes(of: SessionID(rawValue: "S-grok"))
+        #expect(!FileManager.default.fileExists(atPath: grok.mounts[1].host))
+    }
+
+    @Test("stopping a placed session deletes its login home, and only its own")
+    func stopDiscardsTheSessionsLoginHome() async throws {
+        let agents = try FakeAgents.Directory()
+        let (daemon, configuration, root) = try Self.fixture(agents: agents)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        try CredentialFixtures.seed(configuration.credentialStore, try CredentialFixtures.provider("codex"))
+        let oauth = daemon.oauthCredentials
+        let controller = HydrangeadSessionController(
+            sessions: daemon.sessions, plugins: daemon.plugins, brokers: daemon.brokers,
+            toolServer: daemon.toolServer, workdir: agents.url.path,
+            placement: Self.homePlacement(daemon, configuration))
+        #expect(controller.placesInContainers)
+        let first = SessionID(rawValue: "S-home-1")
+        let second = SessionID(rawValue: "S-home-2")
+        for id in [first, second] {
+            _ = try await controller.start(
+                ControlSessionStart(sessionID: id, backend: .codexExec, workdir: agents.url.path))
+        }
+        let one = try #require(oauth.sessionHomeDirectory(.codexAuth, session: first))
+        let two = try #require(oauth.sessionHomeDirectory(.codexAuth, session: second))
+        #expect(FileManager.default.fileExists(atPath: one.appendingPathComponent("auth.json").path))
+        #expect(FileManager.default.fileExists(atPath: two.appendingPathComponent("auth.json").path))
+        #expect(await controller.stop(first))
+        #expect(!FileManager.default.fileExists(atPath: one.path))
+        #expect(FileManager.default.fileExists(atPath: two.appendingPathComponent("auth.json").path))
+        #expect(await controller.stop(second))
+        #expect(!FileManager.default.fileExists(atPath: two.path))
     }
 
     @Test("a shell-only daemon places no session in a container")
@@ -807,6 +911,8 @@ extension HydrangeadDurableSessionTests {
             d="\(worktree)"
             echo "$*" >> "$d/args.log"
             echo "key=${OPENAI_API_KEY-unset}" >> "$d/env.log"
+            echo "home=${CODEX_HOME-unset}" >> "$d/home.log"
+            test -n "$CODEX_HOME" && cat "$CODEX_HOME/auth.json" >> "$d/auth.log"
             id -u >> "$d/uid.log"
             cat /proc/self/cgroup >> "$d/cgroup.log"
             test -S /run/hydrangea/control.sock && echo socket >> "$d/socket.log"
@@ -865,9 +971,41 @@ extension HydrangeadDurableSessionTests {
         #expect(Self.texts(both) == ["pong 1", "pong 2"])
         #expect(logged("args.log").split(separator: "\n").last?.contains("resume thread-box-1") == true)
 
+        // A stored key outranks a login, and there was no login: no home was mounted.
+        #expect(logged("home.log") == "home=unset\nhome=unset\n")
+
         // Stop removes the session's container with the session.
         #expect(await controller.stop(id))
         #expect(await daemon.hostKernel.engine.list().isEmpty)
+
+        // With the key gone and a login stored, the next session's CLI reads the login from its
+        // own home, mounted at the guest path.
+        try FileManager.default.removeItem(
+            at: configuration.credentialStore.credentialURL(.openAIAPIKey))
+        try CredentialFixtures.seed(
+            configuration.credentialStore, try CredentialFixtures.provider("codex"))
+        let login = try #require(configuration.credentialStore.read(.codexAuth))
+        let next = SessionID(rawValue: "CCCCCCCC-5555-0000-0000-000000000006")
+        let nextName = configuration.naming.workspaceNaming.sessionContainer(for: next)
+        _ = try await controller.start(
+            ControlSessionStart(
+                sessionID: next, backend: .codexExec, input: AgentInput(text: "with a login"),
+                workdir: worktree))
+        let nextEvents = try await controller.readRuns(next, runs: 1)
+        #expect(Self.texts(nextEvents).count == 1, "events: \(nextEvents.map(\.event.kind.tag))")
+        let guest = HydrangeadSessionPlacement.credentialHomeGuestPath(.codexAuth)
+        #expect(logged("env.log").split(separator: "\n").last == "key=unset")
+        #expect(logged("home.log").split(separator: "\n").last.map(String.init) == "home=\(guest)")
+        #expect(
+            logged("auth.log").trimmingCharacters(in: .whitespacesAndNewlines)
+                == login.trimmingCharacters(in: .whitespacesAndNewlines))
+        let home = try #require(daemon.oauthCredentials.sessionHomeDirectory(.codexAuth, session: next))
+        #expect(FileManager.default.fileExists(atPath: home.appendingPathComponent("auth.json").path))
+        #expect(await daemon.hostKernel.engine.list() == [nextName])
+        // Stop removes the container and the session's home.
+        #expect(await controller.stop(next))
+        #expect(await daemon.hostKernel.engine.list().isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: home.path))
         await daemon.stop()
         #expect(access("/sys/fs/cgroup\(parent)/\(name)", F_OK) != 0)
     }

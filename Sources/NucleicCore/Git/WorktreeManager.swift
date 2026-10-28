@@ -852,32 +852,79 @@ public actor GitWorktreeManager: WorktreeManaging {
         let targetCheckout = Self.parseWorktreeBranches(listing)[target.value]
         let mergeDir = targetCheckout ?? root
 
-        // Precondition: the merge must run on a *clean* target tree, or it could clobber
-        // uncommitted work there. A dirty target checkout used to abort the integration
-        // outright (`GitError.dirtyTree`) — and since the target is shared, a single stray
-        // untracked file in the root `dev` checkout blocked autoship for *every* session at
-        // once. Instead of failing, set the dirt aside in a stash, merge on the now-clean
-        // tree, then restore it. A stash is fully recoverable, so nothing the user had is
-        // ever lost (WORKTREE_MANAGER §6.2).
-        let stashedDirt = try await stashDirt(in: mergeDir, label: target.value)
-        if stashedDirt { await onStash?() }
-
-        // Restore the set-aside dirt — or, if it collides with what we merged, retain it
-        // safely in the stash. Called on exactly one exit path per run (clean merge, conflict,
-        // or thrown error) so the target tree never silently loses the user's local changes.
-        func restoreDirt() async {
-            guard stashedDirt else { return }
-            let pop = try? await git.run(["stash", "pop"], in: mergeDir)
-            if pop?.ok != true {
-                // The set-aside changes overlap what we just merged (e.g. a stray untracked
-                // file sharing a merged file's name). A conflicted pop would leave markers in
-                // the target; reset to the clean merged tip and keep the changes safe in the
-                // stash (recover with `git stash list` / `git stash pop`) instead.
-                _ = try? await git.run(["reset", "--hard", "HEAD"], in: mergeDir)
+        // Journaled (incident D8): a kill anywhere below must leave enough on disk to finish or
+        // undo exactly what happened. First settle any earlier interrupted operation on this
+        // repository — proven steps finish, ambiguity keeps blocking the checkouts it involves —
+        // then refuse to start on a target or source that is mid-operation or unreadable.
+        let journal = try await GitOperationJournal.forRepository(at: root, git: git)
+        let reconciler = GitOperationReconciler(git: git)
+        let targetPath = GitOperationSafety.canonicalPath(mergeDir)
+        let sourcePath = GitOperationSafety.canonicalPath(worktree.path)
+        var pending: [String] = []
+        for settlement in await reconciler.reconcileAll(in: journal) {
+            switch settlement {
+            case .unreadable(let path, _):
+                pending.append((path as NSString).lastPathComponent)
+            case .ownedElsewhere(let record), .deferred(let record, _):
+                if record.blocks(checkoutPath: targetPath) || record.blocks(checkoutPath: sourcePath) {
+                    pending.append(record.operationID)
+                }
+            case .needsAttention(let record), .foreign(let record):
+                if record.blocks(checkoutPath: targetPath) || record.blocks(checkoutPath: sourcePath) {
+                    pending.append(record.operationID)
+                }
+            case .completed, .retained:
+                break
             }
         }
+        guard pending.isEmpty else {
+            throw GitOperationJournalError.pendingRecovery(operationIDs: pending, checkout: mergeDir)
+        }
+        let targetProbe = try await GitOperationSafety.requireSettled(mergeDir, git: git)
+        let sourceProbe = try await GitOperationSafety.requireSettled(worktree.path, git: git)
+        guard let targetIdentity = targetProbe.identity, let sourceIdentity = sourceProbe.identity,
+              targetIdentity.commonDir == journal.commonDir
+        else { throw GitOperationJournalError.repositoryUnreadable(mergeDir) }
+        let sourceOID = try await git.checked(
+            ["rev-parse", "--verify", "\(worktree.branch)^{commit}"], in: root)
+        // A target with no local branch yet is created by `checkout`'s remote DWIM below; its
+        // pre-integration commit is journaled once it exists.
+        let targetOID = (try? await git.checked(
+            ["rev-parse", "--verify", "\(target.value)^{commit}"], in: root)) ?? ""
+        let strategyName: String
+        switch strategy {
+        case .merge: strategyName = "merge"
+        case .squash: strategyName = "squash"
+        case .rebase: strategyName = "rebase"
+        }
+        let started = Date()
+        let lease = try journal.begin(GitOperationRecord(
+            schemaVersion: GitOperationRecord.currentSchemaVersion,
+            operationID: GitOperationJournal.newOperationID(),
+            kind: GitOperationRecord.integrateKind, createdAt: started, updatedAt: started,
+            owner: .current, commonDir: journal.commonDir,
+            target: .init(
+                checkout: targetIdentity, ref: target.value, oidBefore: targetOID,
+                originalBranch: targetProbe.headBranch, originalHeadOID: targetProbe.headOID),
+            source: .init(checkout: sourceIdentity, branch: worktree.branch, oid: sourceOID),
+            strategy: strategyName, commitMessage: commitMessage, stash: nil, resultOID: nil,
+            resync: nil, phase: .intent, outcome: nil, attention: nil, acknowledgedAt: nil,
+            history: [.init(phase: .intent, at: started)]))
 
         do {
+            try lease.checkpoint(.intent)
+
+            // Precondition: the merge must run on a *clean* target tree, or it could clobber
+            // uncommitted work there. A dirty target checkout used to abort the integration
+            // outright (`GitError.dirtyTree`) — and since the target is shared, a single stray
+            // untracked file in the root `dev` checkout blocked autoship for *every* session at
+            // once. Instead of failing, set the dirt aside in a stash, merge on the now-clean
+            // tree, then restore it by its exact OID. The stash is journaled and pinned, so
+            // nothing the user had is ever lost, even to a kill (WORKTREE_MANAGER §6.2).
+            if try await stashDirt(in: mergeDir, label: target.value, lease: lease) != nil {
+                await onStash?()
+            }
+
             // Commit the integration as the Managed Git identity, signed with the configured Managed
             // Git key: for a Nucleic-managed key the merge/squash/rebase commit is authored as Nucleic
             // and signed with that key; for a user `.ssh` key it's the human's identity, signed with
@@ -895,14 +942,31 @@ public actor GitWorktreeManager: WorktreeManaging {
                 let onTarget = currentBranch.ok
                     && currentBranch.stdout.trimmingCharacters(in: .whitespacesAndNewlines) == target.value
                 if !onTarget {
+                    try lease.advance(to: .checkoutIntent)
                     try await git.checked(["checkout", target.value], in: mergeDir)
+                    try lease.advance(to: .checkedOut)
+                    try lease.checkpoint(.checkedOut)
                 }
             }
+            // The commit the integration starts from, as the checkout now has it: what recovery
+            // compares against to tell "nothing landed" from "landed" from "someone else moved it".
+            let base = try await git.checked(["rev-parse", "--verify", "HEAD^{commit}"], in: mergeDir)
+            try lease.update {
+                $0.target.oidBefore = base
+                $0.phase = .integrating
+            }
 
+            // Undo the stopped integration, then let the reconciler prove the rollback and
+            // restore the stash — the same code that finishes it after a kill.
             func conflicted(in cwd: String, abort: [String]) async throws -> IntegrationResult {
                 let conflicts = try await conflictedPaths(in: cwd)
+                try lease.update {
+                    $0.phase = .rollingBack
+                    $0.outcome = .conflicted
+                }
                 _ = try? await git.run(abort, in: cwd)
-                await restoreDirt()
+                if strategy == .squash { removeSquashMessage(in: targetIdentity.gitDir) }
+                _ = try await reconciler.settle(lease)
                 return .conflicted(conflicts.map(ConflictedPath.init))
             }
 
@@ -911,20 +975,27 @@ public actor GitWorktreeManager: WorktreeManaging {
                 let merge = try await git.run(
                     commitFlags + ["merge", "--no-ff", "-m", commitMessage, worktree.branch],
                     in: mergeDir, env: commitEnv)
+                try lease.checkpoint(.integrationApplied)
                 if !merge.ok { return try await conflicted(in: mergeDir, abort: ["merge", "--abort"]) }
 
             case .squash:
                 let merge = try await git.run(["merge", "--squash", worktree.branch], in: mergeDir)
+                try lease.checkpoint(.squashStaged)
                 // `--squash` sets no MERGE_HEAD, so `git merge --abort` can't undo a conflicted
-                // squash — it leaves conflict markers in the target checkout. Reset hard to HEAD
-                // instead (the true inverse), so a conflict never dirties the target tree.
-                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--hard", "HEAD"]) }
+                // squash. `reset --merge` is its inverse here (it is what `merge --abort` runs):
+                // the tree was clean before the squash, so it undoes exactly what the squash
+                // staged — and refuses, rather than discarding, anything it can't account for.
+                if !merge.ok { return try await conflicted(in: mergeDir, abort: ["reset", "--merge", "HEAD"]) }
                 // --squash stages without committing; commit unless the branch was a no-op.
                 let staged = try await git.run(["diff", "--cached", "--quiet"], in: mergeDir)
                 if staged.status != 0 {
                     try await git.checked(
                         commitFlags + ["commit", "-m", commitMessage], in: mergeDir, env: commitEnv)
+                } else {
+                    // A no-op squash may still leave SQUASH_MSG, which reads as a pending squash.
+                    removeSquashMessage(in: targetIdentity.gitDir)
                 }
+                try lease.checkpoint(.integrationApplied)
 
             case .rebase:
                 // Replay the session branch onto target (linear history), then
@@ -940,24 +1011,46 @@ public actor GitWorktreeManager: WorktreeManaging {
                     throw GitError.commandFailed(
                         command: "git merge --ff-only \(worktree.branch)", status: ff.status, stderr: ff.stderr)
                 }
+                try lease.checkpoint(.integrationApplied)
             }
 
             let head = try await git.checked(["rev-parse", "HEAD"], in: mergeDir)
+            try lease.update {
+                $0.resultOID = head
+                $0.phase = .integrated
+                $0.outcome = .clean
+            }
+            try lease.checkpoint(.resultReceipt)
             // Surface commit signing as a transcript note: when the host has signing configured
             // (`commit.gpgsign` + a usable GPG/SSH key) git records a signature on the commit this
             // integration just created, so callers can report that the shipped commit was signed.
             if let onSigned, await commitIsSigned(head, in: mergeDir) { await onSigned(head) }
-            await restoreDirt()
             // The session's work now lives in `target`, but the session's own branch still
             // forks from the pre-merge base — so its next turn would start out of date with
             // (and behind) what it just shipped. Pull the freshly-updated target back into the
-            // session branch in its own worktree so it stays in sync for future edits.
-            await resyncBranch(worktree, with: target, onSync: onSync)
+            // session branch in its own worktree so it stays in sync for future edits. Before the
+            // restoration: it touches only the session worktree, and leaves the restoration as
+            // the operation's last step.
+            await resyncBranch(worktree, with: target, onSync: onSync, lease: lease)
+            // Restore the set-aside dirt by exact OID — or, when it would collide with what was
+            // merged, keep it (stash entry and recovery ref) and say so in the journal. The
+            // integration itself has landed either way.
+            _ = try await reconciler.settle(lease)
             return .clean(mergedInto: target, commit: head)
+        } catch let crash as GitOperationSimulatedCrash {
+            lease.abandon()
+            throw crash
         } catch {
-            await restoreDirt()
+            // Undo what is provably this operation's partial integration and restore the stash;
+            // anything unproven stays journaled for recovery.
+            if lease.isHeld { _ = try await reconciler.settle(lease) }
             throw error
         }
+    }
+
+    private func removeSquashMessage(in gitDir: String) {
+        try? FileManager.default.removeItem(
+            atPath: (gitDir as NSString).appendingPathComponent("SQUASH_MSG"))
     }
 
     /// Whether the commit at `ref` carries a recorded signature — detected from the presence of a
@@ -981,17 +1074,57 @@ public actor GitWorktreeManager: WorktreeManaging {
     }
 
     /// Sets aside any uncommitted changes (tracked edits *and* untracked files) in `cwd`
-    /// so an integration can run on a clean tree, returning whether anything was stashed.
-    /// The stash carries a descriptive label so a retained (un-poppable) stash is easy to
-    /// find with `git stash list`.
-    private func stashDirt(in cwd: String, label: String) async throws -> Bool {
+    /// so an integration can run on a clean tree, returning the exact stash OID (nil when the
+    /// tree was already clean). The stash carries a descriptive label naming the operation, so
+    /// a retained stash is easy to find with `git stash list` and recovery can find its own.
+    ///
+    /// The intent (label + base commit) is journaled before `stash push`; the receipt is the
+    /// stash found by that unique label — never `stash@{0}`, which a concurrent push from any
+    /// other checkout of the repository may own — proven ours by its first parent, then pinned
+    /// under `refs/nucleic-recovery/<op>/stash` and journaled.
+    private func stashDirt(
+        in cwd: String, label: String, lease: GitOperationLease
+    ) async throws -> String? {
         let status = try await git.checked(["status", "--porcelain"], in: cwd)
-        guard !status.isEmpty else { return false }
-        try await git.checked(
-            ["stash", "push", "--include-untracked",
-             "-m", "nucleic-autoship: set aside \(label) changes before merge"],
-            in: cwd)
-        return true
+        guard !status.isEmpty else { return nil }
+        let base = try await git.checked(["rev-parse", "--verify", "HEAD^{commit}"], in: cwd)
+        let operationID = lease.record.operationID
+        let message = "nucleic-autoship \(operationID): set aside \(label) changes before merge"
+        try lease.update {
+            $0.stash = .init(label: message, baseOID: base)
+            $0.phase = .stashIntent
+        }
+        let push = try await git.run(
+            ["stash", "push", "--include-untracked", "-m", message], in: cwd)
+        try lease.checkpoint(.stashCreated)
+
+        let ledger = GitStashLedger(git: git)
+        let labelled = try await ledger.entries(labelled: message, in: cwd)
+        guard labelled.count == 1, let oid = labelled.first?.oid else {
+            throw GitError.commandFailed(
+                command: "git stash push", status: push.status,
+                stderr: labelled.isEmpty ? push.stderr : "\(labelled.count) stashes carry \(operationID)")
+        }
+        let parent = try await git.checked(["rev-parse", "--verify", "\(oid)^1"], in: cwd)
+        guard parent == base else {
+            throw GitError.commandFailed(
+                command: "git stash push", status: 1,
+                stderr: "stash \(oid) does not descend from \(base)")
+        }
+        let ref = GitOperationJournal.recoveryRef(operationID)
+        try await ledger.pin(oid, as: ref, in: cwd)
+        try lease.update {
+            $0.stash?.oid = oid
+            $0.stash?.recoveryRef = ref
+            $0.phase = .stashed
+        }
+        try lease.checkpoint(.stashReceipt)
+        // A push that stored the stash but could not clean the tree (a dirty submodule, a
+        // failed reset) leaves changes the merge would run over.
+        guard push.ok, try await git.checked(["status", "--porcelain"], in: cwd).isEmpty else {
+            throw GitError.dirtyTree(path: cwd)
+        }
+        return oid
     }
 
     /// After a clean integration, merge the freshly-updated `target` back into the session's
@@ -1004,20 +1137,40 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// fork point and now), abort it and leave the branch exactly as it was for the user to
     /// reconcile on the next turn. `onSync` fires only when the resync actually advanced the
     /// branch, so a no-op (already up to date — e.g. after a `.rebase`/`.merge` integration)
-    /// emits no note. The worktree is clean here: `finalize` committed its work and the squash
-    /// merge ran in the target's checkout, not this one.
+    /// emits no note. The worktree is normally clean here: `finalize` committed its work and the
+    /// squash merge ran in the target's checkout, not this one (files autoship kept out of the
+    /// commit stay untracked, and `merge` itself refuses to overwrite local changes). One that is
+    /// mid-operation or unreadable is left alone rather than merged over.
+    ///
+    /// Journaled like the rest of the integration: the session HEAD and the commit being merged
+    /// are recorded first, so a kill mid-merge is aborted by recovery only when the stopped
+    /// merge is provably this one. A journal write that fails skips the resync.
     private func resyncBranch(
         _ worktree: Worktree, with target: GitRef,
-        onSync: (@Sendable () async -> Void)?
+        onSync: (@Sendable () async -> Void)?, lease: GitOperationLease
     ) async {
-        let before = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
+        let probe = await GitOperationSafety.probe(worktree.path, git: git)
+        guard probe.isSettled, let before = probe.headOID,
+              let merged = try? await git.checked(
+                ["rev-parse", "--verify", "\(target.value)^{commit}"], in: worktree.path),
+              (try? lease.update({
+                  $0.resync = .init(headBefore: before, mergedOID: merged)
+                  $0.phase = .resyncing
+              })) != nil
+        else {
+            try? lease.advance(to: .resynced)
+            return
+        }
+        defer { try? lease.advance(to: .resynced) }
         let merge = try? await git.run(["merge", "--no-edit", target.value], in: worktree.path)
         guard merge?.ok == true else {
             _ = try? await git.run(["merge", "--abort"], in: worktree.path)
             return
         }
         let after = try? await git.run(["rev-parse", "HEAD"], in: worktree.path)
-        if let before, let after, before.stdout != after.stdout { await onSync?() }
+        if let after, after.stdout.trimmingCharacters(in: .whitespacesAndNewlines) != before {
+            await onSync?()
+        }
     }
 
     // MARK: PR
@@ -1301,23 +1454,13 @@ public actor GitWorktreeManager: WorktreeManaging {
 
     // MARK: discard
 
+    /// Remove the worktree and its branch. The caller asked for the work to go, so nothing is
+    /// kept afterwards — but it runs through the same journaled path as `reclaim` (incident D12):
+    /// the branch tip is pinned before the removal and the branch delete, so a kill in between
+    /// leaves the commits recoverable, and a pending recovery on this checkout is respected.
     public func discard(_ worktree: Worktree, in project: Project, force: Bool) async throws {
-        let root = project.rootPath
-        var rmArgs = ["worktree", "remove"]
-        if force { rmArgs.append("--force") }
-        rmArgs.append(worktree.path)
-        let rm = try await git.run(rmArgs, in: root)
-        if !rm.ok && force {
-            // The dir may already be gone; prune metadata and continue to branch delete.
-            _ = try? await git.run(["worktree", "prune"], in: root)
-        } else if !rm.ok {
-            throw GitError.commandFailed(command: "git worktree remove", status: rm.status, stderr: rm.stderr)
-        }
-        let del = try await git.run(["branch", force ? "-D" : "-d", worktree.branch], in: root)
-        if !del.ok && !force {
-            throw GitError.commandFailed(
-                command: "git branch -d \(worktree.branch)", status: del.status, stderr: del.stderr)
-        }
+        try await removeWorktree(
+            worktree, in: project, flavor: .discard, deletingBranch: true, force: force)
     }
 
     // MARK: session transfer (mesh P5)
@@ -1458,36 +1601,322 @@ public actor GitWorktreeManager: WorktreeManaging {
     /// Passing `deletingBranch: true` for a checkout that's already gone is meaningful and
     /// supported: it's how the sweep finishes a branch delete that failed on an earlier pass,
     /// and how it catches up chats that were reclaimed before the policy was turned on.
+    ///
+    /// Incident D12: this is journaled and guarded. It refuses a checkout that is mid-rebase/
+    /// merge/cherry-pick, has unmerged entries or an unreadable Git state (a WIP commit there
+    /// would commit a half-applied tree), and any checkout with an unresolved recovery record.
+    /// It pins the branch tip (and the worktree head after the WIP commit) under
+    /// `refs/nucleic-recovery/<op>/` before it removes anything, rechecks before the removal and
+    /// before the branch delete, and keeps those pins after a branch-deleting reclaim until the
+    /// commits are reachable from another branch or the user acknowledges the recovery item.
     public func reclaim(
         _ worktree: Worktree, in project: Project, deletingBranch: Bool = false
     ) async throws {
+        try await removeWorktree(
+            worktree, in: project, flavor: .reclaim, deletingBranch: deletingBranch, force: false)
+    }
+
+    /// The journaled core of `reclaim` and `discard` (incident D12).
+    ///
+    /// Order, each step journaled before it is taken: intent (branch tip and head recorded, pin
+    /// names reserved) → pin → WIP commit (reclaim, directory present) → recheck → removal →
+    /// recheck the branch tip → `branch -D` → conclude. `conclude` — shared with launch recovery —
+    /// releases the pins only when the branch still holds the pinned commits or another ref does,
+    /// and otherwise keeps them under a `retained` record. A missing directory never authorizes
+    /// discarding journal state or recovery refs: only Git's own stale registration is pruned,
+    /// and only when it carries no in-progress operation.
+    private func removeWorktree(
+        _ worktree: Worktree, in project: Project,
+        flavor: GitOperationRecord.ReclaimState.Flavor, deletingBranch: Bool, force: Bool
+    ) async throws {
         let root = project.rootPath
-        if FileManager.default.fileExists(atPath: worktree.path) {
+        let isReclaim = flavor == .reclaim
+        let fm = FileManager.default
+        let journal = try await GitOperationJournal.forRepository(at: root, git: git)
+        let reconciler = GitReclaimReconciler(git: git)
+        let path = GitOperationSafety.canonicalPath(worktree.path)
+        try await requireNoPendingRecovery(journal, reconciler: reconciler, checkoutPath: path)
+
+        let dirPresent = fm.fileExists(atPath: worktree.path)
+        let deletesBranch = isReclaim ? deletingBranch : true
+        var identity = GitOperationSafety.CheckoutIdentity(
+            worktreePath: path, gitDir: "", commonDir: journal.commonDir)
+        var headBefore: String?
+        var originalBranch: String?
+        var adminDir: String?
+        if dirPresent {
+            let probe: GitOperationSafety.Probe
+            if isReclaim {
+                probe = try await GitOperationSafety.requireSettled(worktree.path, git: git)
+            } else {
+                probe = await GitOperationSafety.probe(worktree.path, git: git)
+            }
+            if let found = probe.identity { identity.gitDir = found.gitDir }
+            headBefore = probe.headOID
+            originalBranch = probe.headBranch
+        } else {
+            do {
+                adminDir = try GitOperationSafety.registeredAdminDirectory(
+                    forWorktree: worktree.path, commonDir: journal.commonDir)
+            } catch {
+                if isReclaim {
+                    throw GitOperationSafety.UnsafeCheckout(
+                        path: path, blockers: [.unreadable("worktree registry: \(error)")])
+                }
+            }
+            if let adminDir {
+                let blockers = GitOperationSafety.adminStateBlockers(gitDir: adminDir)
+                if isReclaim, !blockers.isEmpty {
+                    throw GitOperationSafety.UnsafeCheckout(path: path, blockers: blockers)
+                }
+                identity.gitDir = GitOperationSafety.canonicalPath(adminDir)
+                headBefore = try? await git.checked(
+                    ["--git-dir=\(adminDir)", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+                    in: root)
+            }
+        }
+        let tip = try await reconciler.branchTip(worktree.branch, in: root)
+        // Nothing to destroy: no directory, no registration, and no branch delete owed.
+        if isReclaim, !dirPresent, adminDir == nil, !(deletesBranch && tip != nil) { return }
+
+        let opID = GitOperationJournal.newOperationID()
+        // A reclaim that commits WIP learns its head only afterwards; otherwise it is known now.
+        let preHead = (isReclaim && dirPresent) ? nil : headBefore
+        let started = now()
+        let lease = try journal.begin(GitOperationRecord(
+            schemaVersion: GitOperationRecord.currentSchemaVersion, operationID: opID,
+            kind: GitOperationRecord.reclaimKind, createdAt: started, updatedAt: started,
+            owner: .current, commonDir: journal.commonDir,
+            target: .init(
+                checkout: identity, ref: "refs/heads/\(worktree.branch)", oidBefore: tip ?? "",
+                originalBranch: originalBranch, originalHeadOID: headBefore),
+            source: .init(checkout: identity, branch: worktree.branch, oid: tip ?? ""),
+            strategy: flavor.rawValue, commitMessage: "", stash: nil, resultOID: nil, resync: nil,
+            phase: .intent, outcome: nil, attention: nil, acknowledgedAt: nil,
+            history: [.init(phase: .intent, at: started)],
+            reclaim: .init(
+                flavor: flavor, step: .intent, repoRoot: root, worktreePath: path,
+                branch: worktree.branch, deletesBranch: deletesBranch, directoryPresent: dirPresent,
+                branchTip: tip,
+                tipRef: tip == nil ? nil : GitOperationJournal.recoveryRef(opID, "tip"),
+                headOID: preHead,
+                headRef: (preHead != nil && preHead != tip)
+                    ? GitOperationJournal.recoveryRef(opID, "head") : nil,
+                branchTipFinal: tip, wipCommitted: false, removal: nil, note: nil)))
+        let ledger = GitStashLedger(git: git)
+        func pinAll() async throws {
+            for pin in lease.record.reclaim?.pins ?? [] {
+                try await ledger.pin(pin.oid, as: pin.ref, in: root)
+            }
+        }
+
+        do {
+            try lease.checkpoint(.reclaimIntent)
+            try await pinAll()
+            try lease.checkpoint(.reclaimPinned)
+            try lease.update { $0.reclaim?.step = .pinned }
+
             // Commit any WIP onto the branch so the removal is non-destructive. A clean tree
             // commits nothing; `finalize(.auto)` stages everything (tracked + untracked) first.
-            try await finalize(worktree, commit: .auto(message: "WIP (archived worktree cleanup)"))
-            var rm = try await git.run(["worktree", "remove", worktree.path], in: root)
-            if !rm.ok {
-                // WIP is committed, so only ignored files (build artifacts) can still block the
-                // plain remove — force past them; nothing the user authored is at risk.
-                rm = try await git.run(["worktree", "remove", "--force", worktree.path], in: root)
+            var headAfterWIP = preHead
+            if isReclaim, dirPresent {
+                try lease.update { $0.reclaim?.step = .wipIntent }
+                try await finalize(worktree, commit: .auto(message: "WIP (archived worktree cleanup)"))
+                try lease.checkpoint(.reclaimWIP)
+                let head = try await git.checked(["rev-parse", "--verify", "HEAD^{commit}"], in: worktree.path)
+                let branchNow = try await reconciler.branchTip(worktree.branch, in: root)
+                try lease.update {
+                    $0.reclaim?.headOID = head
+                    $0.reclaim?.headRef = head == tip ? nil : GitOperationJournal.recoveryRef(opID, "head")
+                    $0.reclaim?.branchTipFinal = branchNow
+                    $0.reclaim?.wipCommitted = head != headBefore
+                    $0.reclaim?.step = .wipCommitted
+                }
+                try await pinAll()
+                headAfterWIP = head
             }
-            if !rm.ok { _ = try? await git.run(["worktree", "prune"], in: root) }
-        } else {
-            // Already gone (the user deleted it by hand, or an earlier pass reclaimed it) —
-            // prune git's stale registration so neither a later `restore` nor the branch delete
-            // below is blocked by it.
-            _ = try? await git.run(["worktree", "prune"], in: root)
+
+            // Recheck right before the removal: the checkout must still be exactly what was
+            // committed and pinned, or the agent/user touched it in the meantime.
+            if isReclaim {
+                if dirPresent {
+                    let again = await GitOperationSafety.probe(worktree.path, git: git)
+                    guard again.isSettled, again.isClean, again.headOID == headAfterWIP else {
+                        throw GitReclaimError.worktreeChanged(
+                            "after the WIP commit" + GitOperationReconciler.describe(again))
+                    }
+                } else if let adminDir {
+                    let blockers = GitOperationSafety.adminStateBlockers(gitDir: adminDir)
+                    guard blockers.isEmpty else {
+                        throw GitReclaimError.worktreeChanged(blockers.map(\.description).joined(separator: "; "))
+                    }
+                }
+            }
+
+            try lease.update {
+                $0.reclaim?.step = .removeIntent
+                $0.phase = .integrating
+            }
+            try lease.checkpoint(.reclaimRemoveIntent)
+            var removal = "no checkout to remove"
+            if isReclaim {
+                if dirPresent {
+                    var rm = try await git.run(["worktree", "remove", worktree.path], in: root)
+                    if !rm.ok {
+                        // A refused removal is not evidence that only disposable files remain:
+                        // force only a checkout that is still settled, clean (so nothing but
+                        // ignored files can be left) and at the committed head.
+                        let again = await GitOperationSafety.probe(worktree.path, git: git)
+                        guard again.isSettled, again.isClean, again.headOID == headAfterWIP else {
+                            throw GitReclaimError.removalRefused(
+                                rm.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    + GitOperationReconciler.describe(again))
+                        }
+                        rm = try await git.run(["worktree", "remove", "--force", worktree.path], in: root)
+                    }
+                    guard rm.ok, !fm.fileExists(atPath: worktree.path) else {
+                        throw GitError.commandFailed(
+                            command: "git worktree remove", status: rm.status, stderr: rm.stderr)
+                    }
+                    removal = "removed"
+                } else if let adminDir {
+                    // The directory is gone (deleted by hand, or an earlier pass); drop git's stale
+                    // registration so neither a later `restore` nor the branch delete is blocked.
+                    // Only the matched administrative directory goes: `git worktree prune` would
+                    // also discard every other missing checkout's registration, and one of those
+                    // may still hold an operation's state (MERGE_HEAD, rebase-merge, a lock). A
+                    // locked registration stays, as `prune` leaves it, and git then refuses the
+                    // branch delete.
+                    let registry = (journal.commonDir as NSString).appendingPathComponent("worktrees")
+                    let isDirectChild = GitOperationSafety.canonicalPathResolvingExistingPrefix(
+                        (adminDir as NSString).deletingLastPathComponent)
+                        == GitOperationSafety.canonicalPathResolvingExistingPrefix(registry)
+                    let locked = fm.fileExists(
+                        atPath: (adminDir as NSString).appendingPathComponent("locked"))
+                    if isDirectChild, !locked {
+                        try fm.removeItem(atPath: adminDir)
+                        removal = "registration pruned"
+                    } else {
+                        removal = "registration kept"
+                    }
+                }
+            } else {
+                var rmArgs = ["worktree", "remove"]
+                if force { rmArgs.append("--force") }
+                rmArgs.append(worktree.path)
+                let rm = try await git.run(rmArgs, in: root)
+                if rm.ok {
+                    removal = "removed"
+                } else if force {
+                    // The dir may already be gone; prune metadata and continue to branch delete.
+                    _ = try? await git.run(["worktree", "prune"], in: root)
+                    removal = "registration pruned"
+                } else {
+                    throw GitError.commandFailed(
+                        command: "git worktree remove", status: rm.status, stderr: rm.stderr)
+                }
+            }
+            try lease.checkpoint(.reclaimRemoved)
+            try lease.update {
+                $0.reclaim?.removal = removal
+                $0.reclaim?.step = .removed
+            }
+
+            if deletesBranch {
+                // Recheck the branch: it must still be at the commit that was pinned, or the
+                // delete would discard something the pins do not hold.
+                if let actual = try await reconciler.branchTip(worktree.branch, in: root) {
+                    let expected = lease.record.reclaim?.branchTipFinal ?? ""
+                    guard actual == expected else {
+                        throw GitReclaimError.branchMoved(
+                            branch: worktree.branch, expected: expected, actual: actual)
+                    }
+                    try await pinAll()
+                    try lease.update { $0.reclaim?.step = .branchDeleteIntent }
+                    try lease.checkpoint(.reclaimBranchIntent)
+                    // -D for the sweep's policy and a forced discard: the branch goes whether or not
+                    // its commits landed anywhere (they are pinned above); a plain discard keeps
+                    // git's own merged-only check with -d.
+                    let del = try await git.run(
+                        ["branch", (isReclaim || force) ? "-D" : "-d", worktree.branch], in: root)
+                    try lease.checkpoint(.reclaimBranchDeleted)
+                    if del.ok {
+                        try lease.update { $0.reclaim?.step = .branchDeleted }
+                    } else if isReclaim {
+                        // Typically the removal above didn't take and the branch is still checked
+                        // out: throw so the sweep retries next pass.
+                        throw GitError.commandFailed(
+                            command: "git branch -D \(worktree.branch)", status: del.status,
+                            stderr: del.stderr)
+                    } else if !force {
+                        throw GitError.commandFailed(
+                            command: "git branch -d \(worktree.branch)", status: del.status,
+                            stderr: del.stderr)
+                    }
+                } else if !isReclaim, !force {
+                    // `git branch -d` on a branch that is not there fails; keep reporting it.
+                    throw GitError.commandFailed(
+                        command: "git branch -d \(worktree.branch)", status: 1,
+                        stderr: "branch '\(worktree.branch)' not found")
+                }
+            }
+        } catch let crash as GitOperationSimulatedCrash {
+            lease.abandon()
+            throw crash
+        } catch {
+            // Settle what the repository now shows (usually: the branch still holds every pinned
+            // commit, so the pins go and the record closes) and report the original failure.
+            do { try await reconciler.conclude(lease) } catch let crash as GitOperationSimulatedCrash {
+                lease.abandon()
+                throw crash
+            } catch {}
+            lease.finish()
+            throw error
         }
-        guard deletingBranch else { return }
-        // -D, not -d: the branch is deleted whether or not its commits landed anywhere, which is
-        // the whole point of the policy. A failure here (typically the removal above didn't
-        // take, so the branch is still checked out) throws so the sweep retries next pass;
-        // "no such branch" is success, not failure.
-        let del = try await git.run(["branch", "-D", worktree.branch], in: root)
-        if !del.ok, try await branchExists(worktree.branch, in: project) {
-            throw GitError.commandFailed(
-                command: "git branch -D \(worktree.branch)", status: del.status, stderr: del.stderr)
+        do { try await reconciler.conclude(lease) } catch let crash as GitOperationSimulatedCrash {
+            lease.abandon()
+            throw crash
+        }
+        lease.finish()
+    }
+
+    /// Refuse to reclaim a checkout while an earlier operation naming it is unresolved. Earlier
+    /// reclaim records are settled first (proven steps finish); anything else that blocks the
+    /// checkout — an integration that needs a decision, a live owner — or any journal entry that
+    /// cannot be read, stops the reclaim. An unreadable journal directory is "unknown", never
+    /// "nothing pending".
+    private func requireNoPendingRecovery(
+        _ journal: GitOperationJournal, reconciler: GitReclaimReconciler, checkoutPath: String
+    ) async throws {
+        var pending: [String] = []
+        for settlement in await reconciler.settleAll(in: journal) {
+            switch settlement {
+            case .unreadable(let path, _):
+                pending.append((path as NSString).lastPathComponent)
+            case .ownedElsewhere(let record), .deferred(let record, _), .needsAttention(let record),
+                 .foreign(let record):
+                if record.blocks(checkoutPath: checkoutPath) { pending.append(record.operationID) }
+            case .completed, .retained:
+                break
+            }
+        }
+        let entries: [GitOperationJournal.Entry]
+        do { entries = try journal.entries() } catch {
+            throw GitOperationJournalError.repositoryUnreadable(journal.directory)
+        }
+        for entry in entries {
+            switch entry {
+            case .unreadable(let path, _):
+                pending.append((path as NSString).lastPathComponent)
+            case .record(let record):
+                if record.kind != GitOperationRecord.reclaimKind, record.blocks(checkoutPath: checkoutPath) {
+                    pending.append(record.operationID)
+                }
+            }
+        }
+        guard pending.isEmpty else {
+            throw GitOperationJournalError.pendingRecovery(
+                operationIDs: Array(Set(pending)).sorted(), checkout: checkoutPath)
         }
     }
 

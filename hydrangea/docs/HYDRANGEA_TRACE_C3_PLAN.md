@@ -947,6 +947,48 @@ When the extension is installed and entitled, the runtime capability check turns
 the same way a gate change is (see Coverage changes below). It does not turn on `network`, which is
 absent on macOS guests with or without ES.
 
+*2026-10-24 (C4 host side built, committed in 821070a8c).* The host half of the paragraph above is
+built behind the runtime capability check, against a pinned wire and a fake feed; the extension, the
+guest agent's v4 op and the real vsock source wait for D4+M3 and the grant.
+- **Coverage.** `HydrangeaTraceCoverage.macGuestShell` (= `shellOnly`) and
+  `macGuestEndpointSecurity` (`shellCommands`, `processExec`, `fileWrites`; level `partial`;
+  `network`, `dns` and `credentialReads` never on a macOS guest).
+- **Capability check (`VMGuestEndpointSecurityCapability.evaluate`).** The facets are on only when
+  the agent wire is at least 4, the ping reply's `es` object says `active`, the extension ID equals
+  the host-supplied one and the drain is healthy. Otherwise the guest is `shellOnly` with a named
+  gate: `es:notInstalled`, `es:awaitingApproval`, `es:notEntitled`, `es:notPermitted`, `es:failed`,
+  `es:absent` (no `es` object in the ping reply), `es:mismatch`, `es:unknown`.
+- **The pinned wire.** The `es-events` poll op (`afterSeq`/`maxBytes`; the reply carries `es`,
+  `bootID`, `events` as base64 NDJSON and `truncated`; an event has `seq`, `type` `exec|write`,
+  `pid`, `ppid`, `comm`, `path`, `op`, `to`, `dropped`). The decoder skips unterminated trailing
+  lines without advancing `highestSeq` and counts unknown kinds. The contract is the corpus
+  `hydrangea/fixtures/vm-guest-es/v1` (10 files, regenerated only with
+  `HYDRANGEA_UPDATE_VM_GUEST_ES_FIXTURES=1`).
+- **Mapper and pump.** `VMGuestEndpointSecurityMapper` turns a drain into kernel records under
+  generation `es:<bootID>` for the VM's member sessions (a rename is two records; link and symlink
+  targets are dropped), one `environment` per member when the verdict changes, and on ES loss a
+  `kernelRing` loss plus the shell-only environment; a new `bootID` resets sequencing.
+  `VMGuestEndpointSecurityPump` is a `WorkspaceObservationSink` decorator: it forwards everything
+  unchanged, learns members from `mac-vm:` engine kernel observations, evaluates the capability at
+  the first member, polls only when facets are on, turns a drain error into `failed` with a gap, and
+  never blocks `observe`. For a VM the lease tap hosts, records and the environment go to the tap.
+  The node needed no change.
+- **App.** Under `#if os(macOS)` the VM manager's sink is the pump with source nil and the expected
+  ID `xyz.blakeslee.hydrangea.vmagent.es` (`NucleicVMEndpointSecurity`, host data, never an SDK
+  literal).
+- **State today.** On shipping builds every session that touches a macOS VM now records a truthful
+  `shellOnly` environment with gate `es:absent` (before this, nothing sent an environment for it
+  and coverage read unknown). B7 asks with `traceUnavailable` either way.
+- **Deferred to D4+M3 (Brief F).** The real source through the moved agent client; `kernelReports`
+  when ES is active (today an ES-on guest would record both an `engine:` and an `es:` exec, which is
+  conservative double evidence); the profile coverage; the extension target; the UAMDM payload.
+- **Tests.** Capability (13), wire and fixture, ingest (13, fake source actor with scripted status
+  timelines), `HydrangeaNodeTraceEndpointSecurityTests` (4: overlap de-dup; `stepSummary`
+  `notObserved` for writes in an ES step with none, `unknown` for network; shell-only never
+  `notObserved`; dropped becomes a `kernelRing` gap per boot; two members downgrade),
+  `TraceVMEndpointSecurityWiringTests` (6, Darwin). Purity 180/8; protocol-abi and `trace/v1`
+  corpora byte-identical. Darwin: two consecutive full `make test` runs pass.
+
 **macOS VM ES client bundle ID.** The Endpoint Security client in macOS VM guests is the guest agent's
 system extension, `xyz.blakeslee.hydrangea.vmagent.es` (suggested segment; decided 2026-10-21, see the
 platform plan's decisions). It is not a host-app client, and the rename lands with C1's D4+M3 move.

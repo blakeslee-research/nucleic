@@ -181,7 +181,12 @@ public actor HydrangeadSessionController {
                 finishedLogs.append(id)
                 continue
             }
-            let container = placement?.containerSpec(for: id, worktree: saved.worktree)
+            var container: ContainerSpec?
+            if let placement {
+                container = placement.containerSpec(
+                    for: id, worktree: saved.worktree, backend: saved.backend,
+                    home: await placement.credentialHome(for: saved.backend, session: id))
+            }
             if let container { await sessions.attach(workspace: container.name, to: id) }
             started[id] = saved.backend
             guard let backend = try? plugins.bound(to: id).makeBackend(saved.backend) else {
@@ -265,7 +270,10 @@ public actor HydrangeadSessionController {
                     message: "cannot prepare the session container's socket directory: \(error)",
                     backend: request.backend, sessionID: id)
             }
-            container = placement.containerSpec(for: id, worktree: worktree)
+            // The session's own login home, when its backend's CLI keeps one and there is a login.
+            container = placement.containerSpec(
+                for: id, worktree: worktree, backend: request.backend,
+                home: await placement.credentialHome(for: request.backend, session: id))
         }
         let session = Live(
             backend: backend, backendID: request.backend, worktree: worktree, model: request.model,
@@ -527,6 +535,7 @@ public actor HydrangeadSessionController {
         }
         if started.removeValue(forKey: id) != nil {
             await sessions.forget(id)
+            placement?.discardCredentialHomes(of: id)
             // A session restored for a backend this build no longer serves leaves the store too.
             if stored.removeValue(forKey: id) != nil {
                 logs.removeValue(forKey: id)
@@ -584,6 +593,8 @@ public actor HydrangeadSessionController {
         }
         // The session's containers go with it; they were kept while it could still be resumed.
         await teardown?(id)
+        // And so do its login homes, once no container mounts them.
+        placement?.discardCredentialHomes(of: id)
     }
 
     /// The daemon is going down. Every running session's agent is ended, but the sessions are not

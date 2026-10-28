@@ -1,0 +1,227 @@
+import Foundation
+import HydrangeaProtocol
+
+// Publication discipline for a project's two metadata files, `heads.json` and
+// `retention-roots.json` (incident S4, brief M5 phase 1).
+//
+// Both files are still whole-file JSON replaced atomically; phase 1 changes *how often* and *how
+// much work* each publication costs, never what a publication means:
+//
+// - One strict snapshot per transaction. A transaction reads each file at most once and threads
+//   that snapshot through validation, folding, and the write decision. It never answers from a
+//   cache: the store has no proof it is the only writer of these files (another process, or an
+//   edit behind its back, may have replaced them), so cached state is not mutation authority.
+// - Semantic no-op detection before sort, encode, and write. A file is written only when the
+//   transaction's result differs from the snapshot it read. Validation is never skipped for an
+//   apparent duplicate: the no-op decision is taken after every check has run.
+// - Bounded same-project batching (`HydrangeaShardStore.publishHeads`). Publications the caller
+//   already holds are validated one by one, in order, each against the state the previous ones
+//   produced, exactly as separate calls would see it; every fold runs, so every displaced root a
+//   publication records stays recorded even when a later publication in the batch moves the same
+//   stream again. Only the intermediate *file writes* are coalesced. A publication reported
+//   `.published` is durable when the call returns; nothing is deferred.
+// - Ordering is unchanged: additive transactions write the ledger before the heads, retirement
+//   writes the heads before the ledger, so a tear can still only over-pin.
+// - Any failure after the first write drops both convenience caches (see the store).
+
+/// One head publication a batch can carry. Each case is exactly one of the store's single-call
+/// publication entry points, with the same validation and the same meaning.
+public enum HydrangeaHeadPublication: Sendable, Equatable {
+    /// `HydrangeaShardStore.advanceHead(_:)`.
+    case advance(HydrangeaHead)
+    /// `HydrangeaShardStore.advanceHeadWithRetention(_:)`.
+    case checkpoint(HydrangeaHead)
+    /// `HydrangeaShardStore.advanceProjectContentHeads(history:root:)`.
+    case projectContentPair(history: HydrangeaHead, root: HydrangeaHead)
+
+    public var projectUUID: UUID {
+        switch self {
+        case .advance(let head), .checkpoint(let head): head.key.projectUUID
+        case .projectContentPair(let history, _): history.key.projectUUID
+        }
+    }
+}
+
+/// What happened to one publication of a `publishHeads` call.
+public enum HydrangeaHeadPublicationResult: Sendable {
+    /// Durably published: both files of the transaction that carried it have landed (or needed
+    /// no write because the snapshot already said the same thing).
+    case published
+    /// Refused by validation, exactly as the single-call entry point would have thrown. It
+    /// changed nothing, and later publications were validated as if it had never been offered.
+    case rejected(any Error)
+    /// Valid, but the transaction carrying it failed to commit. When the error is a
+    /// `HydrangeaDurableFileWriter.Failure` its `outcome` says whether anything was renamed into
+    /// place; either way the caller must treat the publication as not known to be durable.
+    case failed(any Error)
+    /// Never validated: an earlier transaction in the same call failed to commit, and the store
+    /// stops rather than building on a state it no longer knows.
+    case notAttempted
+
+    public var isPublished: Bool {
+        if case .published = self { return true }
+        return false
+    }
+}
+
+/// Bounds on one batched metadata transaction.
+public enum HydrangeaShardMetadataBatching {
+    /// Publications (accepted or rejected) validated against one snapshot before it is committed
+    /// and a fresh one is read. Bounds the per-publication validation work a single transaction
+    /// can accumulate and the number of callers one failed write can fail at once.
+    public static let maximumPublicationsPerTransaction = 64
+}
+
+/// What one strict read of `retention-roots.json` answered. `unreadable` is never collapsed into
+/// `absent`: that is the mistake that would turn a corrupt file into a licence to delete.
+enum HydrangeaShardMetadataLedgerState {
+    case absent
+    case present(HydrangeaRetentionLedger)
+    case unreadable(any Error)
+
+    var ledger: HydrangeaRetentionLedger? {
+        if case .present(let ledger) = self { return ledger }
+        return nil
+    }
+}
+
+/// Work counters for the two metadata files. Observability for tests and the benchmark
+/// (`scripts/diagnostics/shard-metadata-benchmark.swift`); never consulted by production logic.
+struct HydrangeaShardMetadataCounters: Equatable, Sendable {
+    /// `heads.json` reads that actually read the file (memo hits are not counted).
+    var strictHeadsReads = 0
+    /// `retention-roots.json` strict reads.
+    var strictLedgerReads = 0
+    /// Encodes, each of which was followed by exactly one durable replacement attempt.
+    var headsEncodes = 0
+    var ledgerEncodes = 0
+    var headsBytesWritten: UInt64 = 0
+    var ledgerBytesWritten: UInt64 = 0
+    /// Snapshot-based transactions committed or attempted.
+    var transactions = 0
+    /// Transactions whose result equalled their snapshot, so neither file was written.
+    var noOpTransactions = 0
+    /// Per-file writes a transaction skipped because that file's result equalled its snapshot.
+    var skippedHeadsWrites = 0
+    var skippedLedgerWrites = 0
+}
+
+/// One strict snapshot of a project's metadata and the working copy a transaction mutates.
+///
+/// Pure value logic: the store does all I/O, validation, and folding; this type only remembers
+/// what was read, tracks what a publication touched (so a rejected one can be rolled back without
+/// copying the whole map), and decides what — if anything — must be written.
+struct HydrangeaShardMetadataTransaction {
+    let projectUUID: UUID
+    /// The single key-provider read the snapshot's migration ran with.
+    let projectKey: HydrangeaCrypto.ProjectKey?
+    let baseHeads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    let baseLedger: HydrangeaShardMetadataLedgerState
+    var heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    var ledger: HydrangeaShardMetadataLedgerState
+    /// Whether `heads` holds any writer-discriminated lane — the gate on the strict loader's
+    /// ledger-migration check, kept current so a batch never rescans the map to answer it.
+    private(set) var hasWriterDiscriminatedHeads: Bool
+    /// Publications validated against this snapshot so far (accepted or rejected).
+    private(set) var publicationCount = 0
+
+    init(
+        projectUUID: UUID, projectKey: HydrangeaCrypto.ProjectKey?,
+        heads: [HydrangeaStoredHeadKey: HydrangeaHead], ledger: HydrangeaShardMetadataLedgerState
+    ) {
+        self.projectUUID = projectUUID
+        self.projectKey = projectKey
+        self.baseHeads = heads
+        self.baseLedger = ledger
+        self.heads = heads
+        self.ledger = ledger
+        self.hasWriterDiscriminatedHeads = heads.keys.contains {
+            HydrangeaStoredHeadKey.isWriterDiscriminated($0.streamKey)
+        }
+    }
+
+    mutating func setHead(_ head: HydrangeaHead, for key: HydrangeaStoredHeadKey) {
+        heads[key] = head
+        if HydrangeaStoredHeadKey.isWriterDiscriminated(key.streamKey) {
+            hasWriterDiscriminatedHeads = true
+        }
+    }
+
+    /// Enough to undo one publication: the prior value of each head it may write and the prior
+    /// ledger (a struct copy; the streams array is copied only if the publication folds).
+    struct Mark {
+        fileprivate let heads: [(HydrangeaStoredHeadKey, HydrangeaHead?)]
+        fileprivate let ledger: HydrangeaShardMetadataLedgerState
+        fileprivate let hasWriterDiscriminatedHeads: Bool
+    }
+
+    mutating func mark(touching keys: [HydrangeaStoredHeadKey]) -> Mark {
+        publicationCount += 1
+        return Mark(
+            heads: keys.map { ($0, heads[$0]) }, ledger: ledger,
+            hasWriterDiscriminatedHeads: hasWriterDiscriminatedHeads)
+    }
+
+    mutating func rollback(to mark: Mark) {
+        for (key, head) in mark.heads { heads[key] = head }
+        ledger = mark.ledger
+        hasWriterDiscriminatedHeads = mark.hasWriterDiscriminatedHeads
+    }
+
+    /// The writes this transaction needs. Throws when the result would overwrite a ledger the
+    /// snapshot could not read: the pre-phase-1 commit re-read the file before writing and failed
+    /// there, and a write must never paper over an unreadable ledger.
+    func writePlan() throws -> HydrangeaShardMetadataWritePlan {
+        var plan = HydrangeaShardMetadataWritePlan()
+        // Dictionary equality: a count check and one lookup per entry. No sort, no encode.
+        plan.writesHeads = heads != baseHeads
+        if case .present(let working) = ledger {
+            switch baseLedger {
+            case .unreadable(let error):
+                throw error
+            case .present(let base) where working == base:
+                // Nothing folded changed the ledger: no normalization, no encode, no write.
+                plan.committedLedger = base
+            case .present, .absent:
+                // Canonical bytes are a function of content, so only a real difference is
+                // normalized — and a normalized result equal to the snapshot is still no write.
+                let normalized = working.normalized()
+                if normalized == baseLedger.ledger {
+                    plan.committedLedger = baseLedger.ledger
+                } else {
+                    plan.ledgerToWrite = normalized
+                    plan.committedLedger = normalized
+                }
+            }
+        }
+        return plan
+    }
+
+    /// A page this build would migrate on its next strict load: a writer-discriminated stream
+    /// with no writer lane. A batch never folds past one, because the sequential semantics are
+    /// "load (which migrates and writes), then advance" and a batch cannot reproduce that write.
+    static func requiresLegacyMigration(_ ledger: HydrangeaRetentionLedger?) -> Bool {
+        ledger?.streams.contains {
+            HydrangeaStoredHeadKey.isWriterDiscriminated($0.key) && $0.writerDeviceID == nil
+        } ?? false
+    }
+
+    /// The same check for the one page a publication touched, so a batch can close its
+    /// transaction right after the publication that creates such a page.
+    func touchedLegacyPage(_ key: HydrangeaStoredHeadKey) -> Bool {
+        guard HydrangeaStoredHeadKey.isWriterDiscriminated(key.streamKey),
+            key.writerDeviceID == nil, let ledger = ledger.ledger
+        else { return false }
+        return ledger[key] != nil
+    }
+}
+
+/// What a transaction must write. `committedLedger` is what the ledger cache may publish after a
+/// successful commit: the canonical bytes just written, or the snapshot when nothing changed.
+struct HydrangeaShardMetadataWritePlan {
+    var writesHeads = false
+    var ledgerToWrite: HydrangeaRetentionLedger?
+    var committedLedger: HydrangeaRetentionLedger?
+
+    var isNoOp: Bool { !writesHeads && ledgerToWrite == nil }
+}

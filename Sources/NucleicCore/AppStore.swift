@@ -1643,6 +1643,24 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored private var archiveSlimPending: Set<SessionID> = []
     @ObservationIgnored private var archiveSlimFailed = false
     @ObservationIgnored private var archiveSlimFinished = false
+    /// The once-per-launch session-storage integrity scan (`AppStore+SessionStorageIntegrity.swift`):
+    /// whether it finished (no storage mutation is eligible before it has), the in-flight scan every
+    /// caller shares, and the sessions it quarantined (automatic maintenance skips them).
+    @ObservationIgnored var integrityScanFinished = false
+    @ObservationIgnored var integrityScanTask: Task<Void, Never>?
+    @ObservationIgnored var storageQuarantinedSessions: Set<SessionID> = []
+    /// Every session with a live holder of its storage right now (open selection, controller,
+    /// hydration, maintenance task, pin). The orphan inventory (`AppStore+SessionOrphanInventory.swift`)
+    /// reads this for its ownership snapshot; it lives here because the sources are file-private.
+    var liveStorageSessionIDs: Set<String> {
+        var ids = Set(controllers.keys.map(\.rawValue))
+        ids.formUnion(controllerHydrationTasks.keys.map(\.rawValue))
+        ids.formUnion(startupHydrationSessions.keys.map(\.rawValue))
+        ids.formUnion(sessionStorageMaintenanceTasks.keys.map(\.rawValue))
+        ids.formUnion(storagePinnedSessions.map(\.rawValue))
+        if let open = openSessionID { ids.insert(open.rawValue) }
+        return ids
+    }
     /// Sessions whose storage is being read *outside* the controller/hydration funnels right now
     /// (mesh transcript serving, the dashboard's stale-cache repair). Storage-maintenance sweeps
     /// skip them, closing the one gap where pruning/tar could otherwise mutate files under an
@@ -4077,6 +4095,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Git remotes end
 
+    public let dataRootVerdict: DataRootFormatVersion.Verdict
+    public private(set) var dataRootReadOnlyNotice: String?
+
     public init(
         database: any SessionMetadataStore & MeshDispatchPersisting,
         worktrees: any WorktreeManaging,
@@ -4124,6 +4145,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 dataRoot: transcriptsDir.deletingLastPathComponent())
         self.storageLocations = resolvedLocations
         let applicationSupportRoot = resolvedLocations.dataRoot
+        self.dataRootVerdict = DataRootFormatVersion.verdict(forDataRoot: applicationSupportRoot)
+        self.dataRootReadOnlyNotice = dataRootVerdict.notice
+        DataRootFormatVersion.registerSessionsRoot(resolvedLocations.sessions, verdict: dataRootVerdict)
+        KnowledgeStoreManager.shared.setDataRootVerdict(dataRootVerdict)
         self.sidebarIdentityCache = SidebarIdentityCache(
             url: applicationSupportRoot.appendingPathComponent("sidebar-identity.json"))
         // Resolved once at launch and reused for every path below it: the store root must be the
@@ -4213,6 +4238,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // The overrides object is built before the store (the manager needs it at its own init), so
         // this is where it learns which store to read `Project.obsidian` from.
         obsidianProjectOverrides?.bind(self)
+        // Test-only: a no-op in production, where no `AppStoreTestScope` is ever bound.
+        AppStoreTestScope.current?.register(self)
     }
 
     // MARK: - MCP registry and runtime
@@ -4992,6 +5019,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// *eventually*. Exactly once per process (nil-check), on a stored task so the root view's
     /// `.task` being cancelled (window closed mid-launch) can't strand it half-run.
     @ObservationIgnored private var startupMaintenance: Task<Void, Never>?
+    /// Launch recovery of interrupted Git operations (`AppStore+GitRecovery.swift`): the items
+    /// awaiting the user and what was finished automatically.
+    public internal(set) var gitRecovery = GitRecoveryState()
 
     /// Kick off the deferred maintenance batch. Called by the app after hydration completes
     /// (the sidebar and dashboard are already settled by then). The order inside is deliberate:
@@ -5018,6 +5048,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard let self else { return }
             await self.awaitStartupLockReconciliation()
             await self.recoverInterruptedTransfers()
+            // The session-storage integrity scan (launch reconcile + missing-transcript
+            // quarantine). Off this task: a first scan lists every archive, and nothing below
+            // waits on it — every storage sweep awaits the same scan before its first mutation.
+            Task { [weak self] in await self?.scanSessionStorageIntegrity() }
+            // Interrupted Git operations (stranded autoship stashes, stopped merges), from the
+            // projects' repositories rather than hydrated sessions; off this task likewise.
+            Task { [weak self] in await self?.recoverInterruptedGitOperations() }
             let allSessions = (try? await self.database.loadAllSessions()) ?? []
             await self.sweepOrphanedOrchestraWorkers(in: allSessions)
             // Reclaim ephemeral scratch dirs left orphaned by a crash / unclean close.
@@ -5046,6 +5083,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let activityByDay: [Date: Int]
         let tokenCount: Int
         let tokensByDay: [Date: Int]
+        /// Set when the transcript was not clean: anomalies the tolerant read kept or skipped, or
+        /// a header that does not decode (then `events` is empty and the chat gets no writer).
+        var storageFault: TranscriptStorageFault? = nil
     }
 
     /// Bounded cold-launch work queue. Three utility decodes keep SSD throughput high without the
@@ -5212,30 +5252,75 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // read. Every transcript-hydration funnel — the startup pool, on-demand
         // `ensureController`, the dashboard's stale-cache repair — passes through here, so
         // this is the one place restore has to happen; when no archive exists it costs a stat.
-        SessionStorageArchiver.ensureUnpacked(
-            sessionDir: transcriptURL.deletingLastPathComponent())
-        let events = (try? TranscriptReader(url: transcriptURL).read().events) ?? []
+        let sessionDir = transcriptURL.deletingLastPathComponent()
+        SessionStorageArchiver.restoreForHydration(sessionDir: sessionDir)
+        // A root a newer build advanced is never unpacked into: an archived chat is read out of a
+        // validated staging extraction instead, so its full history still hydrates.
+        let readOnlyRoot = DataRootFormatVersion.verdict(forSessionDirectory: sessionDir).isReadOnly
+        // Tolerant read (incident S1, D7): the valid history always loads, an unknown kind comes
+        // back as `raw` and a damaged line is reported (the reader logs one notice per
+        // transcript). Only an undecodable header yields no events, and then as a fault, never
+        // as a silent empty history a later revert could write back over the file.
+        func read(_ url: URL) throws -> (events: [AgentEvent], report: TranscriptReadReport) {
+            let (_, events, report) = try TranscriptReader(url: url).readWithReport()
+            return (events, report)
+        }
+        var events: [AgentEvent] = []
+        var report: TranscriptReadReport?
+        var storageFault: TranscriptStorageFault?
+        do {
+            let loaded: (events: [AgentEvent], report: TranscriptReadReport)
+            if readOnlyRoot, !FileManager.default.fileExists(atPath: transcriptURL.path),
+               SessionStorageArchiver.isArchived(sessionDir: sessionDir)
+            {
+                let name = transcriptURL.lastPathComponent
+                loaded = try SessionStorageArchiver.withStagedSession(
+                    sessionDir: sessionDir, members: [name]
+                ) { staged in
+                    try read(staged.appendingPathComponent(name))
+                }
+            } else {
+                loaded = try read(transcriptURL)
+            }
+            events = loaded.events
+            report = loaded.report
+            if !loaded.report.isClean { storageFault = .anomalies(loaded.report) }
+        } catch TranscriptReadError.headerCorrupt(let reason) {
+            storageFault = .headerCorrupt(reason: reason)
+        } catch {
+            // No transcript to read (gone, or unreadable): no history, as before.
+        }
         // A missing/stale sidecar must never block controller recovery. Once the canonical decode
         // has paid that unavoidable fallback cost, use the already-decoded array to rebuild the
         // derived render index on this utility/background preparation lane. Future opens can then
         // paint from bounded records without repeating the recursive payload decode.
+        // (Skipped in a read-only root: the sidecar is a file in it, and the open path falls back
+        // to the canonical decode when it is missing or stale. Skipped for an undecodable header:
+        // there is nothing to index, and the stale sidecar is left as evidence.)
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
-        do {
-            let validation = try indexReader.validate(expectedLastSequence: events.last?.seq ?? 0)
-            if TranscriptRenderIndex.settledHistoryEnabled,
-               (try? indexReader.readSettledHistory(validation: validation)) == nil
-            {
-                try? TranscriptRenderIndex.rebuildSettledHistory(
-                    transcriptURL: transcriptURL, events: events)
+        let headerCorrupt: Bool
+        if case .headerCorrupt = storageFault { headerCorrupt = true } else { headerCorrupt = false }
+        if !readOnlyRoot, !headerCorrupt {
+            do {
+                let validation = try indexReader.validate(
+                    expectedLastSequence: events.last?.seq ?? 0)
+                if TranscriptRenderIndex.settledHistoryEnabled,
+                   (try? indexReader.readSettledHistory(validation: validation)) == nil
+                {
+                    try? TranscriptRenderIndex.rebuildSettledHistory(
+                        transcriptURL: transcriptURL, events: events)
+                }
+            } catch {
+                try? TranscriptRenderIndex.rebuild(
+                    transcriptURL: transcriptURL, events: events, report: report)
             }
-        } catch {
-            try? TranscriptRenderIndex.rebuild(transcriptURL: transcriptURL, events: events)
         }
         let contribution = activityContribution(events: events, calendar: calendar)
         return PreparedSession(
             id: item.id, events: events, lastReply: lastReply(in: events),
             messageCount: contribution.messages, activityByDay: contribution.messagesByDay,
-            tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay)
+            tokenCount: contribution.tokens, tokensByDay: contribution.tokensByDay,
+            storageFault: storageFault)
     }
 
     /// Bounded batch helper for non-interactive callers such as a stale dashboard-cache repair.
@@ -5363,7 +5448,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let controller: SessionController
         do {
             guard let reconstructed = try reconstructController(
-                for: session, in: project, events: prepared.events, pendingApprovals: approvals)
+                for: session, in: project, events: prepared.events, pendingApprovals: approvals,
+                storageFault: prepared.storageFault)
             else {
                 summaries.removeAll { $0.id == session.id }
                 persistedSessionRecords[session.id] = nil
@@ -5497,6 +5583,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Idempotent, and safe on a store that never started anything. Only this store's own
     /// projects are evicted from ``KnowledgeStoreManager/shared``: it is a process-wide cache that
     /// concurrently running tests also use.
+    ///
+    /// Tests rarely need to call this: every `AppStore` built inside an `AppStoreTestScope` (which
+    /// `.isolatedContainerSettings` binds around each test) is registered at `init` and stopped
+    /// when the test ends, bounded by a timeout. An explicit call is still fine and cheaper than
+    /// relying on the drain when a fixture wants the descriptors back mid-test.
+    ///
+    /// It does **not** stop the sync server, the Obsidian services or the Hydrangea node; fixtures
+    /// that start those stop them themselves.
     func stopForTesting() async {
         let live = Array(controllers.values)
         controllers.removeAll()
@@ -5605,15 +5699,79 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Nil when the transcript is gone; throws `AgentPluginRegistryError.notInstalled` when no linked
     /// plugin serves the session's backend (A2 P9e).
+    /// `storageFault` comes from the hydrate read: a header that does not decode gets a read-only
+    /// writer and a quarantine record instead of an appending writer.
     func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
-        pendingApprovals: [ApprovalRequest] = [], warmedBackend: (any AgentBackend)? = nil
+        pendingApprovals: [ApprovalRequest] = [], warmedBackend: (any AgentBackend)? = nil,
+        storageFault: TranscriptStorageFault? = nil
     ) throws -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
-        guard let writer = try? TranscriptWriter.appOwned(
-            appendingTo: url, lastSeq: events.last?.seq ?? session.lastSeq,
-            initialHistory: events)
-        else { return nil }  // transcript file gone — skip (reconcile would clean it up)
+        // Never reuse a seq the row already counted: the record that held it may be the torn or
+        // damaged one the tolerant read skipped.
+        let lastSeq = max(events.last?.seq ?? 0, session.lastSeq)
+        let writer: TranscriptWriter
+        if dataRootVerdict.isReadOnly {
+            // A root a newer build advanced hydrates with full history but never writes: the
+            // read-only writer opens no write descriptor and refuses every mutation with the
+            // typed error, so the controller's own appends degrade instead of landing on disk.
+            let verdict = dataRootVerdict
+            let gate: @Sendable () throws -> Void = { try verdict.requireWritable() }
+            let dir = url.deletingLastPathComponent()
+            if !FileManager.default.fileExists(atPath: url.path),
+               SessionStorageArchiver.isArchived(sessionDir: dir)
+            {
+                // Archived chat: read-only mode never unpacks it into the root, so open the
+                // writer on the validated staging copy. Its read descriptor stays valid after
+                // the staging directory is removed, and the staged path is never used again.
+                let name = url.lastPathComponent
+                guard let staged = try? SessionStorageArchiver.withStagedSession(
+                    sessionDir: dir, members: [name], { stagedDir in
+                        try TranscriptWriter(
+                            readingFrom: stagedDir.appendingPathComponent(name),
+                            lastSeq: lastSeq, writeGate: gate)
+                    })
+                else { return nil }
+                writer = staged
+            } else {
+                guard let readOnly = try? TranscriptWriter(
+                    readingFrom: url, lastSeq: lastSeq, writeGate: gate)
+                else { return nil }  // transcript file gone — skip
+                writer = readOnly
+            }
+        } else if case .headerCorrupt(let reason) = storageFault {
+            // Line 0 does not decode (incident S1, D7): never a writer. An append would extend a
+            // file no reader can open, and a revert would rewrite it from an empty history. The
+            // chat opens read-only, and the (b) quarantine index keeps every automatic storage
+            // pass off its bytes until the owner lifts the record.
+            let dir = url.deletingLastPathComponent()
+            if dir.lastPathComponent == session.id.rawValue {
+                let root = dir.deletingLastPathComponent()
+                let existing = SessionStorageQuarantineIndex.load(sessionsRoot: root)[session.id.rawValue]
+                if existing?.reason.split(separator: "+").contains("headerCorrupt") != true {
+                    try? SessionStorageQuarantineIndex.add(
+                        SessionStorageQuarantineRecord(
+                            sessionID: session.id.rawValue, reason: "headerCorrupt", detail: reason,
+                            lastSeq: session.lastSeq, transcriptPath: session.transcriptPath,
+                            detectedAt: now()),
+                        sessionsRoot: root)
+                    Self.noteSessionStorageIntegrity(
+                        "Session storage: quarantined \(session.id.rawValue) — transcript header does not decode "
+                            + "(\(reason)); opened read-only, its file left as it is")
+                }
+            }
+            storageQuarantinedSessions.insert(session.id)
+            let refusal = TranscriptReadError.headerCorrupt(reason: reason)
+            guard let readOnly = try? TranscriptWriter(
+                readingFrom: url, lastSeq: lastSeq, writeGate: { throw refusal })
+            else { return nil }
+            writer = readOnly
+        } else {
+            guard let owned = try? TranscriptWriter.appOwned(
+                appendingTo: url, lastSeq: lastSeq, initialHistory: events)
+            else { return nil }  // transcript file gone — skip (reconcile would clean it up)
+            writer = owned
+        }
 
         var worktree: Worktree?
         if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
@@ -8241,6 +8399,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func sendToSession(
         _ id: SessionID, _ text: String, attachments: [PendingAttachment] = []
     ) async {
+        // Read-only data root: refuse before the attachment drop below touches the worktree.
+        do { try dataRootVerdict.requireWritable() } catch {
+            lastError = error.localizedDescription
+            return
+        }
         guard !sessionsAwaitingModelSelection.contains(id) else { return }
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a turn must never run
         // against not-yet-rebuilt lock state. Free once the gate completes.
@@ -12045,7 +12208,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
         }
         commandLog.notice(
-            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(op.command, privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
+            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(CommandLabelRedaction.redact(op.command), privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
     }
 
     /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
@@ -13787,7 +13950,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Fold one worker's whole transcript into a tally, off the main actor.
     nonisolated private static func workerTokenTally(transcriptPath: String) -> WorkerTokenTally {
         let url = URL(fileURLWithPath: transcriptPath)
-        SessionStorageArchiver.ensureUnpacked(sessionDir: url.deletingLastPathComponent())
+        SessionStorageArchiver.restoreForHydration(sessionDir: url.deletingLastPathComponent())
         let events = (try? TranscriptReader(url: url).read().events) ?? []
         return WorkerTokenTally(throughSeq: events.last?.seq ?? 0, tokens: headerTokens(in: events))
     }
@@ -13963,6 +14126,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         preparedCheckout: HydrangeaPreparedCheckout? = nil,
         onRegistered: (@MainActor (SessionID) -> Void)? = nil
     ) async throws -> SessionID {
+        // Read-only data root: refuse before any trunk, scratch dir or worktree is created below
+        // (the writer gate further down would only fire after those had already been cut).
+        try dataRootVerdict.requireWritable()
         // Gate on the launch lock/nvrsion reconciliation (plan item 6): a new chat's first turn
         // must never run against not-yet-rebuilt lock state. Free once the gate completes.
         await awaitStartupLockReconciliation()
@@ -14060,6 +14226,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .appendingPathComponent("transcript.jsonl")
         let header = SessionHeader(
             sessionID: sessionID, backend: backendID, worktree: worktreePath, createdAt: now())
+        try dataRootVerdict.requireWritable()
         let writer = try TranscriptWriter.appOwned(url: transcriptURL, header: header)
 
         // Drop any composer attachments into the new working tree and fold their paths into the
@@ -15702,6 +15869,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !trimmed.isEmpty else { return }
             await hydrangeaNodeClientLease?.sendRemoteInput(
                 AgentInput(text: trimmed), to: sessionID, on: hostID)
+            return
+        }
+        // Read-only data root: refuse before the context-switch stash or the attachment drop
+        // below touches the worktree. The remote-peer branch above is exempt — that turn runs on
+        // (and writes to) the owning Mac's root, not this one.
+        do { try dataRootVerdict.requireWritable() } catch {
+            lastError = error.localizedDescription
             return
         }
         guard let sessionID = openSessionID, let controller = controllers[sessionID],
@@ -17365,6 +17539,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// without a relaunch; when `autoArchiveIdleInterval` is nil ("Never") each pass is
     /// a no-op.
     public func startAutoArchivePolling() {
+        guard !dataRootVerdict.isReadOnly else { return }
         // Rides the same once-at-launch call so both the app and the headless daemon get it.
         startProjectConvergencePolling()
         guard autoArchiveTask == nil else { return }
@@ -17838,7 +18013,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         checkLimit: Int = AppStore.maxRuntimeChecksPerSweep,
         pruneLimit: Int = AppStore.maxRuntimePrunesPerSweep
     ) async -> SessionStorageSweepProgress {
+        // Read-only data root: this build never edits what a newer build advanced. Guarded here
+        // as well as at the loop so a direct call is a no-op, not just the scheduled one.
+        guard !dataRootVerdict.isReadOnly else { return .init() }
         guard let interval = overrideInterval ?? sessionRuntimePruneInterval else { return .init() }
+        await scanSessionStorageIntegrity()
         var progress = SessionStorageSweepProgress()
         let cutoff = now().addingTimeInterval(-interval)
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
@@ -17867,12 +18046,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
         }
         var started = 0
+        // Pruning an archived chat extracts, edits and re-packs its archive (D1-D3), so while
+        // archive mutations are disabled only unpacked chats are pruned; archived ones stay
+        // pending and are picked up when the switch is turned on.
+        let mayRewriteArchives = SessionStorageSettings.permitsArchiveMutation(
+            pass: "runtime prune of archived chats")
         for session in allSessions
         where runtimePrunePendingUpdates[session.id] == session.updatedAt
         {
             guard started < pruneLimit else { break }
             guard let dir = eligibleSessionStorageDirectory(
-                    for: session, transferring: transferring, allowingArchive: true)
+                    for: session, transferring: transferring, allowingArchive: mayRewriteArchives)
             else { continue }
 
             let id = session.id
@@ -17925,12 +18109,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         checkLimit: Int = AppStore.maxArchiveSlimChecksPerSweep,
         limit: Int = AppStore.maxArchiveSlimsPerSweep
     ) async -> SessionStorageSweepProgress {
+        // Read-only data root: before the finished/marker bookkeeping, which would write too.
+        guard !dataRootVerdict.isReadOnly else { return .init() }
         guard !archiveSlimFinished else { return .init() }
         let marker = archiveSlimMarkerURL
         if FileManager.default.fileExists(atPath: marker.path) {
             archiveSlimFinished = true
             return .init()
         }
+        // The slim rewrites every archive it touches (D3: no member/size comparison before the
+        // rename over the original). Skipped whole while archive mutations are disabled — no
+        // probing either, so nothing is marked checked and the pass resumes when the switch is on.
+        guard SessionStorageSettings.permitsArchiveMutation(pass: "archive slim") else {
+            return .init()
+        }
+        await scanSessionStorageIntegrity()
         var progress = SessionStorageSweepProgress()
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
@@ -18021,8 +18214,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         interval overrideInterval: TimeInterval? = nil,
         limit: Int = AppStore.maxCompressionsPerSweep
     ) async -> SessionStorageSweepProgress {
+        // Read-only data root: compression would publish an archive and delete the directory.
+        guard !dataRootVerdict.isReadOnly else { return .init() }
         guard let interval = overrideInterval ?? sessionStorageCompressionInterval
         else { return .init() }
+        // Compression publishes an archive and then removes the directory (D1); off until fixed.
+        // The same gate sits in `beginSessionStorageCompression` for the retention path.
+        guard SessionStorageSettings.permitsArchiveMutation(pass: "session storage compression")
+        else { return .init() }
+        await scanSessionStorageIntegrity()
         let cutoff = now().addingTimeInterval(-interval)
         // A transferring session's files belong to the transfer until it commits (mesh P5).
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
@@ -18057,20 +18257,34 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         _ session: Session, transferring: Set<SessionID>
     ) -> Bool {
         let id = session.id
+        guard !dataRootVerdict.isReadOnly else { return false }
+        // Both callers (the idle sweep and retention's full-storage branch) end here, so this is
+        // the one place that keeps compression from starting while archive mutations are off.
+        guard SessionStorageSettings.permitsArchiveMutation(pass: "session storage compression")
+        else { return false }
         guard let dir = eligibleSessionStorageDirectory(
             for: session, transferring: transferring)
         else { return false }
+        // A chat with events must carry its canonical transcript into the archive; its absence
+        // throws before anything is written (D3).
+        let required: Set<String> = session.lastSeq > 0
+            ? [URL(fileURLWithPath: session.transcriptPath).lastPathComponent] : []
         sessionStorageMaintenanceTasks[id] = Task { [weak self] in
             // Best-effort: a failed tar leaves the directory authoritative and the next
             // pass retries. Detached so neither the archive I/O nor gzip runs a single
             // cycle on the main actor.
-            await Task.detached(priority: .background) {
+            let quarantined = await Task.detached(priority: .background) {
                 do {
-                    try SessionStorageArchiver.compress(sessionDir: dir)
+                    try SessionStorageArchiver.compress(sessionDir: dir, requiredMembers: required)
+                } catch SessionStorageArchiver.ArchiveError.quarantined {
+                    // Reconcile just quarantined a copy: stop retrying it every pass.
+                    return true
                 } catch {
                     NSLog("%@", "Session storage compression failed for \(id.rawValue): \(error)")
                 }
+                return false
             }.value
+            if quarantined { self?.storageQuarantinedSessions.insert(id) }
             self?.sessionStorageMaintenanceTasks[id] = nil
         }
         return true
@@ -18079,12 +18293,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Shared safety gate for every inactive-session filesystem mutation. All state checks happen
     /// on the main actor, where readers register their hydration/pin/open interest; the caller
     /// installs `sessionStorageMaintenanceTasks[id]` in the same actor slice before yielding.
-    private func eligibleSessionStorageDirectory(
+    /// Nothing is eligible until the launch integrity scan has finished, and a quarantined session
+    /// never is; `forIntegrityScan` (the scan itself, choosing its reconcile scope) skips those two.
+    func eligibleSessionStorageDirectory(
         for session: Session,
         transferring: Set<SessionID>,
-        allowingArchive: Bool = false
+        allowingArchive: Bool = false,
+        forIntegrityScan: Bool = false
     ) -> URL? {
         let id = session.id
+        guard forIntegrityScan
+                || (integrityScanFinished && !storageQuarantinedSessions.contains(id))
+        else { return nil }
         guard id != openSessionID,
               controllers[id] == nil,
               controllerHydrationTasks[id] == nil,
@@ -18124,7 +18344,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Candidates come from `database.loadAllSessions()` for the same reason the other storage
     /// sweeps' do: archived projects' chats must stay reachable here.
     func sweepExpiredSessionData() async {
+        // Read-only data root: retention would delete chat data a newer build still owns.
+        guard !dataRootVerdict.isReadOnly else { return }
         guard let interval = sessionDataRetentionInterval else { return }
+        await scanSessionStorageIntegrity()
         let cutoff = now().addingTimeInterval(-interval)
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
@@ -18134,7 +18357,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                   session.archived, !session.favorite,
                   let archivedAt = session.archivedAt, archivedAt <= cutoff
             else { continue }
+            // Quarantined storage is evidence: retention never deletes it (an explicit user
+            // delete still can). Also skips everything until the integrity scan has run.
+            guard integrityScanFinished, !storageQuarantinedSessions.contains(session.id) else { continue }
             if hydrangeaFullStorageEnabled {
+                // Gated on archive mutations inside (skipped, never deleted, while they're off).
                 beginSessionStorageCompression(session, transferring: transferring)
             } else if deleted < Self.maxRetentionDeletionsPerSweep {
                 await deleteSession(session.id)
@@ -18184,6 +18411,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// archived-worktree stage live in the user's own repositories and are deliberately not walked,
     /// so the reported total is a floor.
     public func reclaimStorageNow(compressionInterval: TimeInterval? = nil) {
+        // Read-only data root: every stage rewrites or deletes something under it. Say why.
+        if let notice = dataRootReadOnlyNotice {
+            lastError = notice
+            return
+        }
         guard storageReclamationTask == nil else { return }
         var starting = StorageReclamationReport()
         starting.inProgress = true
@@ -19001,7 +19233,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let sessionDir = transcriptURL.deletingLastPathComponent()
         if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
             await Task.detached(priority: .userInitiated) {
-                SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+                SessionStorageArchiver.restoreForHydration(sessionDir: sessionDir)
             }.value
         }
         let indexReader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
@@ -26572,11 +26804,23 @@ extension AppStore: SyncHostBridge {
         guard controllers[session.id] == nil, let project = projectsByID[session.projectID] else { return }
         // Persistence already won the generation CAS. B7 still chooses whether to send input.
         let warmedBackend = await promotedStandbyBackend(for: session)
-        let events = (try? TranscriptReader(url: URL(fileURLWithPath: session.transcriptPath)).read().events) ?? []
+        // Tolerant, like the hydrate path: an undecodable header must reach reconstruction as a
+        // fault (read-only, quarantined), never as an empty history behind an appending writer.
+        var events: [AgentEvent] = []
+        var storageFault: TranscriptStorageFault?
+        do {
+            let (_, read, report) = try TranscriptReader(
+                url: URL(fileURLWithPath: session.transcriptPath)).readWithReport()
+            events = read
+            if !report.isClean { storageFault = .anomalies(report) }
+        } catch TranscriptReadError.headerCorrupt(let reason) {
+            storageFault = .headerCorrupt(reason: reason)
+        } catch {}
         let reconstructed: SessionController?
         do {
             reconstructed = try reconstructController(
-                for: session, in: project, events: events, warmedBackend: warmedBackend)
+                for: session, in: project, events: events, warmedBackend: warmedBackend,
+                storageFault: storageFault)
         } catch {
             // The arrival names a backend this build does not link (A2 P9e): surfaced, not retargeted.
             await warmedBackend?.shutdown()
@@ -27223,7 +27467,14 @@ extension AppStore: SyncHostBridge {
         try FileManager.default.copyItem(at: mirror, to: temporary)
         defer { try? FileManager.default.removeItem(at: temporary) }
         session.transcriptPath = temporary.path
-        let events = try TranscriptReader(url: temporary).read().events
+        // Strict: a standby is prepared only from a mirror copy that reads back clean. The
+        // tolerant read would build one over skipped or raw-kept records.
+        let (_, events, report) = try TranscriptReader(url: temporary).readWithReport()
+        guard report.isClean else {
+            throw CocoaError(.fileReadCorruptFile, userInfo: [
+                NSFilePathErrorKey: mirror.path, NSLocalizedFailureReasonErrorKey: report.summary,
+            ])
+        }
         guard let controller = try reconstructController(
             for: session, in: project, events: events, warmedBackend: backend) else { return nil }
         let run = await controller.preparedPrewarmRunSpec()
@@ -27533,13 +27784,31 @@ extension AppStore: SyncHostBridge {
             defer { storagePinnedSessions.remove(id) }
             if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
             let sessionDir = url.deletingLastPathComponent()
+            // With archive mutations off (the default) an archived chat is read out of a
+            // validated staging extraction and its archive is left byte-identical; with them on,
+            // the previous unpack-and-consume runs.
+            var stagedRead: (header: SessionHeader, events: [AgentEvent])?
             if SessionStorageArchiver.isArchived(sessionDir: sessionDir) {
-                await Task.detached(priority: .utility) {
-                    SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
-                }.value
+                if SessionStorageSettings.archiveMutationsEnabled() {
+                    await Task.detached(priority: .utility) {
+                        SessionStorageArchiver.ensureUnpacked(sessionDir: sessionDir)
+                    }.value
+                } else {
+                    let transcriptName = url.lastPathComponent
+                    stagedRead = await Task.detached(priority: .utility) {
+                        try? SessionStorageArchiver.withStagedSession(
+                            sessionDir: sessionDir, members: [transcriptName]
+                        ) { staged in
+                            try TranscriptReader(
+                                url: staged.appendingPathComponent(transcriptName)).read()
+                        }
+                    }.value
+                }
             }
-            if FileManager.default.fileExists(atPath: url.path),
-               let (readHeader, all) = try? TranscriptReader(url: url).read() {
+            if stagedRead == nil, FileManager.default.fileExists(atPath: url.path) {
+                stagedRead = try? TranscriptReader(url: url).read()
+            }
+            if let (readHeader, all) = stagedRead {
                 var header = readHeader
                 header.revertEpoch = session.revertEpoch
                 return (afterSeq == 0 ? header : nil, session.revertEpoch, slice(all))
@@ -28715,6 +28984,8 @@ extension AppStore: SyncHostBridge {
     }
 
     public func sendInput(_ id: SessionID, _ input: AgentInput) async throws {
+        // Read-only data root: refuse before any attachment materializes into the worktree.
+        try dataRootVerdict.requireWritable()
         // A session mid-transfer (or already moved) is inert here — it must not accept a turn
         // while the destination owns it (mesh P5 "never runs in two places").
         guard !sessionIsTransferClaimed(id) else {
@@ -31869,16 +32140,22 @@ extension AppStore {
     public func refreshObsidianKnowledgeSync() async {
         await stopObsidianKnowledgeSync()
         let settings = ObsidianSettings()
-        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject,
-              let service = obsidianSyncService(for: project)
+        guard settings.enabled, settings.kgSyncEnabled, let project = currentProject
         else { return }
+        guard let service = await obsidianSyncService(for: project) else { return }
         await service.start()
     }
 
     /// Runs one sync pass now and publishes its outcome for the Settings pane.
     public func obsidianSyncNow(for project: Project) async {
-        guard !obsidianSyncInFlight, let service = obsidianSyncService(for: project) else { return }
+        guard !obsidianSyncInFlight else { return }
+        // Claimed before the await: AppStore is @MainActor but reentrant, so a double click would
+        // otherwise pass the guard twice while the state directory resolves.
         obsidianSyncInFlight = true
+        guard let service = await obsidianSyncService(for: project) else {
+            obsidianSyncInFlight = false
+            return
+        }
         let report = await service.syncNow()
         obsidianSyncInFlight = false
         obsidianLastSyncReport = report
@@ -31923,15 +32200,20 @@ extension AppStore {
     /// Builds (and caches) the sync service for one project, resolving the vault and folder through
     /// the project's override before the global defaults. Nil for the Scratch pseudo-project, which
     /// has no knowledge graph to sync.
-    private func obsidianSyncService(for project: Project) -> ObsidianKnowledgeSyncService? {
+    private func obsidianSyncService(for project: Project) async -> ObsidianKnowledgeSyncService? {
         guard let obsidianManager, hasKnowledgeGraph(project.id) else { return nil }
+        if let existing = obsidianSyncServices[project.id] { return existing }
+        // Beside `knowledge.sqlite`, under whichever root the graph itself uses (instance root,
+        // then the test process root, then NucleicPaths — the shipped default).
+        let stateDirectory = await KnowledgeStoreManager.shared.projectDirectory(for: project.id)
+            .appendingPathComponent("obsidian", isDirectory: true)
+        // Re-check: another caller may have built the service while we were suspended.
         if let existing = obsidianSyncServices[project.id] { return existing }
         let settings = ObsidianSettings()
         let service = ObsidianKnowledgeSyncService(
             manager: obsidianManager,
             graph: KnowledgeStoreGraphAccess(projectID: project.id),
-            stateDirectory: NucleicPaths.projectDataDirectory(for: project.id.rawValue)
-                .appendingPathComponent("obsidian", isDirectory: true),
+            stateDirectory: stateDirectory,
             vaultID: project.obsidian?.vaultID ?? settings.defaultVaultID,
             folder: project.obsidian?.kgSyncFolder ?? settings.kgSyncFolder)
         obsidianSyncServices[project.id] = service

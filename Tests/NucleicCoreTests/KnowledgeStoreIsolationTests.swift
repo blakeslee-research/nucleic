@@ -125,4 +125,13 @@ struct KnowledgeStoreIsolationTests {
         // Idempotent.
         await store.stopForTesting()
     }
+
+    @Test func aManagerWithNoRootsResolvesTheShippedDefaultDirectory() {
+        let id = ProjectID(rawValue: UUID().uuidString)
+        // Resolved through the static seam: dropping the process-global root here would let
+        // tests running in parallel resolve (and create files) under the real Application Support.
+        let resolved = KnowledgeStoreManager.projectDirectory(
+            for: id, instanceRoot: nil, processRoot: nil)
+        #expect(resolved == NucleicPaths.projectDataDirectory(for: id.rawValue))
+    }
 }

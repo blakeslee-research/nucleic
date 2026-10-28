@@ -4,7 +4,7 @@ import CoreGraphics
 import Foundation
 import VMAgentCore
 
-// NucleicVMAgent — the native in-guest automation agent (docs/MACOS_VM_NATIVE_AGENT.md).
+// HydrangeaVMAgent — the native in-guest automation agent (docs/MACOS_VM_NATIVE_AGENT.md).
 //
 // Runs as a per-user LaunchAgent in the auto-login `agent` account's Aqua session (AX, SCK and
 // CGEvent all need an active WindowServer session), listens on a vsock port, and executes the §4
@@ -18,7 +18,7 @@ signal(SIGPIPE, SIG_IGN)
 let port = ProcessInfo.processInfo.environment["NUCLEIC_AGENT_PORT"]
     .flatMap(UInt32.init) ?? AgentWire.port
 
-agentLog("NucleicVMAgent protocol v\(AgentWire.version) starting on vsock port \(port)")
+agentLog("HydrangeaVMAgent protocol v\(AgentWire.version) starting on vsock port \(port)")
 
 // Bind the vsock listener and start accepting BEFORE anything else — in particular before any TCC /
 // WindowServer preflight (below). Those calls (`AXIsProcessTrusted`, `CGPreflightScreenCaptureAccess`,

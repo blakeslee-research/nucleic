@@ -10,9 +10,21 @@ import HydrangeaNode
 struct HydrangeaLeasesSection: View {
     @Environment(AppStore.self) private var store
     @State private var model = WorkspaceLeaseViewerModel(HydrangeaLeaseDiagnostics(), label: { $0 })
+    /// Root lanes this Mac follows that hold deletes and overwrites back (D4-D6 pause).
+    @State private var pendingReconciles: [HydrangeaRootLanePendingReconcile] = []
 
     var body: some View {
-        Group {
+        // One container, so `.task` below runs once however many rows there are.
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(pendingReconciles) { lane in
+                Label(
+                    "\(lane.count) file\(lane.count == 1 ? "" : "s") pending reconcile on "
+                        + store.meshHostLabel(lane.writerDeviceID),
+                    systemImage: "tray.full"
+                )
+                .font(.caption).foregroundStyle(.orange)
+                .help("The root lane's deletes and overwrites are held, not applied, on this Mac until lane safety lands; new files still arrive")
+            }
             if !model.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
@@ -34,6 +46,7 @@ struct HydrangeaLeasesSection: View {
             while !Task.isCancelled {
                 let diagnostics = await store.leaseDiagnostics()
                 model = WorkspaceLeaseViewerModel(diagnostics, label: { store.meshHostLabel($0) })
+                pendingReconciles = await store.rootLanePendingReconciles()
                 try? await Task.sleep(for: .seconds(2))
             }
         }

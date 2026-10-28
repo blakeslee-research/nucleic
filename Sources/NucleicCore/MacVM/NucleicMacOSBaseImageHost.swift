@@ -1,17 +1,59 @@
-#if os(macOS)
 import Foundation
+import HydrangeaWorkspaces
+#if os(macOS)
 import HydrangeaCore
-import NucleicMDM
+import HydrangeaWorkspacesDarwin
+#endif
 
+// Nucleic's base-image branding is compiled on every platform (the common-package catalog reads
+// its installer header); the host port below is macOS only, like the engine it serves. The constant
+// lived in the `NucleicMDM` shim until the D4+M3 move retired it.
+
+extension MacOSBaseImageBranding {
+    /// Nucleic's strings, byte for byte what the app wrote before the move. Pinned by
+    /// `hydrangea/fixtures/macos-base/v1/branding.json` (`MacOSBaseImageGoldenTests`); changing any
+    /// of them changes what every new base's guest is given, and the enrollment-profile fields
+    /// would no longer match an enrolled base.
+    public static let nucleic = MacOSBaseImageBranding(
+        mdmServerDNSName: "mdm.nucleic.internal",
+        mdmPort: 8443,
+        organization: "Nucleic",
+        deviceName: "Nucleic macOS Guest",
+        rootCACommonName: "Nucleic MDM Root CA",
+        signingCommonName: "Nucleic Profile Signing",
+        deviceIdentityCommonName: "Nucleic Managed Device",
+        enrollmentProfileIdentifier: "xyz.blakeslee.nucleic.mdm.enroll",
+        enrollmentProfileDescription:
+            "Enrolls this macOS guest in the local Nucleic MDM so it can receive privacy "
+            + "(PPPC/FDA) and notification-policy profiles with SIP enabled.",
+        payloadDisplayNames: PayloadDisplayNames(
+            profile: "Nucleic MDM Enrollment",
+            rootCertificate: "Nucleic MDM Root CA",
+            deviceIdentity: "Nucleic Device Identity",
+            management: "Nucleic Device Management"),
+        pkcs12FriendlyName: "Nucleic Device Identity",
+        artifactFileNames: ArtifactFileNames(
+            caCertificate: "nucleic-mdm-ca.cer",
+            enrollmentProfile: "nucleic-mdm-enroll.mobileconfig",
+            enrollScript: "mdm-enroll.sh",
+            deviceIdentityPKCS12: "nucleic-device.p12"),
+        enrollScriptHeader:
+            "# Nucleic MDM enroll — staged + run by provisioning (docs/MACOS_VM_MDM.md §4). "
+            + "Console user,",
+        packageInstallerHeader:
+            "# Nucleic common-package installer (generated from Settings → Common packages)")
+}
+
+#if os(macOS)
 /// Nucleic's side of the macOS base-image port (hydrangea/docs/HYDRANGEA_WORKSPACES_C1_PLAN.md
-/// §2.3.1): the branding constant (``MacOSBaseImageBranding/nucleic``, in the `NucleicMDM` shim), the
-/// user's choices read from ``MacVMSettings``, and the per-base identity file beside each bundle.
+/// §2.3.1): the branding constant (``MacOSBaseImageBranding/nucleic``, above), the user's choices
+/// read from ``MacVMSettings``, and the per-base identity file beside each bundle.
 ///
 /// The three answers the engine owns — the agent password (generated and persisted under the
 /// engine's storage root), the host SSH keys and the managed-git staging — and `presentVM` are
-/// injected as closures; ``MacVMEngine/baseImageHost`` wires them to the engine (C1 M2), so no state
-/// is duplicated here. M3 moves the pipeline into the SDK as `MacOSBaseImageBuilder`, which reads only
-/// this port, ``MacVMEngine/baseImageBranding`` and ``MacOSBaseBuildOptions``.
+/// injected as closures; ``MacVMEngine/nucleicBaseImageHost(engine:)`` wires them to the engine (C1
+/// M2) and is the app configuration's `baseImageHost`, so no state is duplicated here. The pipeline
+/// reads only this port, the configuration's branding and ``MacOSBaseBuildOptions`` (D4+M3).
 public struct NucleicMacOSBaseImageHost: MacOSBaseImageHostPort {
     public typealias CredentialsProvider = @Sendable () async throws -> MacOSBaseGuestCredentials
     public typealias KeysProvider = @Sendable () async -> [String]
@@ -74,40 +116,35 @@ extension MacVMEngine {
     /// `hydrangea/fixtures/macos-base/v1` (`MacOSBaseImageGoldenTests`).
     public static let baseImageBranding = MacOSBaseImageBranding.nucleic
 
-    /// This engine's answers to the base-image port: the account from
-    /// ``Configuration/guestCredentials`` with the engine's resolved agent password, no SSH keys (the
-    /// control plane is vsock), the Managed Git files staged the way ``gitCredentialEnv(name:)`` stages
-    /// them, and the base surfaces' observer window (or a computer-use VM's operator-assist viewer)
-    /// for `presentVM`.
-    public nonisolated var baseImageHost: NucleicMacOSBaseImageHost {
-        NucleicMacOSBaseImageHost(
-            guestCredentials: { [self] in
+    /// The app's answers to the base-image port over `engine` (the configuration's
+    /// ``MacVMEngine/Configuration/baseImageHost``): the account from
+    /// ``MacVMEngine/Configuration/guestCredentials`` with the engine's resolved agent password, no
+    /// SSH keys (the control plane is vsock), the Managed Git files staged under the guest branding's
+    /// git home, and the base surfaces' observer window (or a computer-use VM's operator-assist
+    /// viewer) for `presentVM`.
+    public static func nucleicBaseImageHost(engine: MacVMEngine) -> NucleicMacOSBaseImageHost {
+        let configuration = engine.configuration
+        return NucleicMacOSBaseImageHost(
+            guestCredentials: {
                 let account = configuration.guestCredentials()
                 return MacOSBaseGuestCredentials(
-                    user: account.user, password: try await resolveAgentPassword())
+                    user: account.user, password: try await engine.resolveAgentPassword())
             },
             authorizedKeys: { [] },
-            gitCredentials: { Self.stagedGitCredentials() },
-            presentVM: { [self] name, visible, _ in
-                await presentBaseImageVM(name, visible: visible)
+            gitCredentials: {
+                Self.stagedGitCredentials(
+                    guestDirectory: configuration.guestBranding.guestPaths.gitHome)
+            },
+            presentVM: { name, visible, _ in
+                await engine.presentBaseImageVM(name, visible: visible)
             })
     }
 
-    /// Show or hide `name` for a person: a computer-use session VM through its operator-assist viewer,
-    /// a base-maintenance guest (provisioning, the MDM approval) through its observer window.
-    func presentBaseImageVM(_ name: String, visible: Bool) async {
-        if hasComputerSurface(name) {
-            await presentOperatorAssist(name: name, visible: visible)
-        } else {
-            await surfaceHost?.setObserverVisible(name: name, visible: visible)
-        }
-    }
-
-    /// The Managed Git files and environment for a guest, staged on the host exactly as
-    /// ``gitCredentialEnv(name:)`` stages them before shipping them in, or `nil` when Managed Git is
-    /// off or stages nothing.
+    /// The Managed Git files and environment for a guest, staged on the host into a scratch
+    /// directory and read back, with the environment naming their `guestDirectory` paths, or `nil`
+    /// when Managed Git is off or stages nothing.
     nonisolated static func stagedGitCredentials(
-        config: GitHubCredentialConfig = .current()
+        guestDirectory: String, config: GitHubCredentialConfig = .current()
     ) -> WorkspaceGitCredentials? {
         guard config.isActive else { return nil }
         let stage = (NSTemporaryDirectory() as NSString)
@@ -116,7 +153,7 @@ extension MacVMEngine {
         defer { try? FileManager.default.removeItem(atPath: stage) }
 
         let env = GitHubCredentialProvisioner.provision(
-            config, hostHomeDir: stage, containerHomeDir: guestGitHome)
+            config, hostHomeDir: stage, containerHomeDir: guestDirectory)
         guard !env.isEmpty else { return nil }
 
         let fm = FileManager.default
@@ -132,7 +169,8 @@ extension MacVMEngine {
                 relativePath: relative, contents: contents,
                 mode: fm.isExecutableFile(atPath: hostPath) ? 0o700 : 0o600))
         }
-        return WorkspaceGitCredentials(guestDirectory: guestGitHome, files: files, environment: env)
+        return WorkspaceGitCredentials(
+            guestDirectory: guestDirectory, files: files, environment: env)
     }
 }
 

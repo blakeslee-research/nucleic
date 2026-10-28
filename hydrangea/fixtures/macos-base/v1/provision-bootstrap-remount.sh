@@ -22,8 +22,8 @@ fi
 NUCLEIC_AGENT_PW="$PW" NUCLEIC_PROVISION_NO_SHUTDOWN=1 NUCLEIC_PROVISION_SHARE="$SHARE" /bin/bash "$SHARE/provision-macos-guest.sh" "" "$PW" > "$SHARE/provision.log" 2>&1
 CODE=$?
 SIP=$(csrutil status 2>/dev/null | grep -qi disabled && echo 1 || echo 0)
-APP=$(test -d /Applications/NucleicVMAgent.app && echo 1 || echo 0)
-LA=$(test -f "/Library/LaunchAgents/xyz.blakeslee.nucleic.vmagent.plist" && echo 1 || echo 0)
+APP=$(test -d /Applications/HydrangeaVMAgent.app && echo 1 || echo 0)
+LA=$(test -f "/Library/LaunchAgents/xyz.blakeslee.hydrangea.vmagent.plist" && echo 1 || echo 0)
 TCC=$(sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "SELECT count(*) FROM access WHERE service IN ('kTCCServiceScreenCapture','kTCCServiceAccessibility','kTCCServicePostEvent') AND auth_value=2;" 2>/dev/null || echo 0)
 printf 'CODE=%s SIP=%s APP=%s LA=%s TCC=%s\n' "$CODE" "$SIP" "$APP" "$LA" "$TCC" > "$SHARE/STATUS"
 sync

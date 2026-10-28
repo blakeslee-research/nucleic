@@ -330,6 +330,82 @@ struct ClaudeTokenProxyTransportTests {
         // header were absent, so assert on the bytes as well as the head.
         #expect(server.observation.trailingBytes == 0)
     }
+
+    // MARK: - Listener ownership (A1, docs/INCIDENT_2026-10-23_CANARY_JETSAM.md)
+
+    /// A listener whose proxy is gone must still answer with a status: the incident's clients saw
+    /// a bare EOF (`error_status: null`). The owner holds the proxy for the listener's lifetime, so
+    /// this path is an invariant failure, and it is counted.
+    @Test func orphanedListenerAnswers503AndRecordsTheInvariantFailure() async throws {
+        let before = ClaudeTokenProxy.orphanedHandlerInvariant.total
+        var proxy: ClaudeTokenProxy? = ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in throw TestFailure("an orphaned listener must not reach upstream") })
+        weak var released = proxy
+        let port = try await proxy!.start()
+        let transport = try #require(await proxy!.transportForTesting)
+        defer { transport.stop() }
+        proxy = nil
+        for _ in 0..<200 where released != nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(released == nil)
+
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        let (body, response) = try await URLSession.shared.data(for: request)
+
+        #expect((response as? HTTPURLResponse)?.statusCode == 503)
+        #expect(String(decoding: body, as: UTF8.self) == "Service Unavailable")
+        #expect(ClaudeTokenProxy.orphanedHandlerInvariant.total > before)
+    }
+
+    #if !os(Windows)
+    @Test func unixListenerReportsTheSocketItBoundUntilItsStopHasCleanedUp() async throws {
+        let path = "/tmp/nuc-tpx-\(UUID().uuidString.prefix(8)).sock"
+        defer {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path + ".lock")
+        }
+        let proxy = ClaudeTokenProxy(tokenProvider: { "fresh" }, upstream: { _ in throw TestFailure("unused") })
+        let bound = try await proxy.start(unixSocketPath: path)
+        #expect(bound.path == path)
+        #expect(bound.ownsPath)
+        #expect(await proxy.unixListenerState() == bound)
+
+        await proxy.stopAndWait()
+        #expect(await proxy.unixListenerState() == nil)
+        #expect(!FileManager.default.fileExists(atPath: path))
+        #expect(!FileManager.default.fileExists(atPath: path + ".lock"))
+
+        // The same proxy binds again (a repair keeps its owner's leases and object).
+        let rebound = try await proxy.start(unixSocketPath: path)
+        #expect(rebound.ownsPath)
+        await proxy.stopAndWait()
+    }
+
+    @Test func secondProxyCannotTakeALivePathFromTheFirst() async throws {
+        let path = "/tmp/nuc-tpx-\(UUID().uuidString.prefix(8)).sock"
+        defer {
+            try? FileManager.default.removeItem(atPath: path)
+            try? FileManager.default.removeItem(atPath: path + ".lock")
+        }
+        let first = ClaudeTokenProxy(tokenProvider: { "fresh" }, upstream: { _ in throw TestFailure("unused") })
+        let second = ClaudeTokenProxy(tokenProvider: { "fresh" }, upstream: { _ in throw TestFailure("unused") })
+        let owned = try await first.start(unixSocketPath: path)
+
+        await #expect(throws: (any Error).self) {
+            try await second.start(unixSocketPath: path)
+        }
+        #expect(await first.unixListenerState()?.ownsPath == true)
+        #expect(await first.unixListenerState()?.boundIdentity == owned.boundIdentity)
+
+        // A failed second proxy stopping must not unlink the first's socket.
+        await second.stopAndWait()
+        #expect(await first.unixListenerState()?.ownsPath == true)
+        await first.stopAndWait()
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+    #endif
 }
 
 private final class CancellationObservation: @unchecked Sendable {

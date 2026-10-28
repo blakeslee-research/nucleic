@@ -245,8 +245,8 @@ public actor ContainerizationWorkspaceEngine {
     /// The host file-table pressure loop (ContainerizationWorkspaceEngine+FileTablePressure.swift);
     /// `nil` when no container is live.
     var fileTablePressureLoop: Task<Void, Never>?
-    /// When the pressure loop last dropped guest caches, so relief is spaced out.
-    var lastFileTableRelief: ContinuousClock.Instant?
+    /// Relief spacing and polling cadence of the pressure loop (it remembers when relief last ran).
+    var fileTableReliefGovernor = FileTableReliefGovernor()
     /// Lazily-built image store for pulling the sandbox base image.
     private var imageStore: ImageStore?
     /// Lazily-built NAT network; `var` because `createInterface` mutates it.

@@ -158,8 +158,15 @@ public struct HydrangeadLogin: Sendable {
         } catch {
             throw Failure.store(String(describing: error))
         }
-        // The CLI's copy of the previous login is stale now.
-        try? FileManager.default.removeItem(at: store.homeDirectory(provider.kind))
+        // The CLI's copy of the previous login is stale now. Only the daemon home's login file goes:
+        // the session homes live elsewhere and the next pass copies the new login into each, so a
+        // running container's mount keeps pointing at a live directory.
+        let home = store.homeDirectory(provider.kind)
+        let name = (provider.flow.credentialFile.homeRelativePath as NSString).lastPathComponent
+        try? FileManager.default.removeItem(at: home.appendingPathComponent(name))
+        if (try? FileManager.default.contentsOfDirectory(atPath: home.path))?.isEmpty == true {
+            try? FileManager.default.removeItem(at: home)
+        }
         return provider.kind
     }
 }

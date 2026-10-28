@@ -21,6 +21,7 @@ public final class NIOClientFrameChannel: FrameChannel, @unchecked Sendable {
     private let channel: any Channel
     private let stream: AsyncStream<Data>
     private let continuation: AsyncStream<Data>.Continuation
+    private let backlog = OutboundBacklog()
 
     private init(
         channel: any Channel, stream: AsyncStream<Data>,
@@ -63,10 +64,21 @@ public final class NIOClientFrameChannel: FrameChannel, @unchecked Sendable {
     public func send(_ frame: Data) {
         var buffer = channel.allocator.buffer(capacity: frame.count + 4)
         buffer.writeBytes(WireFraming.frame(frame))
-        channel.writeAndFlush(buffer, promise: nil)
+        let count = buffer.readableBytes
+        backlog.enqueued(count)
+        let promise = channel.eventLoop.makePromise(of: Void.self)
+        promise.futureResult.whenComplete { [backlog] _ in backlog.written(count) }
+        channel.writeAndFlush(buffer, promise: promise)
+    }
+
+    public var outboundBacklogBytes: Int? { backlog.bytes }
+
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        backlog.bind(account)
     }
 
     public func close() {
+        backlog.close()
         continuation.finish()
         channel.close(promise: nil)
     }

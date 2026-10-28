@@ -1,0 +1,10 @@
+{
+  "es" : {
+    "extensionID" : "com.example.guest.es",
+    "extensionVersion" : "1.0.0",
+    "reason" : "the system extension awaits approval",
+    "state" : "awaitingApproval"
+  },
+  "ok" : true,
+  "version" : 4
+}

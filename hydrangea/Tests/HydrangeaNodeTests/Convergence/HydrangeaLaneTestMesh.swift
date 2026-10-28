@@ -174,10 +174,21 @@ actor LaneTestLink {
 
     func setPartitioned(_ value: Bool) { partitioned = value }
 
+    /// What a test does to the wire: each frame the owner sends is replaced by the frames this
+    /// returns (none drops it, several re-cut it, an edited copy forges it). Nil: frames pass.
+    private var frameFilter: (@Sendable (LaneFrame) -> [LaneFrame])?
+    /// Every frame the standby was handed, after the filter, in order.
+    private(set) var delivered: [LaneFrame] = []
+
+    func setFrameFilter(_ filter: (@Sendable (LaneFrame) -> [LaneFrame])?) { frameFilter = filter }
+
     func deliver(_ frame: LaneFrame) async -> Bool {
         guard !partitioned, let standby else { return false }
-        framesDelivered += 1
-        await standby.receive(frame, from: LaneTestMesh.ownerID)
+        for frame in frameFilter?(frame) ?? [frame] {
+            framesDelivered += 1
+            delivered.append(frame)
+            await standby.receive(frame, from: LaneTestMesh.ownerID)
+        }
         return true
     }
 
@@ -256,7 +267,9 @@ struct LaneTestMesh {
         latestRootPin: ProjectConvergenceFollower.LaneFloor? = nil,
         clock givenClock: HydrangeaDrillVirtualClock? = nil,
         ownerTraceTail: (@Sendable (SessionID) async -> HydrangeaTraceTail?)? = nil,
-        standbyTraceTail: (@Sendable (HydrangeaTraceTail, UUID) async -> Void)? = nil
+        standbyTraceTail: (@Sendable (HydrangeaTraceTail, UUID) async -> Void)? = nil,
+        // Nil: the node's default (`LaneFollowerPolicy.default(for:)`, root lanes non-destructive).
+        standbyFollowerPolicy: LaneFollowerPolicy? = nil
     ) async throws -> LaneTestMesh {
         // `pin` is both hosts' "Standby Mac" (B5); `elected` is the standby the owner's election
         // stamped on the session (B6), which its worktree and the standby's ledger then name.
@@ -335,6 +348,7 @@ struct LaneTestMesh {
                 if let standbyTraceTail { environment.followedTraceTail = standbyTraceTail }
                 if let standbyRootApplied { environment.rootLaneApplied = standbyRootApplied }
                 if let latestRootPin { environment.latestRootPin = { _, _ in latestRootPin } }
+                if let standbyFollowerPolicy { environment.followerPolicy = { _ in standbyFollowerPolicy } }
                 environment.mirror = mirror.port
                 environment.setStreamedSessions = { await streamed.record($0) }
             }

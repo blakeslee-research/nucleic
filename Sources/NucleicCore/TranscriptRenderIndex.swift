@@ -727,7 +727,8 @@ public enum TranscriptRenderIndex {
       let handle = try FileHandle(forReadingFrom: transcriptURL)
       defer { try? handle.close() }
       return try hydrate(
-        record, from: handle, canonicalFileSize: try canonicalFileSize(), decoder: Self.decoder())
+        record, from: handle, canonicalFileSize: try canonicalFileSize(),
+        lineDecoder: TranscriptLineDecoder())
     }
 
     /// Build preview events while preserving the lazy-payload contract: prose is exact, small
@@ -740,7 +741,7 @@ public enum TranscriptRenderIndex {
     ) throws -> [AgentEvent] {
       let handle = try FileHandle(forReadingFrom: transcriptURL)
       defer { try? handle.close() }
-      let decoder = Self.decoder()
+      let lineDecoder = TranscriptLineDecoder()
       var result: [AgentEvent] = []
       result.reserveCapacity(records.count)
       for record in records {
@@ -755,7 +756,7 @@ public enum TranscriptRenderIndex {
           result.append(
             try hydrate(
               record, from: handle, canonicalFileSize: validation.canonicalFileSize,
-              decoder: decoder))
+              lineDecoder: lineDecoder))
         } else {
           result.append(record.skeletonEvent(header: validation.transcriptHeader))
         }
@@ -765,7 +766,7 @@ public enum TranscriptRenderIndex {
 
     private func hydrate(
       _ record: Record, from handle: FileHandle, canonicalFileSize fileSize: UInt64,
-      decoder: JSONDecoder
+      lineDecoder: TranscriptLineDecoder
     ) throws -> AgentEvent {
       guard record.canonicalByteLength > 0 else {
         throw IndexError.corrupt("empty canonical range")
@@ -785,10 +786,13 @@ public enum TranscriptRenderIndex {
       }
       if bytes.last == 0x0A { bytes.removeLast() }
       if bytes.last == 0x0D { bytes.removeLast() }
+      // The same classifier as the canonical read, so an unknown kind hydrates as the `raw` the
+      // rebuild indexed. A recovered event's range starts at its own `{"at":`, so it decodes whole.
       let event: AgentEvent
-      do {
-        event = try decoder.decode(AgentEvent.self, from: bytes)
-      } catch {
+      switch lineDecoder.classify(bytes) {
+      case .event(let decoded), .unknownKind(let decoded):
+        event = decoded
+      case .recovered, .corrupt:
         throw IndexError.stale("canonical range no longer decodes")
       }
       guard event.seq == record.sequence, event.kind.tag == record.kind else {
@@ -815,15 +819,28 @@ public enum TranscriptRenderIndex {
   /// Rebuild the complete sidecar into a temporary file, then atomically install it only if the
   /// canonical byte size is unchanged. Supplying already-decoded events avoids a second recursive
   /// payload decode in the normal startup fallback path.
-  public static func rebuild(transcriptURL: URL, events knownEvents: [AgentEvent]? = nil) throws {
+  ///
+  /// Lines are classified exactly as ``TranscriptReader`` does (incident S1, D7): a line that
+  /// holds no event gets no record, an unknown kind is indexed as `raw`, and a recovered event's
+  /// record starts at its own `{"at":`, so there is one record per event. `knownEvents` must come
+  /// with the `report` of the read that produced them (nil means that read was clean). An
+  /// unterminated final line that decodes is indexed as the complete line
+  /// ``TranscriptTailRepair`` makes it (its LF counted), so the index validates once the writer
+  /// has repaired the boundary.
+  public static func rebuild(
+    transcriptURL: URL, events knownEvents: [AgentEvent]? = nil,
+    report: TranscriptReadReport? = nil
+  ) throws {
     let canonical = try Data(contentsOf: transcriptURL, options: .mappedIfSafe)
     guard let headerLF = canonical.firstIndex(of: 0x0A) else {
       throw IndexError.corrupt("canonical transcript has no header line")
     }
-    let decoder = Reader.decoder()
+    let lineDecoder = TranscriptLineDecoder()
     let transcriptHeader: SessionHeader
     do {
-      transcriptHeader = try decoder.decode(SessionHeader.self, from: Data(canonical[..<headerLF]))
+      var headerLine = canonical[..<headerLF]
+      if headerLine.last == 0x0D { headerLine = headerLine.dropLast() }
+      transcriptHeader = try lineDecoder.decodeHeader(Data(headerLine))
     } catch {
       throw IndexError.corrupt("canonical transcript header does not decode")
     }
@@ -858,6 +875,12 @@ public enum TranscriptRenderIndex {
       }
     }
 
+    // Lines the read that produced `knownEvents` found without an event, or with torn bytes in
+    // front of one, by line offset.
+    let corruptOffsets = Set(report?.corruptRecords.map(\.offset) ?? [])
+    let recoveredPrefixes = Dictionary(
+      (report?.recovered ?? []).map { ($0.offset, $0.discardedBytes) },
+      uniquingKeysWith: { first, _ in first })
     var eventIndex = 0
     var lineStart = canonical.index(after: headerLF)
     while lineStart < canonical.endIndex {
@@ -868,24 +891,48 @@ public enum TranscriptRenderIndex {
       if content.last == 0x0D { content = content.dropLast() }
       let lineEnd = newline.map { canonical.index(after: $0) } ?? canonical.endIndex
       if !content.isEmpty {
-        let event: AgentEvent
+        let lineOffset = canonical.distance(from: canonical.startIndex, to: lineStart)
+        var discarded = 0
+        let event: AgentEvent?
         if let knownEvents {
-          guard eventIndex < knownEvents.count else {
-            throw IndexError.stale("decoded event count does not match canonical file")
+          if corruptOffsets.contains(lineOffset) {
+            event = nil
+          } else if newline == nil,
+            (report?.tornTail.map { $0.offset == lineOffset && !$0.decodable } ?? false)
+              || eventIndex >= knownEvents.count
+          {
+            // A torn tail the read skipped.
+            event = nil
+          } else {
+            guard eventIndex < knownEvents.count else {
+              throw IndexError.stale("decoded event count does not match canonical file")
+            }
+            event = knownEvents[eventIndex]
+            discarded = recoveredPrefixes[lineOffset] ?? 0
           }
-          event = knownEvents[eventIndex]
         } else {
-          event = try decoder.decode(AgentEvent.self, from: Data(content))
+          switch lineDecoder.classify(Data(content)) {
+          case .event(let decoded), .unknownKind(let decoded):
+            event = decoded
+          case .recovered(let decoded, let prefix):
+            event = decoded
+            discarded = prefix
+          case .corrupt:
+            event = nil
+          }
         }
-        let byteOffset = canonical.distance(from: canonical.startIndex, to: lineStart)
-        let byteLength = canonical.distance(from: lineStart, to: lineEnd)
-        let record = Record.make(
-          event: event, canonicalByteOffset: UInt64(byteOffset),
-          canonicalByteLength: byteLength)
-        output.append(try encoder.encode(record))
-        output.append(0x0A)
-        try flushIfNeeded()
-        eventIndex += 1
+        if let event {
+          let byteOffset = lineOffset + discarded
+          var byteLength = canonical.distance(from: lineStart, to: lineEnd) - discarded
+          if newline == nil { byteLength += 1 }
+          let record = Record.make(
+            event: event, canonicalByteOffset: UInt64(byteOffset),
+            canonicalByteLength: byteLength)
+          output.append(try encoder.encode(record))
+          output.append(0x0A)
+          try flushIfNeeded()
+          eventIndex += 1
+        }
       }
       lineStart = lineEnd
     }
@@ -1447,13 +1494,83 @@ extension TranscriptRenderIndex.Record {
   }
 }
 
+/// An append-only writer over an *existing* file that holds its descriptor only while it is being
+/// written. The derived render-index and settled-history sidecars were each pinning one descriptor
+/// per open chat for the life of the session; this lets them release it at their durability point.
+///
+/// `open` deliberately omits `O_CREAT`: a sidecar that `invalidate`/`invalidateSettledHistory`
+/// deleted is never resurrected without its header — the open fails with `ENOENT`, which the
+/// callers already treat as "disable the derived file". Creation (with the header) stays with the
+/// callers' `Data.write(options: .atomic)`. `O_APPEND` replaces the old `seekToEnd`: nothing else
+/// writes these files, so end-of-file is the same position the in-memory offsets track.
+///
+/// Owned by a single serial executor (``TranscriptWriter``); not thread-safe.
+fileprivate final class AppendOnlyFile {
+  let url: URL
+  private var descriptor: Int32?
+
+  init(url: URL) { self.url = url }
+
+  deinit { release() }
+
+  /// Appends all of `data`, opening the file first if no descriptor is held.
+  func append(_ data: Data) throws {
+    let fd = try openIfNeeded()
+    try data.withUnsafeBytes { (buffer: UnsafeRawBufferPointer) in
+      guard var cursor = buffer.baseAddress else { return }
+      var remaining = buffer.count
+      while remaining > 0 {
+        let written = write(fd, cursor, remaining)
+        if written < 0 {
+          if errno == EINTR { continue }
+          throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        cursor += written
+        remaining -= written
+      }
+    }
+  }
+
+  /// `fsync`s the file. fsync acts on the file, not the descriptor, so a fresh descriptor flushes
+  /// pages written through an earlier one (Linux and Darwin alike) — the same guarantee as
+  /// `FileHandle.synchronize()`, which is a plain `fsync`.
+  func sync() throws {
+    let fd = try openIfNeeded()
+    defer { release() }
+    while fsync(fd) < 0 {
+      if errno == EINTR { continue }
+      throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+  }
+
+  /// Closes the descriptor if one is held. Idempotent.
+  func release() {
+    guard let fd = descriptor else { return }
+    descriptor = nil
+    _ = close(fd)
+  }
+
+  private func openIfNeeded() throws -> Int32 {
+    if let descriptor { return descriptor }
+    var fd: Int32
+    repeat {
+      fd = open(url.path, O_WRONLY | O_APPEND | O_CLOEXEC)
+    } while fd < 0 && errno == EINTR
+    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    descriptor = fd
+    return fd
+  }
+}
+
 /// Append-only P5 checkpoint writer. It retains only the current unsettled turn; completed turns
 /// are immediately compacted and appended, so memory and disk growth are linear rather than a
 /// cumulative-snapshot triangle. A turn that stays open past ``TranscriptRenderIndex/SettledCheckpointPolicy``
 /// is checkpointed up to its latest projector seal point and the remainder stays pending.
 final class TranscriptSettledHistoryAppender {
   private let url: URL
-  private let handle: FileHandle
+  /// Opened per write and released straight after: a turn-end chunk is rare, so a descriptor held
+  /// open between them would be pure per-chat overhead.
+  private let file: AppendOnlyFile
   private let encoder: JSONEncoder
   private let transcriptHeader: SessionHeader
   private let policy: TranscriptRenderIndex.SettledCheckpointPolicy
@@ -1486,8 +1603,7 @@ final class TranscriptSettledHistoryAppender {
     var line = try encoder.encode(header)
     line.append(0x0A)
     try line.write(to: url, options: .atomic)
-    self.handle = try FileHandle(forWritingTo: url)
-    try self.handle.seekToEnd()
+    self.file = AppendOnlyFile(url: url)
   }
 
   init?(
@@ -1501,6 +1617,7 @@ final class TranscriptSettledHistoryAppender {
       let reader = TranscriptRenderIndex.Reader(transcriptURL: transcriptURL)
       let settled = try reader.readSettledHistory(validation: validation)
       self.url = historyURL
+      self.file = AppendOnlyFile(url: historyURL)
       self.transcriptHeader = validation.transcriptHeader
       self.policy = policy
       self.nextCheckpointAttemptAt = policy.minimumEvents
@@ -1518,8 +1635,6 @@ final class TranscriptSettledHistoryAppender {
         line.append(0x0A)
         try line.write(to: historyURL, options: .atomic)
       }
-      self.handle = try FileHandle(forWritingTo: historyURL)
-      try self.handle.seekToEnd()
 
       // A reconstructed local controller already owns canonical history. Prime the unfinished
       // suffix so its next runFinished can checkpoint across the relaunch boundary. Mirroring
@@ -1588,7 +1703,8 @@ final class TranscriptSettledHistoryAppender {
       events: compact)
     var line = try encoder.encode(chunk)
     line.append(0x0A)
-    try handle.write(contentsOf: line)
+    try file.append(line)
+    file.release()
     watermarkSequence = event.seq
     pending.removeAll(keepingCapacity: true)
     pendingIndexEnds.removeAll(keepingCapacity: true)
@@ -1640,7 +1756,8 @@ final class TranscriptSettledHistoryAppender {
       midTurn: true)
     var line = try encoder.encode(chunk)
     line.append(0x0A)
-    try handle.write(contentsOf: line)
+    try file.append(line)
+    file.release()
     watermarkSequence = tailRecord.event.seq
     pending.removeFirst(seam)
     pendingIndexEnds.removeFirst(seam)
@@ -1653,8 +1770,8 @@ final class TranscriptSettledHistoryAppender {
       "settled_checkpoint kind=mid_turn pending=\(count) covered=\(seam) upper_seq=\(upperSequence) compact_events=\(compactCount) bytes=\(bytes) elapsed_ms=\(elapsed)")
   }
 
-  func sync() throws { try handle.synchronize() }
-  func close() throws { try handle.close() }
+  func sync() throws { try file.sync() }
+  func close() throws { file.release() }
 
   private static func records(
     for events: [AgentEvent], reader: TranscriptRenderIndex.Reader, startingAt offset: Int
@@ -1691,7 +1808,10 @@ final class TranscriptSettledHistoryAppender {
 final class TranscriptRenderIndexAppender {
   private let transcriptURL: URL
   private let indexURL: URL
-  private let handle: FileHandle
+  /// Opened by the first `append` after a release and released at `sync()`/`close()`: the
+  /// durability point every idle or approval-blocked chat has already passed, so an idle chat
+  /// holds no render-index descriptor. Per-event opens would add two syscalls to the hot path.
+  private let indexFile: AppendOnlyFile
   private let encoder: JSONEncoder
   private(set) var canonicalOffset: UInt64
   private var indexOffset: Int
@@ -1713,8 +1833,7 @@ final class TranscriptRenderIndexAppender {
     line.append(0x0A)
     try line.write(to: indexURL, options: .atomic)
     self.indexOffset = line.count
-    self.handle = try FileHandle(forWritingTo: indexURL)
-    try self.handle.seekToEnd()
+    self.indexFile = AppendOnlyFile(url: indexURL)
     if TranscriptRenderIndex.settledHistoryEnabled {
       self.settledAppender = try? TranscriptSettledHistoryAppender(
         newHistoryAt: TranscriptRenderIndex.settledHistoryURL(for: transcriptURL),
@@ -1735,8 +1854,7 @@ final class TranscriptRenderIndexAppender {
       self.canonicalOffset = validation.canonicalFileSize
       self.indexOffset = try Data(contentsOf: reader.indexURL, options: .mappedIfSafe).count
       self.settledAppender = nil
-      self.handle = try FileHandle(forWritingTo: reader.indexURL)
-      try self.handle.seekToEnd()
+      self.indexFile = AppendOnlyFile(url: reader.indexURL)
       if TranscriptRenderIndex.settledHistoryEnabled {
         self.settledAppender = TranscriptSettledHistoryAppender(
           appendingTo: transcriptURL, validation: validation,
@@ -1754,7 +1872,7 @@ final class TranscriptRenderIndexAppender {
       canonicalByteLength: canonicalByteLength)
     var line = try encoder.encode(record)
     line.append(0x0A)
-    try handle.write(contentsOf: line)
+    try indexFile.append(line)
     indexOffset += line.count
     if let settledAppender {
       do {
@@ -1776,7 +1894,8 @@ final class TranscriptRenderIndexAppender {
   }
 
   func sync() throws {
-    try handle.synchronize()
+    // fsync, then release: the next append reopens lazily.
+    try indexFile.sync()
     do {
       try settledAppender?.sync()
     } catch {
@@ -1790,6 +1909,6 @@ final class TranscriptRenderIndexAppender {
   func close() throws {
     try? settledAppender?.close()
     settledAppender = nil
-    try handle.close()
+    indexFile.release()
   }
 }

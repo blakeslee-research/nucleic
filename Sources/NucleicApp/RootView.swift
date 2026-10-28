@@ -243,6 +243,33 @@ struct RootView: View {
                 // detail pane so the area above the sidebar keeps the plain window chrome;
                 // renders nothing on a shipping release.
                 BuildBanner()
+                // Persistent while a newer build has advanced the shared data root: this build
+                // reads everything but writes nothing. Styled as BuildBanner's sibling strip — a
+                // plain translucent tint under the toolbar glass, white text — in a deep amber so
+                // it never reads as a channel color.
+                if let notice = store.dataRootReadOnlyNotice {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 15, weight: .heavy))
+                        Text(notice)
+                            .font(.body.weight(.semibold))
+                            .lineLimit(2)
+                        Spacer(minLength: 12)
+                        Text("READ-ONLY")
+                            .font(.caption2.weight(.heavy))
+                            .tracking(0.9)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.white.opacity(0.16), in: .capsule)
+                    }
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity)
+                    .background(Color(red: 0.70, green: 0.36, blue: 0.04).opacity(0.88))
+                    .help(notice)
+                    .accessibilityElement(children: .combine)
+                }
                 Group {
                     if store.openSessionID != nil {
                         PaneledChatView()

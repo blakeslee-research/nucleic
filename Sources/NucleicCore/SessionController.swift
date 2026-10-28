@@ -2797,7 +2797,12 @@ public actor SessionController {
                 h.revertEpoch = session.revertEpoch
                 return h
             }
-        try? await transcript.truncate(to: retained, header: header)
+        // The cut is a byte prefix of the file through the last retained seq (incident S1, D10): a
+        // line the decoder skipped inside it is kept verbatim, and nothing is re-encoded from
+        // `retained`, so a history that failed to load can never be written back over the file.
+        try? await transcript.replace(
+            keepingThroughSeq: retained.last?.seq ?? 0, header: header,
+            expectedRetainedEvents: retained.count)
 
         history = retained
         userTurnCount = retainedUserTurns
@@ -3062,12 +3067,17 @@ public actor SessionController {
             return false
         }
 
-        // This is still creation-time configuration, so keep line 0 truthful. `truncate` also
+        // This is still creation-time configuration, so keep line 0 truthful. `replace` also
         // leaves the writer positioned immediately after the rewritten header for the first event.
-        try? await transcript.truncate(to: [], header: SessionHeader(
-            sessionID: session.id, backend: backendID,
-            worktree: session.worktreePath ?? "", model: model,
-            createdAt: session.createdAt, revertEpoch: session.revertEpoch))
+        // An empty in-memory history is not proof the file holds no events (a transcript that
+        // failed to decode hydrates empty), so the rewrite is refused, and logged by the writer,
+        // when a scan of the file finds any event line (incident S1, D10).
+        try? await transcript.replace(
+            keepingThroughSeq: 0, header: SessionHeader(
+                sessionID: session.id, backend: backendID,
+                worktree: session.worktreePath ?? "", model: model,
+                createdAt: session.createdAt, revertEpoch: session.revertEpoch),
+            refuseToDropEvents: true)
 
         await backend.shutdown()
         backend = newBackend

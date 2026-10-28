@@ -217,7 +217,12 @@ public final class NIOLANChannel: FrameChannel, @unchecked Sendable {
         channel.writeAndFlush(buffer, promise: promise)
     }
 
+    public func bindOutboundAccount(_ account: OutboundByteAccount) {
+        backlog.bind(account)
+    }
+
     public func close() {
+        backlog.close()
         continuation.finish()
         channel.close(promise: nil)
     }

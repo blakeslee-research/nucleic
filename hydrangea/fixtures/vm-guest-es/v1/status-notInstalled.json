@@ -1,0 +1,8 @@
+{
+  "es" : {
+    "reason" : "no system extension is installed",
+    "state" : "notInstalled"
+  },
+  "ok" : true,
+  "version" : 4
+}

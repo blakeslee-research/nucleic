@@ -39,6 +39,10 @@ RestartSec=3
 # the rest of the cgroup.
 KillMode=mixed
 TimeoutStopSec=60
+# systemd's default soft limit is 1024 descriptors. The daemon holds one per open workspace
+# transcript, socket and SQLite file, and raises its soft limit at start (FileDescriptorLimit);
+# that raise cannot pass the hard limit, so this sets both to the value it asks for.
+LimitNOFILE=65536
 
 # /var/lib/hydrangead (the node's identity, paired devices and store, the host id, workspace
 # state) and /run/hydrangead (tools.sock and control.sock). The control socket is 0660 and
