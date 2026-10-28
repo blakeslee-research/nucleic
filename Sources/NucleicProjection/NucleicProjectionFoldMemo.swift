@@ -8,7 +8,7 @@ import HydrangeaProtocol
 /// covering everything `foldReadyHost` reads, so the output is the unmemoized fold's, exactly —
 /// `NucleicProjectionFoldMemoTests` folds randomized meshes through both paths and compares.
 ///
-/// Two levels, both bounded by the snapshot most recently folded:
+/// Levels, all bounded by the snapshot most recently folded:
 ///
 /// - **Per host** — one entry per ready host, replaced when that host re-folds and dropped when
 ///   the host leaves the snapshot or stops being ready.
@@ -17,6 +17,15 @@ import HydrangeaProtocol
 ///   (one streaming session bumped it) re-decodes only the facets that actually changed. The table
 ///   is rebuilt from scratch on every fold of the host, so it holds exactly the rows that host
 ///   last carried — a per-fold generation, never an accumulation.
+/// - **Rows, pools and worker templates** — inside a host's entry, a `HostRowState`: each row with
+///   the inputs it was built from, every project's pool in sidebar order, the project projections,
+///   and the worker-tree templates by anchor. A re-folded host rebuilds only rows whose inputs
+///   changed and moves only those rows within the ordered pools (binary search with the exact
+///   sidebar comparator); a worker template whose complete key is unchanged is handed back as it
+///   was, arrays and all. Also a per-fold generation.
+/// - **Merged tables** — the cross-host `sessionRowsByID`, worker trees, rollups, approvals and
+///   open sessions, kept equal to the union of the host entries' folds. A re-folded host rewrites
+///   only its own keys; a reused host costs nothing; a dropped host's keys leave with its entry.
 ///
 /// Locked for the whole fold, like the engine's content cache, so the one owning store and a test
 /// can't interleave two folds through one memo.
@@ -35,11 +44,36 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         public init() {}
     }
 
+    /// Test-only complexity accounting for the incremental fold — never a production metric or log
+    /// field. Recorded only while `testInstrumentation` is non-nil (one optional check per site).
+    public struct Instrumentation: Sendable, Equatable {
+        /// `NucleicSessionRow` initialisations (each changed row once; unchanged rows are reused).
+        public var rowConstructions = 0
+        /// Sidebar-comparator calls made while ordering project pools (binary search or sort).
+        public var orderComparisons = 0
+        /// Rows binary-inserted into a pool: new, moved between projects, or with a new sort key.
+        public var reinsertions = 0
+        /// Pools ordered by a full sort instead (first fold, a reset, or a large change).
+        public var poolSorts = 0
+        /// Writes (removals included) to the merged `sessionRowsByID` index.
+        public var indexWrites = 0
+        /// Worker-tree templates built (the construction observer fires for each).
+        public var workerTemplateBuilds = 0
+        /// Worker-tree templates handed back from the previous fold of a re-folded host.
+        public var workerTemplateReuses = 0
+
+        public init() {}
+    }
+
     let lock = NSLock()
     private var hosts: [HydrangeaProjectionHostID: HostEntry] = [:]
     private var overlaySlices: OverlaySlices?
     private var tallySlices: TallySlices?
     private var stats = Statistics()
+    /// The union of the host entries' folds, or nil until the next fold rebuilds it.
+    private var merged: MergedTables?
+    /// Fold-time counters; nil (the default) records nothing. Caller holds `lock`.
+    var counting: Instrumentation?
 
     public init() {}
 
@@ -47,6 +81,21 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return stats
+    }
+
+    /// Test-only: nil (the default) records nothing; assign `Instrumentation()` to start counting
+    /// from zero, read it back after the folds of interest.
+    public var testInstrumentation: Instrumentation? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return counting
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            counting = newValue
+        }
     }
 
     /// Hosts remembered — at most the ready hosts of the last snapshot folded.
@@ -72,6 +121,7 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         overlaySlices = nil
         tallySlices = nil
         stats = Statistics()
+        merged = nil
     }
 
     // MARK: - Fold-time access (caller holds `lock`)
@@ -114,6 +164,7 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         let key: HostKey
         let fold: NucleicProjectionFold.ReadyHostFold
         let facets: FacetTable
+        let rows: HostRowState
     }
 
     /// The previous fold of this host if its key still matches, else nil.
@@ -128,21 +179,63 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         hosts[hostID]?.facets ?? FacetTable()
     }
 
+    /// The rows, ordered pools and worker templates of the host's previous fold, to diff against.
+    func previousRows(for hostID: HydrangeaProjectionHostID) -> HostRowState? {
+        hosts[hostID]?.rows
+    }
+
+    /// Remember a re-folded host and carry its change into the merged tables: its removed rows'
+    /// keys leave, its changed rows enter the index, and its other tables are rewritten — the
+    /// reused hosts' keys are untouched.
     func store(
-        _ fold: NucleicProjectionFold.ReadyHostFold, for key: HostKey, decoder: FacetDecoder
+        _ fold: NucleicProjectionFold.ReadyHostFold, for key: HostKey, decoder: FacetDecoder,
+        rows: HostRowState, delta: HostRowDelta
     ) {
         stats.hostFolds += 1
         stats.facetHits += decoder.hits
         stats.facetMisses += decoder.misses
-        hosts[key.host.id] = HostEntry(key: key, fold: fold, facets: decoder.next)
+        hosts[key.host.id] = HostEntry(key: key, fold: fold, facets: decoder.next, rows: rows)
+        guard var tables = merged else { return }
+        merged = nil  // Drop the memo's reference so in-place writes don't copy twice.
+        tables.remove(delta.removed.map { .init(hostID: key.host.id, sessionID: $0) })
+        for row in delta.upserted { tables.sessionRowsByID[row.id] = row }
+        tables.merge(fold)
+        counting?.indexWrites += delta.removed.count + delta.upserted.count
+        merged = tables
     }
 
-    /// Drop every host the latest snapshot no longer folds as ready.
+    /// Drop every host the latest snapshot no longer folds as ready, and its merged keys.
     func retain(only hostIDs: Set<HydrangeaProjectionHostID>) {
         guard hosts.count != hostIDs.count || !hosts.keys.allSatisfy(hostIDs.contains) else {
             return
         }
+        if var tables = merged {
+            merged = nil
+            for (hostID, entry) in hosts where !hostIDs.contains(hostID) {
+                tables.remove(entry.fold.rows.map(\.id))
+                counting?.indexWrites += entry.fold.rows.count
+            }
+            merged = tables
+        }
         hosts = hosts.filter { hostIDs.contains($0.key) }
+    }
+
+    /// The merged tables for this fold. Maintained incrementally by `store` and `retain`; built from
+    /// `folds` (the ready hosts in fold order) when there are none yet. `exact` is false when the
+    /// snapshot repeated a ready host id — the per-host entries can't then account for every key,
+    /// so the tables are built for this fold and forgotten.
+    func mergedTables(
+        folds: [NucleicProjectionFold.ReadyHostFold], exact: Bool
+    ) -> MergedTables {
+        if exact, let merged { return merged }
+        var tables = MergedTables()
+        for fold in folds {
+            for row in fold.rows { tables.sessionRowsByID[row.id] = row }
+            counting?.indexWrites += fold.rows.count
+            tables.merge(fold)
+        }
+        merged = exact ? tables : nil
+        return tables
     }
 
     // MARK: Per-host input slices
@@ -179,6 +272,105 @@ public final class NucleicProjectionFoldMemo: @unchecked Sendable {
         for (key, tokens) in tallies { byHost[key.hostID, default: [:]][key] = tokens }
         tallySlices = TallySlices(source: tallies, byHost: byHost)
         return byHost
+    }
+}
+
+// MARK: - Merged tables
+
+/// The cross-host tables of a `NucleicProjection`. Every key is host-qualified and each host's
+/// tables are keyed by exactly its rows' ids, so a host's share can be replaced without touching
+/// another's — the merge order the reference fold uses can't matter.
+struct MergedTables {
+    var sessionRowsByID: [NucleicProjectionSessionKey: NucleicSessionRow] = [:]
+    var workerTrees: [NucleicProjectionSessionKey: NucleicWorkerTree] = [:]
+    var rollups: [NucleicProjectionSessionKey: NucleicSupervisorRollup] = [:]
+    var approvalsBySession: [NucleicProjectionSessionKey: [NucleicPresentedApproval]] = [:]
+    var openSessions: [NucleicProjectionSessionKey: NucleicOpenSessionProjection] = [:]
+
+    /// Everything but `sessionRowsByID`, whose writes the callers count and scope themselves.
+    mutating func merge(_ fold: NucleicProjectionFold.ReadyHostFold) {
+        workerTrees.merge(fold.workerTrees) { _, new in new }
+        rollups.merge(fold.rollups) { _, new in new }
+        approvalsBySession.merge(fold.approvalsBySession) { _, new in new }
+        openSessions.merge(fold.openSessions) { _, new in new }
+    }
+
+    mutating func remove(_ keys: [NucleicProjectionSessionKey]) {
+        for key in keys {
+            sessionRowsByID.removeValue(forKey: key)
+            workerTrees.removeValue(forKey: key)
+            rollups.removeValue(forKey: key)
+            approvalsBySession.removeValue(forKey: key)
+            openSessions.removeValue(forKey: key)
+        }
+    }
+}
+
+// MARK: - Rows, ordered pools and worker templates
+
+/// Everything one `NucleicSessionRow` is built from beyond its host: the summary (its facet is
+/// decoded from the summary's own `appFacets`, and every sidebar-order field — `favorite`,
+/// `lastUserMessageAt`, `createdAt`, the id — is a summary field), this viewer's overlay for it,
+/// and the rollup counts its workers contribute. The host-wide inputs — host id, `hostLabel`,
+/// `localHostID` — are checked once per host on `HostRowState`. Equal inputs build an equal row.
+struct RowInputs: Equatable {
+    let summary: SessionSummary
+    let overlay: NucleicViewerSessionOverlay?
+    let workerApprovalCount: Int
+    let workerQuestionCount: Int?
+    let workerAttentionCount: Int
+}
+
+/// One host's rows as its last fold left them, so the next fold of that host can diff instead of
+/// rebuild. Invariants, each established by a full rebuild and preserved by every incremental step:
+///
+/// - `rows` holds every row the fold produced, each with the inputs it was built from.
+/// - When `poolsAreExact`, `pools[p]` is exactly the rows whose `projectID` is `p`, sorted by
+///   `NucleicProjectProjection.sidebarOrder`. That comparator is a strict total order over one
+///   host's rows (the session id breaks every tie and is unique per host), so the sorted pool is
+///   unique: whatever reaches it — a full sort or the previous pool with changed rows removed and
+///   binary-inserted — is the reference fold's pool. A host whose sessions repeat an id isn't
+///   exact; its next fold sorts in full.
+/// - `projects` holds each listed project's projection with the `WireProject` it came from.
+/// - `workerTemplates` holds each anchor's worker-tree template, reusable under its complete key
+///   (see `NucleicProjectionFold.WorkerTreeTemplate`).
+struct HostRowState {
+    struct RowEntry {
+        let inputs: RowInputs
+        let row: NucleicSessionRow
+    }
+
+    struct ProjectEntry {
+        let project: WireProject
+        let projection: NucleicProjectProjection
+    }
+
+    /// Rows are reusable only under the same host-wide inputs.
+    let hostLabel: String
+    let localHostID: String
+    let rows: [SessionID: RowEntry]
+    let pools: [ProjectID: [NucleicSessionRow]]
+    let poolsAreExact: Bool
+    let projects: [ProjectID: ProjectEntry]
+    let workerTemplates: [SessionID: NucleicProjectionFold.WorkerTreeTemplate]
+}
+
+/// What a re-folded host changed relative to its previous entry (or to nothing, for a new entry):
+/// the ids it no longer carries and the rows it rebuilt. Rows it reused are equal to the ones the
+/// merged index already holds.
+struct HostRowDelta {
+    let removed: [SessionID]
+    let upserted: [NucleicSessionRow]
+}
+
+/// A memoized host fold's in-out: the previous state in, the next state and its delta out.
+struct RememberedRows {
+    let previous: HostRowState?
+    var next: HostRowState?
+    var delta: HostRowDelta?
+
+    init(previous: HostRowState?) {
+        self.previous = previous
     }
 }
 

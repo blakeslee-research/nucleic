@@ -564,4 +564,58 @@ private final class EventBox: @unchecked Sendable {
     }
     return await condition()
   }
+
+  // MARK: Peer pid
+
+  #if !os(Windows)
+    /// A client that connects to the Unix socket and never speaks is named by pid on its timeout:
+    /// the event, and the log line it renders, carry `peer_pid=` (here the test process itself).
+    @Test func headerTimeoutOnAUnixSocketNamesThePeerPid() async throws {
+      let path = "/tmp/nuc-tel-\(UUID().uuidString.prefix(8)).sock"
+      defer {
+        try? FileManager.default.removeItem(atPath: path)
+        try? FileManager.default.removeItem(atPath: path + ".lock")
+      }
+      var policy = ControlSocketLimitPolicy.approval
+      policy.headerIdleTimeout = .milliseconds(80)
+      let (telemetry, box) = quietTelemetry()
+      let service = tcpServer(policy: policy, telemetry: telemetry)
+      _ = try await service.startUnix(path: path)
+      defer { service.stop() }
+
+      let idle = socket(AF_UNIX, telemetryStreamSocket, 0)
+      #expect(idle >= 0)
+      defer { telemetryClose(idle) }
+      var address = sockaddr_un()
+      address.sun_family = sa_family_t(AF_UNIX)
+      let bytes = Array(path.utf8)
+      withUnsafeMutableBytes(of: &address.sun_path) { raw in
+        for (index, byte) in bytes.enumerated() { raw[index] = byte }
+        raw[bytes.count] = 0
+      }
+      let connected = withUnsafePointer(to: &address) { pointer in
+        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+          connect(idle, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        }
+      }
+      #expect(connected == 0)
+
+      #expect(await eventually { !box.events(.requestTimeout).isEmpty })
+      let event = try #require(box.events(.requestTimeout).first)
+      #expect(event.transport == .unix)
+      #expect(event.detail?.hasSuffix("no_request") == true)
+      #expect(event.peerPID == getpid())
+      #expect(event.line.contains("peer_pid=\(getpid())"))
+    }
+
+    @Test func eventsWithoutAPeerPidRenderNoPeerPidField() {
+      let (telemetry, _) = quietTelemetry()
+      let event = telemetry.record(kind: .requestTimeout, phase: .header, transport: .tcp)
+      #expect(event.peerPID == nil)
+      #expect(!event.line.contains("peer_pid"))
+      let named = telemetry.record(
+        kind: .requestTimeout, phase: .header, transport: .unix, peerPID: 4242)
+      #expect(named.line.contains("peer_pid=4242"))
+    }
+  #endif
 }

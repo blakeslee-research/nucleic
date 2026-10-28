@@ -159,6 +159,17 @@ struct HydrangeaHostConditionWiringTests {
         #expect(fixture.store.hydrangeaHostConditionSource() == nil)
     }
 
+    @Test func aTestScopedStoreWithLiveDependenciesGetsNoRealSource() async throws {
+        // Nothing faked and nothing installed, but the store lives in a test scope: the Darwin
+        // source's IOKit thread, path monitor and disk timer would outlive it (nothing releases a
+        // test store), so it gets none. The override above still wins when a test wants one.
+        uninstall()
+        #expect(AppStoreTestScope.current != nil)
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        #expect(fixture.store.hydrangeaHostConditionSource() == nil)
+    }
+
     // MARK: The eligibility mirror agrees with the scorer
 
     private static let departure = HydrangeaDeparture(

@@ -589,3 +589,157 @@ extension MemoRandom: RandomNumberGenerator {
         UInt64(int(Int(Int32.max))) << 32 | UInt64(int(Int(Int32.max)))
     }
 }
+
+// MARK: - Rows, pools, templates and merged tables
+
+/// The memo's per-row level: a re-folded host rebuilds only the rows whose inputs changed, and the
+/// merged tables follow each host's share. Ordering at scale is `NucleicProjectionFoldOrderingTests`.
+extension NucleicProjectionFoldMemoTests {
+    private static func memoFold(
+        _ snapshot: HydrangeaProjectionSnapshot, local: String = "a",
+        _ memo: NucleicProjectionFoldMemo,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) -> NucleicProjection {
+        let memoized = NucleicProjectionFold.fold(rows: snapshot, localHostID: local, memo: memo)
+        let reference = NucleicProjectionFold.fold(rows: snapshot, localHostID: local)
+        #expect(memoized == reference, sourceLocation: sourceLocation)
+        #expect(memoized.sessionRowsByID == reference.sessionRowsByID, sourceLocation: sourceLocation)
+        return memoized
+    }
+
+    @Test("instrumentation records nothing unless a test turns it on")
+    func instrumentationIsOptIn() {
+        let memo = NucleicProjectionFoldMemo()
+        _ = Self.memoFold(ProjectionFixture.snapshot([Self.host("a", sessions: 4, revision: 1)]), memo)
+        #expect(memo.testInstrumentation == nil)
+        memo.testInstrumentation = .init()
+        _ = Self.memoFold(ProjectionFixture.snapshot([Self.host("a", sessions: 4, revision: 2)]), memo)
+        // A revision bump alone re-folds the host but rebuilds and moves nothing.
+        let counts = memo.testInstrumentation
+        #expect(counts?.rowConstructions == 0)
+        #expect(counts?.reinsertions == 0)
+        #expect(counts?.workerTemplateBuilds == 0)
+        #expect(counts?.workerTemplateReuses == 1, "one tree, anchored at a-0")
+        #expect(memo.statistics.hostFolds == 2)
+    }
+
+    @Test("a re-folded host rebuilds only the rows whose inputs changed")
+    func onlyChangedRowsAreRebuilt() throws {
+        let memo = NucleicProjectionFoldMemo()
+        _ = Self.memoFold(ProjectionFixture.snapshot([Self.host("a", sessions: 8, revision: 1)]), memo)
+
+        // A worker's title: that row, and its supervisor's tree, are rebuilt; nothing moves.
+        memo.testInstrumentation = .init()
+        let retitled = Self.memoFold(
+            ProjectionFixture.snapshot([Self.host("a", sessions: 8, revision: 2, retitle: 5)]), memo)
+        var counts = try #require(memo.testInstrumentation)
+        #expect(counts.rowConstructions == 1)
+        #expect(counts.reinsertions == 0)
+        #expect(counts.orderComparisons == 0)
+        #expect(counts.indexWrites == 1)
+        #expect(counts.workerTemplateBuilds == 1)
+        #expect(
+            retitled.sessionRow(.init(hostID: "a", sessionID: SessionID(rawValue: "a-5")))?.title
+                == "renamed")
+
+        // A facet change on one row: the same.
+        memo.testInstrumentation = .init()
+        _ = Self.memoFold(
+            ProjectionFixture.snapshot([
+                Self.host("a", sessions: 8, revision: 3, retitle: 5, orchestraAt: 6)
+            ]), memo)
+        counts = try #require(memo.testInstrumentation)
+        #expect(counts.rowConstructions == 1)
+    }
+
+    @Test("a worker's rollup change rebuilds the worker and its supervisor, not their neighbours")
+    func rollupChangeReachesTheSupervisor() throws {
+        func host(_ revision: UInt64, pending: Int) -> HydrangeaHostProjection {
+            ProjectionFixture.host(
+                "a",
+                sessions: [
+                    ProjectionFixture.session("boss", status: .running),
+                    ProjectionFixture.session(
+                        "worker", status: .running, createdAt: 1, pendingApprovals: pending,
+                        workerParent: "boss", workerRoot: "boss"),
+                    ProjectionFixture.session("other", createdAt: 2),
+                ],
+                revision: revision)
+        }
+        let memo = NucleicProjectionFoldMemo()
+        _ = Self.memoFold(ProjectionFixture.snapshot([host(1, pending: 0)]), memo)
+        memo.testInstrumentation = .init()
+        let projection = Self.memoFold(ProjectionFixture.snapshot([host(2, pending: 1)]), memo)
+        #expect(memo.testInstrumentation?.rowConstructions == 2)
+        let boss = NucleicProjectionSessionKey(hostID: "a", sessionID: SessionID(rawValue: "boss"))
+        #expect(projection.sessionRow(boss)?.workerApprovalCount == 1)
+        #expect(projection.workerTrees[boss]?.progress.blocked == 1)
+    }
+
+    @Test("the merged tables follow hosts that leave, return and stop being ready")
+    func mergedTablesFollowHosts() throws {
+        let memo = NucleicProjectionFoldMemo()
+        let a = Self.host("a", sessions: 5, revision: 1)
+        let b = Self.host("b", sessions: 6, revision: 1)
+        let c = Self.host("c", sessions: 7, revision: 1)
+        _ = Self.memoFold(ProjectionFixture.snapshot([a, b, c]), memo)
+
+        memo.testInstrumentation = .init()
+        let withoutB = Self.memoFold(ProjectionFixture.snapshot([a, c]), memo)
+        #expect(memo.testInstrumentation?.indexWrites == 6, "only b's keys leave")
+        #expect(!withoutB.sessionRowsByID.keys.contains { $0.hostID == "b" })
+        #expect(!withoutB.workerTrees.keys.contains { $0.hostID == "b" })
+
+        let blocked = ProjectionFixture.host(
+            "c", sessions: [ProjectionFixture.session("c-0")],
+            capabilities: ProjectionFixture.capabilities(false), revision: 2)
+        let cBlocked = Self.memoFold(ProjectionFixture.snapshot([a, b, blocked]), memo)
+        #expect(!cBlocked.sessionRowsByID.keys.contains { $0.hostID == "c" })
+        #expect(cBlocked.sessionRowsByID.keys.contains { $0.hostID == "b" })
+
+        _ = Self.memoFold(ProjectionFixture.snapshot([a, b, c]), memo)
+        #expect(memo.hostEntryCount == 3)
+        memo.removeAll()
+        _ = Self.memoFold(ProjectionFixture.snapshot([b, c]), memo)
+    }
+
+    @Test("a repeated session id or ready host id still folds exactly as the reference does")
+    func repeatedIDsMatchTheReference() {
+        let memo = NucleicProjectionFoldMemo()
+        func host(_ revision: UInt64, title: String) -> HydrangeaHostProjection {
+            ProjectionFixture.host(
+                "a",
+                sessions: [
+                    ProjectionFixture.session("x", title: "first"),
+                    ProjectionFixture.session("y", createdAt: 1, lastUserMessageAt: 5),
+                    ProjectionFixture.session("x", title: title, createdAt: 2),
+                ],
+                revision: revision)
+        }
+        _ = Self.memoFold(ProjectionFixture.snapshot([host(1, title: "second")]), memo)
+        _ = Self.memoFold(ProjectionFixture.snapshot([host(2, title: "third")]), memo)
+        // …and the host after the repeat is gone sorts and indexes cleanly again.
+        _ = Self.memoFold(
+            ProjectionFixture.snapshot([Self.host("a", sessions: 4, revision: 3)]), memo)
+
+        // Two ready hosts under one id: the merged tables are rebuilt for that fold only.
+        let first = Self.host("d", sessions: 3, revision: 1)
+        let second = ProjectionFixture.host(
+            "d", sessions: [ProjectionFixture.session("d-other")], revision: 1)
+        _ = Self.memoFold(ProjectionFixture.snapshot([first, second]), memo)
+        _ = Self.memoFold(ProjectionFixture.snapshot([first]), memo)
+        _ = Self.memoFold(ProjectionFixture.snapshot([second, first]), memo)
+        _ = Self.memoFold(ProjectionFixture.snapshot([second]), memo)
+    }
+
+    @Test("a local-host change rebuilds every row of every host")
+    func localHostChangeRebuildsRows() {
+        let memo = NucleicProjectionFoldMemo()
+        let snapshot = ProjectionFixture.snapshot(
+            ["a", "b"].map { Self.host($0, sessions: 5, revision: 1) })
+        _ = Self.memoFold(snapshot, local: "a", memo)
+        memo.testInstrumentation = .init()
+        _ = Self.memoFold(snapshot, local: "b", memo)
+        #expect(memo.testInstrumentation?.rowConstructions == 10)
+    }
+}

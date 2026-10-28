@@ -170,9 +170,12 @@ extension AppStore {
         let rows = projectionStore.changes()
         let content = projectionContentStore.changes()
 
+        // Every store mutation lands here, a peer's streaming included, so it is paced: the
+        // sites that know a change is a person's business (approvals, completion, actions)
+        // schedule an immediate fold of their own.
         projectionObserverTask = Task { @MainActor [weak self] in
             for await _ in rows {
-                self?.projectionScheduleFold()
+                self?.projectionScheduleFold(.storeChange)
             }
         }
         projectionContentObserverTask = Task { @MainActor [weak self] in
@@ -320,23 +323,42 @@ extension AppStore {
         projectionLocalReady = true
 
         if projectionRebindPublicationToken == token {
-            let stagedSnapshot = await projectionStore.snapshot()
-            let stagedInputs = ProjectionFoldInputs(
-                snapshot: stagedSnapshot,
-                localHostID: hostID,
-                overlays: projectionOverlaySnapshot(),
-                workerTokenTallies: projectionWorkerTokenTallies())
-            let stagedProjection = projectionEngine.fold(
-                store: stagedSnapshot,
-                localHostID: stagedInputs.localHostID,
-                overlays: stagedInputs.overlays,
-                workerTokenTallies: stagedInputs.workerTokenTallies)
+            // The staged fold goes through the same actor as every other fold (its memo has one
+            // owner), and the hold stays up across the hop, so the old generation is still what
+            // is published until the assignment below swaps the new one in, in one turn. Nothing
+            // else submits while the hold is up; a request already on its way to the actor can
+            // still displace this one, so a superseded staged request simply re-stages.
+            var staged: (inputs: ProjectionFoldInputs, result: NucleicProjectionFoldActor.Result)?
+            while staged == nil {
+                let stagedSnapshot = await projectionStore.snapshot()
+                guard projectionRebindPublicationToken == token else { return }
+                let stagedInputs = ProjectionFoldInputs(
+                    snapshot: stagedSnapshot,
+                    localHostID: hostID,
+                    overlays: projectionOverlaySnapshot(),
+                    workerTokenTallies: projectionWorkerTokenTallies())
+                let outcome = await projectionSubmitFold(
+                    snapshot: stagedSnapshot, inputs: stagedInputs)
+                if let result = outcome.result {
+                    staged = (stagedInputs, result)
+                }
+            }
+            guard let staged else { return }
+            // Settled whether or not it publishes: a superseded caller waiting on an older
+            // generation must not wait on a rebind that lost its token.
+            defer { projectionSettlePublications(through: staged.result.generation) }
             guard projectionRebindPublicationToken == token else { return }
-            projection = stagedProjection
+            projection = staged.result.projection
             // The staged fold is now the newest publication, so a scheduled fold that finds the
-            // same inputs is redundant and skips — the same rule `projectionPublish` applies.
-            projectionLastFoldInputs = stagedInputs
+            // same inputs is redundant and skips — the same rule `projectionPublish` applies —
+            // and any older result still on its way back is stale.
+            projectionLastFoldInputs = staged.inputs
             projectionFoldCount += 1
+            projectionAcceptedFoldGeneration = max(
+                projectionAcceptedFoldGeneration, staged.result.generation)
+            // Same turn as the swap above, so the sidebar never shows the new id's projection
+            // beside the old id's snapshot.
+            refreshSidebarPresentation()
             projectionRebindPublicationToken = nil
             projectionResumeDeferredFold()
         }
@@ -375,29 +397,120 @@ extension AppStore {
         projectionScheduleFold()
     }
 
-    func projectionScheduleFold() {
+    /// Ask for a fold. Streaming triggers (`.storeChange`, `.summaryStream`) are paced to
+    /// `projectionFoldMinimumInterval` (10 a second) from the last fold handed to the actor: the
+    /// first in a quiet period goes at once, the rest of a burst merge into one trailing fold of
+    /// the newest inputs. The wait is never re-armed by a new request, so a continuous stream still
+    /// folds every interval rather than starving. Any other trigger flushes immediately, cutting
+    /// a scheduled fold's wait short. Either way the fold runs on `projectionFoldActor`, not here.
+    func projectionScheduleFold(_ trigger: NucleicProjectionFoldTrigger = .action) {
         if projectionRebindPublicationToken != nil {
             projectionFoldDeferred = true
             return
         }
-        guard !projectionFoldScheduled else { return }
+        projectionFoldTelemetry.noteRequest(trigger)
+        if trigger.flushesImmediately {
+            projectionFoldFlushRequested = true
+            projectionWakeFoldCadence()
+        }
+        if projectionFoldScheduled {
+            projectionFoldTelemetry.noteCoalesced()
+            projectionFoldScheduledTrigger = projectionFoldScheduledTrigger?.merged(with: trigger)
+                ?? trigger
+            return
+        }
         projectionFoldScheduled = true
+        projectionFoldScheduledTrigger = trigger
+        projectionFoldScheduledAt = ContinuousClock.now
         projectionPendingFoldTask = Task { @MainActor [weak self] in
             await Task.yield()
             guard let self else { return }
+            await self.projectionAwaitFoldCadence()
             self.projectionFoldScheduled = false
-            await self.projectionPublish()
+            self.projectionFoldFlushRequested = false
+            let trigger = self.projectionFoldScheduledTrigger ?? .storeChange
+            let requestedAt = self.projectionFoldScheduledAt
+            self.projectionFoldScheduledTrigger = nil
+            self.projectionFoldScheduledAt = nil
+            await self.projectionPublish(trigger, requestedAt: requestedAt)
         }
+    }
+
+    /// Which trigger a local broadcast's row change is. Only a `.sessionUpdated` that moved
+    /// streaming fields alone is paced: one that changes the chat's status or disposition (a turn
+    /// completing or failing) or its approval/question counts flushes, measured against the row
+    /// on screen, so the sidebar badge and awaiting-approval state never wait out the cadence.
+    func projectionFoldTrigger(for event: HostBroadcast) -> NucleicProjectionFoldTrigger {
+        switch event {
+        case .sessionUpdated(let summary):
+            let key = NucleicProjectionSessionKey(
+                hostID: projectionConnectedLocalHostID ?? projectionLocalHostID,
+                sessionID: summary.sessionID)
+            guard let row = projection.sessionRow(key) else { return .action }
+            if row.status != summary.status || row.disposition != summary.disposition {
+                return .completion
+            }
+            if row.pendingApprovalCount != summary.pendingApprovalCount
+                || row.pendingQuestionCount != summary.pendingQuestionCount
+            {
+                return .approval
+            }
+            return .summaryStream
+        case .dashboard:
+            return .completion
+        case .approvalRequested, .approvalResolved:
+            return .approval
+        default:
+            return .action
+        }
+    }
+
+    /// Sleep out the streaming cadence, unless an immediate trigger arrives meanwhile. A wake
+    /// from an earlier sleep only re-runs the check, so stray wakes are harmless.
+    private func projectionAwaitFoldCadence() async {
+        while !projectionFoldFlushRequested, let last = projectionLastFoldSubmittedAt {
+            let remaining = last.advanced(by: projectionFoldMinimumInterval) - ContinuousClock.now
+            guard remaining > .zero else { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                projectionFoldCadenceWake = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: remaining)
+                    self?.projectionWakeFoldCadence()
+                }
+            }
+        }
+    }
+
+    private func projectionWakeFoldCadence() {
+        guard let wake = projectionFoldCadenceWake else { return }
+        projectionFoldCadenceWake = nil
+        wake.resume()
     }
 
     /// Re-fold the whole store and publish it. `HydrangeaProjectionChange` has one case —
     /// `.replaced` — so the incremental and the whole-snapshot paths are the same fold anyway.
-    func projectionPublish() async {
+    ///
+    /// The main actor only captures the inputs (one store hop, plus the memoised overlays and the
+    /// rekeyed tallies) and publishes; the fold runs on `projectionFoldActor`. Returns once a
+    /// projection at least as new as this call's inputs is published — this request's own, or,
+    /// when a newer request displaced it at the actor, that one's. During a rebind's hold it
+    /// returns at once and the staged publication covers it, as before.
+    func projectionPublish(
+        _ trigger: NucleicProjectionFoldTrigger = .explicit,
+        requestedAt: ContinuousClock.Instant? = nil
+    ) async {
         guard projectionRebindPublicationToken == nil else {
             projectionFoldDeferred = true
             return
         }
+        let snapshotStart = ContinuousClock.now
         let snapshot = await projectionStore.snapshot()
+        let snapshotDuration = ContinuousClock.now - snapshotStart
+        // A rebind may have taken the hold during the hop; its staged fold covers this one.
+        guard projectionRebindPublicationToken == nil else {
+            projectionFoldDeferred = true
+            return
+        }
         let inputs = ProjectionFoldInputs(
             snapshot: snapshot,
             localHostID: projectionLocalHostID,
@@ -406,15 +519,112 @@ extension AppStore {
         // The store refuses to bump a host whose rows did not change, so equal inputs mean an
         // equal fold: skip the fold and the publish, instead of folding and then comparing two
         // whole-mesh values — the comparison the `projection` accessors deliberately dropped.
-        guard inputs != projectionLastFoldInputs else { return }
+        // Only with nothing in flight, though: a fold of other inputs could still land on top of
+        // what is published, and this request is what puts these inputs back.
+        guard inputs != projectionLastFoldInputs || projectionFoldsInFlight > 0 else {
+            projectionFoldTelemetry.noteSkipped()
+            projectionSettlePublications(through: projectionFoldGeneration)
+            return
+        }
+        let pendingAge = requestedAt.map { ContinuousClock.now - $0 }
+        let outcome = await projectionSubmitFold(snapshot: snapshot, inputs: inputs)
+        guard let result = outcome.result else {
+            projectionFoldTelemetry.noteSuperseded()
+            return
+        }
+        let publishStart = ContinuousClock.now
+        let disposition = projectionAcceptFold(result, inputs: inputs)
+        if disposition == .published { projectionTrackPeerCompletions() }
+        let publishDuration = ContinuousClock.now - publishStart
+        projectionFoldTelemetry.record(
+            NucleicProjectionFoldTelemetry.Publication(
+                trigger: trigger, generation: result.generation, disposition: disposition,
+                folded: result.folded, queue: result.queueDuration, snapshot: snapshotDuration,
+                fold: result.foldDuration, publish: publishDuration,
+                foldedOnMainThread: result.foldedOnMainThread, pendingAge: pendingAge,
+                coalesced: result.coalesced),
+            now: ContinuousClock.now)
+    }
+
+    /// Hand captured inputs to the fold actor under a fresh generation. A superseded request
+    /// waits here until a newer generation settles, so every caller returns after publication.
+    /// The actor only ever supersedes a request with a newer one, even when the two arrive out
+    /// of issue order; were an older one let through instead, this wait would outlive every fold
+    /// (a rebind's staged fold, holding publication, would never lift its hold).
+    private func projectionSubmitFold(
+        snapshot: HydrangeaProjectionSnapshot, inputs: ProjectionFoldInputs
+    ) async -> NucleicProjectionFoldActor.Outcome {
+        projectionFoldGeneration &+= 1
+        let generation = projectionFoldGeneration
+        projectionLastFoldSubmittedAt = ContinuousClock.now
+        projectionFoldsInFlight += 1
+        let outcome = await projectionFoldActor.fold(
+            NucleicProjectionFoldActor.Inputs(
+                snapshot: snapshot,
+                localHostID: inputs.localHostID,
+                overlays: inputs.overlays,
+                workerTokenTallies: inputs.workerTokenTallies),
+            generation: generation)
+        projectionFoldsInFlight -= 1
+        if case .superseded = outcome {
+            await projectionAwaitPublication(of: generation)
+        }
+        return outcome
+    }
+
+    /// Publish a result if it is still current: newer than the last one published, and folded
+    /// for this Mac's id of the moment outside any rebind hold. Settles its generation either
+    /// way. A result equal to what is published is accepted without an assignment, so nothing
+    /// observing `projection` is invalidated for it.
+    private func projectionAcceptFold(
+        _ result: NucleicProjectionFoldActor.Result, inputs: ProjectionFoldInputs
+    ) -> NucleicProjectionFoldTelemetry.Disposition {
+        defer { projectionSettlePublications(through: result.generation) }
+        if projectionRebindPublicationToken != nil {
+            // The staged publication will carry the newer state.
+            projectionFoldDeferred = true
+            return .stale
+        }
+        guard result.generation > projectionAcceptedFoldGeneration else { return .stale }
+        guard inputs.localHostID == projectionLocalHostID else {
+            // The id moved under the fold. A rebind follows and folds again; if none does, this
+            // re-fold under the new id is what replaces the dropped one.
+            projectionScheduleFold(.rebind)
+            return .stale
+        }
+        projectionAcceptedFoldGeneration = result.generation
+        guard inputs != projectionLastFoldInputs else { return .unchanged }
         projectionLastFoldInputs = inputs
         projectionFoldCount += 1
-        projection = projectionEngine.fold(
-            store: snapshot,
-            localHostID: inputs.localHostID,
-            overlays: inputs.overlays,
-            workerTokenTallies: inputs.workerTokenTallies)
-        projectionTrackPeerCompletions()
+        projection = result.projection
+        // The sidebar's snapshot moves in the same turn as `projection`, and is assigned only if
+        // it differs: a fold that changed nothing a sidebar row draws invalidates no sidebar view.
+        refreshSidebarPresentation()
+        return .published
+    }
+
+    /// Resolve every superseded caller whose generation a settled result now covers.
+    private func projectionSettlePublications(through generation: UInt64) {
+        guard generation > projectionSettledFoldGeneration else { return }
+        projectionSettledFoldGeneration = generation
+        var waiting: [(generation: UInt64, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in projectionPublicationWaiters {
+            if waiter.generation <= generation {
+                waiter.continuation.resume()
+            } else {
+                waiting.append(waiter)
+            }
+        }
+        projectionPublicationWaiters = waiting
+    }
+
+    /// Every generation is either answered by the actor or superseded by a newer one, and the
+    /// newest is always answered, so this always resumes.
+    private func projectionAwaitPublication(of generation: UInt64) async {
+        guard projectionSettledFoldGeneration < generation else { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            projectionPublicationWaiters.append((generation, continuation))
+        }
     }
 
     /// The unread dot / unseen wash for peer-owned chats. The owner's own "unseen" flag says the
@@ -572,17 +782,21 @@ extension AppStore {
     /// Wait through the task that owns `sequence`. Capturing the current tail before the await
     /// deliberately does not wait for unrelated broadcasts enqueued later.
     ///
-    /// Then wait through the scheduled fold. Application no longer implies publication — a loopback
-    /// apply schedules a coalesced fold instead of folding inline — and the awaitable form of this
+    /// Then publish. Application no longer implies publication — a loopback apply schedules a
+    /// paced fold instead of folding inline — and the awaitable form of this
     /// (`broadcastSessionListChangedAndWait`) promises callers that the fold has published the
-    /// revision, not merely that the store holds it. The fold wait is outside the early return
-    /// above for the same reason: an already-applied sequence can still have its publish pending.
+    /// revision, not merely that the store holds it. So it flushes rather than awaiting the
+    /// scheduled task, which may be sleeping out the streaming cadence: `projectionPublish`
+    /// captures a snapshot taken after the application and returns only once a projection at
+    /// least that new is published (or found already published). The publish is outside the
+    /// early return above for the same reason: an already-applied sequence can still have its
+    /// publish pending.
     func projectionAwaitLocalApplication(_ sequence: UInt64) async {
         if projectionLocalAppliedSequence < sequence {
             let task = projectionLocalApplicationTask
             await task?.value
         }
-        await projectionPendingFoldTask?.value
+        await projectionPublish(.waiter)
     }
 
     private func projectionApplyLocalBroadcastInOrder(
@@ -643,13 +857,14 @@ extension AppStore {
         }
 
         projectionLocalAppliedSequence = max(projectionLocalAppliedSequence, sequence)
-        // Scheduled, not immediate. These events arrive one per row change — a streaming turn emits
+        // Scheduled, not inline. These events arrive one per row change — a streaming turn emits
         // `.sessionUpdated` several times a second, and a mesh-wide `.sessionList` once per peer —
-        // and folding inline meant one whole-mesh fold per event with no chance to coalesce. The
-        // scheduler folds once per main-actor turn from the newest snapshot, so a burst costs one
-        // fold; `projectionAwaitLocalApplication` awaits that task, so the awaitable broadcast
-        // still does not return before its rows are published.
-        if changesRows { projectionScheduleFold() }
+        // and folding inline meant one whole-mesh fold per event with no chance to coalesce. A
+        // streaming `.sessionUpdated` is paced (at most 10 folds a second, newest inputs); one
+        // that completes a turn or moves an approval count, and every other row change, flushes
+        // at once. `projectionAwaitLocalApplication` publishes before returning, so the awaitable
+        // broadcast still does not return before its rows are published.
+        if changesRows { projectionScheduleFold(projectionFoldTrigger(for: event)) }
     }
 
     private func projectionApplyLocalSessions(_ list: [WireSessionSummary]) async {

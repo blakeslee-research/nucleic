@@ -95,15 +95,20 @@ public struct NucleicProjectionEngine: Sendable {
         contentCache = ContentCache(observer: contentFoldObserver)
     }
 
+    /// Folds through `foldMemo`, so it must have one caller at a time in one order: in the app that
+    /// is `NucleicProjectionFoldActor`, off the main actor. `workerTreeConstructionObserver` fires
+    /// once per worker tree actually built (never for a memo hit), on the folding thread.
     public func fold(
         store: HydrangeaProjectionSnapshot,
         localHostID: String,
         overlays: NucleicViewerOverlays = NucleicViewerOverlays(),
-        workerTokenTallies: [NucleicProjectionSessionKey: Int]? = nil
+        workerTokenTallies: [NucleicProjectionSessionKey: Int]? = nil,
+        workerTreeConstructionObserver: (@Sendable (NucleicProjectionSessionKey) -> Void)? = nil
     ) -> NucleicProjection {
         NucleicProjectionFold.fold(
             rows: store, localHostID: localHostID, overlays: overlays,
-            workerTokenTallies: workerTokenTallies, memo: foldMemo)
+            workerTokenTallies: workerTokenTallies, memo: foldMemo,
+            workerTreeConstructionObserver: workerTreeConstructionObserver)
     }
 
     public func applying(

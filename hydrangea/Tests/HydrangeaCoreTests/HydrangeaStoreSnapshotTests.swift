@@ -362,4 +362,131 @@ struct HydrangeaStoreSnapshotTests {
         #expect(decoded.evictionPreview.isEmpty)
         #expect(decoded.unreadableLedgerCount == 0)
     }
+
+    // MARK: - Off-main assembly
+
+    /// Records, from wherever assembly runs, whether that was the main thread.
+    private final class ThreadProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [Bool] = []
+        func record() { lock.withLock { seen.append(Thread.isMainThread) } }
+        var observations: [Bool] { lock.withLock { seen } }
+    }
+
+    private func populatedService(at root: URL) async throws -> HydrangeaService {
+        let service = service(at: root)
+        let history = head(
+            project: first, stream: .history, sessionID: "s1", manifestID: "history-2", sequence: 2)
+        let worktree = head(
+            project: first, stream: .worktreeSnapshot, sessionID: "s1",
+            manifestID: "worktree-2", sequence: 2)
+        try await service.store.advanceHead(history)
+        try await service.store.advanceHead(worktree)
+        try await service.store.writeHoldingLedger(HydrangeaHoldingLedger(
+            projectUUID: first, holdingReason: .owner, updatedAt: Date()))
+        await configureReplicaSet(service, projects: [first], peers: ["peer-a", "peer-b"])
+        service.activateReplication(transport: .init(
+            fetchHeads: { _, _ in [] },
+            fetchManifests: { _, _, _ in [:] },
+            fetchShards: { _, _, _ in [:] }))
+        let coordinator = try #require(service.coordinator)
+        await coordinator.replacePeerProjectHeads(
+            [history, worktree], peer: "peer-a", projectUUID: first, observedAt: Date())
+        await coordinator.replacePeerProjectHeads(
+            [history], peer: "peer-b", projectUUID: first, observedAt: Date())
+        return service
+    }
+
+    /// `Thread.isMainThread` is unavailable from asynchronous contexts, so the flag is read through
+    /// this synchronous, nonisolated helper and the async test calls it.
+    nonisolated private func onMainThreadNow() -> Bool { Thread.isMainThread }
+
+    /// The viewer polls this every 2 s; the walk over heads and ledgers must not run on the main
+    /// thread. The probe fires first thing in assembly, so it sees the executor assembly runs on.
+    @Test func assemblyRunsOffTheMainThread() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try await populatedService(at: root)
+        let probe = ThreadProbe()
+        service.storeSnapshotAssemblyObserver = { probe.record() }
+        // The test itself is main-actor; whether that is the process's main thread depends on the
+        // runtime, so the claim is relative: assembly is never where the caller is when the
+        // caller is on the main thread.
+        let callerIsMain = onMainThreadNow()
+
+        let snapshot = await service.storeSnapshot(peers: ["peer-a", "peer-b"])
+
+        #expect(probe.observations.count == 1)
+        if callerIsMain { #expect(probe.observations == [false]) }
+        #expect(snapshot.projects.count == 1)
+    }
+
+    /// Splitting capture from assembly changed nothing in what is reported: the service's own
+    /// snapshot equals one assembled directly from the captured inputs, and still holds the
+    /// content the per-peer arithmetic is supposed to give.
+    @Test func offMainAssemblyMatchesAssemblingFromTheCapturedInputs() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try await populatedService(at: root)
+        let peers = ["peer-b", "peer-a"]
+
+        let viaService = await service.storeSnapshot(peers: peers)
+        let direct = await HydrangeaService.assembleStoreSnapshot(
+            service.storeSnapshotInputs(), peers: peers)
+
+        #expect(viaService == direct)
+        let project = try #require(viaService.projects.first)
+        #expect(project.holderCount == 2)
+        #expect(project.durability == .reducedRedundancy(reason: "one replica holds it"))
+        #expect(viaService.peers.map(\.deviceID) == ["peer-a", "peer-b"])
+        #expect(viaService.peers.map(\.caughtUp) == [2, 1])
+        #expect(viaService.peers.map(\.behind) == [0, 1])
+        #expect(viaService.role == .all)
+    }
+
+    /// The inputs are a value captured at one instant: a policy change after capture is not seen
+    /// by an assembly already holding the inputs, and the next capture sees it.
+    @Test func capturedInputsAreAnInstantNotALiveView() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let service = try await populatedService(at: root)
+        let inputs = service.storeSnapshotInputs()
+
+        await service.updatePolicy(HydrangeaServiceStoragePolicy(
+            role: .optimize, capBytes: 1 << 30, snapshotSeconds: 60, revision: 2))
+
+        let stale = await HydrangeaService.assembleStoreSnapshot(inputs, peers: [])
+        let fresh = await service.storeSnapshot(peers: [])
+        #expect(stale.role == .all)
+        #expect(fresh.role == .optimize)
+    }
+
+    // MARK: - Routine decline log throttle
+
+    @Test func routineDeclineLogAdmitsOncePerKeyPerHourAndCountsWhatItSuppressed() {
+        var throttle = HydrangeaService.HydrangeaRoutineLogThrottle(interval: 3600)
+        let t0 = Date(timeIntervalSince1970: 1_000_000)
+
+        #expect(throttle.admit(key: "s1", now: t0) == 0)
+        #expect(throttle.admit(key: "s1", now: t0.addingTimeInterval(1)) == nil)
+        #expect(throttle.admit(key: "s1", now: t0.addingTimeInterval(1_800)) == nil)
+        // Another session is its own key.
+        #expect(throttle.admit(key: "s2", now: t0.addingTimeInterval(1_800)) == 0)
+        // An hour on, the line comes back and says how many it stood in for.
+        #expect(throttle.admit(key: "s1", now: t0.addingTimeInterval(3_600)) == 2)
+        #expect(throttle.admit(key: "s1", now: t0.addingTimeInterval(3_601)) == nil)
+        #expect(throttle.admit(key: "s1", now: t0.addingTimeInterval(7_200)) == 1)
+    }
+
+    @Test func belowMinimumIsTheOnlyRoutineDecline() {
+        typealias Decline = HydrangeaSnapshotter.HistoryCompactionDecline
+        #expect(Decline.belowMinimum(supersededBytes: 1).isRoutine)
+        #expect(Decline.belowMinimum(supersededBytes: 1).isNoteworthy)
+        let others: [Decline] = [
+            .noOwnedHead, .alreadyDeclined, .inFlight, .retired, .notProjectedHead, .noTip,
+            .foreignLink, .unwalkable, .noNegatives(supersededBytes: 1),
+            .insufficientSavings(freedBytes: 1, addedBytes: 1),
+        ]
+        #expect(others.allSatisfy { !$0.isRoutine })
+    }
 }

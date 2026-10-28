@@ -56,7 +56,25 @@ public struct NucleicProjectProjection: Identifiable, Sendable, Equatable {
         localHostID: String,
         sessionPool: [NucleicSessionRow]
     ) {
-        let ordered = sessionPool.sorted(by: Self.sidebarOrder)
+        self.init(
+            project: project, facet: facet, hostID: hostID, hostLabel: hostLabel,
+            localHostID: localHostID,
+            orderedSessionPool: sessionPool.sorted(by: Self.sidebarOrder))
+    }
+
+    /// `ordered` must already be in `sidebarOrder` — the fold memo keeps each project's pool
+    /// ordered across folds instead of sorting it again. Checked in debug builds.
+    init(
+        project: WireProject,
+        facet: NucleicProjectFacet?,
+        hostID: String,
+        hostLabel: String,
+        localHostID: String,
+        orderedSessionPool ordered: [NucleicSessionRow]
+    ) {
+        assert(
+            zip(ordered, ordered.dropFirst()).allSatisfy { !Self.sidebarOrder($1, $0) },
+            "session pool out of sidebar order")
         id = NucleicProjectionProjectKey(hostID: hostID, projectID: project.id)
         projectID = project.id
         name = project.name
@@ -89,6 +107,13 @@ public struct NucleicProjectProjection: Identifiable, Sendable, Equatable {
         let right = rhs.lastUserMessageAt ?? rhs.createdAt
         if left != right { return left > right }
         return lhs.id.sessionID.rawValue < rhs.id.sessionID.rawValue
+    }
+
+    /// Whether two versions of one row compare identically under `sidebarOrder` against every
+    /// other row — reads exactly the fields it reads besides the id. Keep the two in step.
+    static func hasSameSidebarKey(_ old: NucleicSessionRow, _ new: NucleicSessionRow) -> Bool {
+        old.favorite == new.favorite
+            && (old.lastUserMessageAt ?? old.createdAt) == (new.lastUserMessageAt ?? new.createdAt)
     }
 
     private static func usableShipBranch(_ value: String?) -> String? {

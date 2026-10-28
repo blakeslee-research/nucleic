@@ -572,6 +572,15 @@ public final class HydrangeaService {
     /// read stays strict (a failure is unknown usage); the auxiliary root is best-effort, because
     /// an absent or unreadable trace root is not a reason to stall the main store's admissions.
     func strictCombinedUsage() async throws -> HydrangeaStoreTotalUsage {
+        try await Self.strictCombinedUsage(store: store, auxiliaryUsage: auxiliaryUsage)
+    }
+
+    /// ``strictCombinedUsage()`` over captured inputs, so the viewer snapshot can read it off the
+    /// main actor.
+    nonisolated static func strictCombinedUsage(
+        store: HydrangeaShardStore,
+        auxiliaryUsage: (@Sendable () async -> HydrangeaStoreTotalUsage?)?
+    ) async throws -> HydrangeaStoreTotalUsage {
         let main = try await store.strictTotalUsage()
         guard let provider = auxiliaryUsage, let extra = await provider() else { return main }
         func add(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
@@ -2326,7 +2335,20 @@ public final class HydrangeaService {
         case .declined(let reason):
             // Once per head: the snapshotter remembers a chain's decline, and a repeat reports as
             // `alreadyDeclined`, which is not noteworthy.
-            if reason.isNoteworthy {
+            if reason.isRoutine {
+                // A chain below the savings floor declines again with every new head it grows, which
+                // is 132 notices in 45 minutes. One notice per session per hour carries the count of
+                // the ones it stood in for; the rest are debug.
+                if let suppressed = routineDeclineLog.admit(key: sessionID, now: Date()) {
+                    compactionLog.notice(
+                        "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public) suppressed=\(suppressed)"
+                    )
+                } else {
+                    compactionLog.debug(
+                        "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public)"
+                    )
+                }
+            } else if reason.isNoteworthy {
                 compactionLog.notice(
                     "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public)"
                 )
@@ -2339,6 +2361,36 @@ public final class HydrangeaService {
             await announceHead(
                 stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
             return compaction.supersededBytes
+        }
+    }
+
+    /// Rate limit for the routine compaction-decline line (see ``compactSessionHistory(_:project:repoPath:)``).
+    var routineDeclineLog = HydrangeaRoutineLogThrottle(interval: 3600)
+
+    /// Admits one log line per key per `interval`, and reports how many it turned away since the
+    /// last admitted one. Bounded: keys idle past the interval are dropped when the table grows.
+    struct HydrangeaRoutineLogThrottle: Sendable {
+        let interval: TimeInterval
+        private var entries: [String: (admittedAt: Date, suppressed: Int)] = [:]
+        private static let sweepThreshold = 512
+
+        init(interval: TimeInterval) { self.interval = interval }
+
+        /// The suppressed count to print when this line is admitted (0 the first time), or nil when
+        /// it should be demoted.
+        mutating func admit(key: String, now: Date) -> Int? {
+            if let entry = entries[key], now.timeIntervalSince(entry.admittedAt) < interval,
+                now >= entry.admittedAt
+            {
+                entries[key] = (entry.admittedAt, entry.suppressed + 1)
+                return nil
+            }
+            let suppressed = entries[key]?.suppressed ?? 0
+            if entries.count >= Self.sweepThreshold {
+                entries = entries.filter { now.timeIntervalSince($0.value.admittedAt) < interval }
+            }
+            entries[key] = (now, 0)
+            return suppressed
         }
     }
 
@@ -3457,6 +3509,14 @@ public final class HydrangeaService {
     /// only other way to observe it is `advertisedRemainingBytes`, which is bucket-quantized and
     /// therefore cannot tell an exempt project from a small counted one.
     func bytesCountedAgainstCap(from usage: HydrangeaStoreTotalUsage) async -> UInt64 {
+        await Self.bytesCountedAgainstCap(store: store, from: usage)
+    }
+
+    /// ``bytesCountedAgainstCap(from:)`` over a captured store, so the viewer snapshot can read it
+    /// off the main actor.
+    nonisolated static func bytesCountedAgainstCap(
+        store: HydrangeaShardStore, from usage: HydrangeaStoreTotalUsage
+    ) async -> UInt64 {
         var counted: UInt64 = 0
         for (projectUUID, bytes) in usage.bytesByProject {
             guard case .present(let ledger) = await store.holdingLedger(project: projectUUID)
@@ -3480,7 +3540,7 @@ public final class HydrangeaService {
     /// size is not pressure — `HydrangeaStorageBudget.evaluate` folds a nil into an effective
     /// remainder of zero, which read as permanent pressure and made every owner-held project
     /// evictable on a volume whose free space simply could not be measured.
-    static func diskPressure(
+    nonisolated static func diskPressure(
         role: HydrangeaStorageRole,
         budget: HydrangeaStorageBudgetSnapshot?
     ) -> Bool {
@@ -3721,8 +3781,52 @@ public final class HydrangeaService {
 
     // MARK: - Viewer snapshot (§12 — read-only)
 
+    /// Everything ``storeSnapshot(peers:)`` reads from the service, captured on the main actor in
+    /// one synchronous step. The stores and the coordinator are actors; the rest is value state at
+    /// that instant. Assembly runs from this alone, so it never needs the main actor back.
+    struct StoreSnapshotInputs: Sendable {
+        let store: HydrangeaShardStore
+        let coordinator: HydrangeaSyncCoordinator?
+        let storagePolicyState: HydrangeaStoragePolicy
+        let auxiliaryUsage: (@Sendable () async -> HydrangeaStoreTotalUsage?)?
+        let enrollment: [UUID: Enrollment]
+        let policy: HydrangeaServiceStoragePolicy?
+        let lastBudget: HydrangeaStorageBudgetSnapshot?
+        /// Test seam: called first thing in assembly, on whatever executor assembly runs on.
+        var onAssemblyStart: (@Sendable () -> Void)?
+    }
+
     /// Assemble ``HydrangeaStoreSnapshot`` for `peers` (the mesh members that can hold Copies).
+    ///
+    /// The viewer polls this every 2 s while the Control pane is visible, and it walks every local
+    /// project's heads and ledgers — so the walk runs off the main actor, from inputs captured here.
+    /// The result is a diagnostic: each actor read is its own instant (a head can advance between
+    /// two of them), which was already true when this interleaved with other main-actor work, and
+    /// nothing may use it to decide durability.
     public func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
+        await Self.assembleStoreSnapshot(storeSnapshotInputs(), peers: peers)
+    }
+
+    func storeSnapshotInputs() -> StoreSnapshotInputs {
+        StoreSnapshotInputs(
+            store: store, coordinator: coordinator, storagePolicyState: storagePolicyState,
+            auxiliaryUsage: auxiliaryUsage, enrollment: enrollment, policy: policy,
+            lastBudget: lastBudget, onAssemblyStart: storeSnapshotAssemblyObserver)
+    }
+
+    /// Test seam; nil in production. See ``StoreSnapshotInputs/onAssemblyStart``.
+    var storeSnapshotAssemblyObserver: (@Sendable () -> Void)?
+
+    nonisolated static func assembleStoreSnapshot(
+        _ inputs: StoreSnapshotInputs, peers: [String]
+    ) async -> HydrangeaStoreSnapshot {
+        inputs.onAssemblyStart?()
+        let store = inputs.store
+        let coordinator = inputs.coordinator
+        let storagePolicyState = inputs.storagePolicyState
+        let enrollment = inputs.enrollment
+        let policy = inputs.policy
+        let lastBudget = inputs.lastBudget
         var projects: [HydrangeaStoreSnapshot.ProjectHoldings] = []
         // Keyed by writer lane, not by bare stream key. The legacy projection deliberately omits a
         // writer-discriminated key once a second lane exists, so counting `store.heads` here made
@@ -3840,11 +3944,12 @@ public final class HydrangeaService {
                 behind: localHeads.count - caughtUp)
         }
 
-        let strictUsage = try? await strictCombinedUsage()
+        let strictUsage = try? await Self.strictCombinedUsage(
+            store: store, auxiliaryUsage: inputs.auxiliaryUsage)
         let bytesUsed = strictUsage?.bytesTotal ?? lastBudget?.bytesUsedTotal ?? 0
         let countedAgainstCap: UInt64
         if let strictUsage {
-            countedAgainstCap = await bytesCountedAgainstCap(from: strictUsage)
+            countedAgainstCap = await Self.bytesCountedAgainstCap(store: store, from: strictUsage)
         } else {
             countedAgainstCap = lastBudget?.bytesCountedAgainstCap ?? 0
         }

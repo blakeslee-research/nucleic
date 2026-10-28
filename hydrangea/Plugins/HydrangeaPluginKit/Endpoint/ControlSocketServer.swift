@@ -1506,6 +1506,9 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
   /// server's stop closed it. Event-loop confined.
   private var closeCause: ControlSocketFailureKind?
   private var sawBytes = false
+  /// The pid on the other end of an accepted Unix socket, read when the connection goes active so
+  /// a client that connects and never speaks is still named on its timeout. Event-loop confined.
+  private var peerPID: Int32?
   private var currentBody: ControlSocketRequestBody?
   private var currentRejected = false
   private var outstanding = 0
@@ -1542,6 +1545,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
 
   func channelActive(context: ChannelHandlerContext) {
     lastResponse = context.eventLoop.makeSucceededFuture(())
+    if transport == .unix { peerPID = ControlSocketPeer.pid(of: context.channel) }
     armIdle(.headerIdle, timeout: policy.headerIdleTimeout, channel: context.channel)
     context.fireChannelActive()
   }
@@ -1686,7 +1690,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         transport: transport, generation: generation, activeConnections: admission.connectionCount,
         activeHandlers: admission.handlerCount,
         elapsedMs: telemetry.elapsedMs(since: openedAt),
-        detail: "mid_request")
+        detail: "mid_request", peerPID: peerPID)
     }
     currentBody?.finish(ControlSocketServerError.connectionClosed)
     state.failOutputWaiters(ControlSocketServerError.connectionClosed)
@@ -1705,7 +1709,8 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
       telemetry.record(
         error: error, phase: currentBody != nil ? .body : .handler, connectionID: shortID,
         transport: transport, generation: generation, activeConnections: admission.connectionCount,
-        activeHandlers: admission.handlerCount, elapsedMs: telemetry.elapsedMs(since: openedAt))
+        activeHandlers: admission.handlerCount, elapsedMs: telemetry.elapsedMs(since: openedAt),
+        peerPID: peerPID)
     }
     currentBody?.finish(error)
     context.close(promise: nil)
@@ -1720,7 +1725,7 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
       kind: .admissionRejection, phase: phase, connectionID: shortID, transport: transport,
       generation: generation, activeConnections: admission.connectionCount,
       activeHandlers: admission.handlerCount, rejection: reason,
-      elapsedMs: telemetry.elapsedMs(since: openedAt), detail: detail)
+      elapsedMs: telemetry.elapsedMs(since: openedAt), detail: detail, peerPID: peerPID)
   }
 
   private func reject(
@@ -1789,7 +1794,8 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
         errorDomain: "ControlSocketTimeout", activeConnections: self.admission.connectionCount,
         activeHandlers: self.admission.handlerCount,
         elapsedMs: self.telemetry.elapsedMs(since: self.openedAt),
-        detail: self.sawBytes ? "\(error)" : "\(error)_no_request")
+        detail: self.sawBytes ? "\(error)" : "\(error)_no_request",
+        peerPID: self.peerPID)
       self.currentBody?.finish(error)
       channel.close(promise: nil)
     }
@@ -1799,6 +1805,51 @@ private final class ControlSocketHTTPHandler: ChannelDuplexHandler, @unchecked S
     let authorization = headers["authorization"] ?? ""
     return authorization.hasPrefix("Bearer ") ? String(authorization.dropFirst(7)) : ""
   }
+}
+
+// MARK: - Peer pid
+
+/// The process on the other end of an accepted Unix-domain connection, as the kernel records it:
+/// `LOCAL_PEERPID` at `SOL_LOCAL` on Darwin, the `pid` of `SO_PEERCRED` on Linux. Diagnostic only —
+/// a pid is recycled and says nothing about authority.
+enum ControlSocketPeer {
+  #if os(Linux)
+    /// `struct ucred`, whose layout the ABI fixes (Glibc does not import it).
+    private struct UCred: Sendable {
+      var pid: Int32 = 0
+      var uid: UInt32 = 0
+      var gid: UInt32 = 0
+    }
+  #endif
+
+  /// The peer's pid, or nil when the channel is not a socket or the kernel no longer knows the
+  /// peer. Must run on the channel's event loop, where the read completes inline.
+  static func pid(of channel: Channel) -> Int32? {
+    guard channel.eventLoop.inEventLoop, let provider = channel as? SocketOptionProvider else {
+      return nil
+    }
+    let found = Found()
+    #if os(Linux)
+      provider.unsafeGetSocketOption(
+        level: NIOBSDSocket.OptionLevel(rawValue: SOL_SOCKET),
+        name: NIOBSDSocket.Option(rawValue: SO_PEERCRED)
+      ).whenSuccess { (credentials: UCred) in
+        found.pid = credentials.pid > 0 ? credentials.pid : nil
+      }
+    #else
+      // <sys/un.h>: SOL_LOCAL = 0, LOCAL_PEERPID = 0x002 (neither is imported as a constant).
+      provider.unsafeGetSocketOption(
+        level: NIOBSDSocket.OptionLevel(rawValue: 0),
+        name: NIOBSDSocket.Option(rawValue: 0x002)
+      ).whenSuccess { (pid: Int32) in
+        found.pid = pid > 0 ? pid : nil
+      }
+    #endif
+    return found.pid
+  }
+
+  /// Written inline on the event loop (the future is already complete there) and read right after.
+  private final class Found: @unchecked Sendable { var pid: Int32? }
 }
 
 // MARK: - Lifecycle logging

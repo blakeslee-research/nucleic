@@ -1003,3 +1003,236 @@ struct ProjectionFuzzRNG {
         UInt64.random(in: range, using: &generator)
     }
 }
+
+// MARK: - Sealed-prefix boundary (downstream passes keep sealed results, recompute the tail)
+
+extension IncrementalTranscriptProjectionTests {
+
+    /// `turns` finished turns of ~20 events each, with unique ids per turn.
+    static func settledHistory(turns: Int, into s: Stream) {
+        s.started()
+        for t in 0..<turns {
+            s.user("u\(t)", "do thing \(t)")
+            s.thinkingDelta("th\(t)", "hmm ")
+            s.thinkingFinal("th\(t)", "hmm okay")
+            for chunk in 0..<3 { s.textDelta("m\(t)", "chunk \(chunk) ") }
+            s.toolStart("t\(t)a", "Bash", .object(["command": .string("ls \(t)")]))
+            s.inputDelta("t\(t)a", "{\"command\":")
+            s.toolComplete("t\(t)a", "Bash", .object(["command": .string("ls \(t)")]))
+            s.result("t\(t)a", .string("files \(t)"))
+            s.toolStart("t\(t)b", "Read", .object(["file_path": .string("/repo/wt/f\(t).swift")]))
+            s.toolComplete("t\(t)b", "Read", .object(["file_path": .string("/repo/wt/f\(t).swift")]))
+            s.result("t\(t)b", .string("contents"))
+            s.textFinal("m\(t)", "chunk 0 chunk 1 chunk 2 done \(t)")
+            s.note("noted \(t)")
+            s.usage()
+            s.usage()
+            s.raw("ambient \(t)")
+            s.turn()
+            s.finished()
+        }
+    }
+
+    /// What a downstream post-pass derives, here reduced to its essence: one id per row and a
+    /// running count over the events. `rowsTouched`/`eventsTouched` are the test-only
+    /// instrumentation: how much of the input each pass actually walked.
+    struct ToyPostPass {
+        var cursor = TranscriptSealedPrefixCursor()
+        var sealedRowIDs: [String] = []
+        var sealedAssistantChunks = 0
+        var rowsTouched = 0
+        var eventsTouched = 0
+        var lastPlan: TranscriptSealedPrefixCursor.Plan?
+
+        private static func assistantChunks<S: Sequence>(_ events: S) -> Int
+        where S.Element == AgentEvent {
+            events.reduce(0) { count, event in
+                if case .assistantText = event.kind { return count + 1 }
+                return count
+            }
+        }
+
+        mutating func run(_ projected: TranscriptProjectionResult, events: [AgentEvent])
+            -> (rowIDs: [String], assistantChunks: Int)
+        {
+            let seal = projected.boundary
+            var plan = cursor.plan(seal, items: projected.items)
+            if sealedRowIDs.count != plan.reusedRows {   // the cache died with the cursor
+                sealedRowIDs = []
+                sealedAssistantChunks = 0
+                cursor.invalidate()
+                plan = cursor.plan(seal, items: projected.items)
+            }
+            lastPlan = plan
+            let newlySealed = projected.items[plan.reusedRows..<seal.sealedRows].map(\.id)
+            let tail = projected.items[seal.sealedRows...].map(\.id)
+            rowsTouched += newlySealed.count + tail.count
+            let newlySealedEvents = events[plan.reusedEvents..<seal.sealedEvents]
+            let tailEvents = events[seal.sealedEvents...]
+            eventsTouched += newlySealedEvents.count + tailEvents.count
+            let sealedChunks = sealedAssistantChunks + Self.assistantChunks(newlySealedEvents)
+            let result = (sealedRowIDs + newlySealed + tail,
+                          sealedChunks + Self.assistantChunks(tailEvents))
+            sealedRowIDs += newlySealed
+            sealedAssistantChunks = sealedChunks
+            cursor.commit(seal)
+            return result
+        }
+    }
+
+    @Test func sealBoundaryAdvancesMonotonicallyWithAStablePrefix() {
+        let s = Stream()
+        Self.settledHistory(turns: 10, into: s)
+        let projector = IncrementalTranscriptProjection()
+        var previous: TranscriptSealBoundary?
+        var previousIDs: [String] = []
+        for p in 1...s.events.count {
+            let prefix = Array(s.events.prefix(p))
+            let projected = projector.project(events: prefix, worktreeRoot: Self.root)
+            let seal = projected.boundary
+            #expect(seal.eventCount == p)
+            #expect(seal.sealedEvents <= p)
+            #expect(seal.sealedRows <= projected.items.count)
+            #expect(seal.tailEvents == p - seal.sealedEvents)
+            #expect(seal.lastSealedRowID == (seal.sealedRows > 0 ? projected.items[seal.sealedRows - 1].id : nil))
+            if let previous, previous.epoch == seal.epoch {
+                #expect(seal.sealedRows >= previous.sealedRows, "prefix shrank at \(p)")
+                #expect(seal.sealedEvents >= previous.sealedEvents, "watermark regressed at \(p)")
+                // Sealed rows are append-only: the previous prefix is unchanged.
+                #expect(
+                    Array(projected.items.prefix(previous.sealedRows).map(\.id))
+                        == Array(previousIDs.prefix(previous.sealedRows)),
+                    "sealed prefix changed at \(p)")
+            }
+            previous = seal
+            previousIDs = projected.items.map(\.id)
+        }
+        #expect(previous?.sealedRows ?? 0 > 0)
+        #expect(previous?.refolds == 0)
+    }
+
+    @Test func aRefoldBumpsTheEpochAndTheCursorRebuildsThePrefix() {
+        let s = Stream()
+        Self.settledHistory(turns: 6, into: s)
+        let projector = IncrementalTranscriptProjection()
+        var cursor = TranscriptSealedPrefixCursor()
+
+        let first = projector.project(events: s.events, worktreeRoot: Self.root)
+        #expect(first.boundary.sealedRows > 0)
+        var plan = cursor.plan(first.boundary, items: first.items)
+        #expect(plan.reusedRows == 0 && !plan.rebuilt)   // nothing cached yet
+        cursor.commit(first.boundary)
+
+        // Appending only extends: the whole sealed prefix is reusable.
+        let more = Stream(startSeq: s.events.last!.seq)
+        more.user("ux", "more")
+        more.textFinal("mx", "more text")
+        more.turn()
+        let extended = s.events + more.events
+        let second = projector.project(events: extended, worktreeRoot: Self.root)
+        #expect(second.boundary.epoch == first.boundary.epoch)
+        plan = cursor.plan(second.boundary, items: second.items)
+        #expect(plan.reusedRows == first.boundary.sealedRows && !plan.rebuilt)
+        #expect(plan.reusedEvents == first.boundary.sealedEvents)
+        cursor.commit(second.boundary)
+
+        // History shrinking under the watermark refolds from scratch: new epoch, nothing reusable.
+        let shrunk = Array(s.events.prefix(second.boundary.sealedEvents / 2))
+        let third = projector.project(events: shrunk, worktreeRoot: Self.root)
+        #expect(third.boundary.epoch != second.boundary.epoch)
+        #expect(third.boundary.refolds > second.boundary.refolds)
+        plan = cursor.plan(third.boundary, items: third.items)
+        #expect(plan.rebuilt && plan.reusedRows == 0 && plan.reusedEvents == 0)
+        cursor.commit(third.boundary)
+
+        // A different worktree root also rebuilds the sealed display rows.
+        let fourth = projector.project(events: shrunk, worktreeRoot: "/elsewhere")
+        #expect(fourth.boundary.epoch != third.boundary.epoch)
+        plan = cursor.plan(fourth.boundary, items: fourth.items)
+        #expect(plan.rebuilt && plan.reusedRows == 0)
+        cursor.commit(fourth.boundary)
+
+        // And the rebuilt prefix extends again afterwards.
+        let fifth = projector.project(events: extended, worktreeRoot: "/elsewhere")
+        plan = cursor.plan(fifth.boundary, items: fifth.items)
+        #expect(!plan.rebuilt)
+        #expect(plan.reusedRows == fourth.boundary.sealedRows)
+    }
+
+    @Test func aCursorWhoseSeamRowMovedRebuilds() {
+        let s = Stream()
+        Self.settledHistory(turns: 4, into: s)
+        let projector = IncrementalTranscriptProjection()
+        let projected = projector.project(events: s.events, worktreeRoot: Self.root)
+        var cursor = TranscriptSealedPrefixCursor()
+        _ = cursor.plan(projected.boundary, items: projected.items)
+        cursor.commit(projected.boundary)
+        // Same epoch and counts, but the row at the seam is a different row.
+        var altered = projected.items
+        altered.swapAt(projected.boundary.sealedRows - 1, 0)
+        let plan = cursor.plan(projected.boundary, items: altered)
+        #expect(plan.rebuilt && plan.reusedRows == 0)
+    }
+
+    /// A 40,000-event history with 200 appended streaming batches: every batch's post-pass work
+    /// is proportional to the live tail (plus whatever sealed in that batch), never to the
+    /// history, and the outputs equal the full pass.
+    @Test func postPassWorkIsProportionalToTheTailAndEqualsTheFullPass() {
+        let s = Stream()
+        Self.settledHistory(turns: 2_000, into: s)
+        #expect(s.events.count >= 40_000)
+        let projector = IncrementalTranscriptProjection()
+        var pass = ToyPostPass()
+
+        var projected = projector.project(events: s.events, worktreeRoot: Self.root)
+        _ = pass.run(projected, events: s.events)
+        let historyRows = projected.items.count
+        let baselineRefolds = projected.boundary.refolds
+        #expect(historyRows > 4_000)
+        #expect(pass.rowsTouched >= historyRows)   // the first pass is the one full walk
+
+        var maxRowsPerBatch = 0
+        var maxEventsPerBatch = 0
+        var batchesChecked = 0
+        s.user("live", "stream something")
+        for batch in 0..<200 {
+            let rowsBefore = pass.rowsTouched
+            let eventsBefore = pass.eventsTouched
+            if batch % 10 == 9 {
+                // Close the message, run a tool, start the next message: the seal advances.
+                s.textFinal("live-m\(batch / 10)", "message \(batch / 10) final")
+                s.toolStart("live-t\(batch)", "Bash", .object(["command": .string("ls")]))
+                s.toolComplete("live-t\(batch)", "Bash", .object(["command": .string("ls")]))
+                s.result("live-t\(batch)", .string("ok"))
+            } else {
+                s.textDelta("live-m\(batch / 10)", "delta \(batch) ")
+            }
+            projected = projector.project(events: s.events, worktreeRoot: Self.root)
+            let output = pass.run(projected, events: s.events)
+            maxRowsPerBatch = max(maxRowsPerBatch, pass.rowsTouched - rowsBefore)
+            maxEventsPerBatch = max(maxEventsPerBatch, pass.eventsTouched - eventsBefore)
+            #expect(projected.boundary.refolds == baselineRefolds, "a batch refolded the history")
+
+            if batch % 25 == 24 || batch == 199 {
+                batchesChecked += 1
+                let full = TranscriptProjection.items(s.events, worktreeRoot: Self.root)
+                #expect(projected.items == full.items)
+                #expect(projected.lockLines == full.lockLines)
+                #expect(output.rowIDs == full.items.map(\.id))
+                let fullChunks = s.events.reduce(0) { count, event in
+                    if case .assistantText = event.kind { return count + 1 }
+                    return count
+                }
+                #expect(output.assistantChunks == fullChunks)
+            }
+        }
+        #expect(batchesChecked == 8)
+        // Per batch: the tail (up to ~200 deltas of one live message, a few rows) plus what
+        // sealed, against a 40,000-event / 4,000-row history.
+        #expect(maxRowsPerBatch < 50, "a batch walked \(maxRowsPerBatch) rows of \(historyRows)")
+        #expect(maxEventsPerBatch < 1_000, "a batch walked \(maxEventsPerBatch) events")
+        // Two hundred batches cost far less than one more full pass over the history.
+        let streamingRows = pass.rowsTouched - historyRows
+        #expect(streamingRows < historyRows / 4, "streaming walked \(streamingRows) rows")
+    }
+}
