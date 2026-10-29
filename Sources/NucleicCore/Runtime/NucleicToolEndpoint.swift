@@ -234,6 +234,14 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         if let preToolUse = callbacks.preToolUse {
             await server.registerPreToolUse(token: token) { call in await preToolUse(call) }
         }
+        // The agent hook passthrough: the container's relay posts here only when the hook env names
+        // the route (``hookEnv``), so registering it for every interceptor container is inert.
+        if case .container(let spec) = request.placement, spec.installGitInterceptor {
+            let session = request.sessionID
+            await server.registerAgentHook(token: token) { call in
+                AgentHookPassthrough.runner.dispatch(call, session: session)
+            }
+        }
         var launchSpec = request.extensions[MCPLaunchKey.self]
         var skippedServers: [SkippedServer] = []
         if let platform {
@@ -491,7 +499,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             guard spec.installGitInterceptor else { return [:] }
             return CommandInterceptor.hookEnv(
                 host: "127.0.0.1", port: port, token: token, sessionID: request.sessionID,
-                commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                commandTracing: ContainerServiceSettings.commandTracingEnabled,
+                agentHookPassthrough: AgentHookPassthrough.isEnabled)
         case .host:
             guard CommandInterceptor.hostIsHydrangeaOS else { return [:] }
             return CommandInterceptor.hookEnv(

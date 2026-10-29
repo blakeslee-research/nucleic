@@ -955,6 +955,9 @@ public actor MCPApprovalServer {
     /// and, because those hops were unstructured `Task`s, let a batch's rows land out of the order
     /// hydrashell emitted them (an `exec` overtaking its own `exec-start`). One call per batch fixes both.
     public typealias ShellReportHandler = @Sendable ([ShellReportCall]) -> Void
+    /// The agent hook passthrough (`POST /agent-hook`, ``AgentHookPassthrough``). Fire-and-forget
+    /// like the report handlers: the relay's reply never waits on a host hook.
+    public typealias AgentHookHandler = @Sendable (AgentHookPassthrough.Call) -> Void
 
     /// The dedicated POST path the `git` interceptor shim reports to — bearer-token gated like
     /// the MCP route, but a plain JSON POST rather than JSON-RPC.
@@ -1308,6 +1311,7 @@ public actor MCPApprovalServer {
     private var commandReportHandlers: [String: CommandReportHandler] = [:]
     private var shellReportHandlers: [String: ShellReportHandler] = [:]
     private var preToolUseHandlers: [String: PreToolUseHandler] = [:]
+    private var agentHookHandlers: [String: AgentHookHandler] = [:]
     /// Claude's A4 step-boundary hook (`ClaudeStepBoundary.hookPath`), keyed by run token.
     private var claudePreToolUseHandlers: [String: ClaudeStepBoundary.HookHandler] = [:]
     private var ghGateHandlers: [String: GhGateHandler] = [:]
@@ -1885,6 +1889,13 @@ public actor MCPApprovalServer {
         preToolUseHandlers[token] = handler
     }
 
+    /// Register the per-session agent hook passthrough handler (`POST /agent-hook`). An
+    /// unregistered token is refused, and the relay treats that like any other failure: it exits
+    /// quietly and the agent carries on.
+    public func registerAgentHook(token: String, handler: @escaping AgentHookHandler) {
+        agentHookHandlers[token] = handler
+    }
+
     /// Register a Claude run's A4 step-boundary hook (`POST ClaudeStepBoundary.hookPath`). Only
     /// runs with `ClaudeCodeBackend.Configuration.stepBoundaries` on install the hook that posts
     /// here; an unregistered token answers "proceed", so a stale hook can never block a tool.
@@ -1901,6 +1912,7 @@ public actor MCPApprovalServer {
         await unregisterBridgedServers(token: token)
         core.unregister(token: token)
         preToolUseHandlers.removeValue(forKey: token)
+        agentHookHandlers.removeValue(forKey: token)
         claudePreToolUseHandlers.removeValue(forKey: token)
         hostExecHandlers.removeValue(forKey: token)
         copyArtifactHandlers.removeValue(forKey: token)
@@ -2438,6 +2450,10 @@ public actor MCPApprovalServer {
         // fire-and-forget: its reply is what allows or blocks the agent's edit.
         if request.path == Self.preToolUsePath {
             return await handlePreToolUse(request)
+        }
+        // The agent hook passthrough's relay (not JSON-RPC). Fire-and-forget.
+        if request.path == AgentHookPassthrough.eventPath {
+            return handleAgentHook(request)
         }
         // Claude's A4 step-boundary hook (an http hook, so it posts the CLI's own hook input and
         // reads the CLI's own hook output). Awaited: the reply decides proceed or `defer`.
@@ -5262,6 +5278,25 @@ public actor MCPApprovalServer {
                 toolUseID: message["tool_use_id"]?.stringValue,
                 cwd: message["cwd"]?.stringValue))
         return reply(decision)
+    }
+
+    /// Handle a `POST /agent-hook` from the in-container relay: the body is the agent's hook input,
+    /// verbatim, and the `X-Nucleic-Agent` header names the agent. 202s a known token (even when
+    /// the body is not a hook input, which is dropped) and 401s an unknown one.
+    private func handleAgentHook(_ request: HTTPRequest) -> HTTPResponse {
+        guard let handler = agentHookHandlers[Self.bearerToken(of: request)] else {
+            return HTTPResponse(
+                status: 401, statusText: "Unauthorized", contentType: "application/json",
+                body: Data(#"{"error":"invalid bearer token"}"#.utf8))
+        }
+        if let agent = AgentHookPassthrough.Agent(
+            rawValue: request.headers[AgentHookPassthrough.agentHeader] ?? ""),
+            let input = try? JSONValue(parsing: request.body),
+            input["hook_event_name"]?.stringValue != nil
+        {
+            handler(AgentHookPassthrough.Call(agent: agent, input: input, body: request.body))
+        }
+        return HTTPResponse(status: 202, statusText: "Accepted", contentType: nil, body: Data())
     }
 
     /// Handle a `POST ClaudeStepBoundary.hookPath` from Claude's PreToolUse http hook (A4). Unlike

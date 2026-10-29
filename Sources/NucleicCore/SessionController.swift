@@ -1492,6 +1492,19 @@ public actor SessionController {
                 }
             }
         }
+        // With the agent hook passthrough on, the user's ~/.claude / ~/.codex hooks run on the Mac
+        // (AgentHookPassthrough), so the session's seeded copy of them must not also run in the
+        // container. Only where the relay is installed: elsewhere the copy is all there is.
+        if installGitInterceptor && AgentHookPassthrough.isEnabled {
+            switch session.backend {
+            case .claudeCode:
+                AgentHookPassthrough.stripUserHooks(fromSessionHome: writableHost, agent: .claude)
+            case .codex, .codexExec:
+                AgentHookPassthrough.stripUserHooks(fromSessionHome: writableHost, agent: .codex)
+            default:
+                break
+            }
+        }
 
         let stagingPath = "/nucleic/host-claude"
         var mounts: [ContainerSpec.Mount] = []

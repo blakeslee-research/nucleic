@@ -61,6 +61,7 @@ public enum CommandInterceptor {
     /// whether the tracer script is present in the container's rootfs.
     public static func hookEnv(
         host: String, port: UInt16, token: String, sessionID: SessionID, commandTracing: Bool,
+        agentHookPassthrough: Bool = false,
         shellCapture: String = "tap", environment: HydrashellEnvironment = .agent
     ) -> [String: String] {
         var env = [
@@ -96,6 +97,11 @@ public enum CommandInterceptor {
         env[CodexToolGate.urlEnvKey] = "http://\(host):\(port)\(CodexToolGate.eventPath)"
         env["NUCLEIC_SHELL_CAPTURE"] = shellCapture
         env["NUCLEIC_HOOK_TOKEN"] = token
+        // Agent hook passthrough: the container's managed hooks relay each event only when this
+        // URL is present, so it is emitted only while the setting is on.
+        if agentHookPassthrough {
+            env[AgentHookPassthrough.urlEnvKey] = "http://\(host):\(port)\(AgentHookPassthrough.eventPath)"
+        }
         // No `NUCLEIC_HYDRASHELL_DISABLE` here, deliberately (docs/HYDRASHELL.md §4.3). The rollback lever
         // used to ride in this env and reach every shell the agent spawned — but the agent's
         // environment is the agent's to write, so the same variable was a one-word, silent opt-out
