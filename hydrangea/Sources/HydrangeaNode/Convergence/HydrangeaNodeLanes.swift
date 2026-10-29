@@ -2104,8 +2104,11 @@ actor HydrangeaNodeLanes {
     /// Every open outbox's depth, reservation and high-water marks, for the process footprint
     /// line.
     func outboxDiagnostics() -> [HydrangeaLaneOutboxSnapshot] {
-        outboxes.map { key, outbox in
-            HydrangeaLaneOutboxSnapshot(
+        let now = environment.clock.now()
+        return outboxes.map { key, outbox in
+            // The frame in the sink is the oldest this outbox holds: the rest queued behind it.
+            let inSinkSince = sinkCalls[outbox.generation]?.startedAt
+            return HydrangeaLaneOutboxSnapshot(
                 lane: Self.outboxLaneLabel(key.subject), peer: String(key.peer.prefix(16)),
                 pendingFrames: outbox.pending,
                 pendingBytes: outbox.queuedBytes - outbox.sentBytes,
@@ -2114,7 +2117,10 @@ actor HydrangeaNodeLanes {
                 peakPendingBytes: outbox.peakPendingBytes,
                 reservedBytes: outbox.reservedBytes,
                 parked: outbox.parked || outbox.waitingForBudget,
-                admissionsRefused: outbox.refusals)
+                admissionsRefused: outbox.refusals,
+                oldestQueuedAgeMs: inSinkSince.map {
+                    max(0, Int((now.timeIntervalSince($0) * 1000).rounded()))
+                })
         }
     }
 
@@ -2170,7 +2176,14 @@ actor HydrangeaNodeLanes {
             generation: generation, account: environment.outboundBudget.account(peer: peer))
         Task { [weak self] in
             while let item = await self?.nextItem(key, generation: generation) {
-                let delivered = await sink(item.frame)
+                let call = LaneSinkCall(reservation: item.reservation)
+                guard await self?.sinkStarted(key, generation: generation, call) == true else {
+                    item.reservation?.release()
+                    break
+                }
+                // Nil: the peer went (`peerGone`) with the frame still in the sink, which already
+                // released its bytes; the sink may still finish, unwatched.
+                guard let delivered = await call.run(sink, item.frame) else { break }
                 // Charge, then release: the connection's send has counted these bytes in flight
                 // on the same account by now.
                 item.reservation?.release()
@@ -2185,7 +2198,90 @@ actor HydrangeaNodeLanes {
         }
     }
 
+    /// The frame each drain has in its sink, by outbox generation: what `peerGone` cancels, and
+    /// what the footprint line ages.
+    private var sinkCalls: [UInt64: LaneSinkCall] = [:]
+
+    /// One frame handed to a sink. Settles once: with what the sink returned, or with nil when
+    /// `cancel` comes first, which also releases the frame's reservation. The sink runs in its own
+    /// task (cancelled with the call, for a sink that honours it) so the drain need not wait on a
+    /// sink that never returns.
+    private final class LaneSinkCall: @unchecked Sendable {
+        private let lock = NSLock()
+        private let reservation: ByteReservation?
+        private var settled = false
+        private var waiter: CheckedContinuation<Bool?, Never>?
+        private var task: Task<Void, Never>?
+        /// When the drain handed the frame over (the lanes actor's clock; read and written there).
+        var startedAt: Date?
+
+        init(reservation: ByteReservation?) { self.reservation = reservation }
+
+        func run(_ sink: @escaping @Sendable (LaneFrame) async -> Bool, _ frame: LaneFrame) async
+            -> Bool?
+        {
+            await withCheckedContinuation { continuation in
+                let cancelled = lock.withLock { () -> Bool in
+                    if settled { return true }
+                    waiter = continuation
+                    return false
+                }
+                if cancelled {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let task = Task { [self] in
+                    let delivered = await sink(frame)
+                    settle(delivered)
+                }
+                lock.withLock { self.task = task }
+            }
+        }
+
+        /// Cancels the call unless it already settled; returns whether this cancelled it.
+        func cancel() -> Bool {
+            guard settle(nil) else { return false }
+            reservation?.release()
+            lock.withLock { task }?.cancel()
+            return true
+        }
+
+        @discardableResult
+        private func settle(_ value: Bool?) -> Bool {
+            let (won, waiter) = lock.withLock { () -> (Bool, CheckedContinuation<Bool?, Never>?) in
+                guard !settled else { return (false, nil) }
+                settled = true
+                defer { self.waiter = nil }
+                return (true, self.waiter)
+            }
+            waiter?.resume(returning: value)
+            return won
+        }
+    }
+
+    /// Records the drain's next sink call; false once its outbox was removed meanwhile.
+    private func sinkStarted(_ key: OutboxKey, generation: UInt64, _ call: LaneSinkCall) -> Bool {
+        guard outboxes[key]?.generation == generation else { return false }
+        call.startedAt = environment.clock.now()
+        sinkCalls[generation] = call
+        return true
+    }
+
+    /// Every connection from `peer` has ended (`SyncHost` saw its last one close). Its outboxes
+    /// go: queued frames and grants are released as on any removal, and the frame each sink still
+    /// holds is cancelled and its bytes released now rather than when (if ever) that sink returns.
+    /// Its followers are detached; a later `laneFollow` opens a fresh outbox. Idempotent, and
+    /// harmless after the sinks themselves reported the connection closed: that path removes the
+    /// same outboxes and finds nothing left here.
+    func peerGone(_ peer: String) {
+        for key in Array(outboxes.keys) where key.peer == peer {
+            removeOutbox(key, cancellingSink: true)
+            detach(key.subject, peer: peer)
+        }
+    }
+
     private func outboxSent(_ key: OutboxKey, generation: UInt64, bytes: Int) {
+        sinkCalls[generation] = nil
         guard var outbox = outboxes[key], outbox.generation == generation else { return }
         outbox.sent += 1
         outbox.sentBytes += bytes
@@ -2210,9 +2306,17 @@ actor HydrangeaNodeLanes {
     }
 
     /// Removes `key`'s outbox: queued frames are dropped and their reservations released, the
-    /// budget wait cancelled, the drain resumed with nothing, and its waiters let go.
-    private func removeOutbox(_ key: OutboxKey) {
+    /// budget wait cancelled, the drain resumed with nothing, and its waiters let go. The frame
+    /// already in the sink keeps its reservation until the sink returns (a superseded outbox's
+    /// last frame still goes out), unless `cancellingSink`: the peer is gone, so the call is
+    /// cancelled and its bytes released here, once (`LaneSinkCall.cancel`).
+    private func removeOutbox(_ key: OutboxKey, cancellingSink: Bool = false) {
         guard let outbox = outboxes.removeValue(forKey: key) else { return }
+        if let call = sinkCalls.removeValue(forKey: outbox.generation), cancellingSink,
+           call.cancel()
+        {
+            stats.outboxFramesCancelled += 1
+        }
         stats.outboxFramesCancelled += outbox.items.count
         for item in outbox.items { item.reservation?.release() }
         outbox.budgetWait?.cancel()
@@ -2235,6 +2339,7 @@ actor HydrangeaNodeLanes {
     }
 
     private func sinkClosed(_ key: OutboxKey, generation: UInt64) {
+        sinkCalls[generation] = nil
         guard outboxes[key]?.generation == generation else { return }
         detach(key.subject, peer: key.peer)
     }

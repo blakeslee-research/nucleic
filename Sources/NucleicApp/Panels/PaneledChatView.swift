@@ -105,8 +105,7 @@ struct PaneledChatView: View {
         }
         guard let resolved else {
             // A peer's chat: the PR its owner published in the session facet.
-            guard let row = store.openProjection?.row, row.sessionID == session.id,
-                  let published = row.facet?.pullRequest
+            guard let published = store.openSessionPresentation.publishedPullRequest(for: session.id)
             else { return "No pull request" }
             guard let lifecycle = PullRequestRemoteLink.lifecycle(published) else {
                 return "#\(published.number)"
@@ -153,12 +152,15 @@ struct PaneledChatView: View {
 
     /// The Workers header's status line: a live count of the workers this chat has spawned.
     ///
-    /// Read from the very tree the panel body draws (`NucleicWorkerTree`), which is already
+    /// Counted from the very tree the panel body draws (`NucleicWorkerTree`), which is already
     /// anchored on the lineage root rather than the open worker — so the header can't disagree with
-    /// what's shown below it, and a peer-owned chat counts its fan-out the same way.
+    /// what's shown below it, and a peer-owned chat counts its fan-out the same way. Read from the
+    /// open chat's snapshot, not the panel's tree: the count moves when a worker spawns, not when
+    /// one streams, and this header sits in the chat's own view.
     private var workersSubtitle: String {
-        guard let tree = store.openProjection?.workerTree else { return "No chat open" }
-        let count = tree.workers.count
+        let open = store.openSessionPresentation
+        guard open.isProjected else { return "No chat open" }
+        let count = open.workerCount
         switch count {
         case 0: return "No subagents"
         case 1: return "1 subagent"

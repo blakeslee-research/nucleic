@@ -189,7 +189,22 @@ public enum NucleicProjectionFold {
 
         for host in rows.hosts.sorted(by: { $0.id < $1.id }) {
             let readiness = host.nucleicReadiness
-            if case .requiresUpdate(let reason) = readiness {
+            // Only a host on a live, authenticated connection can be update-required
+            // (`nucleicReadiness`); a disconnected or never-authenticated one is `unknown` — no
+            // row, no entry, nothing claimed about its build. Its absence is the sidebar's
+            // unreachable row to explain.
+            switch readiness {
+            case .ready:
+                break
+            case .unknown:
+                projectedHosts.append(
+                    NucleicHostProjection(
+                        id: host.id, hostLabel: host.hostLabel,
+                        isRemote: host.id != localHostID, connectivity: host.connectivity,
+                        readiness: readiness, revision: host.revision, projects: [],
+                        sessionRows: [], updateRequired: nil))
+                continue
+            case .requiresUpdate(let reason):
                 let entry = NucleicUpdateRequiredEntry(
                     hostID: host.id, hostLabel: host.hostLabel,
                     connectivity: host.connectivity, reason: reason)

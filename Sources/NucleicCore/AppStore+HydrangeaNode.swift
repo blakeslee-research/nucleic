@@ -1560,7 +1560,8 @@ private extension PeerClient.PeerPresence {
             canMaterializeProjects: peer.canMaterializeProjects,
             canRouteIntelligence: peer.canRouteIntelligence,
             hydrangeaStorage: peer.hydrangeaStorage,
-            lastError: peer.lastError)
+            lastError: peer.lastError,
+            dialFailure: peer.dialFailure)
     }
 }
 

@@ -558,4 +558,198 @@ import HydrangeaCore
       expectSeededProjectionMatches(settled: settled, canonical: all, tailPrefix: prefix)
     }
   }
+
+  // MARK: - A damaged sidecar is repaired before the appenders open, and only then
+
+  /// `count` finished turns (prose, then `runFinished`), a second apart.
+  private func finishedTurns(
+    _ count: Int, startingAt start: TimeInterval = 0, idPrefix: String = ""
+  ) -> [AgentEvent] {
+    var clock = start
+    func next(_ kind: AgentEvent.Kind) -> AgentEvent {
+      defer { clock += 1 }
+      return event(kind, secondsIn: clock)
+    }
+    var events: [AgentEvent] = []
+    for turn in 0..<count {
+      events.append(next(.userText(TextChunk(
+        messageID: "\(idPrefix)u\(turn)", text: "go \(turn)", isPartial: false))))
+      events.append(next(.assistantText(TextChunk(
+        messageID: "\(idPrefix)a\(turn)", text: "done \(turn)", isPartial: false))))
+      events.append(next(.runFinished(RunFinished(outcome: .completed))))
+    }
+    return events
+  }
+
+  /// A terminated line that is not a settled chunk: what a stream the writer did not produce
+  /// looks like to the reader (`corrupt: invalid settled turn`), however it got there.
+  private func damageSettledStream(of url: URL) throws {
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    var data = try Data(contentsOf: settledURL)
+    data.append(Data("{\"damaged\":true}\n".utf8))
+    try data.write(to: settledURL)
+  }
+
+  private func isDamaged(_ outcome: TranscriptRenderIndex.SettledSeedOutcome) -> Bool {
+    TranscriptRenderIndex.isDamagedSeed(outcome)
+  }
+
+  /// The supervisor chat on Canary 1024: a settled stream that fails its read, found when the
+  /// session is hydrated. The appender's strict reopen cannot use it and leaves it in place, so
+  /// without the repair the damage outlived every refresh. Repaired before the writer opens, the
+  /// appender continues the rebuilt file and the seeded projection is the cold one.
+  @Test func aDamagedSidecarIsRebuiltBeforeTheAppendersOpenAndSeedsLikeACold() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    try await write(finishedTurns(8), to: url, header: header)
+    try damageSettledStream(of: url)
+    let events = try TranscriptReader(url: url).read().events
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    #expect(isDamaged(reader.loadSettledSeed(coveredBy: events).outcome))
+
+    // Without the repair: a writer opens, runs without a settled appender, and the damage stays.
+    let unrepaired = try Data(contentsOf: settledURL)
+    let bare = try TranscriptWriter.appOwned(
+      appendingTo: url, lastSeq: events.last?.seq ?? 0, initialHistory: events)
+    try await bare.close()
+    #expect(try Data(contentsOf: settledURL) == unrepaired)
+
+    let damagedNumber = try fileNumber(settledURL)
+    let preparation = TranscriptRenderIndex.prepareSidecarsForAppender(
+      transcriptURL: url, events: events, session: "repair-\(UUID().uuidString)")
+    #expect(isDamaged(preparation.found))
+    #expect(preparation.rebuilt)
+    guard case .used(_, nil) = preparation.outcome else {
+      Issue.record("expected a whole, used seed after the repair, got \(preparation.outcome)")
+      return
+    }
+    #expect(try fileNumber(settledURL) != damagedNumber)
+
+    // The writer opens on the rebuilt file and keeps extending it.
+    let rebuiltNumber = try fileNumber(settledURL)
+    let writer = try TranscriptWriter.appOwned(
+      appendingTo: url, lastSeq: events.last?.seq ?? 0, initialHistory: events)
+    let more = try await append(
+      finishedTurns(3, startingAt: 10_000, idPrefix: "later-"), to: writer)
+    try await writer.close()
+    let all = events + more
+    #expect(try fileNumber(settledURL) == rebuiltNumber)
+    let load = reader.loadSettledSeed(coveredBy: all)
+    let settled = try #require(load.history)
+    #expect(load.outcome == .used(settledEvents: settled.events.count))
+    #expect(settled.watermarkSequence == all.last?.seq)
+    expectSeededProjectionMatches(settled: settled, canonical: all, tailPrefix: 0)
+    // And it is the cold open's seed: the exact rule's read of the same file.
+    let cold = try #require(
+      try reader.readSettledHistory(validation: try reader.validate(expectedLastSequence: all.last?.seq)))
+    #expect(cold.watermarkSequence == settled.watermarkSequence)
+    #expect(cold.events.count == settled.events.count)
+  }
+
+  /// The sidecar is a cache: when even the rebuild cannot be made (the history in hand does not
+  /// match the index), the unusable file is deleted rather than left to be re-read and re-logged.
+  @Test func aRepairThatCannotRebuildDeletesTheDamagedStream() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let canonical = try await write(finishedTurns(5), to: url, header: header)
+    try damageSettledStream(of: url)
+    // A history missing its first turn: the index has records the array does not.
+    let shortened = Array(canonical.dropFirst(3))
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let preparation = TranscriptRenderIndex.prepareSidecarsForAppender(
+      transcriptURL: url, events: shortened, session: "repair-\(UUID().uuidString)")
+    #expect(isDamaged(preparation.found))
+    #expect(preparation.rebuilt)
+    #expect(preparation.outcome == .missing)
+    #expect(!FileManager.default.fileExists(atPath: settledURL.path))
+  }
+
+  /// A session with a live controller has its appenders open on both sidecars. Damage that shows
+  /// up later is read, reported once, and left alone: a refresh never rebuilds, and the pinned
+  /// appender keeps appending to the file it opened.
+  @Test func aLiveSessionsDamagedSidecarIsNotRebuiltByALaterRefresh() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+    let first = try await append(finishedTurns(4), to: writer)
+    try await writer.sync()
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    try damageSettledStream(of: url)
+    let damaged = try Data(contentsOf: settledURL)
+    let number = try fileNumber(settledURL)
+
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let session = "live-\(UUID().uuidString)"
+    var logged = 0
+    for _ in 0..<5 {
+      let load = reader.loadSettledSeed(coveredBy: first)
+      #expect(load.history == nil)
+      #expect(isDamaged(load.outcome))
+      if TranscriptRenderIndex.logSeedOutcome(load.outcome, session: session, source: "live") {
+        logged += 1
+      }
+    }
+    #expect(logged == 1)
+    #expect(try fileNumber(settledURL) == number)
+    #expect(try Data(contentsOf: settledURL) == damaged)
+
+    // The writer's next checkpoint still lands in the file it opened, not in a replacement.
+    _ = try await append(finishedTurns(2, startingAt: 10_000, idPrefix: "later-"), to: writer)
+    try await writer.close()
+    #expect(try fileNumber(settledURL) == number)
+    #expect(try Data(contentsOf: settledURL).starts(with: damaged))
+  }
+}
+
+/// The same sequencing through the real hydration point: `AppStore.reconstructController` builds
+/// the writer, so it is where a damaged settled sidecar has to be repaired.
+@MainActor
+@Suite(.serialized, .serializedHydrangeaNodeOverride, .isolatedContainerSettings)
+struct HydrationSettledSidecarRepairTests {
+  @Test func reconstructControllerRepairsADamagedSettledStreamBeforeItsWriterOpens() async throws {
+    let fixture = try await AppStoreHydrangeaFixture()
+    defer { fixture.cleanup() }
+    let project = try #require(await fixture.store.addProject(
+      name: "settled-repair", rootPath: fixture.repo.root, defaultBranch: "main"))
+    let id = try await fixture.store.createSession(in: project, title: "repair", startRun: false)
+    var session = try #require(try await fixture.database.loadSession(id: id))
+
+    // Its own transcript, so no controller from `createSession` holds appenders on it.
+    let base = Date(timeIntervalSince1970: 1_750_000_000)
+    let url = FileManager.default.temporaryDirectory
+      .appendingPathComponent("nucleic-hydration-repair-\(UUID().uuidString)/transcript.jsonl")
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let header = SessionHeader(
+      sessionID: id, backend: .claudeCode, worktree: "/tmp/wt", createdAt: base)
+    let writer = try TranscriptWriter.appOwned(url: url, header: header)
+    for turn in 0..<6 {
+      for kind in [
+        AgentEvent.Kind.userText(TextChunk(messageID: "u\(turn)", text: "go", isPartial: false)),
+        .assistantText(TextChunk(messageID: "a\(turn)", text: "done", isPartial: false)),
+        .runFinished(RunFinished(outcome: .completed)),
+      ] {
+        _ = try await writer.append(AgentEvent(
+          sessionID: id, seq: 0, at: base.addingTimeInterval(TimeInterval(turn)),
+          backend: .claudeCode, nativeType: "test", kind: kind))
+      }
+    }
+    try await writer.close()
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    var damaged = try Data(contentsOf: settledURL)
+    damaged.append(Data("{\"damaged\":true}\n".utf8))
+    try damaged.write(to: settledURL)
+    let events = try TranscriptReader(url: url).read().events
+    let before = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    #expect(TranscriptRenderIndex.isDamagedSeed(before.outcome))
+
+    session.transcriptPath = url.path
+    let controller = try #require(try fixture.store.reconstructController(
+      for: session, in: project, events: events))
+    await controller.shutdown()
+
+    let after = TranscriptRenderIndex.Reader(transcriptURL: url).loadSettledSeed(coveredBy: events)
+    #expect(after.history != nil)
+    #expect(!TranscriptRenderIndex.isDamagedSeed(after.outcome))
+  }
 }

@@ -116,11 +116,169 @@ public enum TranscriptRenderIndex {
   private static let performanceLog = Logger(
     subsystem: "com.nucleic", category: "transcript-performance")
 
-  /// One `.notice` line per chat on the transcript-performance logger (`log stream --predicate
-  /// 'subsystem == "com.nucleic" && category == "transcript-performance"'`), naming the outcome.
-  public static func logSeedOutcome(_ outcome: SettledSeedOutcome, session: String, source: String) {
+  /// One `.notice` line per chat and outcome on the transcript-performance logger (`log stream
+  /// --predicate 'subsystem == "com.nucleic" && category == "transcript-performance"'`), naming
+  /// the outcome. A refresh that lands on the same outcome as the last one logged for that chat
+  /// (a sidecar nobody can repair while its controller is live is re-read on every refresh) says
+  /// nothing more; a changed outcome logs again. Returns whether a line was written.
+  @discardableResult
+  public static func logSeedOutcome(
+    _ outcome: SettledSeedOutcome, session: String, source: String
+  ) -> Bool {
+    let description = outcome.description
+    guard seedBookkeeping.noteLogged(description, forSession: session) else { return false }
     performanceLog.notice(
-      "settled_seed session=\(session, privacy: .public) source=\(source, privacy: .public) outcome=\(outcome.description, privacy: .public)")
+      "settled_seed session=\(session, privacy: .public) source=\(source, privacy: .public) outcome=\(description, privacy: .public)")
+    return true
+  }
+
+  /// Process-lifetime memory behind the seed's rate limiting: the last outcome logged per chat,
+  /// and the sidecars a seed load already found unusable, so a refresh neither re-reads nor
+  /// re-logs them.
+  private final class SeedBookkeeping: @unchecked Sendable {
+    /// A bad sidecar as it was found: the settled file's identity, size and modification time and
+    /// the render index's identity. A rebuild (new inode), an in-place rewrite (size or mtime) or
+    /// a deleted file (no fingerprint) all miss, so the next load re-reads — nothing needs to
+    /// remember to clear this.
+    struct Known {
+      let settled: [String]
+      let index: String
+      let outcome: SettledSeedOutcome
+    }
+    private let lock = NSLock()
+    private var lastLogged: [String: String] = [:]
+    private var known: [String: Known] = [:]
+
+    func noteLogged(_ description: String, forSession session: String) -> Bool {
+      lock.lock()
+      defer { lock.unlock() }
+      if lastLogged[session] == description { return false }
+      lastLogged[session] = description
+      return true
+    }
+
+    func knownBad(_ key: String) -> Known? {
+      lock.lock()
+      defer { lock.unlock() }
+      return known[key]
+    }
+
+    func remember(_ entry: Known?, for key: String) {
+      lock.lock()
+      defer { lock.unlock() }
+      known[key] = entry
+    }
+  }
+
+  private static let seedBookkeeping = SeedBookkeeping()
+
+  private static func fileFingerprint(_ url: URL) -> [String]? {
+    guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
+      return nil
+    }
+    let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+    let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+    let modified = (attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    return ["\(inode)", "\(size)", "\(modified)"]
+  }
+
+  /// The outcome a previous seed load recorded for this transcript's sidecars, if neither file
+  /// has changed since.
+  fileprivate static func knownBadSeed(for transcriptURL: URL) -> SettledSeedOutcome? {
+    guard let known = seedBookkeeping.knownBad(transcriptURL.path),
+      let settled = fileFingerprint(settledHistoryURL(for: transcriptURL)),
+      let index = fileFingerprint(url(for: transcriptURL)),
+      known.settled == settled, known.index == index[0]
+    else { return nil }
+    return known.outcome
+  }
+
+  fileprivate static func rememberBadSeed(_ outcome: SettledSeedOutcome, for transcriptURL: URL) {
+    guard case .invalid(let reason) = outcome, reason != seedCancelledReason,
+      let settled = fileFingerprint(settledHistoryURL(for: transcriptURL)),
+      let index = fileFingerprint(url(for: transcriptURL))
+    else {
+      seedBookkeeping.remember(nil, for: transcriptURL.path)
+      return
+    }
+    seedBookkeeping.remember(
+      SeedBookkeeping.Known(settled: settled, index: index[0], outcome: outcome),
+      for: transcriptURL.path)
+  }
+
+  fileprivate static let seedCancelledReason = "cancelled"
+
+  /// What hydrating a session did to its sidecars before any appender opened them.
+  public struct SidecarPreparation: Sendable, Equatable {
+    /// The seed load's outcome on the files as it found them.
+    public let found: SettledSeedOutcome
+    /// The outcome after the repair; equal to `found` when nothing was rebuilt.
+    public let outcome: SettledSeedOutcome
+    public let rebuilt: Bool
+  }
+
+  /// Whether a seed outcome names a sidecar that is damaged rather than merely behind: corrupt
+  /// or stale against its own render index and canonical file. `missing` (nothing to repair),
+  /// `rejected` (valid, but not for this in-memory history), a partial `used` (the covered
+  /// prefix is intact; the rest is the live writer's), an unsupported schema (possibly a newer
+  /// build's) and a cancelled read are all left alone.
+  public static func isDamagedSeed(_ outcome: SettledSeedOutcome) -> Bool {
+    guard case .invalid(let reason) = outcome else { return false }
+    return reason.hasPrefix("corrupt:") || reason.hasPrefix("stale:")
+  }
+
+  /// The one moment a damaged settled sidecar is repaired for a session that is about to have a
+  /// live controller: after its canonical history is read and **before** its writer opens the
+  /// sidecar appenders.
+  ///
+  /// Why only here. An appender pins the settled file it opens and extends it; a rebuild is an
+  /// atomic swap, so a rebuild under a live appender strands every later chunk (the appender then
+  /// detaches and the sidecar stays whatever the swap left). With no appender open yet nothing can
+  /// be stranded, and the appender that follows opens the rebuilt file. The appender's own reopen
+  /// cannot do this job: its strict read of a damaged settled file just fails, leaves the file
+  /// where it is and runs without a settled writer — so a damaged sidecar used to outlive every
+  /// refresh until the chat went cold. After this call a running chat's refreshes only *read*
+  /// (``Reader/loadSettledSeed(coveredBy:)``), and never rebuild.
+  ///
+  /// A damaged settled stream is rebuilt from the render index; when the index itself fails the
+  /// strict validation the appender needs, the index is rebuilt too (which rebuilds the stream).
+  /// A rebuild that fails leaves the unusable sidecar deleted, never in place. Synchronous: the
+  /// caller is the writer's construction.
+  @discardableResult
+  public static func prepareSidecarsForAppender(
+    transcriptURL: URL, events: [AgentEvent], session: String
+  ) -> SidecarPreparation {
+    let reader = Reader(transcriptURL: transcriptURL)
+    let found = reader.loadSettledSeed(coveredBy: events).outcome
+    guard isDamagedSeed(found) else {
+      logSeedOutcome(found, session: session, source: "hydrate")
+      return SidecarPreparation(found: found, outcome: found, rebuilt: false)
+    }
+    let started = ContinuousClock.now
+    let indexValid =
+      (try? reader.validate(expectedLastSequence: events.last?.seq ?? 0)) != nil
+    do {
+      if indexValid {
+        try rebuildSettledHistory(transcriptURL: transcriptURL, events: events)
+      } else {
+        try rebuild(transcriptURL: transcriptURL, events: events)
+      }
+    } catch {
+      if indexValid {
+        try? invalidateSettledHistory(for: transcriptURL)
+      } else {
+        try? invalidate(for: transcriptURL)
+      }
+    }
+    let outcome = reader.loadSettledSeed(coveredBy: events).outcome
+    let elapsed = milliseconds(since: started)
+    let foundDescription = found.description
+    let nowDescription = outcome.description
+    let indexRebuilt = !indexValid
+    settledLog.notice(
+      "settled_sidecar_repaired session=\(session, privacy: .public) found=\(foundDescription, privacy: .public) now=\(nowDescription, privacy: .public) index_rebuilt=\(indexRebuilt) elapsed_ms=\(elapsed)")
+    logSeedOutcome(outcome, session: session, source: "hydrate")
+    return SidecarPreparation(found: found, outcome: outcome, rebuilt: true)
   }
 
   public struct Header: Sendable, Codable, Equatable {
@@ -934,10 +1092,23 @@ public enum TranscriptRenderIndex {
     /// `readSettledHistory(coveredBy:)` with the failure classified instead of thrown: the same
     /// checks in the same order, so the validation rules are exactly that method's. Never throws;
     /// a cancelled read is reported as `.invalid("cancelled")` (callers drop the result anyway).
+    ///
+    /// A sidecar this found `invalid` is remembered (by the files' identity, size and
+    /// modification time) and answered from memory until either file changes: a running chat
+    /// whose damaged sidecar cannot be repaired under its appender asks on every refresh.
     public func loadSettledSeed(coveredBy events: [AgentEvent]) -> SettledSeedLoad {
       guard TranscriptRenderIndex.settledHistoryEnabled else {
         return SettledSeedLoad(history: nil, outcome: .flagDisabled)
       }
+      if let known = TranscriptRenderIndex.knownBadSeed(for: transcriptURL) {
+        return SettledSeedLoad(history: nil, outcome: known)
+      }
+      let load = readSettledSeed(coveredBy: events)
+      TranscriptRenderIndex.rememberBadSeed(load.outcome, for: transcriptURL)
+      return load
+    }
+
+    private func readSettledSeed(coveredBy events: [AgentEvent]) -> SettledSeedLoad {
       do {
         guard let read = try readSettledPrefix(coveredBy: events) else {
           return SettledSeedLoad(history: nil, outcome: .missing)
@@ -963,7 +1134,8 @@ public enum TranscriptRenderIndex {
             history: nil, outcome: .invalid(reason: "unsupported schema \(version)"))
         }
       } catch is CancellationError {
-        return SettledSeedLoad(history: nil, outcome: .invalid(reason: "cancelled"))
+        return SettledSeedLoad(
+          history: nil, outcome: .invalid(reason: TranscriptRenderIndex.seedCancelledReason))
       } catch {
         return SettledSeedLoad(history: nil, outcome: .invalid(reason: "\(error)"))
       }

@@ -3364,9 +3364,11 @@ private struct OrchestrationPlanCard: View {
         guard !wanted.isEmpty else { return [:] }
         var out = [SessionID: WorkerRunState](
             uniqueKeysWithValues: wanted.map { ($0, WorkerRunState.unknown) })
-        for node in store.openProjection?.workerTree.workers ?? []
-        where wanted.contains(node.row.sessionID) {
-            out[node.row.sessionID] = WorkerRunState(node.runState)
+        // From the open chat's snapshot, not its tree: a plan card draws a worker's run state and
+        // nothing else about it, so a worker streaming prose must not re-render every card.
+        let projected = store.openSessionPresentation.workerRunStates
+        for id in wanted {
+            if let state = projected[id] { out[id] = WorkerRunState(state) }
         }
         return out
     }
@@ -3506,7 +3508,7 @@ private struct OrchestrationPlanCard: View {
         // Opened through the projected tree, so the worker is addressed with its owner's host — a
         // peer's plan card opens its worker on that Mac instead of missing it in the local list.
         .onTapGesture {
-            guard let node = store.openProjection?.workerTree.workers
+            guard let node = store.openSessionWorkers.tree?.workers
                 .first(where: { $0.row.sessionID == worker.sessionID })
             else { return }
             store.openSession(

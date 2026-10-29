@@ -200,4 +200,26 @@ import HydrangeaProtocol
         // The high-water mark outlives the drain.
         #expect(drained.peakPendingBytes >= held.pendingBytes)
     }
+
+    @Test func listenerFieldsAppearInTheSummaryOnlyWhenNonZero() {
+        var snapshot = HydrangeaQueueDiagnostics()
+        let healthy = snapshot.summary
+        #expect(!healthy.contains("listener"))
+
+        snapshot.listenerRestarts = 2
+        #expect(snapshot.summary == healthy + " listenerRestarts=2 listenerDown=0")
+
+        snapshot.listenerRestarts = 0
+        snapshot.listenerDown = 1
+        #expect(snapshot.summary == healthy + " listenerRestarts=0 listenerDown=1")
+
+        // After a stalled-peer tail, never before it.
+        snapshot.peerQueueAges = [
+            .init(
+                peer: "peer-a", oldestQueuedAgeMs: HydrangeaQueueDiagnostics.stalledAfterMs + 1,
+                stalled: true)
+        ]
+        snapshot.stalledPeers = 1
+        #expect(snapshot.summary.hasSuffix("] listenerRestarts=0 listenerDown=1"))
+    }
 }

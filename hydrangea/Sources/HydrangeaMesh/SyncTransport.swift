@@ -10,6 +10,14 @@ public protocol SyncListener: AnyObject, Sendable {
     /// Begin listening/advertising and yield each accepted connection.
     func start() throws -> AsyncStream<any FrameChannel>
     func stop()
+    /// The listeners beneath this one whose accept stream `SyncHost` rebinds when it ends on its
+    /// own (atlas 2026-10-28), each with the route that restarts it through every wrapper above
+    /// it. Empty for a listener nothing supervises: in-memory fixtures, relay, tailnet.
+    var supervisedLeaves: [SupervisedListenerRoute] { get }
+}
+
+extension SyncListener {
+    public var supervisedLeaves: [SupervisedListenerRoute] { [] }
 }
 
 public enum SyncTransportError: Error, Equatable {
@@ -61,6 +69,13 @@ public final class CompositeSyncListener: SyncListener, @unchecked Sendable {
             })
         }
         return stream
+    }
+
+    /// Every child's supervised leaves, routed straight to the host: the merged stream stays open
+    /// while one child is down, so a rebound child's fresh stream is accepted beside it rather
+    /// than merged back in.
+    public var supervisedLeaves: [SupervisedListenerRoute] {
+        listeners.flatMap(\.supervisedLeaves)
     }
 
     public func stop() {

@@ -40,8 +40,8 @@ struct PullRequestPanel: View {
     /// which is always the case for a peer's chat: its `Session` is a stand-in built from the
     /// summary, and its project usually isn't on this Mac.
     private var published: NucleicPullRequestFacet? {
-        guard let session, store.openProjection?.row.sessionID == session.id else { return nil }
-        return store.openProjection?.row.facet?.pullRequest
+        guard let session else { return nil }
+        return store.openSessionPresentation.publishedPullRequest(for: session.id)
     }
 
     var body: some View {

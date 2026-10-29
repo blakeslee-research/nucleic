@@ -3,11 +3,12 @@ import HydrangeaProtocol
 
 #if canImport(Network)
 import Network
+import os
 
 /// The LAN transport (SYNC_PROTOCOL §3.1): advertises `_nucleic._tcp` via Bonjour and
 /// accepts TCP connections, wrapping each in a `LANChannel`. TLS is *not* relied on for
 /// secrecy — Noise provides E2EE + mutual auth above this; the TCP layer is just bytes.
-public final class LANListener: SyncListener, @unchecked Sendable {
+public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
     public static let serviceType = "_nucleic._tcp"
 
     /// A fixed port per coexisting release channel (`LANListenerPort`, shared with the NIO
@@ -43,8 +44,12 @@ public final class LANListener: SyncListener, @unchecked Sendable {
     }
 
     public func start() throws -> AsyncStream<any FrameChannel> {
-        let listener = try Self.bind(preferredPorts)
-        self.listener = listener
+        let (listener, requestedPort) = try Self.bind(bindLadder())
+        lock.withLock {
+            self.listener = listener
+            self.requestedPort = requestedPort
+            reachedReady = false
+        }
 
         let txt = NWTXTRecord([
             "fp": fingerprint,
@@ -60,27 +65,113 @@ public final class LANListener: SyncListener, @unchecked Sendable {
             let channel = LANChannel(connection: connection, queue: self.queue)
             self.continuation?.yield(channel)
         }
-        listener.stateUpdateHandler = { [weak self] state in
-            if case .failed = state { self?.continuation?.finish() }
+        listener.stateUpdateHandler = { [weak self, weak listener] state in
+            guard let self, let listener else { return }
+            switch state {
+            case .ready:
+                let port = listener.port?.rawValue
+                lock.withLock {
+                    reachedReady = true
+                    if let port { lastBound = port }
+                    unbindablePorts = []
+                }
+            case .failed(let error):
+                acceptStreamEnded(listener, reason: Self.termination(error))
+            case .cancelled:
+                acceptStreamEnded(listener, reason: .cancelled)
+            default:
+                break
+            }
         }
         listener.start(queue: queue)
         return stream
     }
 
     public func stop() {
+        // Cleared before the cancel, so the `.cancelled` it causes is not reported as a death.
+        let listener = lock.withLock { () -> NWListener? in
+            defer { self.listener = nil }
+            return self.listener
+        }
         listener?.cancel()
-        listener = nil
         continuation?.finish()
     }
 
     /// The live listener port once ready — channel-stable when free, otherwise the persisted port,
     /// otherwise the OS-assigned fallback. Feeds the LAN candidate set and is persisted for the
     /// next launch's second-choice bind.
-    public var assignedPort: UInt16? { listener?.port?.rawValue }
+    public var assignedPort: UInt16? { lock.withLock { listener?.port?.rawValue } }
+
+    // Supervision (atlas 2026-10-28): `.failed` used to finish the accept stream without a log or
+    // a restart, leaving the Mac refusing every peer until relaunch. The listener now reports why
+    // its stream ended and `SyncHost` rebinds it.
+    private let lock = NSLock()
+    private var terminationHandler: (@Sendable (SyncListenerTermination) -> Void)?
+    private var lastBound: UInt16?
+    /// The fixed port the current start asked for (nil for `.any`), and whether it became ready.
+    private var requestedPort: UInt16?
+    private var reachedReady = false
+    /// Fixed ports whose listener failed before it was ever ready: NWListener reports a bind
+    /// failure (EADDRINUSE) asynchronously, so the next rebind skips them down the ladder. Cleared
+    /// once any listener is ready.
+    private var unbindablePorts: Set<UInt16> = []
+
+    public var lastBoundPort: UInt16? { lock.withLock { lastBound } }
+
+    public var supervisedLeaves: [SupervisedListenerRoute] {
+        [SupervisedListenerRoute(leaf: self) { try self.start() }]
+    }
+
+    public func setTerminationHandler(_ handler: (@Sendable (SyncListenerTermination) -> Void)?) {
+        lock.withLock { terminationHandler = handler }
+    }
+
+    private func acceptStreamEnded(_ ended: NWListener, reason: SyncListenerTermination) {
+        let report = lock.withLock {
+            () -> (handler: (@Sendable (SyncListenerTermination) -> Void)?, neverReady: Bool)? in
+            // `stop()` already cleared it, or a previous start's listener is reporting late.
+            guard let current = listener, current === ended else { return nil }
+            listener = nil
+            if !reachedReady, let requestedPort { unbindablePorts.insert(requestedPort) }
+            return (terminationHandler, !reachedReady)
+        }
+        guard let report else { return }
+        // A failed NWListener still holds its resources until it is cancelled.
+        if case .failed = reason { ended.cancel() }
+        continuation?.finish()
+        let port = (report.neverReady ? requestedPort : lastBoundPort).map(String.init) ?? "any"
+        let phase = report.neverReady ? "failed to bind" : "ended"
+        meshLifecycleLog.error(
+            "LAN NWListener \(phase, privacy: .public) port=\(port, privacy: .public) reason=\(reason.description, privacy: .public)")
+        report.handler?(reason)
+    }
+
+    private static func termination(_ error: NWError) -> SyncListenerTermination {
+        if case .posix(let code) = error {
+            return .failed(domain: "posix", code: Int(code.rawValue), errno: code.rawValue)
+        }
+        let nsError = error as NSError
+        return .failed(domain: nsError.domain, code: nsError.code, errno: nil)
+    }
+
+    /// The last bound port first (a rebind keeps the address peers know), then the configured
+    /// ladder, minus any port that just failed to bind.
+    private func bindLadder() -> [NWEndpoint.Port] {
+        lock.withLock {
+            var ladder = preferredPorts
+            if let lastBound, let port = NWEndpoint.Port(rawValue: lastBound) {
+                ladder.removeAll { $0 == port }
+                ladder.insert(port, at: 0)
+            }
+            ladder.removeAll { unbindablePorts.contains($0.rawValue) }
+            return ladder
+        }
+    }
 
     /// Bind the channel-stable port, then the previous successful port, then an ephemeral port.
-    /// Only the final `.any` failure is a true "can't listen".
-    private static func bind(_ preferred: [NWEndpoint.Port]) throws -> NWListener {
+    /// Only the final `.any` failure is a true "can't listen". Returns the fixed port asked for,
+    /// nil for the ephemeral fallback.
+    private static func bind(_ preferred: [NWEndpoint.Port]) throws -> (NWListener, UInt16?) {
         func make(_ port: NWEndpoint.Port) throws -> NWListener {
             // Enable TCP keepalive on accepted connections (the inbound mirror of `LANDialChannel`):
             // a phone that suspends or drops off Wi-Fi without a FIN/RST otherwise leaves the socket
@@ -98,9 +189,9 @@ public final class LANListener: SyncListener, @unchecked Sendable {
             return try NWListener(using: params, on: port)
         }
         for port in preferred {
-            if let listener = try? make(port) { return listener }
+            if let listener = try? make(port) { return (listener, port.rawValue) }
         }
-        do { return try make(.any) }
+        do { return (try make(.any), nil) }
         catch { throw SyncTransportError.listenerFailed("\(error)") }
     }
 }

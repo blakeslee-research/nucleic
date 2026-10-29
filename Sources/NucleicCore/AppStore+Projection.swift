@@ -359,6 +359,7 @@ extension AppStore {
             // Same turn as the swap above, so the sidebar never shows the new id's projection
             // beside the old id's snapshot.
             refreshSidebarPresentation()
+            refreshOpenSessionPresentation()
             projectionRebindPublicationToken = nil
             projectionResumeDeferredFold()
         }
@@ -600,6 +601,9 @@ extension AppStore {
         // The sidebar's snapshot moves in the same turn as `projection`, and is assigned only if
         // it differs: a fold that changed nothing a sidebar row draws invalidates no sidebar view.
         refreshSidebarPresentation()
+        // And the open chat's, under the same rule: a fold that changed nothing that chat draws
+        // (a streamed event moves `lastSeq` and `updatedAt`) invalidates no detail view.
+        refreshOpenSessionPresentation()
         return .published
     }
 
@@ -1325,13 +1329,23 @@ extension AppStore {
         return projectionLocalHostID
     }
 
+    /// The open chat's origin-qualified key in the projection: a peer's chat under its owner, one
+    /// of this Mac's under the published projection's local id.
+    var openProjectionKey: NucleicProjectionSessionKey? {
+        guard let sessionID = openSessionID else { return nil }
+        return NucleicProjectionSessionKey(
+            hostID: openHostID ?? projectionReadLocalHostID, sessionID: sessionID)
+    }
+
     /// The open chat's folded projection — its row, project, worker tree and presented approvals,
     /// origin-qualified so a peer-owned chat resolves exactly like a local one.
+    ///
+    /// For code that is not a view. It reads the whole `projection`, which every fold replaces, so
+    /// a view that reads it is invalidated once per fold: views read `openSessionPresentation`
+    /// (and the Workers panel `openSessionWorkers`) instead, see `AppStore+OpenSessionPresentation`.
     public var openProjection: NucleicOpenSessionProjection? {
-        guard let sessionID = openSessionID else { return nil }
-        return projection.openSessions[
-            NucleicProjectionSessionKey(
-                hostID: openHostID ?? projectionReadLocalHostID, sessionID: sessionID)]
+        guard let key = openProjectionKey else { return nil }
+        return projection.openSessions[key]
     }
 
     /// Whether the projection can answer for this Mac yet. Until the loopback has folded a session

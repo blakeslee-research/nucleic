@@ -27,7 +27,7 @@ struct WorkersPanel: View {
     /// — its whole lineage, so drilling into a worker keeps the fan-out (and its siblings) in view
     /// instead of emptying the panel out. The projection already anchors the tree that way, so this
     /// is one read rather than a lineage walk repeated per surface.
-    private var tree: NucleicWorkerTree? { store.openProjection?.workerTree }
+    private var tree: NucleicWorkerTree? { store.openSessionWorkers.tree }
 
     private var workers: [NucleicWorkerNode] { tree?.workers ?? [] }
 
@@ -35,20 +35,18 @@ struct WorkersPanel: View {
 
     /// Whether there's a chat to list workers for at all. A peer-owned chat has no local `Session`
     /// record, so the projection's open row is what answers this for either origin.
-    private var hasOpenChat: Bool { session != nil || store.openProjection != nil }
+    private var hasOpenChat: Bool { session != nil || tree != nil }
 
     /// The chat that owns this fan-out, when the open session is one of its workers. Every *other*
     /// session in the lineage is a row in the list below; the chat at its root is the one thing the
-    /// list can't take you to, which is what the bar at the top is for.
-    private var parentRow: NucleicSessionRow? {
-        guard let tree, tree.anchorSession != tree.requestedSession else { return nil }
-        return store.projection.sessionRow(tree.anchorSession)
-    }
+    /// list can't take you to, which is what the bar at the top is for. Resolved with the tree, so
+    /// the bar follows the root's title — not every event the root streams.
+    private var parentSummary: SessionSummary? { store.openSessionWorkers.lineageParent?.summary }
 
     var body: some View {
         VStack(spacing: 0) {
-            if let parentRow {
-                backBar(to: parentRow)
+            if let parentSummary {
+                backBar(to: parentSummary)
                 Divider()
             }
             content
@@ -102,7 +100,7 @@ struct WorkersPanel: View {
                 ?? node.row.facet?.workerActivity.map(SessionActivity.init(facet:)),
             // Origin-qualified: two Macs' workers can share a raw id, and matching on id alone
             // would highlight both.
-            isSelected: store.openProjection?.key == node.id,
+            isSelected: tree?.requestedSession == node.id,
             isExpanded: expanded.contains(node.id),
             parentTitle: parentTitle(of: node),
             waitingOnTitle: waitingOn,
@@ -247,8 +245,8 @@ struct WorkersPanel: View {
     /// Out of a worker and back to the chat that dispatched it. The detail view's header carries the
     /// same escape, but while you're switching between siblings your attention is in this panel —
     /// and the panel is where the whole lineage is, so the way out belongs at the top of it.
-    private func backBar(to parent: NucleicSessionRow) -> some View {
-        let summary = SessionSummary(row: parent, localHostID: store.projectionLocalHostID)
+    private func backBar(to parent: SessionSummary) -> some View {
+        let summary = parent
         return Button { store.openSession(summary) } label: {
             HStack(spacing: 6) {
                 Image(systemName: "chevron.backward")

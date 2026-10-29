@@ -1049,9 +1049,41 @@ extension IncrementalTranscriptProjectionTests {
         var rowsTouched = 0
         var eventsTouched = 0
         var lastPlan: TranscriptSealedPrefixCursor.Plan?
+        /// The worker's lock rule: tool-call ids of the group entries in the cached prefix (the
+        /// only cached rows a lock line reaches), and the previous pass's lock lines.
+        var groupCallIDs: Set<String> = []
+        var lastLockLines: [String: [NoteLock]] = [:]
+        /// The worker's `post_pass_reset` for every pass that dropped a held prefix.
+        var resets: [String] = []
+        /// Last pass's work rows, so a row whose value changed is "cold" — the worker's cold
+        /// presentation. Cold rows are committed like any other (only their cost is re-measured).
+        var lastWorkRows: [String: TranscriptItem] = [:]
+        var coldRowsCommitted = 0
 
         /// Display rows in the cached prefix: what the worker logs as `sealed_rows`.
         var sealedRows: Int { sealedRowIDs.count }
+
+        private mutating func dropPrefix() {
+            sealedRowIDs = []
+            sealedProjectedRows = 0
+            rowCache = [:]
+            sealedAssistantChunks = 0
+            groupCallIDs = []
+            cursor.invalidate()
+        }
+
+        private static func groupEntryIDs(_ rows: [TranscriptItem]) -> [String] {
+            rows.flatMap { item -> [String] in
+                switch item {
+                case .toolGroup(_, _, let entries):
+                    return entries.flatMap { [$0.call.toolCallID] + groupEntryIDs($0.children) }
+                case .tool(_, _, _, _, let children):
+                    return groupEntryIDs(children)
+                default:
+                    return []
+                }
+            }
+        }
 
         private static func assistantChunks<S: Sequence>(_ events: S) -> Int
         where S.Element == AgentEvent {
@@ -1065,22 +1097,34 @@ extension IncrementalTranscriptProjectionTests {
             -> (rowIDs: [String], assistantChunks: Int)
         {
             let seal = projected.boundary
+            var reset: String?
+            if projected.lockLines != lastLockLines {
+                if groupCallIDs.contains(where: { projected.lockLines[$0] != lastLockLines[$0] }) {
+                    dropPrefix()
+                    reset = "lock"
+                }
+                lastLockLines = projected.lockLines
+            }
             var plan = cursor.plan(seal, items: projected.items)
             if sealedProjectedRows != plan.reusedRows {   // the cache died with the cursor
-                sealedRowIDs = []
-                sealedProjectedRows = 0
-                rowCache = [:]
-                sealedAssistantChunks = 0
-                cursor.invalidate()
+                reset = reset ?? plan.rebuildReason.map { "rebuilt:\($0.rawValue)" } ?? "mismatch"
+                dropPrefix()
                 plan = cursor.plan(seal, items: projected.items)
             }
+            if let reset { resets.append(reset) }
             lastPlan = plan
             let newlySealedRows = projected.items[plan.reusedRows..<seal.sealedRows]
             let tailRows = projected.items[seal.sealedRows...]
             rowsTouched += newlySealedRows.count + tailRows.count
-            let newlySealed = TranscriptProjection.hidingAdvancedDetail(in: Array(newlySealedRows))
-                .map(\.id)
-            let tail = TranscriptProjection.hidingAdvancedDetail(in: Array(tailRows)).map(\.id)
+            let newlySealedItems = TranscriptProjection.hidingAdvancedDetail(
+                in: Array(newlySealedRows))
+            let tailItems = TranscriptProjection.hidingAdvancedDetail(in: Array(tailRows))
+            coldRowsCommitted += newlySealedItems.filter { lastWorkRows[$0.id] != $0 }.count
+            lastWorkRows = Dictionary(
+                (newlySealedItems + tailItems).map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+            groupCallIDs.formUnion(Self.groupEntryIDs(newlySealedItems))
+            let newlySealed = newlySealedItems.map(\.id)
+            let tail = tailItems.map(\.id)
             let newlySealedEvents = events[plan.reusedEvents..<seal.sealedEvents]
             let tailEvents = events[seal.sealedEvents...]
             eventsTouched += newlySealedEvents.count + tailEvents.count
@@ -1322,5 +1366,212 @@ extension IncrementalTranscriptProjectionTests {
         #expect(check("root change", root: "/elsewhere") != shrunkEpoch)
         events = s.events + more.events
         check("regrown", root: "/elsewhere")
+    }
+
+    /// Live shapes the transcript worker meets in production, beyond the plain streaming message.
+    enum LiveShape: String, CaseIterable, Sendable {
+        /// The chat's settled seed failed to load (`invalid(corrupt: ...)`): every refresh hands
+        /// the projector a nil seed.
+        case absentSeed
+        /// The same settled seed handed over again on every refresh, as a fresh value.
+        case repeatedSeed
+        /// Orchestra workers running: a supervise call and a group of edits stay open in the tail
+        /// while their lock lines change on every batch.
+        case runningOrchestraLocks
+        /// A subagent card at the tail whose children change on every batch, closing each cycle
+        /// so the seal still advances (a row that is cold when it seals).
+        case tailCardChangesEveryBatch
+    }
+
+    /// The 40,000-event / 200-batch fixture under each production shape: the first pass — every
+    /// row cold, as after opening a chat — commits the whole sealed prefix; after it no batch
+    /// drops the prefix, and every batch walks exactly the previous tail plus what arrived.
+    @Test(arguments: LiveShape.allCases)
+    func postPassWorkStaysBoundedByTheTailInProductionShapes(_ shape: LiveShape) {
+        let s = Stream()
+        Self.settledHistory(turns: 2_000, into: s)
+        #expect(s.events.count >= 40_000)
+        let projector = IncrementalTranscriptProjection()
+        var pass = ToyPostPass()
+
+        // The seed, when there is one, is the history up to the projector's own seal point; the
+        // projector is then handed only the events after its watermark, as the worker does.
+        let seedCut = shape == .repeatedSeed
+            ? IncrementalTranscriptProjection.stableSealCount(of: s.events) : 0
+        let seedEvents = Array(s.events.prefix(seedCut))
+        if shape == .repeatedSeed { #expect(seedCut > 30_000) }
+        func runPass() -> (TranscriptProjectionResult, [String]) {
+            switch shape {
+            case .absentSeed:
+                projector.setSettledPrefix(nil)
+            case .repeatedSeed:
+                projector.setSettledPrefix(TranscriptRenderIndex.SettledHistory(
+                    events: seedEvents, watermarkSequence: seedEvents.last!.seq,
+                    canonicalByteOffset: 4_096, renderIndexByteOffset: 512))
+            case .runningOrchestraLocks, .tailCardChangesEveryBatch:
+                break
+            }
+            let events = Array(s.events[seedCut...])
+            let projected = projector.project(events: events, worktreeRoot: Self.root)
+            return (projected, pass.run(projected, events: events).rowIDs)
+        }
+
+        var (projected, rowIDs) = runPass()
+        let historyRows = projected.items.count
+        let epoch = projected.boundary.epoch
+        let refolds = projected.boundary.refolds
+        // The first pass commits although every row was cold: nothing is left for pass two.
+        #expect(pass.sealedRows > 0)
+        #expect(pass.coldRowsCommitted == pass.sealedRows)
+        #expect(pass.resets.isEmpty)
+        let sealedRowsAfterOpen = pass.sealedRows
+
+        if shape == .runningOrchestraLocks {
+            s.toolStart("live-supervise", MCPApprovalServer.qualifiedOrchestraSuperviseToolName)
+            s.toolStart("live-e1", "Edit", .object(["file_path": .string("\(Self.root)/A.swift")]))
+            s.toolStart("live-e2", "Edit", .object(["file_path": .string("\(Self.root)/B.swift")]))
+        }
+        s.user("live", "stream something")
+        var maxEventsPerBatch = 0
+        var lockChanges = 0
+        var batchesChecked = 0
+        for batch in 0..<200 {
+            let rowsBefore = pass.rowsTouched
+            let eventsBefore = pass.eventsTouched
+            let previousSeal = projected.boundary
+            let previousRows = projected.items.count
+            let previousLockLines = projected.lockLines
+            switch shape {
+            case .runningOrchestraLocks:
+                // A worker's lock on an open edit, then a supervisor-held one on the open
+                // supervise card: tail cards only, so the cached prefix stays.
+                let state: NoteLock.State = batch.isMultiple(of: 2) ? .acquired : .released
+                s.note("Lock on A.swift.", lockEvent: true,
+                       lock: NoteLock(state: state, paths: ["A.swift"]))
+                s.note("Lock on Worker\(batch).swift.", lockEvent: true,
+                       lock: NoteLock(state: .acquired, paths: ["Worker\(batch).swift"]))
+            case .tailCardChangesEveryBatch:
+                let task = "live-task\(batch / 10)"
+                if batch % 10 == 0 { s.toolStart(task, "Task") }
+                s.textFinal("live-child\(batch)", "child \(batch)", parent: task)
+                if batch % 10 == 9 { s.result(task, .string("subagent done")) }
+            case .absentSeed, .repeatedSeed:
+                break
+            }
+            if batch % 10 == 9 {
+                s.textFinal("live-m\(batch / 10)", "message \(batch / 10) final")
+                s.toolStart("live-t\(batch)", "Bash", .object(["command": .string("ls")]))
+                s.toolComplete("live-t\(batch)", "Bash", .object(["command": .string("ls")]))
+                s.result("live-t\(batch)", .string("ok"))
+            } else {
+                s.textDelta("live-m\(batch / 10)", "delta \(batch) ")
+            }
+            (projected, rowIDs) = runPass()
+            let rowsWalked = pass.rowsTouched - rowsBefore
+            let eventsWalked = pass.eventsTouched - eventsBefore
+            maxEventsPerBatch = max(maxEventsPerBatch, eventsWalked)
+            if projected.lockLines != previousLockLines { lockChanges += 1 }
+            #expect(projected.boundary.epoch == epoch, "\(shape) batch \(batch) bumped the epoch")
+            #expect(projected.boundary.refolds == refolds, "\(shape) batch \(batch) refolded")
+            #expect(pass.resets.isEmpty, "\(shape) batch \(batch) reset: \(pass.resets)")
+            #expect(
+                rowsWalked == previousRows - previousSeal.sealedRows
+                    + (projected.items.count - previousRows),
+                "\(shape) batch \(batch) walked \(rowsWalked) rows")
+            #expect(
+                eventsWalked == previousSeal.tailEvents
+                    + (s.events.count - seedCut - previousSeal.eventCount),
+                "\(shape) batch \(batch) walked \(eventsWalked) events")
+
+            if batch == 99 || batch == 199 {
+                batchesChecked += 1
+                let full = TranscriptProjection.items(s.events, worktreeRoot: Self.root)
+                #expect(projected.items == full.items, "\(shape) batch \(batch)")
+                #expect(projected.lockLines == full.lockLines, "\(shape) batch \(batch)")
+                #expect(
+                    rowIDs == TranscriptProjection.hidingAdvancedDetail(in: full.items).map(\.id),
+                    "\(shape) batch \(batch)")
+            }
+        }
+        #expect(batchesChecked == 2)
+        // The open supervise/edits pin the seam for the whole run, so there the tail is every
+        // event since it opened; elsewhere it is one cycle's. Never the 40,000-event history.
+        let eventBound = shape == .runningOrchestraLocks ? 2_000 : 64
+        #expect(maxEventsPerBatch <= eventBound, "\(shape): \(maxEventsPerBatch) events")
+        if shape == .runningOrchestraLocks {
+            #expect(lockChanges == 200)
+        } else {
+            // The seal kept advancing, and two hundred batches cost far less than one full pass.
+            #expect(pass.sealedRows > sealedRowsAfterOpen)
+            #expect(pass.rowsTouched - historyRows < historyRows / 4)
+        }
+    }
+
+    /// The one lock shape that still drops the prefix, and must say so: a release folding onto an
+    /// edit that sits in a cached (sealed) group — its group card changes. The prefix is rebuilt
+    /// once, with `post_pass_reset=lock`, and reused again from the next batch.
+    @Test func aLockLineOnASealedGroupResetsOnceAndSaysSo() {
+        let s = Stream()
+        s.started()
+        s.user("u0", "edit two files")
+        s.edit("e1", path: "\(Self.root)/A.swift")
+        s.edit("e2", path: "\(Self.root)/B.swift")
+        s.textFinal("m0", "edited")
+        s.turn()
+        Self.settledHistory(turns: 40, into: s)
+        let projector = IncrementalTranscriptProjection()
+        var pass = ToyPostPass()
+        func runPass() -> TranscriptProjectionResult {
+            let projected = projector.project(events: s.events, worktreeRoot: Self.root)
+            _ = pass.run(projected, events: s.events)
+            return projected
+        }
+        let first = runPass()
+        #expect(pass.groupCallIDs.isSuperset(of: ["e1", "e2"]))
+        #expect(pass.resets.isEmpty)
+
+        s.note("Lock released on A.swift.", lockEvent: true,
+               lock: NoteLock(state: .released, paths: ["A.swift"]))
+        let released = runPass()
+        #expect(released.lockLines["e1"]?.map(\.state) == [.released])
+        #expect(released.boundary.epoch == first.boundary.epoch)
+        #expect(pass.resets == ["lock"])
+        #expect(pass.lastPlan?.reusedRows == 0)
+
+        s.user("u-next", "more")
+        s.textFinal("m-next", "sure")
+        s.turn()
+        _ = runPass()
+        #expect(pass.resets == ["lock"])
+        #expect(pass.lastPlan?.reusedRows ?? 0 > 0)
+    }
+
+    /// Each way a held prefix can fail to extend names itself, so the worker's
+    /// `post_pass_reset=rebuilt:<reason>` says which.
+    @Test func aRebuiltPlanNamesItsReason() {
+        let s = Stream()
+        Self.settledHistory(turns: 6, into: s)
+        let projector = IncrementalTranscriptProjection()
+        let projected = projector.project(events: s.events, worktreeRoot: Self.root)
+        var cursor = TranscriptSealedPrefixCursor()
+        #expect(cursor.plan(projected.boundary, items: projected.items).rebuildReason == nil)
+        cursor.commit(projected.boundary)
+        #expect(cursor.plan(projected.boundary, items: projected.items).rebuildReason == nil)
+
+        let rooted = projector.project(events: s.events, worktreeRoot: "/elsewhere")
+        #expect(cursor.plan(rooted.boundary, items: rooted.items).rebuildReason == .epoch)
+        cursor.commit(rooted.boundary)
+
+        var altered = rooted.items
+        altered.swapAt(rooted.boundary.sealedRows - 1, 0)
+        #expect(cursor.plan(rooted.boundary, items: altered).rebuildReason == .seam)
+        cursor.commit(rooted.boundary)
+
+        let shorter = TranscriptSealBoundary(
+            epoch: rooted.boundary.epoch, sealedRows: rooted.boundary.sealedRows - 1,
+            sealedEvents: rooted.boundary.sealedEvents, eventCount: rooted.boundary.eventCount,
+            lastSealedRowID: nil, refolds: rooted.boundary.refolds)
+        let plan = cursor.plan(shorter, items: rooted.items)
+        #expect(plan.rebuilt && plan.rebuildReason == .shrank)
     }
 }

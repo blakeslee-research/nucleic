@@ -1127,6 +1127,16 @@ public struct TranscriptProjectionResult: Sendable {
 /// the cursor cannot see (a filter toggle, a different root, a lock-line change) is the
 /// caller's to report through `invalidate()`.
 public struct TranscriptSealedPrefixCursor: Sendable {
+    /// Why a held prefix could not be extended.
+    public enum RebuildReason: String, Equatable, Sendable {
+        /// The projector discarded its sealed prefix (`TranscriptSealBoundary.epoch` changed).
+        case epoch
+        /// The boundary holds fewer sealed rows or events than were committed.
+        case shrank
+        /// The committed seam row is no longer the row at the seam.
+        case seam
+    }
+
     public struct Plan: Equatable, Sendable {
         /// Projected rows `[0..<reusedRows)` are already folded into the caller's caches.
         public let reusedRows: Int
@@ -1137,6 +1147,8 @@ public struct TranscriptSealedPrefixCursor: Sendable {
         /// The cursor held a prefix but could not extend it (epoch change, history shrank, or
         /// the seam row's identity moved): the caller recomputes from row 0.
         public let rebuilt: Bool
+        /// Which of those it was; nil unless `rebuilt`.
+        public let rebuildReason: RebuildReason?
     }
 
     public private(set) var epoch: Int?
@@ -1147,20 +1159,28 @@ public struct TranscriptSealedPrefixCursor: Sendable {
     public init() {}
 
     public mutating func plan(_ boundary: TranscriptSealBoundary, items: [TranscriptItem]) -> Plan {
-        let extendable = epoch == boundary.epoch
-            && rows <= boundary.sealedRows && rows <= items.count
-            && events <= boundary.sealedEvents
-            && (rows == 0 || items[rows - 1].id == lastRowID)
-        guard extendable else {
+        let reason: RebuildReason?
+        if epoch != boundary.epoch {
+            reason = .epoch
+        } else if rows > boundary.sealedRows || rows > items.count
+            || events > boundary.sealedEvents {
+            reason = .shrank
+        } else if rows > 0, items[rows - 1].id != lastRowID {
+            reason = .seam
+        } else {
+            reason = nil
+        }
+        if let reason {
             let hadPrefix = epoch != nil
             invalidate()
             return Plan(
                 reusedRows: 0, reusedEvents: 0,
-                newlySealedRows: boundary.sealedRows, rebuilt: hadPrefix)
+                newlySealedRows: boundary.sealedRows, rebuilt: hadPrefix,
+                rebuildReason: hadPrefix ? reason : nil)
         }
         return Plan(
             reusedRows: rows, reusedEvents: events,
-            newlySealedRows: boundary.sealedRows - rows, rebuilt: false)
+            newlySealedRows: boundary.sealedRows - rows, rebuilt: false, rebuildReason: nil)
     }
 
     public mutating func commit(_ boundary: TranscriptSealBoundary) {

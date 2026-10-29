@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaProjectionStore
 import HydrangeaProtocol
 import NucleicProjection
 import Observation
@@ -212,17 +213,49 @@ public struct SidebarProjectSection: Sendable, Equatable, Identifiable {
     public let project: ProjectSummary
     public let active: [SidebarSessionPresentation]
     public let archived: [SidebarSessionPresentation]
+    /// Whether any non-archived chat in this project is mid-turn (`AppStore.isAnySessionRunning`),
+    /// resolved when the snapshot is derived. Only an nvrsion project's Integrate button draws it,
+    /// so it is `false` for every other project rather than a scan of `summaries` nobody reads.
+    /// It lives here because the header used to ask the store from the view body, which subscribed
+    /// the whole tree to `summaries` — rewritten on every transcript event.
+    public let isAnySessionRunning: Bool
 
     public var id: String { project.rowID }
     public var rowID: String { project.rowID }
 
     public init(
         project: ProjectSummary, active: [SidebarSessionPresentation],
-        archived: [SidebarSessionPresentation]
+        archived: [SidebarSessionPresentation], isAnySessionRunning: Bool = false
     ) {
         self.project = project
         self.active = active
         self.archived = archived
+        self.isAnySessionRunning = isAnySessionRunning
+    }
+}
+
+/// What the window chrome takes from the open selection: the title, and whether the project the
+/// user is working in is under Nucleic Control (the lavender accent).
+///
+/// `RootView` used to resolve both from `openSession?.projectID`, with `summaries` and
+/// `projectSummary` behind it. `Session` carries `lastSeq`, so `openSession` is replaced on every
+/// streamed turn event; `summaries` is rewritten per event too, and `projectSummary` reads the
+/// whole `projection` for a project on a peer Mac. Any one of them re-ran the root view — and with
+/// it the sidebar tree — for a title and a colour that had not changed. They are resolved here,
+/// when the snapshot is derived (the selection and the project list are tracked inputs, a fold is
+/// a publication), and the snapshot is assigned only when they differ.
+public struct SidebarWindowContext: Sendable, Equatable {
+    /// The window title: the project the open chat (or project page) belongs to, else "Nucleic".
+    public let title: String
+    /// Whether the project in context is a Nucleic Control project (`AppStore.contextProjectID`'s
+    /// answer through `projectSummary`) — the global accent, not any one sidebar row's.
+    public let contextIsControlled: Bool
+
+    public static let `default` = SidebarWindowContext(title: "Nucleic", contextIsControlled: false)
+
+    public init(title: String, contextIsControlled: Bool) {
+        self.title = title
+        self.contextIsControlled = contextIsControlled
     }
 }
 
@@ -236,6 +269,8 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
     public let recentsCaption: String
     /// Paired Macs too old to serve the unified projection, named by a row each.
     public let updateRequired: [NucleicUpdateRequiredEntry]
+    /// The window title and accent the open selection implies (see ``SidebarWindowContext``).
+    public let windowContext: SidebarWindowContext
 
     public static let empty = SidebarPresentationSnapshot(
         sections: [], recents: [], recentsCaption: "No recent chats", updateRequired: [])
@@ -244,12 +279,14 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
         sections: [SidebarProjectSection],
         recents: [SidebarSessionPresentation],
         recentsCaption: String,
-        updateRequired: [NucleicUpdateRequiredEntry]
+        updateRequired: [NucleicUpdateRequiredEntry],
+        windowContext: SidebarWindowContext = .default
     ) {
         self.sections = sections
         self.recents = recents
         self.recentsCaption = recentsCaption
         self.updateRequired = updateRequired
+        self.windowContext = windowContext
     }
 
     /// Derive the snapshot from the fold output and the bridged pools the sidebar already read.
@@ -266,7 +303,9 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
         projection: NucleicProjection,
         localHostID: String,
         resolveProject: (ProjectID) -> ProjectSummary?,
-        arrivedByResuscitation: (SessionID) -> Bool
+        arrivedByResuscitation: (SessionID) -> Bool,
+        isAnySessionRunning: (ProjectSummary) -> Bool = { _ in false },
+        windowContext: SidebarWindowContext = .default
     ) {
         func row(_ summary: SessionSummary) -> SidebarSessionPresentation {
             SidebarSessionPresentation(
@@ -282,11 +321,23 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
                 let pool = pools(project)
                 return SidebarProjectSection(
                     project: project, active: pool.active.map(row),
-                    archived: pool.archived.map(row))
+                    archived: pool.archived.map(row),
+                    isAnySessionRunning: isAnySessionRunning(project))
             },
             recents: recents.map(row),
             recentsCaption: Self.recentsCaption(listed: recents, recentCount: recentCount),
-            updateRequired: projection.updateRequiredEntries)
+            updateRequired: projection.updateRequiredEntries.filter(Self.isProvenByLiveConnection),
+            windowContext: windowContext)
+    }
+
+    /// Whether an update-required entry rests on readiness evidence: metadata a live, authenticated
+    /// connection delivered. The fold only emits such entries (`NucleicProjectionReadiness`'s
+    /// `unknown` covers every other host); this keeps a disconnected Mac from ever drawing "Update
+    /// Nucleic" should an entry for one reach the snapshot another way. Such a Mac is the status
+    /// row's to explain (`SidebarMeshStatusRow`), as unreachable.
+    static func isProvenByLiveConnection(_ entry: NucleicUpdateRequiredEntry) -> Bool {
+        if case .connected = entry.connectivity { return true }
+        return false
     }
 
     /// The Recent header's rollup, worded exactly as the sidebar always has: the count of chats
@@ -440,7 +491,12 @@ extension AppStore {
             projection: projection,
             localHostID: localHostID,
             resolveProject: resolve,
-            arrivedByResuscitation: { self.sessionArrivedByResuscitation($0) })
+            arrivedByResuscitation: { self.sessionArrivedByResuscitation($0) },
+            // Only an nvrsion project's Integrate button asks; scanning `summaries` for the rest
+            // would be work no row reads.
+            isAnySessionRunning: { $0.nvrsionActive && self.isAnySessionRunning(in: $0.id) },
+            windowContext: deriveSidebarWindowContext(
+                projection: projection, localHostID: localHostID, resolve: resolve))
 
         var candidates = Set(ordered.map(\.id))
         for project in self.projects { candidates.insert(project.id) }
@@ -449,6 +505,41 @@ extension AppStore {
         let lookups = SidebarProjectionLookups(
             projection: projection, localHostID: localHostID, controlledProjectIDs: controlled)
         return (snapshot, lookups)
+    }
+
+    /// The window title and accent for the current selection — `RootView.windowTitle` and
+    /// `AppStore.contextProjectID` + `projectSummary`, evaluated here instead of in the view body.
+    ///
+    /// The open chat's project is `openSession?.projectID` first, as it always was — but only while
+    /// that session *is* the open one, because this runs from a tracked-input callback and
+    /// `openSession` is not itself tracked: a stale value from the chat just left must not name the
+    /// window. The projection's row for the open chat (origin-qualified, so a peer's chat resolves)
+    /// and `summaries` follow. Nothing here is observed: the inputs that matter to the answer — the
+    /// selection, the project list, a fold — each re-derive the snapshot.
+    func deriveSidebarWindowContext(
+        projection: NucleicProjection, localHostID: String,
+        resolve: (ProjectID) -> ProjectSummary?
+    ) -> SidebarWindowContext {
+        let chatProjectID: ProjectID?
+        if let sessionID = openSessionID {
+            let open = openSession.flatMap { session -> ProjectID? in
+                session.id == sessionID ? session.projectID : nil
+            }
+            let projected = projection.sessionRow(NucleicProjectionSessionKey(
+                hostID: openHostID ?? localHostID, sessionID: sessionID))?.projectID
+            chatProjectID = open ?? projected
+                ?? summaries.first(where: { $0.id == sessionID })?.projectID
+        } else {
+            chatProjectID = nil
+        }
+        // The title names whichever project is open; the accent skips the reserved ephemeral
+        // project, which is not a real, taggable one (`contextProjectID`).
+        let contextProjectID = openSessionID != nil ? chatProjectID : openProjectID
+        let title = contextProjectID.flatMap { resolve($0)?.name } ?? "Nucleic"
+        let controlled = contextProjectID.flatMap { id -> Bool? in
+            id == Self.ephemeralProjectID ? nil : resolve(id)?.isNucleicControlled
+        } ?? false
+        return SidebarWindowContext(title: title, contextIsControlled: controlled)
     }
 
     /// Re-derive and publish what changed. Called from the publication path right after
@@ -501,6 +592,11 @@ extension AppStore {
             _ = self.syncHostName
             _ = self.sidebarProjectActivity
             _ = self.sidebarProjectOrder
+            // The window title and accent follow the selection (`SidebarWindowContext`). These
+            // change on a chat switch, never per transcript event — unlike `openSession`.
+            _ = self.openSessionID
+            _ = self.openHostID
+            _ = self.openProjectID
             if !self.projectionAnswers { _ = self.summaries }
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in self?.sidebarPresentationInputsChanged() }

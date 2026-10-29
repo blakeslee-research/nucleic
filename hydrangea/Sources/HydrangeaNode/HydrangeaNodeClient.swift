@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaContinuity
+import struct HydrangeaMesh.PeerDialFailure
 
 /// Daemon-ready projection of one outbound mesh peer. The node replaces complete snapshots;
 /// callers never observe the mesh runtime's mutable presence model directly.
@@ -43,6 +44,9 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
     public let canRouteIntelligence: Bool
     public let hydrangeaStorage: WireHydrangeaStoragePresence?
     public let lastError: String?
+    /// Why the last redial failed while this peer is unreachable (see `PeerDialFailure`); nil when
+    /// connected, and absent from an older encoding.
+    public let dialFailure: PeerDialFailure?
 
     public init(
         deviceID: String,
@@ -71,7 +75,8 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         canMaterializeProjects: Bool = false,
         canRouteIntelligence: Bool = false,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        dialFailure: PeerDialFailure? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -100,6 +105,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.canRouteIntelligence = canRouteIntelligence
         self.hydrangeaStorage = hydrangeaStorage
         self.lastError = lastError
+        self.dialFailure = dialFailure
     }
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, kind, connected, transport, grantedScope, remotePeers, sessions
@@ -109,7 +115,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         case canSkipToolCall, canRevertSession, canStopBackgroundWatches, canReleaseLocks
         case canServeTreeApprovals, canRouteAppMessages, canServeUnifiedProjection
         case canMaterializeProjects, canRouteIntelligence, hydrangeaStorage
-        case lastError
+        case lastError, dialFailure
     }
 
     public init(from decoder: Decoder) throws {
@@ -157,6 +163,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         self.hydrangeaStorage =
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+        self.dialFailure = try c.decodeIfPresent(PeerDialFailure.self, forKey: .dialFailure)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -194,6 +201,7 @@ public struct MeshPeer: Codable, Sendable, Equatable, Identifiable {
         }
         try c.encodeIfPresent(hydrangeaStorage, forKey: .hydrangeaStorage)
         try c.encodeIfPresent(lastError, forKey: .lastError)
+        try c.encodeIfPresent(dialFailure, forKey: .dialFailure)
     }
 
 }

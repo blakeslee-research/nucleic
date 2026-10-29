@@ -93,9 +93,11 @@ struct RootView: View {
     private var palette: AppPalette {
         // Lavender accent only while operating inside a Nucleic Control project; teal otherwise.
         // Resolved through `projectSummary` so a Control project on a peer Mac paints the same
-        // lavender a local one does (mesh session sync — remote reads as local).
-        let controlled = store.contextProjectID
-            .flatMap { store.projectSummary($0)?.isNucleicControlled } ?? false
+        // lavender a local one does (mesh session sync — remote reads as local) — but resolved
+        // when the sidebar snapshot is derived (`SidebarWindowContext`), not here: `contextProjectID`
+        // reads `openSession` (replaced on every streamed event), `summaries` and, for a peer's
+        // project, the whole `projection`, any of which re-ran this view for an unchanged colour.
+        let controlled = store.sidebarPresentation.windowContext.contextIsControlled
         return AppPalette.make(ColorVisionMode(rawValue: colorVisionRaw) ?? .standard,
                                controlled: controlled)
     }
@@ -142,6 +144,7 @@ struct RootView: View {
     var body: some View {
         @Bindable var store = store
         let _ = UIUpdateCounters.hit(.rootBody)
+        let _ = UIUpdateCounters.watchRootDependencies(store: store, panels: panels)
         NavigationSplitView {
             VStack(spacing: 0) {
                 // An auto-update prompt, pinned above everything when a background check has
@@ -271,46 +274,11 @@ struct RootView: View {
                     .help(notice)
                     .accessibilityElement(children: .combine)
                 }
-                Group {
-                    if store.openSessionID != nil {
-                        PaneledChatView()
-                    } else if let pending = store.openPendingNewChat {
-                        // A chat sent moments ago whose worktree is still being cut: its shell,
-                        // put up on the send itself, until the real session lands under it.
-                        NewChatPreparingView(pending: pending)
-                    } else if let pending = store.openPendingHydrangea {
-                        // A Hydrangea chat still waiting for a runner (item 5): live provisioning
-                        // progress until the real session lands and replaces this view.
-                        HydrangeaProvisioningView(pending: pending)
-                    } else if let projectID = store.openProjectID, let project = store.project(projectID) {
-                        ProjectView(project: project)
-                    } else if let projectID = store.openProjectID,
-                              let summary = store.projectSummary(projectID), summary.isRemote {
-                        // A project on a peer Mac (mesh session sync): the same overview page,
-                        // driven by the mirrored summaries instead of local records.
-                        RemoteProjectView(project: summary)
-                    } else if let projectID = store.openProjectPullRequests,
-                              let project = store.project(projectID) {
-                        // Every pull request on one project's repo — open, closed, and merged.
-                        // Ranked above the single-PR page because drilling into a row clears this
-                        // selection (`openPullRequestDetail(root:number:)`), so the two are never
-                        // both meaningfully set; a project that has since been removed falls
-                        // through to whatever else is selected rather than stranding the pane.
-                        ProjectPullRequestsView(project: project)
-                    } else if let pull = store.openPullRequestDetail {
-                        // A pull request opened from the Version tab, as a page rather than the
-                        // sheet the in-chat chip puts up. Deliberately the *last* branch before
-                        // home: `openPullRequestDetail(root:number:)` clears the chat and project
-                        // selections when it runs, so the only way both are set is a chat/project
-                        // opened afterwards — and that newer selection should win. Ranking the PR
-                        // here means the stale value simply stops being consulted, which saves
-                        // hanging a second observer off `openSessionID`'s already-heavy `didSet`.
-                        PullRequestDetailView(selection: pull, chrome: .pane)
-                    } else {
-                        HomeView()
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // The pane's page switch reads the selection and, for a project page, the project
+                // lookups (`projectSummary` walks the projection and the peers). It is its own
+                // view so those reads re-run only it, not this whole window.
+                RootDetailContent()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             // Extend the pane's fill through the safe area so the title-bar region above
             // the content is backed too — mirroring the sidebar's glass. Without this the
@@ -362,7 +330,14 @@ struct RootView: View {
         // the split-view root so its veil dims the sidebar and detail pane together, the way
         // the sheet presentation used to read.
         .modifier(NewChatComposerPresenter())
-        .onReceive(sidebarCollapseTicker) { sidebarCollapseNow = $0 }
+        .onReceive(sidebarCollapseTicker) { now in
+            // Only a collapsed project reads the clock (its Done-grace check), so with none
+            // collapsed the write would re-run this window and the sidebar tree for nothing. The
+            // clock is refreshed when a project collapses (`collapseToggle`).
+            guard !collapsedProjects.isEmpty else { return }
+            UIUpdateCounters.hit(.rootDepTick)
+            sidebarCollapseNow = now
+        }
         // Pin the unified toolbar's background so it never falls through to the clear
         // host window. Full Glass keeps the system toolbar material; with Full Glass off,
         // explicitly paint the opaque app surface to match the detail pane below it.
@@ -399,9 +374,11 @@ struct RootView: View {
         // put back when the user returns to one that does. Keyed on the *predicate* rather than on
         // the session id so it also covers a fan-out starting in the chat you're already in, and
         // stays put when both chats have workers.
-        .onChange(of: store.openSessionHasWorkers, initial: true) { _, hasWorkers in
-            panels.syncWorkers(hasWorkers: hasWorkers)
-        }
+        //
+        // A modifier of its own, not an `.onChange` here: `openSessionHasWorkers` resolves through
+        // the published `projection`, so reading it in this body re-ran the whole window — and the
+        // sidebar tree under it — on every fold. In `WorkersPanelFollower` it re-runs only that.
+        .modifier(WorkersPanelFollower())
         // The Control tab's systems poll only needs to run while that tab is actually on screen —
         // gate it on the persisted sidebar mode, firing once at appear too so a launch straight
         // into Control starts the poll immediately rather than waiting for the next tab switch.
@@ -800,7 +777,7 @@ struct RootView: View {
             let sessions = searching ? allSessions.filter { $0.matches(query) } : allSessions
             let archived = searching ? allArchived.filter { $0.matches(query) } : allArchived
             if !searching || !sessions.isEmpty || !archived.isEmpty {
-                projectHeader(project)
+                projectHeader(project, isAnySessionRunning: section.isAnySessionRunning)
                     .environment(\.appPalette, pal)
                     .listRowInsets(EdgeInsets())
                     .listRowBackground(Color.clear)
@@ -898,17 +875,12 @@ struct RootView: View {
     /// Window title: the app name on the dashboard, the project name once a chat is
     /// open within a project. Resolved through `projectSummary` so a chat on a peer Mac
     /// titles the window with its project name exactly like a local one.
+    ///
+    /// Read from the sidebar snapshot (`SidebarWindowContext`), which resolves it when derived: the
+    /// open chat's `openSession`, `summaries` and the projection it was read from each change on
+    /// every streamed event, and none of those changes the title.
     private var windowTitle: String {
-        guard let sessionID = store.openSessionID else {
-            if let projectID = store.openProjectID, let project = store.projectSummary(projectID) {
-                return project.name
-            }
-            return "Nucleic"
-        }
-        let projectID = store.openSession?.projectID
-            ?? store.summaries.first(where: { $0.id == sessionID })?.projectID
-        if let projectID, let project = store.projectSummary(projectID) { return project.name }
-        return "Nucleic"
+        store.sidebarPresentation.windowContext.title
     }
 
     /// Drive the auto-opened VM Monitor for the life of the window. When "Automatically open VM
@@ -1042,7 +1014,7 @@ struct RootView: View {
     private let collapsedSessionLimit = 3
 
     @ViewBuilder
-    private func projectHeader(_ project: ProjectSummary) -> some View {
+    private func projectHeader(_ project: ProjectSummary, isAnySessionRunning: Bool) -> some View {
         // While a project's repo is relocating it's locked: its open/new-chat buttons are
         // disabled and the name dims, with a "Moving, this may take a while…" tag to the right of
         // the name and a progress bar + liveness/stall indicator + Cancel below.
@@ -1155,7 +1127,10 @@ struct RootView: View {
                     // Integration squashes the shared trunk into the real branch, so it has to
                     // wait until no chat in this project is mid-turn — promoting under a running
                     // agent would land a half-written trunk.
-                    let chatsRunning = store.isAnySessionRunning(in: project.id)
+                    // Carried by the snapshot's section (`SidebarProjectSection.isAnySessionRunning`),
+                    // not asked of `summaries` here: that array is rewritten on every transcript
+                    // event and subscribed the whole tree to them.
+                    let chatsRunning = isAnySessionRunning
                     // When there's landed work waiting on the trunk, this is the live "Integrate"
                     // action (up-arrow). Once everything's promoted and the trunk is back in sync,
                     // it settles into a dimmed checkmark — nothing to integrate, so there's nothing
@@ -1291,7 +1266,12 @@ struct RootView: View {
         Button {
             withAnimation(.easeInOut(duration: 0.22)) {
                 if collapsed { collapsedProjects.remove(project.id) }
-                else { collapsedProjects.insert(project.id) }
+                else {
+                    // The minute tick is idle while nothing is collapsed (see `.onReceive` on the
+                    // ticker), so the clock the grace check reads may be stale: bring it current.
+                    sidebarCollapseNow = Date()
+                    collapsedProjects.insert(project.id)
+                }
             }
         } label: {
             HStack(spacing: 6) {
@@ -1500,75 +1480,16 @@ struct RootView: View {
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .contextMenu {
-                // A moved-away tombstone (mesh P5) lives on another Mac now — none of the mutating
-                // actions apply here (they'd no-op without a controller), so only offer Delete to
-                // dismiss the local record.
-                if summary.movedTo == nil {
-                    // Autoship hit a failure or conflict and lit the sidebar's "needs attention"
-                    // alarm — the breathing amber pulse plus the warning triangle. Offer an explicit
-                    // "Acknowledge" to quiet it without opening the chat. Opening already retires a
-                    // *failure* marker, but a conflict marker persists until the work lands, so this
-                    // is the only by-hand way to dismiss that one. Offered whoever owns the chat:
-                    // the acknowledge is a product command routed to its owner (§10.11), so a
-                    // peer's alarm is quieted where the autoship state actually lives.
-                    if alarmed, store.ownerRouter.ownerSupports(summary.hostID, { $0.canRouteAppMessages }) {
-                        Button("Acknowledge", systemImage: "checkmark.shield") {
-                            let key = NucleicProjectionSessionKey(
-                                hostID: summary.hostID ?? store.projectionLocalHostID,
-                                sessionID: summary.id)
-                            Task {
-                                await store.ownerRouter.route(.acknowledgeAutoShipAlarm(session: key))
-                            }
-                        }
-                        Divider()
-                    }
-                    // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
-                    // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
-                    // cleared without sending it another turn. Only offered while the row reads
-                    // "Awaiting Input" — hidden once it's already Done or in any other state.
-                    // Offered whoever owns the chat, like Acknowledge: the owner router flips the
-                    // disposition where it lives, and the republished summary updates every row.
-                    if summary.status == .awaitingInput, summary.disposition != .completed,
-                       store.ownerRouter.ownerAccepts(summary.hostID, \.markSessionDone) {
-                        Button("Mark Done", systemImage: "checkmark.circle") {
-                            Task {
-                                await store.ownerRouter.markSessionDone(
-                                    summary.id, on: summary.hostID, about: summary.title)
-                            }
-                        }
-                        Divider()
-                    }
-                    Button("Rename…", systemImage: "pencil") {
-                        afterContextMenuDismissal {
-                            renamingSession = summary
-                        }
-                    }
-                    Button(summary.favorite ? "Unfavorite" : "Favorite",
-                           systemImage: summary.favorite ? "star.slash" : "star") {
-                        Task { await store.setSessionFavorite(summary, !summary.favorite) }
-                    }
-                    Button(summary.archived ? "Unarchive" : "Archive",
-                           systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
-                        Task { await store.setSessionArchived(summary, !summary.archived) }
-                    }
-                    // Move to another machine (mesh P5). Offered for any live chat, whoever owns it:
-                    // a local one moves from here, a peer's one is moved by its owner on request —
-                    // including "bring it here", which is why this shows on remote rows too.
-                    let destinations = store.transferDestinations(for: summary)
-                    if !destinations.isEmpty {
-                        Menu("Transfer…", systemImage: "macbook") {
-                            ForEach(destinations) { destination in
-                                Button(destination.label) {
-                                    Task { await store.transferSession(summary, to: destination) }
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                }
-                Button("Delete", systemImage: "trash", role: .destructive) {
-                    Task { await store.deleteSession(summary) }
-                }
+                // Only names the menu's view. The items — and the store reads behind them
+                // (`ownerSupports` / `ownerAccepts` read the peers; `transferDestinations` reads the
+                // peers *and* the whole `projection`) — are in `SidebarSessionContextMenu.body`,
+                // which SwiftUI runs when the menu is built. `contextMenu`'s content closure is
+                // not escaping, so the items used to be built here, for every row, on every pass of
+                // this builder, and subscribed the whole sidebar tree to every fold and presence
+                // card. Nothing in this closure may read observable state.
+                SidebarSessionContextMenu(
+                    store: store, summary: summary, alarmed: alarmed,
+                    rename: { renamingSession = summary })
             }
             .modifier(SidebarSessionSwipeActions(
                 summary: summary,
@@ -1638,7 +1559,7 @@ struct RootView: View {
     private func meshStatusRow(_ status: SidebarMeshStatusRow) -> some View {
         let text = switch status.state {
         case .reconnecting: "Reconnecting to \(status.label)…"
-        case .offline: "\(status.label) is offline — its chats will appear when it reconnects"
+        case .offline: status.offlineText()
         }
         HStack(spacing: 6) {
             switch status.state {
@@ -1676,6 +1597,166 @@ struct RootView: View {
         .padding(.vertical, 4).padding(.horizontal, 6)
         .contentShape(Rectangle())
         .accessibilityLabel("Update Nucleic on \(entry.hostLabel) to view its chats")
+    }
+}
+
+/// The detail pane's page switch: the open chat, a chat being prepared, a project page, a pull
+/// request, or home. Split out of `RootView.body` because the switch reads the selection and, for
+/// a project page, `store.project` / `store.projectSummary` — and `projectSummary` walks the whole
+/// `projection` and the peers for a project on another Mac. In `RootView.body` any of those
+/// re-ran the entire window, sidebar tree included; here they re-run this view.
+private struct RootDetailContent: View {
+    @Environment(AppStore.self) private var store
+
+    var body: some View {
+        Group {
+            if store.openSessionID != nil {
+                PaneledChatView()
+            } else if let pending = store.openPendingNewChat {
+                // A chat sent moments ago whose worktree is still being cut: its shell,
+                // put up on the send itself, until the real session lands under it.
+                NewChatPreparingView(pending: pending)
+            } else if let pending = store.openPendingHydrangea {
+                // A Hydrangea chat still waiting for a runner (item 5): live provisioning
+                // progress until the real session lands and replaces this view.
+                HydrangeaProvisioningView(pending: pending)
+            } else if let projectID = store.openProjectID, let project = store.project(projectID) {
+                ProjectView(project: project)
+            } else if let projectID = store.openProjectID,
+                      let summary = store.projectSummary(projectID), summary.isRemote {
+                // A project on a peer Mac (mesh session sync): the same overview page,
+                // driven by the mirrored summaries instead of local records.
+                RemoteProjectView(project: summary)
+            } else if let projectID = store.openProjectPullRequests,
+                      let project = store.project(projectID) {
+                // Every pull request on one project's repo — open, closed, and merged.
+                // Ranked above the single-PR page because drilling into a row clears this
+                // selection (`openPullRequestDetail(root:number:)`), so the two are never
+                // both meaningfully set; a project that has since been removed falls
+                // through to whatever else is selected rather than stranding the pane.
+                ProjectPullRequestsView(project: project)
+            } else if let pull = store.openPullRequestDetail {
+                // A pull request opened from the Version tab, as a page rather than the
+                // sheet the in-chat chip puts up. Deliberately the *last* branch before
+                // home: `openPullRequestDetail(root:number:)` clears the chat and project
+                // selections when it runs, so the only way both are set is a chat/project
+                // opened afterwards — and that newer selection should win. Ranking the PR
+                // here means the stale value simply stops being consulted, which saves
+                // hanging a second observer off `openSessionID`'s already-heavy `didSet`.
+                PullRequestDetailView(selection: pull, chrome: .pane)
+            } else {
+                HomeView()
+            }
+        }
+    }
+}
+
+/// Keeps the Workers panel following the open chat (`PanelLayoutStore.syncWorkers`). A modifier of
+/// its own because `AppStore.openSessionHasWorkers` resolves through the published `projection`
+/// (the open chat's worker anchor and worker tree), so an `.onChange` on it in `RootView.body`
+/// subscribed the whole window to every fold. Here only this modifier's body re-runs on one; the
+/// view it modifies is untouched.
+private struct WorkersPanelFollower: ViewModifier {
+    @Environment(AppStore.self) private var store
+    @Environment(PanelLayoutStore.self) private var panels
+
+    func body(content: Content) -> some View {
+        content.onChange(of: store.openSessionHasWorkers, initial: true) { _, hasWorkers in
+            panels.syncWorkers(hasWorkers: hasWorkers)
+        }
+    }
+}
+
+/// A sidebar chat row's context menu, as a view of its own so its items are built when SwiftUI
+/// builds the menu — not when `RootView.sessionRow` builds the row.
+///
+/// `contextMenu`'s content closure is not escaping, so everything inside it ran at row-build time:
+/// for every row, on every pass of the tree builder. That put reads in the tree's observation
+/// scope that no row draws — `ownerSupports` / `ownerAccepts` read `meshPeers`, and
+/// `transferDestinations(for:)` reads `meshPeers` and (through `projectionTransferReady`) the whole
+/// `projection` — so each presence card and each fold re-ran the sidebar tree. Here those reads
+/// happen in this view's body, once per menu.
+///
+/// `store` is passed in rather than read from the environment, so the menu depends on nothing but
+/// its arguments and the store reads in its own body.
+private struct SidebarSessionContextMenu: View {
+    let store: AppStore
+    let summary: SessionSummary
+    /// Autoship flagged a failure or conflict on this chat (resolved by the row from the snapshot's
+    /// projected row, not read from the store here).
+    let alarmed: Bool
+    /// Opens the row's Rename sheet; run once the menu has dismissed.
+    let rename: @MainActor () -> Void
+
+    var body: some View {
+        let _ = UIUpdateCounters.hit(.sidebarMenuBody)
+        // A moved-away tombstone (mesh P5) lives on another Mac now — none of the mutating
+        // actions apply here (they'd no-op without a controller), so only offer Delete to
+        // dismiss the local record.
+        if summary.movedTo == nil {
+            // Autoship hit a failure or conflict and lit the sidebar's "needs attention"
+            // alarm — the breathing amber pulse plus the warning triangle. Offer an explicit
+            // "Acknowledge" to quiet it without opening the chat. Opening already retires a
+            // *failure* marker, but a conflict marker persists until the work lands, so this
+            // is the only by-hand way to dismiss that one. Offered whoever owns the chat:
+            // the acknowledge is a product command routed to its owner (§10.11), so a
+            // peer's alarm is quieted where the autoship state actually lives.
+            if alarmed, store.ownerRouter.ownerSupports(summary.hostID, { $0.canRouteAppMessages }) {
+                Button("Acknowledge", systemImage: "checkmark.shield") {
+                    let key = NucleicProjectionSessionKey(
+                        hostID: summary.hostID ?? store.projectionLocalHostID,
+                        sessionID: summary.id)
+                    Task {
+                        await store.ownerRouter.route(.acknowledgeAutoShipAlarm(session: key))
+                    }
+                }
+                Divider()
+            }
+            // "Awaiting Input" that's actually done: let the user flip it to "Done" by hand
+            // (its disposition becomes `.completed`) so a chat stuck on the wrong state can be
+            // cleared without sending it another turn. Only offered while the row reads
+            // "Awaiting Input" — hidden once it's already Done or in any other state.
+            // Offered whoever owns the chat, like Acknowledge: the owner router flips the
+            // disposition where it lives, and the republished summary updates every row.
+            if summary.status == .awaitingInput, summary.disposition != .completed,
+               store.ownerRouter.ownerAccepts(summary.hostID, \.markSessionDone) {
+                Button("Mark Done", systemImage: "checkmark.circle") {
+                    Task {
+                        await store.ownerRouter.markSessionDone(
+                            summary.id, on: summary.hostID, about: summary.title)
+                    }
+                }
+                Divider()
+            }
+            Button("Rename…", systemImage: "pencil") {
+                afterContextMenuDismissal(rename)
+            }
+            Button(summary.favorite ? "Unfavorite" : "Favorite",
+                   systemImage: summary.favorite ? "star.slash" : "star") {
+                Task { await store.setSessionFavorite(summary, !summary.favorite) }
+            }
+            Button(summary.archived ? "Unarchive" : "Archive",
+                   systemImage: summary.archived ? "tray.and.arrow.up" : "archivebox") {
+                Task { await store.setSessionArchived(summary, !summary.archived) }
+            }
+            // Move to another machine (mesh P5). Offered for any live chat, whoever owns it:
+            // a local one moves from here, a peer's one is moved by its owner on request —
+            // including "bring it here", which is why this shows on remote rows too.
+            let destinations = store.transferDestinations(for: summary)
+            if !destinations.isEmpty {
+                Menu("Transfer…", systemImage: "macbook") {
+                    ForEach(destinations) { destination in
+                        Button(destination.label) {
+                            Task { await store.transferSession(summary, to: destination) }
+                        }
+                    }
+                }
+            }
+            Divider()
+        }
+        Button("Delete", systemImage: "trash", role: .destructive) {
+            Task { await store.deleteSession(summary) }
+        }
     }
 }
 

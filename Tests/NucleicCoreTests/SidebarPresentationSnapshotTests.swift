@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaMesh
+import HydrangeaProjectionStore
 import HydrangeaProtocol
 import NucleicProjection
 import Testing
@@ -476,5 +477,123 @@ struct SidebarPresentationSnapshotTests {
             controlledProjectIDs: [ProjectID(rawValue: "p1")])
         #expect(none != some)
         #expect(some.controlledProjectIDs.contains(ProjectID(rawValue: "p1")))
+    }
+
+    // MARK: Unreachable peers (atlas 2026-10-28)
+    //
+    // A refused connection read "atlas is offline…" with no reason, and a current build read "Update
+    // Nucleic on atlas…" because a dropped peer's cleared metadata was taken for an old one.
+
+    private func refusal(
+        attempts: Int, lastAttemptAt: Date, endpoint: String? = "lan 192.168.1.5:43763"
+    ) -> PeerDialFailure {
+        PeerDialFailure(
+            reason: .refused, endpoint: endpoint, errnoCode: ECONNREFUSED, attempts: attempts,
+            firstFailureAt: t0.addingTimeInterval(1), lastAttemptAt: lastAttemptAt)
+    }
+
+    private func offlineRows(
+        _ failures: [String: PeerDialFailure], now: Date
+    ) -> [SidebarMeshStatusRow] {
+        SidebarMeshStatus.rows(
+            pairedMacs: [SidebarMeshStatus.PairedMac(id: "atlas-id", label: "atlas")],
+            connected: [], missingSince: ["atlas-id": t0], meshStartedAt: t0, launchedAt: t0,
+            now: now, dialFailures: failures
+        ).rows
+    }
+
+    @Test("an offline row carries why and since when, from the last dial error")
+    func offlineRowCarriesTheDialError() throws {
+        let now = t0.addingTimeInterval(120)
+        let rows = offlineRows(
+            ["atlas-id": refusal(attempts: 40, lastAttemptAt: now.addingTimeInterval(-1))],
+            now: now)
+        let row = try #require(rows.first)
+        #expect(row.state == .offline)
+        let unreachable = try #require(row.unreachable)
+        #expect(unreachable.reason == .refused)
+        #expect(unreachable.endpoint == "lan 192.168.1.5:43763")
+        #expect(unreachable.since == t0)
+        #expect(unreachable.retrying)
+        #expect(row.offlineText(formatTime: { _ in "18:05" })
+            == "atlas unreachable since 18:05 (connection refused, retrying)")
+    }
+
+    @Test("the row's wording follows the reason")
+    func offlineWordingFollowsTheReason() throws {
+        let now = t0.addingTimeInterval(120)
+        for (reason, text) in [
+            (PeerDialFailure.Reason.noAddress, "no address, retrying"),
+            (.timedOut, "timed out, retrying"),
+            (.unreachable, "host unreachable, retrying"),
+        ] {
+            let failure = PeerDialFailure(
+                reason: reason, firstFailureAt: t0, lastAttemptAt: now)
+            let row = try #require(offlineRows(["atlas-id": failure], now: now).first)
+            #expect(row.offlineText(formatTime: { _ in "18:05" })
+                == "atlas unreachable since 18:05 (\(text))")
+        }
+    }
+
+    @Test("a retry does not change the row: attempts and attempt time are not in its equality")
+    func theRowDoesNotChurnAcrossAttempts() {
+        let first = offlineRows(
+            ["atlas-id": refusal(attempts: 40, lastAttemptAt: t0.addingTimeInterval(120))],
+            now: t0.addingTimeInterval(121))
+        let next = offlineRows(
+            ["atlas-id": refusal(attempts: 41, lastAttemptAt: t0.addingTimeInterval(121.5))],
+            now: t0.addingTimeInterval(122))
+        #expect(first == next)
+        // A different reason is a different row.
+        let timedOut = PeerDialFailure(
+            reason: .timedOut, endpoint: "lan 192.168.1.5:43763", firstFailureAt: t0.addingTimeInterval(1),
+            lastAttemptAt: t0.addingTimeInterval(121))
+        #expect(offlineRows(["atlas-id": timedOut], now: t0.addingTimeInterval(121)) != first)
+    }
+
+    @Test("no recorded error keeps the plain offline text; the grace window never names one")
+    func withoutAFailureTheRowIsUnchanged() throws {
+        let plain = try #require(offlineRows([:], now: t0.addingTimeInterval(120)).first)
+        #expect(plain.unreachable == nil)
+        #expect(plain.offlineText()
+            == "atlas is offline — its chats will appear when it reconnects")
+        let reconnecting = try #require(offlineRows(
+            ["atlas-id": refusal(attempts: 3, lastAttemptAt: t0.addingTimeInterval(5))],
+            now: t0.addingTimeInterval(5)).first)
+        #expect(reconnecting.state == .reconnecting)
+        #expect(reconnecting.unreachable == nil)
+    }
+
+    @Test("a last attempt long ago no longer reads as retrying")
+    func staleAttemptIsNotRetrying() throws {
+        let now = t0.addingTimeInterval(1000)
+        let row = try #require(offlineRows(
+            ["atlas-id": refusal(attempts: 9, lastAttemptAt: t0.addingTimeInterval(10))],
+            now: now).first)
+        #expect(row.unreachable?.retrying == false)
+        #expect(row.unreachable?.detail == "connection refused")
+    }
+
+    @Test("update-required rows come only from entries proven on a live connection")
+    func updateRequiredNeedsAProvenConnection() {
+        func entry(_ id: String, _ link: HydrangeaProjectionConnectivity) -> NucleicUpdateRequiredEntry {
+            NucleicUpdateRequiredEntry(
+                hostID: id, hostLabel: id, connectivity: link, reason: .missingProductFacet)
+        }
+        let projection = NucleicProjection(
+            revision: 1, localHostID: local, hosts: [], projects: [], sessionRows: [],
+            workerTrees: [:], supervisorRollups: [:], presentedApprovalsBySession: [:],
+            openSessions: [:],
+            updateRequiredEntries: [
+                entry("old-mac", .connected(transport: .lan)),
+                entry("atlas", .disconnected),
+                entry("studio", .connecting),
+            ],
+            diagnostics: [])
+        let snapshot = SidebarPresentationSnapshot(
+            projects: [], pools: { _ in ([], []) }, recents: [], recentCount: 0,
+            projection: projection, localHostID: local, resolveProject: { _ in nil },
+            arrivedByResuscitation: { _ in false })
+        #expect(snapshot.updateRequired.map(\.hostID) == ["old-mac"])
     }
 }

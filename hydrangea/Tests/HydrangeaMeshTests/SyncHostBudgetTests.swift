@@ -368,6 +368,198 @@ import HydrangeaTestSupport
     }
 }
 
+// MARK: - A pause that makes no progress (atlas, 2026-10-28)
+
+/// A connection whose bulk streams stay paused below the 128 MiB limit while its transport writes
+/// nothing is closed after the no-progress deadline (an injected clock here), and every close,
+/// however many times it is asked for, gives the device's bytes back once.
+extension SyncHostBudgetTests {
+    /// The backpressure clock a test moves by hand.
+    private final class ManualClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private let start = ContinuousClock.now
+        private var offset: Duration = .zero
+        func now() -> ContinuousClock.Instant { lock.withLock { start.advanced(by: offset) } }
+        func advance(by duration: Duration) { lock.withLock { offset += duration } }
+    }
+
+    private actor EndedDevices {
+        private(set) var ended: [String] = []
+        func note(_ deviceID: String) { ended.append(deviceID) }
+    }
+
+    /// `connect`, with a 64 KiB high-water mark and the injected clock.
+    private func connectPausable(
+        host: SyncHost, bridge: any SyncHostBridge, identity: DeviceIdentity,
+        store: any PairedDeviceStore, budget: OutboundByteBudget, deviceID: String,
+        clock: ManualClock, clientIdentity: DeviceIdentity = DeviceIdentity()
+    ) async -> Peer {
+        let payload = await host.beginPairing()
+        let (clientCh, serverCh) = MemoryChannel.pair(transport: .lan)
+        let channel = AccountedChannel(serverCh)
+        let handler = ConnectionHandler(
+            connection: channel, bridge: bridge, identity: identity, store: store, host: host,
+            bulkHighWater: 64 * 1024, budget: budget,
+            bulkNoProgressDeadline: .seconds(120), now: { clock.now() })
+        Task { await handler.run() }
+        let client = SyncClient(
+            channel: clientCh, identity: clientIdentity, hostStaticKey: payload.hostStaticKey,
+            mode: .pair(secret: payload.pairingSecret), deviceID: deviceID, deviceLabel: deviceID,
+            scopeClaim: .control)
+        let recorder = EventRecorder()
+        await recorder.consume(client.start())
+        _ = await recorder.waitFor { if case .ready = $0 { return true } else { return false } }
+        return Peer(client: client, channel: channel, handler: handler, recorder: recorder)
+    }
+
+    @Test func aPauseThatWritesNothingClosesAfterTheNoProgressDeadline() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 64 * Self.mebibyte, peerLimit: 32 * Self.mebibyte,
+            processHeadroom: 0, peerHeadroom: 0)
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let bridge = FakeSyncBridge(sessions: [])
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let ended = EndedDevices()
+        await host.setPeerConnectionsEndedHandler { await ended.note($0) }
+        let clock = ManualClock()
+        let peer = await connectPausable(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "atlas", clock: clock)
+
+        // The peer stops reading: 200 KiB queue past the 64 KiB mark and bulk streams pause, far
+        // below the 128 MiB limit the stall rule watches.
+        peer.channel.holdsWrites(true)
+        await bridge.push(.sessionUpdated(summary("u0", titleBytes: 200 * 1024)))
+        _ = await peer.recorder.waitFor(Self.isUpdate("u0"))
+        let paused = await poll { await peer.handler.backlogDiagnostics().bulkPaused ? [true] : [] }
+        #expect(paused.first == true)
+        let lane = Task { await peer.handler.waitForOutboundCapacity() }
+        #expect((budget.snapshot().peer("atlas")?.charged ?? 0) > 200 * 1024)
+
+        // Short of the deadline the connection stays, its oldest byte aging.
+        clock.advance(by: .seconds(119))
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(!peer.channel.isClosed)
+        let aging = await peer.handler.backlogDiagnostics()
+        #expect((aging.oldestQueuedAgeMs ?? 0) >= 119_000)
+        #expect(aging.device == "atlas")
+
+        // Past it the next watch tick closes it: one line, the pause's waiter let go, every byte
+        // back and the device gone from the host.
+        clock.advance(by: .seconds(2))
+        let shed = await poll { peer.channel.isClosed ? [true] : [] }
+        #expect(shed.first == true)
+        let line = try #require(await peer.handler.lastShedLine)
+        #expect(line.contains("no progress"))
+        #expect(await lane.value == false)
+        let drained = await poll { budget.snapshot().processCharged == 0 ? [true] : [] }
+        #expect(drained.first == true)
+        #expect(budget.snapshot().peer("atlas")?.charged ?? 0 == 0)
+        #expect(await host.connectedDeviceIDs().isEmpty)
+        #expect(await host.hasConnection(deviceID: "atlas") == false)
+        let reported = await poll { await ended.ended }
+        #expect(reported == ["atlas"])
+
+        await peer.client.disconnect()
+        await host.stop()
+    }
+
+    @Test func aDrainingPauseIsNotClosedForNoProgress() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 64 * Self.mebibyte, peerLimit: 32 * Self.mebibyte,
+            processHeadroom: 0, peerHeadroom: 0)
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let bridge = FakeSyncBridge(sessions: [])
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let clock = ManualClock()
+        let peer = await connectPausable(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "slow", clock: clock)
+
+        peer.channel.holdsWrites(true)
+        for index in 0..<3 {
+            await bridge.push(.sessionUpdated(summary("u\(index)", titleBytes: 100 * 1024)))
+        }
+        _ = await peer.recorder.waitFor(Self.isUpdate("u2"))
+        let paused = await poll { await peer.handler.backlogDiagnostics().bulkPaused ? [true] : [] }
+        #expect(paused.first == true)
+
+        // Some of the backlog is written inside every 100 s, though it never gets back to the
+        // low-water mark: the link is slow, not stuck.
+        for index in 3..<6 {
+            clock.advance(by: .seconds(100))
+            peer.channel.settleWrites()
+            await bridge.push(.sessionUpdated(summary("u\(index)", titleBytes: 100 * 1024)))
+            _ = await peer.recorder.waitFor(Self.isUpdate("u\(index)"))
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(!peer.channel.isClosed)
+        }
+        #expect(await peer.handler.lastShedLine == nil)
+
+        await peer.client.disconnect()
+        await host.stop()
+    }
+
+    @Test func closingTwiceReleasesOnceAndReportsTheDeviceOnce() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 64 * Self.mebibyte, peerLimit: 32 * Self.mebibyte,
+            processHeadroom: 0, peerHeadroom: 0)
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let bridge = FakeSyncBridge(sessions: [])
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let ended = EndedDevices()
+        await host.setPeerConnectionsEndedHandler { await ended.note($0) }
+        // One device, two connections (a redial overlapping its old link).
+        let deviceKey = DeviceIdentity()
+        let first = await connect(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "shared", clientIdentity: deviceKey)
+        let second = await connect(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "shared", clientIdentity: deviceKey)
+        first.channel.holdsWrites(true)
+        second.channel.holdsWrites(true)
+        await bridge.push(.sessionUpdated(summary("a", titleBytes: 64 * 1024)))
+        _ = await first.recorder.waitFor(Self.isUpdate("a"))
+        _ = await second.recorder.waitFor(Self.isUpdate("a"))
+        let heldBySecond = try #require(second.channel.outboundBacklogBytes)
+
+        // The first connection closes from two places at once: its bytes go back once, and the
+        // device, still on its second connection, is not reported.
+        async let closeA: Void = first.handler.close()
+        async let closeB: Void = first.handler.close()
+        _ = await (closeA, closeB)
+        await first.handler.close()
+        let remaining = await poll {
+            budget.snapshot().peer("shared")?.charged == heldBySecond ? [true] : []
+        }
+        #expect(remaining.first == true)
+        #expect(await host.hasConnection(deviceID: "shared"))
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(await ended.ended.isEmpty)
+
+        // The last one closes twice: the account is back at zero, not below, and the device is
+        // reported once.
+        await second.handler.close()
+        await second.handler.close()
+        let drained = await poll { budget.snapshot().processCharged == 0 ? [true] : [] }
+        #expect(drained.first == true)
+        #expect(budget.snapshot().processReserved == 0)
+        #expect(await host.hasConnection(deviceID: "shared") == false)
+        let reported = await poll { await ended.ended }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(reported == ["shared"])
+        #expect(await ended.ended == ["shared"])
+
+        await first.client.disconnect()
+        await second.client.disconnect()
+        await host.stop()
+    }
+}
+
 /// Serves transcripts for `fetchTranscript` and nothing else.
 private actor TranscriptBridge: SyncHostBridge {
     static func event(_ sessionID: SessionID, _ seq: UInt64) -> AgentEvent {

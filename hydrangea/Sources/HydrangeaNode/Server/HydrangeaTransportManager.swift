@@ -311,6 +311,12 @@ private final class HydrangeaFailureRecordingListener: SyncListener, @unchecked 
     }
 
     func stop() { listener.stop() }
+
+    /// Passed through unchanged. This wrapper only records why the server's first start failed
+    /// (the commit-time health rows and `allListenersFailed`); a rebind that throws is logged and
+    /// retried by `SyncHost`, and recording it here would mark LAN unavailable with nothing to
+    /// mark it active again once the rebind succeeds.
+    var supervisedLeaves: [SupervisedListenerRoute] { listener.supervisedLeaves }
 }
 
 /// The `blackout(seconds)` fault point (docs/AGENT_EVACUATION.md R19.3), on the connections this
@@ -332,8 +338,10 @@ private final class HydrangeaBlackoutListener: SyncListener, @unchecked Sendable
     private let drills: HydrangeaDrillController
     private let lock = NSLock()
     private var accepted: [Accepted] = []
-    private var forwarding: Task<Void, Never>?
-    private var forwarded: AsyncStream<any FrameChannel>.Continuation?
+    /// One forwarding per upstream: the stream `start` filters, plus one per supervised leaf the
+    /// host rebound, so a drill sees the rebound listener's connections too. Each removes itself
+    /// when its upstream ends.
+    private var forwardings: [UUID: (Task<Void, Never>, AsyncStream<any FrameChannel>.Continuation)] = [:]
     private var stopObserving: (@Sendable () -> Void)?
 
     init(wrapping inner: any SyncListener, drills: HydrangeaDrillController) {
@@ -343,10 +351,41 @@ private final class HydrangeaBlackoutListener: SyncListener, @unchecked Sendable
 
     func start() throws -> AsyncStream<any FrameChannel> {
         let upstream = try inner.start()
-        let (stream, continuation) = AsyncStream<any FrameChannel>.makeStream()
         let observation = drills.observeFaults { [weak self] fault in
             if case .blackout = fault { self?.dropAll() }
         }
+        lock.withLock { stopObserving = observation }
+        return filtered(upstream)
+    }
+
+    func stop() {
+        let (forwarding, observation) = lock.withLock {
+            defer { forwardings = [:]; stopObserving = nil; accepted = [] }
+            return (Array(forwardings.values), stopObserving)
+        }
+        observation?()
+        inner.stop()
+        for (task, continuation) in forwarding {
+            task.cancel()
+            continuation.finish()
+        }
+    }
+
+    /// A rebound leaf's fresh stream goes through the same blackout filter as the original.
+    var supervisedLeaves: [SupervisedListenerRoute] {
+        inner.supervisedLeaves.map { route in
+            SupervisedListenerRoute(leaf: route.leaf) { [weak self] in
+                let upstream = try route.restart()
+                return self?.filtered(upstream) ?? upstream
+            }
+        }
+    }
+
+    private func filtered(
+        _ upstream: AsyncStream<any FrameChannel>
+    ) -> AsyncStream<any FrameChannel> {
+        let (stream, continuation) = AsyncStream<any FrameChannel>.makeStream()
+        let id = UUID()
         let task = Task { [weak self] in
             for await channel in upstream {
                 guard let self else { break }
@@ -358,24 +397,10 @@ private final class HydrangeaBlackoutListener: SyncListener, @unchecked Sendable
                 }
             }
             continuation.finish()
+            self?.lock.withLock { _ = self?.forwardings.removeValue(forKey: id) }
         }
-        lock.withLock {
-            forwarding = task
-            forwarded = continuation
-            stopObserving = observation
-        }
+        lock.withLock { forwardings[id] = (task, continuation) }
         return stream
-    }
-
-    func stop() {
-        let (task, continuation, observation) = lock.withLock {
-            defer { forwarding = nil; forwarded = nil; stopObserving = nil; accepted = [] }
-            return (forwarding, forwarded, stopObserving)
-        }
-        observation?()
-        inner.stop()
-        task?.cancel()
-        continuation?.finish()
     }
 
     private func track(_ channel: any FrameChannel) {
@@ -742,6 +767,44 @@ final class HydrangeaTransportManager: @unchecked Sendable {
                 message: value.message,
                 loginURL: value.loginURL,
                 changedAt: now)
+        }
+    }
+
+    /// The host rebound a dead LAN listener (SyncHost supervision, atlas 2026-10-28). It may hold
+    /// a different port now, so every subscriber republishes `localAddresses` and the rendezvous
+    /// record; this also marks LAN active again, so the republished set includes it.
+    func lanListenerRestarted(port: UInt16?) {
+        if selectedTransports.contains(.lan) {
+            runtimeState.set(.lan, state: .active, message: nil, loginURL: nil)
+        }
+        listenerRestartSubscribers.yield(port)
+    }
+
+    /// One stream per subscriber: each yields the rebound port (nil while a Network.framework
+    /// `.any` bind is not ready yet) after every listener restart.
+    var listenerRestarts: AsyncStream<UInt16?> { listenerRestartSubscribers.subscribe() }
+
+    private let listenerRestartSubscribers = ListenerRestartSubscribers()
+
+    private final class ListenerRestartSubscribers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuations: [UUID: AsyncStream<UInt16?>.Continuation] = [:]
+
+        func subscribe() -> AsyncStream<UInt16?> {
+            let (stream, continuation) = AsyncStream<UInt16?>.makeStream(
+                bufferingPolicy: .bufferingNewest(1))
+            let id = UUID()
+            continuation.onTermination = { [weak self] _ in
+                self?.lock.withLock { _ = self?.continuations.removeValue(forKey: id) }
+            }
+            lock.withLock { continuations[id] = continuation }
+            return stream
+        }
+
+        func yield(_ port: UInt16?) {
+            for continuation in lock.withLock({ Array(continuations.values) }) {
+                continuation.yield(port)
+            }
         }
     }
 

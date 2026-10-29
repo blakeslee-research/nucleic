@@ -387,6 +387,14 @@ extension HydrangeaNode {
         await client.runtime.setLaneFrameHandler { [weak self] frame, deviceID in
             await self?.laneService?.receive(frame, from: deviceID)
         }
+        // Lane outboxes ride the device's inbound connections only: they go once its last one
+        // has closed (the sink reporting its connection gone is the first path; this one also
+        // frees the frame a sink still holds). An outbound disconnect alone frees nothing.
+        if let server = committedServer, server.generationID == client.generationID {
+            await server.host.setPeerConnectionsEndedHandler { [weak self] deviceID in
+                await self?.laneService?.peerGone(deviceID)
+            }
+        }
         return client.generationID
     }
 

@@ -468,6 +468,11 @@ extension HydrangeaNode {
                 return
             }
 
+            // A LAN listener the host rebinds after it died may hold a new port: republish.
+            // Installed before the start so no restart can precede it.
+            await host.setListenerRestartHandler { [weak transports] restart in
+                transports?.lanListenerRestarted(port: restart.port)
+            }
             do {
                 try await serverDependencies.hostFactory.startHost(host, transports.listener)
             } catch {
