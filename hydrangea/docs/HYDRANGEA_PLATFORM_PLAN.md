@@ -212,6 +212,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
+| A6 Host hook forwarding across the mesh (Top Shelf parity) | M | planned (2026-10-30; needs `AgentHookPassthrough`, on dev 2026-10-29) |
 
 **A1 `HydrangeaRuntime` port.** Move the `AgentBackend` protocol (`Sources/NucleicCore/Backend.swift`),
 `RunSpec`, `ResumeSpec`, `BackendCapabilities` and the `AgentEvent` vocabulary into a new SDK
@@ -498,6 +499,18 @@ mapping and what is unverified (`ask`+`updatedInput`, a real model on an empty c
 destination sqlite `rollout_path`) are in
 [HYDRANGEA_RUNTIME_PORT.md §4.6](HYDRANGEA_RUNTIME_PORT.md#46-a5-resumeatspec-2026-10-13). B2 turns
 the flags on after a real-CLI Darwin end-to-end.
+
+**A6 Host hook forwarding across the mesh (Top Shelf parity).** *Planned 2026-10-30.* Depends on
+`AgentHookPassthrough` (on dev 2026-10-29), which relays a sandboxed session's hook events only to the
+Mac hosting its container. Forward them to the session's watcher Mac (`hydrangeaOriginDeviceID`, the Mac
+it was dispatched from), which runs its own user hooks under its existing runner and stand-in, so Top
+Shelf on that Mac shows the session wherever it runs. Transport: an `org.hydrangea.agent.hook` live view
+the watcher opens on each peer advertising `canServeAgentHooks`, with its own corpus and no new
+protocol-abi kind (the C5 precedent); observational, dropped with a count when the watcher is
+  unreachable, never touching the serving permit or persistence gates. About 6 days. Open decisions: run
+  on the owner only (recommended) or on both Macs; include Codex events in the first slice; watcher = the
+  origin Mac only or every Mac of the account with the toggle on; whether the capability joins the fleet
+  gate summary. Design: `hydrangea/docs/HYDRANGEA_HOOK_FORWARDING_A6_PLAN.md`.
 
 ---
 
