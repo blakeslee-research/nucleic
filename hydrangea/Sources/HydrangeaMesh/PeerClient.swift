@@ -229,7 +229,11 @@ public actor PeerClient {
                 // C3 §3.3: this build decodes the `trace` stream kind, and the node that dials
                 // through this client routes every `trace` head into its `hydrangea-trace/` root
                 // (never the main root's `heads.json`), so peers may send us trace heads.
-                canServeHydrangeaTrace: true)
+                canServeHydrangeaTrace: true,
+                // `fetchHydrangeaHeadsReply` reassembles a paged heads reply, so a host may send
+                // a snapshot over the frame cap in pages instead of answering it with an empty
+                // reply, as it does a client that cannot page.
+                canPageHydrangeaHeads: true)
         }
     }
 
@@ -444,9 +448,28 @@ public actor PeerClient {
     private var fetchSinks: [String: (deviceID: String,
                                       continuation: AsyncStream<TranscriptFetchUpdate>.Continuation)] = [:]
     /// In-flight Hydrangea head fetches (HYDRANGEA_SHARDING §8.1-8.2), keyed by requestID — one
-    /// idempotent `hydrangeaHeads` reply settles each.
+    /// idempotent `hydrangeaHeads` reply settles each. Callers asking for the same peer and scope
+    /// meanwhile join the fetch (`waiters`, keyed by a per-caller id) rather than send their own:
+    /// a host serves one heads stream per scope per connection, so a second request would
+    /// supersede the first one's stream.
     private var hydrangeaHeadSinks: [String: (deviceID: String,
-                                           continuation: CheckedContinuation<HydrangeaHeadsReply?, Never>)] = [:]
+        waiters: [Int: CheckedContinuation<HydrangeaHeadsReply?, Never>])] = [:]
+    /// The fetch each waiting caller joined, by caller id (for that caller's cancellation).
+    private var hydrangeaHeadWaiterFetch: [Int: String] = [:]
+    private var hydrangeaHeadWaiterSeq = 0
+    /// The deadline watcher of each in-flight heads fetch, cancelled when the fetch settles.
+    private var hydrangeaHeadWatchers: [String: Task<Void, Never>] = [:]
+    /// The wire dialect each live connection negotiated, which sizes a paged reply's pages.
+    private var peerWireDialects: [String: HydrangeaWireDialect] = [:]
+    /// The pages of a paged heads reply received so far, keyed by requestID (only while a fetch
+    /// is in flight). Nothing in here reaches the caller until the last page lands: a drop, a
+    /// refusal or a stall discards it with the sink.
+    private var hydrangeaHeadAssemblies: [String: HydrangeaHeadsAssembly] = [:]
+    /// How long a heads fetch may go without its reply or next page before it settles as nil
+    /// (an unreachable holder). Pages arrive back to back, so a minute of silence on a live
+    /// connection means the reply is not coming, and nothing else ends the wait: pings keep the
+    /// connection up, and `reconcile` awaits the fetch without a deadline of its own.
+    static let hydrangeaHeadsPageDeadline: Duration = .seconds(60)
     /// In-flight Hydrangea blob (manifest/shard) fetches, keyed by requestID. Every id answers
     /// individually (data or notHeld), so a collector settles when its last id is accounted
     /// for; shard collectors ack each received frame (the §8.3 window's client half).
@@ -828,6 +851,7 @@ public actor PeerClient {
     /// `consume` and lets `manage` rebuild its candidate list — Relay first when available, then
     /// direct fallbacks if that baseline cannot be opened.
     public func networkPathChanged() async {
+        resetRedialBackoff()
         for (deviceID, client) in liveClients {
             switch presence[deviceID]?.transport {
             // A direct (hole-punched) path is interface-pinned like LAN/relay; dropping it
@@ -845,6 +869,7 @@ public actor PeerClient {
     /// runs the normal hello bootstrap; surviving tailnet sessions explicitly pull authoritative
     /// snapshots and send fresh cast cursors so the peer replays every retained gap.
     public func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
+        resetRedialBackoff()
         if reconnectStaleTransports { await networkPathChanged() }
         let clients = liveClients
         for (deviceID, client) in clients {
@@ -981,23 +1006,172 @@ public actor PeerClient {
     /// The full reply, including the receiver's durable applied-pin proofs. Existing replication
     /// callers intentionally keep using `fetchHydrangeaHeads`; placement can opt into this richer
     /// view without changing the wire request or response.
+    ///
+    /// Single-flight per (peer, scope): a caller arriving while a fetch of the same peer and
+    /// project scope is in flight joins it (one requestID on the wire, one assembly) and gets the
+    /// same reply. Overlapping reconciles and the trace pass otherwise each sent a request, and
+    /// the host's newer request for a scope supersedes the older one's stream, so none finished.
     public func fetchHydrangeaHeadsReply(
         projectUUID: UUID?, from deviceID: String
     ) async -> HydrangeaHeadsReply? {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
-        let requestID = UUID().uuidString
+        hydrangeaHeadWaiterSeq += 1
+        let waiterID = hydrangeaHeadWaiterSeq
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                hydrangeaHeadSinks[requestID] = (deviceID, continuation)
+                if let joined = hydrangeaHeadSinks.first(where: { requestID, sink in
+                    sink.deviceID == deviceID
+                        && hydrangeaHeadPushesDuringFetch[requestID]?.projectUUID == projectUUID
+                })?.key {
+                    hydrangeaHeadSinks[joined]?.waiters[waiterID] = continuation
+                    hydrangeaHeadWaiterFetch[waiterID] = joined
+                    return
+                }
+                let requestID = UUID().uuidString
+                hydrangeaHeadSinks[requestID] = (deviceID, [waiterID: continuation])
+                hydrangeaHeadWaiterFetch[waiterID] = requestID
+                hydrangeaHeadAssemblies[requestID] = HydrangeaHeadsAssembly()
+                hydrangeaHeadProgressAt[requestID] = hydrangeaHeadsClock.now()
+                hydrangeaHeadPushesDuringFetch[requestID] = (projectUUID, [])
                 Task {
                     await client.send(.fetchHydrangeaHeads(
                         HydrangeaHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
                 }
+                hydrangeaHeadWatchers[requestID] = watchHydrangeaHeadFetch(requestID)
             }
         } onCancel: {
-            Task { await self.cancelHydrangeaHeadFetch(requestID) }
+            Task { await self.cancelHydrangeaHeadWaiter(waiterID) }
         }
+    }
+
+    /// One caller stopped waiting: it gets nil, and the fetch is abandoned only when no other
+    /// caller is still waiting on it.
+    private func cancelHydrangeaHeadWaiter(_ waiterID: Int) {
+        guard let requestID = hydrangeaHeadWaiterFetch.removeValue(forKey: waiterID),
+              let continuation = hydrangeaHeadSinks[requestID]?.waiters.removeValue(forKey: waiterID)
+        else { return }
+        continuation.resume(returning: nil)
+        if hydrangeaHeadSinks[requestID]?.waiters.isEmpty == true {
+            cancelHydrangeaHeadFetch(requestID)
+        }
+    }
+
+    /// Starts the watcher that settles a heads fetch as nil once `hydrangeaHeadsPageDeadline` has
+    /// passed since its request or its latest page, whichever is later (an inactivity deadline: a
+    /// slow but steady paged reply is never cut off). It ends as soon as the fetch settles any
+    /// other way (settling cancels it), and holds the client only while it looks, never while it
+    /// sleeps.
+    private func watchHydrangeaHeadFetch(_ requestID: String) -> Task<Void, Never> {
+        let clock = hydrangeaHeadsClock
+        return Task { [weak self] in
+            var woke = false
+            while !Task.isCancelled {
+                guard let wait = await self?.hydrangeaHeadWatchWait(requestID, woke: woke)
+                else { return }
+                await clock.sleep(wait)
+                woke = true
+            }
+        }
+    }
+
+    /// How long the watcher sleeps before looking again; nil once the fetch has settled (or this
+    /// look found it past its deadline and settled it).
+    private func hydrangeaHeadWatchWait(_ requestID: String, woke: Bool) -> Duration? {
+        if woke { hydrangeaHeadsWatchTicks += 1 }
+        guard hydrangeaHeadSinks[requestID] != nil, let since = hydrangeaHeadProgressAt[requestID]
+        else { return nil }
+        let idle = since.duration(to: hydrangeaHeadsClock.now())
+        if idle >= Self.hydrangeaHeadsPageDeadline {
+            cancelHydrangeaHeadFetch(requestID)
+            return nil
+        }
+        return min(Self.hydrangeaHeadsPageDeadline - idle, hydrangeaHeadsClock.tick)
+    }
+
+    /// The clock the heads page deadline reads, and the longest its watcher sleeps between looks
+    /// (the deadline itself in production, so a watcher wakes about once a minute). Tests inject a
+    /// manual clock and a short tick.
+    struct HydrangeaHeadsClock: Sendable {
+        var now: @Sendable () -> ContinuousClock.Instant = { .now }
+        var tick: Duration = PeerClient.hydrangeaHeadsPageDeadline
+        var sleep: @Sendable (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+    }
+
+    private var hydrangeaHeadsClock = HydrangeaHeadsClock()
+    /// When each in-flight heads fetch was sent or last received a page.
+    private var hydrangeaHeadProgressAt: [String: ContinuousClock.Instant] = [:]
+    /// How many times a heads watcher woke to look. Read by tests as a barrier.
+    private(set) var hydrangeaHeadsWatchTicks = 0
+    /// Peers already logged for a heads reply past the assembly bounds (logged once per peer).
+    private var hydrangeaHeadsOverBoundLogged: Set<String> = []
+
+    func setHydrangeaHeadsClock(_ clock: HydrangeaHeadsClock) { hydrangeaHeadsClock = clock }
+
+    /// Heads the peer pushed (`hydrangeaHeadAdvanced`) while each heads fetch was in flight, with
+    /// the fetch's project scope. The host builds its snapshot once, then sends it page by page,
+    /// so a head pushed meanwhile can be newer than the snapshot's; the completed reply folds it
+    /// in (`HydrangeaHeadsAssembly.folding`) so applying the reply never regresses it. Heads the
+    /// peer reported before the fetch are not consulted: its full report may lower them.
+    private var hydrangeaHeadPushesDuringFetch:
+        [String: (projectUUID: UUID?, heads: [HydrangeaHead])] = [:]
+
+    private func noteHeadPushedDuringFetches(_ head: HydrangeaHead, from deviceID: String) {
+        for (requestID, sink) in hydrangeaHeadSinks where sink.deviceID == deviceID {
+            guard var pending = hydrangeaHeadPushesDuringFetch[requestID],
+                pending.projectUUID == nil || pending.projectUUID == head.key.projectUUID
+            else { continue }
+            pending.heads.append(head)
+            hydrangeaHeadPushesDuringFetch[requestID] = pending
+        }
+    }
+
+    /// The requestIDs of the heads fetches in flight. Read by tests.
+    var hydrangeaHeadFetchRequestIDs: [String] { hydrangeaHeadSinks.keys.sorted() }
+    /// How many callers wait on each heads fetch in flight. Read by tests.
+    var hydrangeaHeadFetchWaiterCounts: [String: Int] {
+        hydrangeaHeadSinks.mapValues { $0.waiters.count }
+    }
+    /// The deadline watchers of the heads fetches in flight. Read by tests.
+    var hydrangeaHeadWatcherTasks: [String: Task<Void, Never>] { hydrangeaHeadWatchers }
+
+    /// One `hydrangeaHeads` frame: completes its fetch when it is the last (or only) page,
+    /// otherwise is held until the rest arrive. A page out of order fails the fetch (nil) rather
+    /// than hand the caller a snapshot with a hole in it, and so does a reply past the assembly
+    /// bounds (`HydrangeaHeadsAssembly.maxPages` / `maxBytes`).
+    func receiveHydrangeaHeadsPage(_ reply: HydrangeaHeadsReply) {
+        guard let sink = hydrangeaHeadSinks[reply.requestID] else { return }
+        var assembly = hydrangeaHeadAssemblies[reply.requestID] ?? HydrangeaHeadsAssembly()
+        switch assembly.add(reply, wireDialect: peerWireDialects[sink.deviceID] ?? .v1) {
+        case .incomplete:
+            hydrangeaHeadAssemblies[reply.requestID] = assembly
+            hydrangeaHeadProgressAt[reply.requestID] = hydrangeaHeadsClock.now()
+        case .complete(let whole):
+            let pushed = hydrangeaHeadPushesDuringFetch[reply.requestID]?.heads ?? []
+            settleHydrangeaHeadFetch(
+                reply.requestID, returning: HydrangeaHeadsAssembly.folding(pushed, into: whole))
+        case .invalid:
+            cancelHydrangeaHeadFetch(reply.requestID)
+        case .overBound:
+            if hydrangeaHeadsOverBoundLogged.insert(sink.deviceID).inserted {
+                lifecycleLog(
+                    "peer \(PeerDialFailure.shortID(sink.deviceID)) heads reply is past the "
+                        + "assembly bounds (\(HydrangeaHeadsAssembly.maxPages) pages, "
+                        + "\(HydrangeaHeadsAssembly.maxBytes) bytes): treating the peer as an "
+                        + "unreachable holder")
+            }
+            cancelHydrangeaHeadFetch(reply.requestID)
+        }
+    }
+
+    /// A host's whole-request refusal (`hydrangeaManifestUnavailable` with no id) answering a
+    /// heads fetch: the host could not send the snapshot (a format it cannot serve, or one over
+    /// the frame cap). Settles the fetch nil, which the coordinator treats as an unreachable
+    /// holder. Returns false when `requestID` is not a heads fetch (it is a blob fetch's).
+    private func refuseHydrangeaHeadFetch(_ requestID: String) -> Bool {
+        guard hydrangeaHeadSinks[requestID] != nil else { return false }
+        cancelHydrangeaHeadFetch(requestID)
+        return true
     }
 
     /// Fetch manifest ciphertexts by id. Returns what the peer served (verified downstream by
@@ -1076,8 +1250,23 @@ public actor PeerClient {
     }
 
     private func cancelHydrangeaHeadFetch(_ requestID: String) {
+        settleHydrangeaHeadFetch(requestID, returning: nil)
+    }
+
+    /// Ends a heads fetch: forgets its state, cancels its watcher, and hands every caller waiting
+    /// on it `reply`.
+    private func settleHydrangeaHeadFetch(
+        _ requestID: String, returning reply: HydrangeaHeadsReply?
+    ) {
+        hydrangeaHeadAssemblies[requestID] = nil
+        hydrangeaHeadProgressAt[requestID] = nil
+        hydrangeaHeadPushesDuringFetch[requestID] = nil
+        hydrangeaHeadWatchers.removeValue(forKey: requestID)?.cancel()
         guard let sink = hydrangeaHeadSinks.removeValue(forKey: requestID) else { return }
-        sink.continuation.resume(returning: nil)
+        for (waiterID, continuation) in sink.waiters {
+            hydrangeaHeadWaiterFetch[waiterID] = nil
+            continuation.resume(returning: reply)
+        }
     }
 
     private func cancelHydrangeaBlobFetch(_ requestID: String) {
@@ -1559,6 +1748,9 @@ public actor PeerClient {
     }
 
     private var dialStreaks: [String: DialStreak] = [:]
+    /// When each peer's current outbound session got its welcome; the redial loop reads it once the
+    /// session ends to tell a short session from a stable one (`PeerRedialDamping`).
+    private var sessionReadyAt: [String: ContinuousClock.Instant] = [:]
     private var dialLog: @Sendable (String) -> Void = { message in
         peerDialLogger.notice("\(message, privacy: .public)")
     }
@@ -1630,6 +1822,11 @@ public actor PeerClient {
     /// then Relay. A Relay session still runs the existing post-connect LAN/STUN optimization.
     private func manage(deviceID: String) async {
         var consecutiveFailures = 0
+        // Set while short sessions are being counted as failures, so the damping logs once per
+        // run of them rather than once per redial.
+        var damping = false
+        // The `redialResetEpoch` the counter above was last reset at.
+        var seenResetEpoch = redialResetEpoch
         // When the last live session ended, while its rows are still being held for the redial.
         var heldSince: ContinuousClock.Instant?
         while running, !Task.isCancelled {
@@ -1770,16 +1967,37 @@ public actor PeerClient {
                 }
             }
             if !holding { heldSince = nil }
-            consecutiveFailures = sawSession ? 0 : consecutiveFailures + 1
-            let delay = min(
-                Duration.seconds(Double(max(consecutiveFailures, 1)) * 1.5),
-                config.maxReconnectDelay)
+            let sessionLived = sawSession
+                ? sessionReadyAt.removeValue(forKey: deviceID).map { now - $0 } : nil
+            // A wake or a network change since the last pass: what failed before says nothing
+            // about the new path, so the backoff starts over.
+            if redialResetEpoch != seenResetEpoch {
+                seenResetEpoch = redialResetEpoch
+                consecutiveFailures = 0
+                damping = false
+            }
+            consecutiveFailures = PeerRedialDamping.consecutiveFailures(
+                after: consecutiveFailures, sessionLived: sessionLived)
+            let delay = PeerRedialDamping.delay(
+                consecutiveFailures: consecutiveFailures, cap: config.maxReconnectDelay)
+            if PeerRedialDamping.isShortSession(sessionLived), !damping, let sessionLived {
+                damping = true
+                dialLog(
+                    "peer \(PeerDialFailure.shortID(deviceID)) session ended "
+                        + "\(sessionLived.components.seconds) s after its welcome, under "
+                        + "\(PeerRedialDamping.stableSessionThreshold.components.seconds) s: "
+                        + "counting short sessions as failed dials, next redial in \(delay)")
+            } else if consecutiveFailures == 0 {
+                damping = false
+            }
             // The backoff is unchanged; a retention window that lapses inside it clears the held
             // rows at the window's end rather than at the next redial.
             if holding, let since = heldSince {
                 let remaining = max(config.disconnectRetention - (ContinuousClock.now - since), .zero)
                 if remaining < delay {
-                    try? await Task.sleep(for: remaining)
+                    // Interrupted (a wake, a network change): redial now, rows still held.
+                    guard await redialBackoff(deviceID, remaining, epoch: seenResetEpoch)
+                    else { continue }
                     if Task.isCancelled || !running { return }
                     setPresence(deviceID) {
                         guard !$0.connected else { return }
@@ -1787,12 +2005,44 @@ public actor PeerClient {
                         $0.dashboard = nil
                     }
                     heldSince = nil
-                    try? await Task.sleep(for: delay - remaining)
+                    await redialBackoff(deviceID, delay - remaining, epoch: seenResetEpoch)
                     continue
                 }
             }
-            try? await Task.sleep(for: delay)
+            await redialBackoff(deviceID, delay, epoch: seenResetEpoch)
         }
+    }
+
+    /// Bumped by `networkPathChanged` and `refreshAfterWake`: every redial loop's failure count
+    /// starts over and its backoff sleep ends at once.
+    private var redialResetEpoch = 0
+    /// The backoff sleep each redial loop is in, cancelled by a reset.
+    private var redialSleepers: [String: Task<Void, Never>] = [:]
+
+    /// The peers whose redial loop is in its backoff sleep. Read by tests.
+    var redialBackoffSleeping: [String] { redialSleepers.keys.sorted() }
+
+    private func resetRedialBackoff() {
+        redialResetEpoch += 1
+        for sleeper in redialSleepers.values { sleeper.cancel() }
+        redialSleepers.removeAll()
+    }
+
+    /// Sleeps `duration` unless a reset lands first (or already landed since `epoch`). Returns
+    /// whether the whole duration elapsed.
+    @discardableResult
+    private func redialBackoff(_ deviceID: String, _ duration: Duration, epoch: Int) async -> Bool {
+        guard redialResetEpoch == epoch else { return false }
+        let sleeper = Task<Void, Never> { try? await Task.sleep(for: duration) }
+        redialSleepers[deviceID]?.cancel()
+        redialSleepers[deviceID] = sleeper
+        await withTaskCancellationHandler {
+            await sleeper.value
+        } onCancel: {
+            sleeper.cancel()
+        }
+        if redialSleepers[deviceID] == sleeper { redialSleepers[deviceID] = nil }
+        return redialResetEpoch == epoch
     }
 
     /// Run one established channel to completion. Returns whether a welcome ever arrived —
@@ -1826,9 +2076,12 @@ public actor PeerClient {
                     break eventLoop
                 }
                 becameReady = true
+                sessionReadyAt[deviceID] = ContinuousClock.now
                 noteReconnected(deviceID: deviceID)
                 liveClients[deviceID] = client
                 peerCapabilities[deviceID] = welcome.capabilities
+                peerWireDialects[deviceID] = HydrangeaWireDialect(
+                    protocolVersion: welcome.protocolVersion)
                 if welcome.capabilities.canFollowLanes {
                     await client.setLaneFrameSink { [weak self, weak client] frame in
                         guard let client else { return }
@@ -2133,10 +2386,9 @@ public actor PeerClient {
                 fetchSinks[un.requestID]?.continuation.yield(.unavailable(un))
                 finishFetch(un.requestID)
             case .hydrangeaHeads(let reply):
-                if let sink = hydrangeaHeadSinks.removeValue(forKey: reply.requestID) {
-                    sink.continuation.resume(returning: reply)
-                }
+                receiveHydrangeaHeadsPage(reply)
             case .hydrangeaHeadAdvanced(let head):
+                noteHeadPushedDuringFetches(head, from: deviceID)
                 if let observer = hydrangeaHeadObserver {
                     Task { await observer(head, deviceID) }
                 }
@@ -2155,7 +2407,9 @@ public actor PeerClient {
             case .hydrangeaManifestData(let data):
                 settleHydrangeaBlob(requestID: data.requestID, id: data.id, blob: data.blob, on: nil)
             case .hydrangeaManifestUnavailable(let un):
-                settleHydrangeaBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
+                if un.id != nil || !refuseHydrangeaHeadFetch(un.requestID) {
+                    settleHydrangeaBlob(requestID: un.requestID, id: un.id, blob: nil, on: nil)
+                }
             case .hydrangeaShardData(let data):
                 settleHydrangeaBlob(
                     requestID: data.requestID, id: data.id, blob: data.blob,
@@ -2219,9 +2473,9 @@ public actor PeerClient {
         }
         // In-flight Hydrangea fetches likewise settle now (with whatever landed) so the sync
         // coordinator falls through to the next holder instead of hanging on a dead wire.
+        // Partial pages die with the wire.
         for (requestID, sink) in hydrangeaHeadSinks where sink.deviceID == deviceID {
-            hydrangeaHeadSinks[requestID] = nil
-            sink.continuation.resume(returning: nil)
+            settleHydrangeaHeadFetch(requestID, returning: nil)
         }
         for (requestID, collector) in hydrangeaBlobSinks where collector.deviceID == deviceID {
             hydrangeaBlobSinks[requestID] = nil
@@ -2652,4 +2906,133 @@ public struct PeerClientTransferChannel: TransferChannel {
 
     public func send(_ msg: ClientMsg) async { await peerClient.sendTransfer(msg, to: deviceID) }
     public func replies() -> AsyncStream<TransferReply> { stream }
+}
+
+// MARK: - Paged heads
+
+/// The pages of one paged `hydrangeaHeads` reply, folded in order. The caller sees the union only
+/// once the last page lands; until then nothing of it is applied anywhere, so a fetch that ends
+/// early (a drop, a refusal, a stall) leaves the requester's view exactly as it was.
+struct HydrangeaHeadsAssembly {
+    enum Outcome: Equatable {
+        /// More pages are due.
+        case incomplete
+        /// The whole snapshot, as one unpaged reply.
+        case complete(HydrangeaHeadsReply)
+        /// A page out of order or disagreeing on the count: the snapshot cannot be trusted.
+        case invalid
+        /// More pages, or more bytes, than any honest snapshot needs (`maxPages`, `maxBytes`):
+        /// nothing more of it is held.
+        case overBound
+    }
+
+    /// `reply` with `pushes` (heads the peer pushed while the fetch was in flight, in arrival
+    /// order) folded in monotonically by (ownerGeneration, snapshotSeq): a pushed head newer than
+    /// the snapshot's for its key replaces it, one for a key the snapshot lacks is added only when
+    /// the snapshot carries heads for that key's project (otherwise the push may predate the host
+    /// evicting the project, and the full report's omission is the newer truth), an older one
+    /// changes nothing, and one at the snapshot's position with another manifest rides along
+    /// beside it, so the coordinator still sees that conflict.
+    static func folding(
+        _ pushes: [HydrangeaHead], into reply: HydrangeaHeadsReply
+    ) -> HydrangeaHeadsReply {
+        guard !pushes.isEmpty else { return reply }
+        func position(_ head: HydrangeaHead) -> (UInt64, UInt64) {
+            (head.ownerGeneration, head.snapshotSeq)
+        }
+        let snapshotProjects = Set(reply.heads.map(\.key.projectUUID))
+        var heads = reply.heads
+        var indices: [HydrangeaStoredHeadKey: [Int]] = [:]
+        for (index, head) in heads.enumerated() {
+            indices[HydrangeaStoredHeadKey(head: head), default: []].append(index)
+        }
+        var replaced = Set<Int>()
+        for push in pushes {
+            let key = HydrangeaStoredHeadKey(head: push)
+            let current = (indices[key] ?? []).filter { !replaced.contains($0) }
+            guard let newest = current.map({ position(heads[$0]) }).max(by: { $0 < $1 }) else {
+                guard snapshotProjects.contains(push.key.projectUUID) else { continue }
+                indices[key] = [heads.count]
+                heads.append(push)
+                continue
+            }
+            if position(push) > newest {
+                replaced.formUnion(current)
+                indices[key] = [heads.count]
+                heads.append(push)
+            } else if position(push) == newest,
+                !current.contains(where: { heads[$0].manifestID == push.manifestID })
+            {
+                indices[key, default: []].append(heads.count)
+                heads.append(push)
+            }
+        }
+        return HydrangeaHeadsReply(
+            requestID: reply.requestID,
+            heads: heads.enumerated().filter { !replaced.contains($0.offset) }.map(\.element),
+            appliedProjectPins: reply.appliedProjectPins)
+    }
+
+    /// 64 pages of under 1 MiB each: about four times build 1025's 17.56 MB snapshot. A host
+    /// stops at the same bound (`ConnectionHandler.exceedsHydrangeaHeadsBound`), with sizes
+    /// measured by the encoder of the connection's wire dialect on both sides.
+    static let maxPages = 64
+    static let maxBytes = 64 * 1024 * 1024
+
+    private var heads: [HydrangeaHead] = []
+    private var appliedProjectPins: [HydrangeaAppliedProjectPin] = []
+    private var pageCount: Int?
+    private(set) var pagesReceived = 0
+    private(set) var bytesReceived = 0
+
+    /// `size` is the page's encoded size; nil measures it with the encoder of `wireDialect`, the
+    /// connection's (paged replies only: an unpaged reply is one frame, already under the frame
+    /// cap).
+    mutating func add(
+        _ page: HydrangeaHeadsReply, size: Int? = nil, wireDialect: HydrangeaWireDialect = .v1
+    ) -> Outcome {
+        guard page.pageIndex == pagesReceived, pageCount == nil || pageCount == page.pageCount
+        else { return .invalid }
+        guard page.pageCount <= Self.maxPages else { return .overBound }
+        if page.pageCount > 1 {
+            bytesReceived += size
+                ?? ((try? CBOREncoder(wireDialect: wireDialect).encode(page).count) ?? Self.maxBytes)
+            guard bytesReceived <= Self.maxBytes else { return .overBound }
+        }
+        pageCount = page.pageCount
+        pagesReceived += 1
+        heads += page.heads
+        appliedProjectPins += page.appliedProjectPins
+        guard page.isLastPage else { return .incomplete }
+        return .complete(HydrangeaHeadsReply(
+            requestID: page.requestID, heads: heads, appliedProjectPins: appliedProjectPins))
+    }
+}
+
+// MARK: - Redial damping
+
+/// The redial loop's backoff counter. A session that ends within `stableSessionThreshold` of its
+/// welcome counts as a failure, not a success: a host that closes every connection seconds in
+/// (build 1025: a reply over the frame cap reset each link 1-6 s after the welcome) otherwise
+/// reset the counter on every cycle and was redialed every 1.5 s forever. The delay stays linear
+/// (1.5 s per failure) under `Config.maxReconnectDelay`.
+enum PeerRedialDamping {
+    static let stableSessionThreshold: Duration = .seconds(30)
+    static let delayStep: Double = 1.5
+
+    /// The counter after one pass of the loop. `sessionLived` is how long the session lasted
+    /// after its welcome; nil when the pass produced no session at all.
+    static func consecutiveFailures(after previous: Int, sessionLived: Duration?) -> Int {
+        guard let sessionLived, sessionLived >= stableSessionThreshold else { return previous + 1 }
+        return 0
+    }
+
+    static func delay(consecutiveFailures: Int, cap: Duration) -> Duration {
+        min(Duration.seconds(Double(max(consecutiveFailures, 1)) * delayStep), cap)
+    }
+
+    /// Whether this pass ended a session too short to count (the case worth one log line).
+    static func isShortSession(_ sessionLived: Duration?) -> Bool {
+        sessionLived.map { $0 < stableSessionThreshold } ?? false
+    }
 }

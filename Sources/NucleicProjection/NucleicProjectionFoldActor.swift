@@ -350,6 +350,9 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
         public var snapshot: Duration?
         public var fold: Duration?
         public var publish: Duration?
+        /// The part of `publish` spent deriving the sidebar's presentation (main actor); `nil` when
+        /// the fold was not published, so nothing was derived.
+        public var derive: Duration?
         public var foldedOnMainThread: Bool
         public var pendingAge: Duration?
         public var coalesced: Int
@@ -357,7 +360,8 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
         public init(
             trigger: NucleicProjectionFoldTrigger, generation: UInt64, disposition: Disposition,
             folded: Bool, queue: Duration?, snapshot: Duration?, fold: Duration?,
-            publish: Duration?, foldedOnMainThread: Bool, pendingAge: Duration?, coalesced: Int
+            publish: Duration?, foldedOnMainThread: Bool, pendingAge: Duration?, coalesced: Int,
+            derive: Duration? = nil
         ) {
             self.trigger = trigger
             self.generation = generation
@@ -367,6 +371,7 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
             self.snapshot = snapshot
             self.fold = fold
             self.publish = publish
+            self.derive = derive
             self.foldedOnMainThread = foldedOnMainThread
             self.pendingAge = pendingAge
             self.coalesced = coalesced
@@ -392,6 +397,14 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
         public var maxFold: Duration = .zero
         public var totalFold: Duration = .zero
         public var maxPendingAge: Duration = .zero
+        /// Main-actor accept time of published folds (`Publication.publish`) and, within it, the
+        /// sidebar derive (`Publication.derive`), with the sample counts the means divide by.
+        public var maxPublish: Duration = .zero
+        public var totalPublish: Duration = .zero
+        public var publishSamples = 0
+        public var maxDerive: Duration = .zero
+        public var totalDerive: Duration = .zero
+        public var deriveSamples = 0
 
         public init() {}
     }
@@ -442,6 +455,16 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
             window.maxFold = max(window.maxFold, fold)
         }
         if let age = publication.pendingAge { window.maxPendingAge = max(window.maxPendingAge, age) }
+        if let publish = publication.publish {
+            window.publishSamples += 1
+            window.totalPublish += publish
+            window.maxPublish = max(window.maxPublish, publish)
+        }
+        if let derive = publication.derive {
+            window.deriveSamples += 1
+            window.totalDerive += derive
+            window.maxDerive = max(window.maxDerive, derive)
+        }
         let current = window
         sink?(.debug) { Self.line(publication, window: current) }
 
@@ -458,7 +481,7 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
         "projection_fold trigger=\(p.trigger.rawValue) generation=\(p.generation) "
             + "disposition=\(p.disposition.rawValue) folded=\(p.folded) "
             + "queue_ms=\(ms(p.queue)) snapshot_ms=\(ms(p.snapshot)) fold_ms=\(ms(p.fold)) "
-            + "publish_ms=\(ms(p.publish)) main_thread=\(p.foldedOnMainThread) "
+            + "publish_ms=\(ms(p.publish)) derive_ms=\(ms(p.derive)) main_thread=\(p.foldedOnMainThread) "
             + "pending_age_ms=\(ms(p.pendingAge)) coalesced=\(p.coalesced) "
             + "window_coalesced=\(window.coalesced) "
             + "skipped=\(window.skipped) stale=\(window.stale) superseded=\(window.superseded)"
@@ -466,12 +489,16 @@ public struct NucleicProjectionFoldTelemetry: Sendable {
 
     public static func summary(_ w: Window, over elapsed: Duration) -> String {
         let meanFold = w.folds > 0 ? w.totalFold / w.folds : .zero
+        let meanPublish = w.publishSamples > 0 ? w.totalPublish / w.publishSamples : .zero
+        let meanDerive = w.deriveSamples > 0 ? w.totalDerive / w.deriveSamples : .zero
         return "projection_fold_summary window_s=\(ms(elapsed) / 1000) requests=\(w.requests) "
             + "immediate=\(w.immediateRequests) coalesced=\(w.coalesced) skipped=\(w.skipped) "
             + "superseded=\(w.superseded) folds=\(w.folds) reuses=\(w.reuses) "
             + "published=\(w.published) stale=\(w.stale) main_thread_folds=\(w.foldsOnMainThread) "
             + "fold_mean_ms=\(ms(meanFold)) fold_max_ms=\(ms(w.maxFold)) "
-            + "pending_age_max_ms=\(ms(w.maxPendingAge))"
+            + "pending_age_max_ms=\(ms(w.maxPendingAge)) "
+            + "publish_mean_ms=\(ms(meanPublish)) publish_max_ms=\(ms(w.maxPublish)) "
+            + "derive_mean_ms=\(ms(meanDerive)) derive_max_ms=\(ms(w.maxDerive))"
     }
 
     static func ms(_ duration: Duration?) -> Int {

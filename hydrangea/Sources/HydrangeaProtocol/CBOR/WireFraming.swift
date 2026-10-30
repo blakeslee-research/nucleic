@@ -48,3 +48,79 @@ public final class FrameAccumulator {
         return frames
     }
 }
+
+// MARK: - Sender-side frame cap
+
+extension WireFraming {
+    /// Above this a sealed frame is worth one log line (kind and size): every reply that ever
+    /// tripped a receiver's `frameTooLarge` crossed it first, so the line names the culprit.
+    public static let largeFrameNoticeSize = 1024 * 1024
+
+    /// A frame the sender refused to seal: its payload would exceed every receiver's
+    /// `maxFrameSize`, and a receiver closes the connection on such a length prefix. Thrown
+    /// before any cipher state moves, so the connection stays usable for the next frame.
+    public struct OutboundFrameTooLarge: Error, Equatable, Sendable {
+        /// The message kind, when the caller named one (log vocabulary only).
+        public let kind: String
+        /// The frame payload the sender would have written, length prefix excluded.
+        public let size: Int
+        public let limit: Int
+
+        public init(kind: String, size: Int, limit: Int = WireFraming.maxFrameSize) {
+            self.kind = kind
+            self.size = size
+            self.limit = limit
+        }
+    }
+}
+
+/// The sender's view of every frame it seals: refuses one over the cap, and turns one over
+/// `largeFrameNoticeSize` into a log line, rate-limited per kind so a fan-out of large frames
+/// logs once per window rather than once per frame. Pure bookkeeping: the caller owns the
+/// logger and the clock.
+public struct OutboundFrameSizeMonitor: Sendable {
+    public static let defaultNoticeInterval: Duration = .seconds(60)
+
+    private let noticeInterval: Duration
+    private var lastNoticeAt: [String: ContinuousClock.Instant] = [:]
+    private var suppressed: [String: Int] = [:]
+
+    public init(noticeInterval: Duration = OutboundFrameSizeMonitor.defaultNoticeInterval) {
+        self.noticeInterval = noticeInterval
+    }
+
+    /// One frame payload of `size` bytes (length prefix excluded). Returns the line to log, if
+    /// any; throws `OutboundFrameTooLarge` when the frame must not be sealed (log that with
+    /// `noteRefusal`).
+    public mutating func admit(
+        kind: String, size: Int, now: ContinuousClock.Instant = .now
+    ) throws -> String? {
+        if size > WireFraming.maxFrameSize {
+            throw WireFraming.OutboundFrameTooLarge(kind: kind, size: size)
+        }
+        guard size > WireFraming.largeFrameNoticeSize else { return nil }
+        return line(key: kind, now: now, "large frame: \(kind) \(size) bytes")
+    }
+
+    /// The line for a frame the sender refused to seal, under the same per-kind rate limit.
+    public mutating func noteRefusal(
+        _ refused: WireFraming.OutboundFrameTooLarge, now: ContinuousClock.Instant = .now
+    ) -> String? {
+        line(
+            key: "refused \(refused.kind)", now: now,
+            "refused to seal \(refused.kind): \(refused.size) bytes is over the "
+                + "\(refused.limit) byte frame cap")
+    }
+
+    private mutating func line(
+        key: String, now: ContinuousClock.Instant, _ text: String
+    ) -> String? {
+        if let last = lastNoticeAt[key], last.duration(to: now) < noticeInterval {
+            suppressed[key, default: 0] += 1
+            return nil
+        }
+        lastNoticeAt[key] = now
+        guard let skipped = suppressed.removeValue(forKey: key), skipped > 0 else { return text }
+        return text + " (\(skipped) more since the last line)"
+    }
+}

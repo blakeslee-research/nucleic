@@ -300,6 +300,27 @@ struct NucleicProjectionFoldActorTests {
         let summary = NucleicProjectionFoldTelemetry.summary(
             NucleicProjectionFoldTelemetry.Window(), over: .seconds(60))
         #expect(summary.contains("window_s=60") && summary.contains("main_thread_folds=0"))
+
+        // The main-actor accept and the sidebar derive inside it are aggregated per window: a
+        // publication without a derive figure (nothing was published) adds to neither mean.
+        var derived = publication
+        derived.derive = .milliseconds(2)
+        #expect(NucleicProjectionFoldTelemetry.line(derived, window: .init()).contains("derive_ms=2"))
+        #expect(line.contains("derive_ms=-1"), "an un-derived publication reads -1")
+        var rolling = NucleicProjectionFoldTelemetry()
+        rolling.record(derived, now: t0)
+        var slower = derived
+        slower.publish = .milliseconds(9)
+        slower.derive = .milliseconds(6)
+        rolling.record(slower, now: t0.advanced(by: .seconds(1)))
+        rolling.record(publication, now: t0.advanced(by: .seconds(2)))
+        let rolled = NucleicProjectionFoldTelemetry.summary(rolling.window, over: .seconds(3))
+        for field in [
+            "publish_mean_ms=5", "publish_max_ms=9", "derive_mean_ms=4", "derive_max_ms=6",
+        ] {
+            #expect(rolled.contains(field), "\(field) missing from \(rolled)")
+        }
+        #expect(summary.contains("derive_max_ms=0") && summary.contains("publish_max_ms=0"))
     }
 
     // MARK: - Liveness: every caller returns

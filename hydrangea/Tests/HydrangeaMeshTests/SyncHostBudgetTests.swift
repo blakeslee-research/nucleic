@@ -625,3 +625,116 @@ private actor TranscriptBridge: SyncHostBridge {
     ) async -> Bool { false }
     func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { _ in } }
 }
+
+// MARK: - A transcript batch over the frame cap (Canary 1025 review)
+
+/// A transcript batch whose frame would be over `WireFraming.maxFrameSize` is never dropped while
+/// the stream moves on: the requester applies batches in arrival order and ignores `batchIndex`,
+/// so a skipped batch followed by `transcriptFetchComplete` would commit a gap. The batch is
+/// halved until each piece fits; one event over the cap ends the stream `transcriptUnavailable`.
+extension SyncHostBudgetTests {
+    private static let overCapSession = SessionID(rawValue: "over-cap-transcript")
+
+    private static func event(_ seq: UInt64, textBytes: Int) -> AgentEvent {
+        AgentEvent(
+            sessionID: overCapSession, seq: seq,
+            at: Date(timeIntervalSince1970: 1_750_000_000 + Double(seq)),
+            backend: .claudeCode, nativeType: nil,
+            kind: .assistantText(TextChunk(
+                messageID: "m\(seq)", text: String(repeating: "x", count: textBytes),
+                isPartial: false)))
+    }
+
+    /// Every transcript reply, in order, up to and including the terminal one.
+    private func transcriptReplies(_ peer: Peer) async -> [SyncClient.Event] {
+        var replies: [SyncClient.Event] = []
+        while true {
+            let reply = await peer.recorder.waitFor { event in
+                switch event {
+                case .transcriptChunk, .transcriptFetchComplete, .transcriptUnavailable: true
+                default: false
+                }
+            }
+            replies.append(reply)
+            switch reply {
+            case .transcriptFetchComplete, .transcriptUnavailable: return replies
+            default: continue
+            }
+        }
+    }
+
+    @Test func anOverCapTranscriptBatchIsBisectedNeverSkipped() async throws {
+        let budget = OutboundByteBudget()
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        // Four events of 5 MiB: one 500-event batch would be a 20 MiB frame.
+        let events = (1...4).map { Self.event(UInt64($0), textBytes: 5 * Self.mebibyte) }
+        let bridge = TranscriptBridge(transcripts: [Self.overCapSession: events])
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let peer = await connect(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "atlas")
+
+        await peer.client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "big", sessionID: Self.overCapSession, afterSeq: 0)))
+        let replies = await transcriptReplies(peer)
+
+        var seqs: [[UInt64]] = []
+        for reply in replies {
+            switch reply {
+            case .transcriptChunk(let chunk): seqs.append(chunk.events.map(\.seq))
+            case .transcriptFetchComplete(let complete): #expect(complete.throughSeq == 4)
+            default: Issue.record("unexpected \(reply)")
+            }
+        }
+        #expect(seqs == [[1, 2], [3, 4]])
+        if case .transcriptFetchComplete = replies.last {} else { Issue.record("no complete") }
+        #expect(await host.connectedDeviceIDs() == ["atlas"])
+
+        await peer.client.disconnect()
+        await host.stop()
+    }
+
+    @Test func aSingleOverCapEventEndsTheStreamUnavailableNeverComplete() async throws {
+        let budget = OutboundByteBudget()
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let events = [
+            Self.event(1, textBytes: 1_024),
+            Self.event(2, textBytes: 1_024),
+            Self.event(3, textBytes: WireFraming.maxFrameSize + 1),
+            Self.event(4, textBytes: 1_024),
+        ]
+        let bridge = TranscriptBridge(transcripts: [Self.overCapSession: events])
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let peer = await connect(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "atlas")
+
+        await peer.client.send(.fetchTranscript(TranscriptFetch(
+            requestID: "huge", sessionID: Self.overCapSession, afterSeq: 0)))
+        let replies = await transcriptReplies(peer)
+
+        var delivered: [UInt64] = []
+        for reply in replies {
+            if case .transcriptChunk(let chunk) = reply { delivered += chunk.events.map(\.seq) }
+        }
+        // Everything before the oversize event, nothing after it, and no completion.
+        #expect(delivered == [1, 2])
+        guard case .transcriptUnavailable(let unavailable) = replies.last else {
+            Issue.record("expected transcriptUnavailable, got \(String(describing: replies.last))")
+            return
+        }
+        #expect(unavailable.requestID == "huge")
+        #expect(unavailable.reason == .internalError)
+        // The connection stays: the next request is answered.
+        await peer.client.send(.listSessions)
+        _ = await peer.recorder.waitFor {
+            if case .sessionList = $0 { return true } else { return false }
+        }
+        #expect(await host.connectedDeviceIDs() == ["atlas"])
+
+        await peer.client.disconnect()
+        await host.stop()
+    }
+}

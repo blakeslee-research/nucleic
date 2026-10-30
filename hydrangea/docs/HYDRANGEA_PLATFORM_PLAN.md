@@ -212,6 +212,7 @@ test and the sudden-death drill on a real drill mesh remain.
 | A3 Approvals and session control in the SDK | M | todo |
 | A4 Step boundaries | M | landed 2026-10-09 (adapters behind default-off flags) |
 | A5 Resume from a step | M (XL with fallback) | landed (behind flags; B2 turns on after a real-CLI e2e) |
+| A6 Host hook forwarding across the mesh (Top Shelf parity) | M | planned (2026-10-30; needs `AgentHookPassthrough`, on dev 2026-10-29) |
 
 **A1 `HydrangeaRuntime` port.** Move the `AgentBackend` protocol (`Sources/NucleicCore/Backend.swift`),
 `RunSpec`, `ResumeSpec`, `BackendCapabilities` and the `AgentEvent` vocabulary into a new SDK
@@ -440,10 +441,10 @@ purity stays at 180 / 8 with zero hits under `hydrangea/Plugins`, convergence is
 the corpora are byte-identical. Linux: the SDK builds and its plugin, runtime, tool-server and registry
 tests pass (480, 33 of them new), the root `NucleicCore` builds, and the Darwin-only app tests type-check
 against it (the remaining errors are Linux-platform ones). Darwin is deferred to CI (no VM used).
-Remaining for A2: P12, the Darwin leg, the token-proxy code move (an owner call) and D1 slice 4b
+Remaining for A2: P12, the Darwin leg, the token-proxy code move (landed 2026-10-20, below) and D1 slice 4b
 ([HYDRANGEA_PLUGINS_A2_PLAN.md §5.4](HYDRANGEA_PLUGINS_A2_PLAN.md#54-progress)).
 
-*2026-10-20 (A2 DONE, uncommitted, pending the Darwin CI leg).* The token proxy and the translation
+*2026-10-20 (A2 DONE, `1203fce92`, pending the Darwin CI leg).* The token proxy and the translation
 engine moved by `git mv` into `HydrangeaPluginClaude`. The former app actor is the plugin's
 `ClaudeModelProxy`, built from a `ClaudeModelProxyHost`. The app injects its spellings: the
 `NUCLEIC_TRANSLATION_*` keys through a target resolver, the upload pump's queue label, its auth log, its
@@ -499,6 +500,18 @@ destination sqlite `rollout_path`) are in
 [HYDRANGEA_RUNTIME_PORT.md §4.6](HYDRANGEA_RUNTIME_PORT.md#46-a5-resumeatspec-2026-10-13). B2 turns
 the flags on after a real-CLI Darwin end-to-end.
 
+**A6 Host hook forwarding across the mesh (Top Shelf parity).** *Planned 2026-10-30.* Depends on
+`AgentHookPassthrough` (on dev 2026-10-29), which relays a sandboxed session's hook events only to the
+Mac hosting its container. Forward them to the session's watcher Mac (`hydrangeaOriginDeviceID`, the Mac
+it was dispatched from), which runs its own user hooks under its existing runner and stand-in, so Top
+Shelf on that Mac shows the session wherever it runs. Transport: an `org.hydrangea.agent.hook` live view
+the watcher opens on each peer advertising `canServeAgentHooks`, with its own corpus and no new
+protocol-abi kind (the C5 precedent); observational, dropped with a count when the watcher is
+  unreachable, never touching the serving permit or persistence gates. About 6 days. Open decisions: run
+  on the owner only (recommended) or on both Macs; include Codex events in the first slice; watcher = the
+  origin Mac only or every Mac of the account with the toggle on; whether the capability joins the fleet
+  gate summary. Design: `hydrangea/docs/HYDRANGEA_HOOK_FORWARDING_A6_PLAN.md`.
+
 ---
 
 ## Track B: Continuity (first priority; built on A)
@@ -508,10 +521,10 @@ the flags on after a real-CLI Darwin end-to-end.
 | B1 Evacuation E1–E2 | M | in progress (SDK, sensing, sweep and the app's sheet/delegate landed; provenance column, menu-bar and multi-select entry points, nucleicd, hardware exit test open) |
 | B2 Live moves v1: step-boundary handoff | L | landed (behind the step-boundary flags; real-CLI e2e pending) |
 | B3 Evacuation E4 | M | landed in the SDK behind `auto` (off by default); inbound refusal by a departing host and the app's "Automatic evacuation" toggle landed 2026-10-13; open: host feeds (shutdown, logout), the Darwin bridge adapter in the app, the cooperative handover verb, hardware and drill-mesh runs |
-| B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: app activation port, F4 thresholds, native-resume gate) |
-| B5 Live state streaming | L | waves 1–5 landed (uncommitted); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); one shared watcher per root (B5 §12, 2026-10-21, uncommitted: Linux green, Darwin SDK green, root app test blocked by an unrelated NucleicApp break); iOS, doc todo |
+| B4 Failover control plane and detection tiers | L | in progress (both tiers pass their drills 2026-10-13; sub-second tier wired live 2026-10-13; open: F4 thresholds, native-resume gate) |
+| B5 Live state streaming | L | waves 1–5 landed 2026-10-14 to 2026-10-16 and on dev (`56bee4aec` … `2ee8c36fe`; incident lane hardening added by the 2026-10-27 trunk commit `2f5f9f98d1`, on dev as `771cea555f`); L1, app root lanes, rolling checkpoints and the parked-edit node API done; Standby Mac picker built (B6 §8.1, Darwin not run); one shared watcher per root (B5 §12, 2026-10-21, committed in 3760c9850 as `HydrangeaTreeWatchRegistry`: the Darwin burst cost 0.35 s over baseline against 1.38 s and 0.84 s before); iOS, doc todo |
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
-| B7 Redo policy | M | landed 2026-10-16, uncommitted (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
+| B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
 | B9 Drills for B2–B8 | M | todo (continuous) |
 
@@ -661,7 +674,7 @@ builds on Darwin only: on Linux the scratch container has no `sqlite3.h` (GRDB) 
 fallback, deterministic jittered election, and automatic reconstruction under an atomic owner
 CAS activation port. The real monitor replaces the drill's general-tier reference. Automatic
 failover remains opt-in per project; B6 revisits the default. App adoption must implement the new
-activation port. The native-resume ship gate remains open.
+activation port (done 2026-10-13, above). The native-resume ship gate remains open.
 
 *2026-10-13:* Low-latency tier landed in the same monitor. It reuses the wire's `.ping`/`.pong`
 at 100 ms on LAN connections (no new frame); a path qualifies after a sustained 60 s window with
@@ -669,8 +682,8 @@ p99 RTT ≤ 5 ms, jitter ≤ 1 ms and both ends `powerSource == ac`; three silen
 qualified path elect and reconstruct at once. `lan-blip-false-positive` and
 `sub-second-path-takeover` pass with the real monitor (promotion 300 ms after the crash on virtual
 time). **Thresholds are proposed defaults pending the F4 LAN measurements**
-(`Configuration.subSecondDetection`). Not done: the app activation port and the native-resume ship
-gate are open.
+(`Configuration.subSecondDetection`). Not done: the native-resume ship gate is open (the app
+activation port landed 2026-10-13, above).
 
 *2026-10-13 (wave 7, wired live).* `HydrangeaPeerRuntimeFactory.live` calls
 `PeerClient.setPathHeartbeat` (`HydrangeaClientRuntime.swift`) with a `PathHeartbeatConfig` over
@@ -797,7 +810,7 @@ rebuilt. The app's provider reads the node, so Retry and Discard are on (Discard
 new wire kind; both corpora are unchanged. The Lock-files switch stays off by default. Darwin: not
 run (VMs disabled); CI runs the app suites.
 
-*2026-10-21 (one watcher per root, uncommitted;
+*2026-10-21 (one watcher per root, committed in `3760c9850`;
 [HYDRANGEA_CONVERGENCE_B5_PLAN.md §12](HYDRANGEA_CONVERGENCE_B5_PLAN.md)).* This fixes Canary 0.10.1
 (1019)'s 53 FSEvents threads. Every project root, worktree and lane watch now goes through one
 `HydrangeaTreeWatchRegistry`:
@@ -1952,6 +1965,100 @@ Later:
 
 ---
 
+## Hardening and incidents (2026-10-21 to 2026-10-30)
+
+Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
+([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
+[INCIDENT_2026-10-25_CANARY_FILE_TABLE.md](../../docs/INCIDENT_2026-10-25_CANARY_FILE_TABLE.md)). No
+item's track status changes here; the per-item notes above carry those. Commits are on `dev`
+unless a paragraph says otherwise (`2f5f9f98d1` is the exception: see the jetsam incident waves).
+
+**The 1019 CPU-runaway wave (2026-10-21, `cd3ff7f21` … `34ba68836`).** Canary 0.10.1 (1019) ran away
+in the background with 53 fsevents threads. Seven commits: command-label redaction at the three public
+CMDTRACE sites (`GITHUB_TOKEN` fragments had reached the unified log), transcript settled snapshots for
+running chats and mid-turn checkpoints, the `CPURunawayReporter`, test repos under the system tmp dir,
+`HydrangeaTreeWatchRegistry` (one FSEvents stream per distinct root), an app import fix and the VM lease
+key including the guest OS. It proved the shared watcher: the Darwin burst cost 0.35 s over baseline
+against 1.38 s and 0.84 s before.
+
+**The 1021 hotfix wave (2026-10-23, `a403117eb` … `e2a11155b`).** Five commits against main-thread
+saturation and mesh back-pressure: rail routing computed once per pass, the retention stream-ledger
+manifest index, the archived-summaries cache with a main-thread saturation reporter, a listing that no
+longer sheds its backlog early plus 8 MiB / 4 MiB back-pressure on lane frames and transcript fetches,
+and a viewer that keeps a dropped host's rows through the 15 s reconnect grace. It proved out on Darwin:
+the app builds, the new suites pass, and the full `make test` showed no new failure and no errno 24.
+
+**The 2026-10-24 wave (`5e1912b94`, 15 commits after the 1021 hotfix wave).** File-descriptor follow-ups,
+flake fixes (condition waits in place of sleeps, node-override isolation), the lanes L1 macOS fixes, the
+`LaneCapturer` linear scope with its capture gate (the 1020 runaway on unnamed threads), the
+projection fold memo (the 1021 main-saturation fold), and the C5, C4, D1, D2 and C3 slices recorded in
+their rows: per-project borrow and `servedLeases()`, the C4 ES SDK slice, per-session Codex and Grok
+homes, the credential delegate, and `hydrangead` opt-in lending. It proved that two consecutive full
+Darwin `make test` runs pass with zero failures.
+
+**The jetsam incident waves (2026-10-25 to 2026-10-28).** Wave 1 (`d060751ca`, with its four
+neighbours) added lane op-log payload accounting, the session-storage inventory script, queue and
+footprint diagnostics, the non-destructive lane follower policy, and the archive-mutations setting with
+staged reads and a data-root format-version downgrade guard. Waves 2 and 3 (integrity, lanes, memory,
+proxy, shard and git recovery slices) and the 2026-10-25 file-table crash fixes 1–3 landed together
+while the commit gate was down: Nucleic's trunk flow committed the verified tree as one commit,
+`2f5f9f98d1` (123 files; the trunk commit, not itself in dev's history), landed on `dev` on 2026-10-27
+as `771cea555f`, whose tree is identical, so there are no per-concern commits for them; the incident docs hold the per-concern account. `0a952b2de2` is the file-table incident doc. It
+proved out with the Linux whole-package build and 4,274 SDK tests serial, Darwin `make test` 4,240
+(only load-sensitive suites fail under full load) and 21 file-table tests. The containment switches
+(archive mutations, root-lane destructive apply) stay off for one more canary by owner decision
+2026-10-28.
+
+**The UI main-thread waves (2026-10-28 and 2026-10-29).** Wave 1 (`3c3aae0e62`, `5fbfa22bc9`,
+`b24281a13`): the projection fold actor with incremental ordering and a sidebar presentation snapshot,
+a Control-path cache and `storeSnapshot` off main, and incremental transcript post-passes. The 1023
+soak follow-ups (`360d313dd7`, `4d3a90c13f`) made post-passes proportional to the tail, seeded the intact
+prefix of an outrun sidecar, and moved the presence card's lane key slots into the shard store actor.
+The ui2 wave (`ac5acca128`, `a17bdbd64`, `024b5e552`, `7dbbcccc8`) committed cold-pass prefixes, scoped
+sidebar and detail-view observation, and removed a 15 s wall-clock wait from two tests. The 1024
+`NucleicUIUpdateCounters` evidence (root +18 and rowBuild +482 per 10 s at 13 folds) is what aimed
+ui2; the 1025 soak confirmed the aim: root re-evaluations near 3 per 10 s and full post-pass reuse (below). Darwin full `make test` ran
+4,369 with only load-sensitive suites failing under load. These commits are in
+`dev` (dev tip `f46ccaa6b`, 2026-10-30).
+
+**The atlas incident waves (2026-10-29 and 2026-10-30).** Wave 1 (`671fe0520`, `7b1eb372b`,
+`14f17a596`, `4b619d0fd`): mesh listener supervision with backoff rebinds, a 120 s no-progress close
+for dead peers, sidebar rows that say when a peer is unreachable and why, and a lock-authority wait with
+keep-waiting or cancel after 60 s that fails closed. Wave 2 (`abeb2b52b6`, `0b7548ab38`, `a380728218`):
+the node recovers from a live persistence-gate failure instead of going dark (serving permit,
+bounded-backoff re-verification, a 30 s watchdog, persisted teardown reasons), the Claude credential
+broker latches `invalid_grant` per refresh-token generation and surfaces needs-login, and the app
+shows and recovers from a mesh that is wanted but off. It proved out with five adversarial review
+rounds and two full Darwin `make test` runs failing only the known load-sensitive suites, each passing
+alone. The root cause on atlas is still unconfirmed: the atlas-side trigger and the red-bubble text
+were never captured.
+
+**The 1025 soak wave (2026-10-30, `c281717a97`, `faed309886`).** The heads frame cap (paged for
+capable peers, empty for older ones), redial damping and head-advance coalescing, and a launch-cost
+change that rebuilds settled sidecars valid, single-flight and off main with the sidebar derive on
+lightweight keys. 1025 read healthy on the atlas fixes: no teardowns, full post-pass reuse and root
+re-evaluations near 3 per 10 s (from about 18). `make dev` and `make test` are blocked on octopus
+until the Metal toolchain component is installed, so Darwin evidence is the touched suites plus the
+full SDK serial run.
+
+**A6's plan (`91933f341b`).** The design for host hook forwarding across the mesh, so Top Shelf on
+the owner's Mac shows a session wherever it runs. It is a plan only; A6 stays planned (see its row and
+`HYDRANGEA_HOOK_FORWARDING_A6_PLAN.md`).
+
+Deferred from these waves:
+
+- The memory brief (`.build/scout/soak-memory.md`): `streamTranscript` holds the whole decoded
+  history for a fetch and the durability GC decodes every manifest.
+- The per-project heads digest.
+- An app-side check for a server that reports running but has no live LAN leaf.
+- A keychain-source live-failure recovery test.
+- Tier 2 sidebar derive in the fold actor.
+- M5 phase 2 (incremental shard records, immutable checkpoints, manifest).
+- D16 durable effect receipts.
+- Inbound-buffer bounds.
+
+---
+
 ## Order and milestones
 
 ```
@@ -1972,6 +2079,9 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 | M4 | `hydrangead` on a rented Linux VM runs agents with no Nucleic process (boundary) | todo |
 | M5 | A laptop agent's macOS VM leased from the desktop (sandbox) | todo |
 | M6 | Scale and region outage (scale, outage) | todo |
+
+*2026-10-30, M0:* its conditions are met except F4's owner-run two-Mac measurements (F2 and F3 are
+done). *2026-10-30, M1:* B2 is code-complete behind its flags, pending a real-CLI two-Mac end-to-end.
 
 ## Validation (applies to every item)
 

@@ -72,6 +72,7 @@ public enum LANAddress {
     /// `flannel*`, `podman*`, `lxc*`) sorts last: those addresses are reachable only from the same
     /// host, and alphabetically `docker0` would otherwise lead `eth0`.
     private static func interfacePreference(_ name: String) -> Int {
+        if isSharingBridge(name) { return 4 }
         if name.hasPrefix("en") || name.hasPrefix("eth") || name.hasPrefix("wl") { return 0 }
         if name.hasPrefix("bridge") { return 1 }
         let hostLocal = ["docker", "br-", "veth", "virbr", "cni", "flannel", "podman", "lxc"]
@@ -79,7 +80,27 @@ public enum LANAddress {
         return 2
     }
 
+    /// macOS's virtual-machine plumbing, `vmenet*`/`vmnet*`: only this Mac's guests can reach
+    /// those addresses, so they are never published.
+    static func isVirtualMachineInterface(_ name: String) -> Bool {
+        name.hasPrefix("vmenet") || name.hasPrefix("vmnet")
+    }
+
+    /// The `bridgeN` (N ≥ 100) that vmnet shared NAT and Internet Sharing create (`bridge100`
+    /// carries the Virtualization framework's 192.168.64.1). A VM bridge is reachable only from
+    /// this Mac's guests, so a peer that dials it first waits out its whole dial deadline
+    /// (Canary 1025: 4 s per redial on `192.168.64.1`); but Internet Sharing's is a real link to
+    /// the devices it serves, so it is ranked last rather than dropped. `bridge0`, the
+    /// Thunderbolt Bridge between Macs, is an ordinary bridge.
+    static func isSharingBridge(_ name: String) -> Bool {
+        guard name.hasPrefix("bridge"), let unit = Int(name.dropFirst("bridge".count)) else {
+            return false
+        }
+        return unit >= 100
+    }
+
     private static func canonicalAddress(_ row: InterfaceAddress) -> CanonicalAddress? {
+        guard !isVirtualMachineInterface(row.interface) else { return nil }
         // A scope identifier is only meaningful for link-local IPv6, which is filtered below.
         let unscoped = String(row.host.split(separator: "%", maxSplits: 1)[0])
         switch row.family {

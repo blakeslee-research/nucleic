@@ -385,6 +385,14 @@ struct RootView: View {
         .onChange(of: sidebarModeRaw, initial: true) { _, newValue in
             store.setSystemsObserved(SidebarMode(rawValue: newValue) == .control)
         }
+        // A live search draws every project's matching archived chats, so the snapshot derives
+        // their rows for as long as it lasts (`SidebarArchiveDemand`).
+        .onChange(of: SearchQuery(searchText).isEmpty, initial: true) { _, isEmpty in
+            store.setSidebarSearchLive(!isEmpty)
+        }
+        // The demand is the store's, the expansion and query are this window's: closing the window
+        // mid-search must not leave every fold building archived rows for nobody.
+        .onDisappear { store.resetSidebarArchiveDemand() }
         .modifier(WindowToolbarSurface(fullGlass: ultraGlass))
         // …and re-render the glass when it goes dormant on occlusion / app idle, which
         // pinning the background alone doesn't prevent (see `ToolbarGlassKeeper`).
@@ -776,6 +784,9 @@ struct RootView: View {
             // header only renders when at least one of either matches.
             let sessions = searching ? allSessions.filter { $0.matches(query) } : allSessions
             let archived = searching ? allArchived.filter { $0.matches(query) } : allArchived
+            // The snapshot carries archived *rows* only for an expanded group or a live search
+            // (`SidebarArchiveDemand`); the collapsed header's number is the section's own count.
+            let archivedCount = searching ? archived.count : section.archivedCount
             if !searching || !sessions.isEmpty || !archived.isEmpty {
                 projectHeader(project, isAnySessionRunning: section.isAnySessionRunning)
                     .environment(\.appPalette, pal)
@@ -820,8 +831,8 @@ struct RootView: View {
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                 }
-                if !archived.isEmpty {
-                    archivedHeader(for: project, count: archived.count)
+                if archivedCount > 0 {
+                    archivedHeader(for: project, count: archivedCount)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -1235,6 +1246,9 @@ struct RootView: View {
             withAnimation(.easeInOut(duration: 0.22)) {
                 if isExpanded { expandedArchive.remove(project.id) }
                 else { expandedArchive.insert(project.id) }
+                // The snapshot derives a project's archived rows only while its group is open;
+                // this re-derives synchronously, so the rows arrive in the same transaction.
+                store.setSidebarArchiveExpanded(!isExpanded, for: project.id)
             }
         } label: {
             // Chevron sized to sit at the same leading gutter as the session rows'

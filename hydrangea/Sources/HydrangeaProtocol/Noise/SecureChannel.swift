@@ -105,6 +105,24 @@ public final class SecureSession {
         return try send.encrypt(ad: Data(), plaintext: plaintext)
     }
 
+    /// `seal`, refusing a message whose frame payload would exceed `maxFrameSize` with
+    /// `WireFraming.OutboundFrameTooLarge` (kind empty; the caller names it). The check runs
+    /// before encryption on purpose: encrypting advances the send nonce, so a frame sealed and
+    /// then dropped would leave every later frame undecryptable on the peer.
+    public func seal<T: Encodable>(
+        _ message: T, wireDialect: HydrangeaWireDialect = .v1, maxFrameSize: Int
+    ) throws -> Data {
+        let plaintext = try CBOREncoder(wireDialect: wireDialect).encode(message)
+        let size = plaintext.count + Self.aeadTagBytes
+        guard size <= maxFrameSize else {
+            throw WireFraming.OutboundFrameTooLarge(kind: "", size: size, limit: maxFrameSize)
+        }
+        return try send.encrypt(ad: Data(), plaintext: plaintext)
+    }
+
+    /// The ChaChaPoly tag every sealed frame carries on top of its plaintext.
+    static let aeadTagBytes = 16
+
     /// Decrypt a received frame payload → an application message.
     public func open<T: Decodable>(_ type: T.Type, from frame: Data) throws -> T {
         let plaintext = try recv.decrypt(ad: Data(), ciphertext: frame)

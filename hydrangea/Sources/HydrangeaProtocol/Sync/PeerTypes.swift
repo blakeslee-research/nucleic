@@ -420,6 +420,13 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// `canReceiveStepEvents`, and encoded only when `true`, so every existing `Hello` stays
     /// byte-identical. Omitted ⇒ `false`.
     public let canServeHydrangeaTrace: Bool
+    /// Whether this client reassembles a paged `hydrangeaHeads` reply (`pageIndex`/`pageCount`
+    /// under one `requestID`). It **gates traffic**: a host pages a heads snapshot larger than
+    /// one frame only for a client that set it; any other client whose snapshot exceeds the frame
+    /// cap gets an empty `hydrangeaHeads` reply under its requestID instead, never a partial
+    /// snapshot (a peer that ignores an id-less refusal would wait on it forever).
+    /// Encoded only when `true`, so every existing `Hello` stays byte-identical. Omitted ⇒ `false`.
+    public let canPageHydrangeaHeads: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -439,7 +446,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canReadHydrangeaWriterHeads: Bool = false,
         canReceiveLiveViews: Bool = false,
         canReceiveStepEvents: Bool = false,
-        canServeHydrangeaTrace: Bool = false
+        canServeHydrangeaTrace: Bool = false,
+        canPageHydrangeaHeads: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -462,6 +470,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canReceiveLiveViews = canReceiveLiveViews
         self.canReceiveStepEvents = canReceiveStepEvents
         self.canServeHydrangeaTrace = canServeHydrangeaTrace
+        self.canPageHydrangeaHeads = canPageHydrangeaHeads
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -482,6 +491,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canReadHydrangeaWriterHeads, canReceiveLiveViews
         case canReceiveStepEvents
         case canServeHydrangeaTrace
+        case canPageHydrangeaHeads
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -522,6 +532,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveStepEvents) ?? false
         self.canServeHydrangeaTrace =
             try c.decodeIfPresent(Bool.self, forKey: .canServeHydrangeaTrace) ?? false
+        self.canPageHydrangeaHeads =
+            try c.decodeIfPresent(Bool.self, forKey: .canPageHydrangeaHeads) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -558,6 +570,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canServeHydrangeaTrace {
             try c.encode(true, forKey: .canServeHydrangeaTrace)
+        }
+        if canPageHydrangeaHeads {
+            try c.encode(true, forKey: .canPageHydrangeaHeads)
         }
     }
 }

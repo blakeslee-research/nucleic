@@ -2093,4 +2093,82 @@ struct HydrangeaSyncCoordinatorTests {
             await receiver.store.writerHeads(projectUUID: projectUUID)[
                 HydrangeaStoredHeadKey(streamKey: worktreeKey)]?.manifestID == wt.manifestID)
     }
+
+    // MARK: Heads fetches that never complete (Canary 1025)
+
+    /// One scripted heads answer per fetch (nil: the holder refused the snapshot as over the frame
+    /// cap, or its connection dropped before the last page), and a count of manifest fetches.
+    private final class ScriptedHeads: @unchecked Sendable {
+        private let lock = NSLock()
+        private var answers: [[HydrangeaHead]?]
+        private var manifestFetches = 0
+
+        init(_ answers: [[HydrangeaHead]?]) { self.answers = answers }
+
+        func next() -> [HydrangeaHead]? {
+            lock.withLock { answers.isEmpty ? nil : answers.removeFirst() }
+        }
+        func noteManifestFetch() { lock.withLock { manifestFetches += 1 } }
+        var manifestFetchCount: Int { lock.withLock { manifestFetches } }
+    }
+
+    private func scriptedCoordinator(
+        _ script: ScriptedHeads, root: URL
+    ) -> HydrangeaSyncCoordinator {
+        HydrangeaSyncCoordinator(
+            store: HydrangeaShardStore(
+                root: root.appendingPathComponent("scripted"), keyProvider: { [key] _ in key }),
+            keyProvider: { [key] _ in key },
+            transport: .init(
+                fetchHeads: { _, _ in script.next() },
+                fetchManifests: { _, _, _ in
+                    script.noteManifestFetch()
+                    return [:]
+                },
+                fetchShards: { _, _, _ in [:] }),
+            holdDecision: { _, _ in .pinned },
+            capacityAdmission: { _ in .admitted(nil) }, ledgerWriter: { _, _, _ in })
+    }
+
+    private func scriptedHeads(_ count: Int) -> [HydrangeaHead] {
+        (1...count).map {
+            HydrangeaHead(
+                key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .history, sessionID: "s\($0)"),
+                manifestID: "manifest-\($0)", ownerGeneration: 1, snapshotSeq: UInt64($0))
+        }
+    }
+
+    /// A holder whose heads reply came back `unavailable` is an unreachable holder: nothing is
+    /// recorded for it and no chain is chased on its account.
+    @Test func anUnavailableHeadsReplyIsAnUnreachableHolder() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let script = ScriptedHeads([nil])
+        let coordinator = scriptedCoordinator(script, root: root)
+
+        await coordinator.reconcile(projectUUID: nil, peers: ["octopus"])
+
+        #expect(await coordinator.peerWriterHeadState()["octopus"] == nil)
+        #expect(script.manifestFetchCount == 0)
+    }
+
+    /// Paged heads reach the coordinator only whole: a fetch that ends before its last page is
+    /// nil, so the last full report stands. A partial snapshot here would replace the peer's heads
+    /// and read every head on the missing pages as no longer held.
+    @Test func aHeadsFetchThatEndsBeforeItsLastPageLeavesTheLastFullReport() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let full = scriptedHeads(3)
+        let script = ScriptedHeads([full, nil])
+        let coordinator = scriptedCoordinator(script, root: root)
+
+        await coordinator.reconcile(projectUUID: nil, peers: ["octopus"])
+        let applied = await coordinator.peerWriterHeadState()["octopus"]
+        #expect(applied?.count == 3)
+        let fetchesAfterFirst = script.manifestFetchCount
+
+        await coordinator.reconcile(projectUUID: nil, peers: ["octopus"])
+        #expect(await coordinator.peerWriterHeadState()["octopus"] == applied)
+        #expect(script.manifestFetchCount == fetchesAfterFirst)
+    }
 }
