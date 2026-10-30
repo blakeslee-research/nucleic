@@ -569,7 +569,21 @@ public actor PeerClient {
         return stream
     }
 
+    /// Where `stop()` reports itself (the `mesh-lifecycle` category). Tests capture it.
+    private var lifecycleLog: @Sendable (String) -> Void = { message in
+        meshLifecycleLog.notice("\(message, privacy: .public)")
+    }
+
+    func setLifecycleLog(_ log: @escaping @Sendable (String) -> Void) { lifecycleLog = log }
+
     public func stop() {
+        // One persisted line per stop of a running client: closing every outbound connection is
+        // half of a whole-generation teardown (a peer, 2026-10-28).
+        if running {
+            lifecycleLog(
+                "peer client stopping peers=\(presence.count) loops=\(loops.count) "
+                    + "connections=\(liveClients.count)")
+        }
         running = false
         for task in loops.values { task.cancel() }
         loops.removeAll()

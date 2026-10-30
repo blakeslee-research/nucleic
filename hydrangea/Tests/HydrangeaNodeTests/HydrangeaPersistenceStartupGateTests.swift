@@ -118,7 +118,7 @@ struct HydrangeaPersistenceStartupGateTests {
         let firstStatement =
             "func reconcileServerIfNeeded() async {\n"
             + "        guard await persistenceCoordinator.prepareAndRequireVerified"
-            + "(.serverPrerequisites) else { return }"
+            + "(.serverPrerequisites) else {"
         for file in lifecycleFiles {
             let source = try String(contentsOf: file, encoding: .utf8)
             #expect(source.contains(firstStatement), "guard moved in \(file.path)")

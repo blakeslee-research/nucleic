@@ -817,6 +817,22 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
     public let lastError: HydrangeaNodeFailure?
     public let pairedDevices: [HydrangeaPairedDevice]
     public let pairingWindow: HydrangeaPairingWindow?
+    /// Why the server is off, for display: the persistence gate that failed, the unverified
+    /// gates holding a start back, or the teardown that stopped it. Nil unless `state == .off`
+    /// (and nil for an off the node has no reason recorded for).
+    public let offReason: String?
+    /// The reason the most recent committed generation was torn down, as logged
+    /// (`stop`, `restartTransports(…)`, `identityReset`, `persistenceFailure(source=… message=…)`).
+    /// Kept after the server runs again.
+    public let lastTeardownReason: String?
+    public let lastTeardownAt: Date?
+    /// Attempts made so far by the recovery from a live persistence failure; 0 when none is running.
+    public let recoveryAttempts: Int
+    /// The persistence gates that recovery is waiting to verify; empty when none is running.
+    public let recoveringSources: [HydrangeaPersistenceSourceID]
+    /// The node's own run intent: true from `start()` until `stop()`, including while the server
+    /// is off with a failure; false when it is off by choice.
+    public let desiredRunning: Bool
 
     /// Fleet readiness for the two gates ahead of a raised crypto floor (SDK design §7.1.1, §7.4).
     ///
@@ -837,7 +853,13 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
         transportRows: [HydrangeaTransportHealthRow],
         lastError: HydrangeaNodeFailure? = nil,
         pairedDevices: [HydrangeaPairedDevice],
-        pairingWindow: HydrangeaPairingWindow? = nil
+        pairingWindow: HydrangeaPairingWindow? = nil,
+        offReason: String? = nil,
+        lastTeardownReason: String? = nil,
+        lastTeardownAt: Date? = nil,
+        recoveryAttempts: Int = 0,
+        recoveringSources: [HydrangeaPersistenceSourceID] = [],
+        desiredRunning: Bool = false
     ) {
         self.state = state
         self.enabledTransports = enabledTransports
@@ -846,11 +868,20 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
         self.lastError = lastError
         self.pairedDevices = pairedDevices
         self.pairingWindow = pairingWindow
+        self.offReason = offReason
+        self.lastTeardownReason = lastTeardownReason
+        self.lastTeardownAt = lastTeardownAt
+        self.recoveryAttempts = recoveryAttempts
+        self.recoveringSources = recoveringSources
+        self.desiredRunning = desiredRunning
     }
 
     private enum CodingKeys: String, CodingKey {
         case state, enabledTransports, activeTransports, transportRows
         case lastError, pairedDevices, pairingWindow
+        // Written only when set, so a snapshot with the defaults encodes exactly as before.
+        case offReason, lastTeardownReason, lastTeardownAt, recoveryAttempts, recoveringSources
+        case desiredRunning
         // Write-only: `encode` emits it, `init(from:)` recomputes instead of reading it.
         case fleetGate
     }
@@ -870,6 +901,16 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
             [HydrangeaPairedDevice].self, forKey: .pairedDevices)
         self.pairingWindow = try container.decodeIfPresent(
             HydrangeaPairingWindow.self, forKey: .pairingWindow)
+        self.offReason = try container.decodeIfPresent(String.self, forKey: .offReason)
+        self.lastTeardownReason = try container.decodeIfPresent(
+            String.self, forKey: .lastTeardownReason)
+        self.lastTeardownAt = try container.decodeIfPresent(Date.self, forKey: .lastTeardownAt)
+        self.recoveryAttempts = try container.decodeIfPresent(
+            Int.self, forKey: .recoveryAttempts) ?? 0
+        self.recoveringSources = try container.decodeIfPresent(
+            [HydrangeaPersistenceSourceID].self, forKey: .recoveringSources) ?? []
+        self.desiredRunning = try container.decodeIfPresent(
+            Bool.self, forKey: .desiredRunning) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -885,6 +926,16 @@ public struct HydrangeaServerDiagnostics: Codable, Sendable, Equatable {
         try container.encodeIfPresent(lastError, forKey: .lastError)
         try container.encode(pairedDevices, forKey: .pairedDevices)
         try container.encodeIfPresent(pairingWindow, forKey: .pairingWindow)
+        try container.encodeIfPresent(offReason, forKey: .offReason)
+        try container.encodeIfPresent(lastTeardownReason, forKey: .lastTeardownReason)
+        try container.encodeIfPresent(lastTeardownAt, forKey: .lastTeardownAt)
+        if recoveryAttempts != 0 {
+            try container.encode(recoveryAttempts, forKey: .recoveryAttempts)
+        }
+        if !recoveringSources.isEmpty {
+            try container.encode(recoveringSources, forKey: .recoveringSources)
+        }
+        if desiredRunning { try container.encode(desiredRunning, forKey: .desiredRunning) }
         // Derived, but exported: `exportDetailedHydrangeaDiagnostics()` is the artifact an owner
         // reads before deciding whether raising the floor would strand anyone, and recomputing it
         // by hand from `pairedDevices` outside this type is exactly the drift this avoids.
@@ -1217,11 +1268,35 @@ private final class HydrangeaDiagnosticsNodeProvider: @unchecked Sendable {
     }
 }
 
+/// The latest published server snapshot, behind a lock so the node publishes it synchronously.
+private final class HydrangeaServerSnapshotCell: @unchecked Sendable {
+    private let lock = NSLock()
+    private var snapshot: HydrangeaServerDiagnostics
+
+    init(_ snapshot: HydrangeaServerDiagnostics) {
+        self.snapshot = snapshot
+    }
+
+    var value: HydrangeaServerDiagnostics {
+        get {
+            lock.lock(); defer { lock.unlock() }
+            return snapshot
+        }
+        set {
+            lock.lock(); defer { lock.unlock() }
+            snapshot = newValue
+        }
+    }
+}
+
 /// Actor-backed read-only diagnostics facade for independently observable server, client, and
 /// durability lifecycles plus operation-shaped store reads.
 public actor HydrangeaDiagnostics {
     private nonisolated let nodeProvider = HydrangeaDiagnosticsNodeProvider()
-    private var server: HydrangeaServerDiagnostics
+    /// Written by the node in the actor turn that decides a publication, never across a hop, so
+    /// a later publication can never be overtaken by an earlier one.
+    private nonisolated let serverCell: HydrangeaServerSnapshotCell
+    private var server: HydrangeaServerDiagnostics { serverCell.value }
     private var client: HydrangeaClientDiagnostics
     private var durability: HydrangeaDurabilityDiagnostics
     private var garbageCollection: HydrangeaGarbageCollectionDiagnostics
@@ -1247,7 +1322,7 @@ public actor HydrangeaDiagnostics {
         sessionDiagnosticsProvider: (any HydrangeaSessionDiagnosticsProviding)?,
         hostObservation: any HydrangeaHostObservationDelegate
     ) {
-        self.server = initialSnapshot
+        self.serverCell = HydrangeaServerSnapshotCell(initialSnapshot)
         self.client = initialClientSnapshot
         self.durability = initialDurabilitySnapshot
         self.garbageCollection = initialGarbageCollectionSnapshot
@@ -1448,8 +1523,8 @@ public actor HydrangeaDiagnostics {
             evictionHistoryUnreadable: store?.evictionHistoryUnreadable ?? false)
     }
 
-    func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {
-        server = snapshot
+    nonisolated func replaceServerSnapshot(_ snapshot: HydrangeaServerDiagnostics) {
+        serverCell.value = snapshot
     }
 
     func replaceClientSnapshot(_ snapshot: HydrangeaClientDiagnostics) {
@@ -1583,26 +1658,76 @@ extension HydrangeaNode {
         state: HydrangeaServerState,
         activeTransports: Set<ListenerTransport>,
         rows: [HydrangeaTransportHealthRow],
-        lastError: HydrangeaNodeFailure?
+        lastError: HydrangeaNodeFailure?,
+        offReason: String? = nil
     ) async {
+        publishServerDiagnosticsNow(
+            state: state,
+            activeTransports: activeTransports,
+            rows: rows,
+            lastError: lastError,
+            offReason: offReason)
+    }
+
+    /// Publishes in the caller's actor turn: the snapshot and its event are out before this
+    /// returns, so a publication is never reordered behind a later one. Returns what actually
+    /// went out (see `publishCurrentServerDiagnosticsNow`).
+    @discardableResult
+    func publishServerDiagnosticsNow(
+        state: HydrangeaServerState,
+        activeTransports: Set<ListenerTransport>,
+        rows: [HydrangeaTransportHealthRow],
+        lastError: HydrangeaNodeFailure?,
+        offReason: String? = nil
+    ) -> HydrangeaServerPublicationOutcome {
         diagnosticState = state
         diagnosticActiveTransports = activeTransports
         diagnosticRows = rows
         diagnosticLastError = lastError
-        await publishCurrentServerDiagnostics()
+        // An off with no stated reason shows its error, if it has one.
+        diagnosticOffReason = state == .off ? (offReason ?? lastError?.message) : nil
+        return publishCurrentServerDiagnosticsNow()
     }
 
     func publishCurrentServerDiagnostics() async {
-        let snapshot = HydrangeaServerDiagnostics(
-            state: diagnosticState,
-            enabledTransports: configuration.transports.enabled,
-            activeTransports: diagnosticActiveTransports,
-            transportRows: diagnosticRows,
-            lastError: diagnosticLastError,
-            pairedDevices: pairedDeviceSnapshot,
-            pairingWindow: pairingWindowSnapshot)
-        await diagnostics.replaceServerSnapshot(snapshot)
-        eventsContinuation.yield(.serverDiagnosticsChanged(snapshot))
+        publishCurrentServerDiagnosticsNow()
+    }
+
+    /// The choke point every server publication passes. The committed generation's permit
+    /// check, the snapshot store and the event yield run as one critical section under the
+    /// coordinator's serving revision, the lock every revocation takes. A revocation therefore
+    /// lands wholly before this publication (and turns `.running` into `.off` with its reason,
+    /// even in the hop before the failure's handler reaches this node) or wholly after it.
+    /// Nothing in the section awaits or calls out: the cell store and the stream yield are
+    /// non-blocking.
+    @discardableResult
+    func publishCurrentServerDiagnosticsNow() -> HydrangeaServerPublicationOutcome {
+        persistenceCoordinator.servingRevision.withCurrent { current in
+            var outcome = HydrangeaServerPublicationOutcome.published
+            if diagnosticState == .running, let committed = committedServer,
+               let revocation = current.revocation(of: committed.permit)
+            {
+                markServingRevoked(revocation)
+                outcome = .revoked(revocation)
+            }
+            let snapshot = HydrangeaServerDiagnostics(
+                state: diagnosticState,
+                enabledTransports: configuration.transports.enabled,
+                activeTransports: diagnosticActiveTransports,
+                transportRows: diagnosticRows,
+                lastError: diagnosticLastError,
+                pairedDevices: pairedDeviceSnapshot,
+                pairingWindow: pairingWindowSnapshot,
+                offReason: diagnosticOffReason,
+                lastTeardownReason: diagnosticLastTeardownReason,
+                lastTeardownAt: diagnosticLastTeardownAt,
+                recoveryAttempts: serverRecovery?.attempts ?? 0,
+                recoveringSources: recoveringSourcesForPublication,
+                desiredRunning: desiredRunning)
+            diagnostics.replaceServerSnapshot(snapshot)
+            eventsContinuation.yield(.serverDiagnosticsChanged(snapshot))
+            return outcome
+        }
     }
 
     func transportStatusChanged(

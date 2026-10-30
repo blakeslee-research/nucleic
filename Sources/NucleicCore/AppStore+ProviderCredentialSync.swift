@@ -28,6 +28,13 @@ extension AppStore {
     /// push back to the sender lands nothing and the exchange stops.
     func providerCredentialsLanded(_ kinds: [CredentialKind]) async {
         guard kinds.contains(where: CredentialLineageStore.macSyncedKinds.contains) else { return }
+        // A newer Claude credential from the refresher supersedes a rejected refresh token, and
+        // with it any "sign in" a failed session start reported.
+        if kinds.contains(.claudeOAuth), let broker = claudeCredentialBroker {
+            _ = await broker.refreshLatchActive()
+            await broker.noteLoginState(nil)
+            await refreshClaudeLoginNeeded()
+        }
         await refreshConnectedProviders()
         scheduleProviderCredentialPush()
     }
@@ -51,6 +58,11 @@ extension AppStore {
         Task { [weak self] in
             await broker?.setLocalRefreshPolicy { [weak self] in
                 await self?.mayRefreshClaudeLocally() ?? true
+            }
+            // The broker nudges on a latch set or released and on a session start reporting
+            // sign-in; the store re-asks it, so the nudge itself carries no (possibly stale) state.
+            await broker?.setLoginNeedObserver { [weak self] in
+                Task { await self?.refreshClaudeLoginNeeded() }
             }
         }
         providerCredentialSweepTask = Task { [weak self] in
@@ -81,10 +93,32 @@ extension AppStore {
             await refreshConnectedProviders()
             scheduleProviderCredentialPush()
         }
-        if await claudeRefreshHolder() == deviceID {
-            // Rotates only inside the broker's leeway; otherwise returns the current token.
-            _ = await claudeCredentialBroker?.freshAccessToken()
+        // A latched credential's access token expiring is not an event, so look again while one is
+        // latched (or a sign-in is showing, to clear it once a newer credential has landed).
+        if await claudeCredentialNeedsSeal() || claudeLoginNeeded != nil {
+            await refreshClaudeLoginNeeded()
         }
+        if await claudeRefreshHolder() == deviceID, let broker = claudeCredentialBroker {
+            // A refresh token the endpoint already rejected is latched by the broker (logged once
+            // there) and is not retried until a newer credential — mirrored from the refresher or
+            // signed in — replaces it; asking re-reads the store, so that arrival clears the latch
+            // and the very same sweep refreshes the new generation.
+            if await !broker.refreshLatchActive() {
+                // Rotates only inside the broker's leeway; otherwise returns the current token.
+                _ = await broker.freshAccessToken()
+            }
+        }
+    }
+
+    /// Whether this Mac's Claude credential is one the refresher must seal afresh: the broker has
+    /// latched its refresh token as rejected (`invalid_grant`) and the store still holds that
+    /// generation, so nothing here can repair it. This is the "needs login" the mesh sees. The need
+    /// this Mac advertises (`credentialNeed()`, on every connect) always names `.claudeOAuth` and
+    /// the peer's manifest handling re-seals it here; a newer generation lands by lineage, which
+    /// releases the latch (`providerCredentialsLanded`), while an identical copy lands as
+    /// unchanged and so cannot clear it.
+    func claudeCredentialNeedsSeal() async -> Bool {
+        await claudeCredentialBroker?.refreshLatchActive() ?? false
     }
 
     /// The one Mac allowed to rotate the shared Claude refresh token: the lowest device ID among

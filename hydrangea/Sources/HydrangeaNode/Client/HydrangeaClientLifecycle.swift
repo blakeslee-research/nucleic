@@ -153,7 +153,7 @@ extension HydrangeaNode {
         expectedRevision: UInt64
     ) async {
         let generationID = server.generationID
-        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+        guard servingCommittedServer(expectedGenerationID: generationID) != nil,
               desiredRevision == expectedRevision,
               committedClient == nil,
               !Task.isCancelled

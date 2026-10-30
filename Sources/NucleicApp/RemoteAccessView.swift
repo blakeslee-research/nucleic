@@ -71,6 +71,26 @@ struct RemoteAccessSection: View {
                 // "Mesh" are one. Only meaningful while the meshing service runs.
                 MeshMacsView(showPairing: $showPairing)
                 FailureDomainField()
+            } else if let off = store.hydrangeaMeshOffState {
+                // Remote access is wanted but the server is down *now* — a persistence gate failed
+                // and the node is retrying, a (re)start failed, it stopped on its own, or the
+                // start bailed out. Say so instead of showing nothing, and offer the restart the
+                // method toggles used to gate on the server running. A switch-off by choice never
+                // gets here: the state follows the node's own run intent (`desiredRunning`), so a
+                // node that is not meant to run publishes none, and a direct node start that
+                // fails shows here too.
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(off.summary, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(off.kind == .recovering ? "Retry now" : "Restart remote access") {
+                        Task {
+                            await store.stopSyncServer(reason: "restart from the Peers status row")
+                            await store.startSyncServer()
+                        }
+                    }
+                }
             }
         }
         .sheet(isPresented: $showPairing, onDismiss: { Task { await store.endPairing() } }) {
@@ -167,11 +187,13 @@ private struct NucleicEdgeSection: View {
     }
 
     /// Settings are read when the sync server starts; make the push toggle take effect
-    /// immediately by bouncing remote access when it's on.
+    /// immediately by bouncing remote access when it's on — or wanted but down (a failed
+    /// persistence gate, a bailed-out start, a failed direct node start), where the bounce is the
+    /// restart. `hydrangeaMeshOffState` follows the node's `desiredRunning` (or a bailed-out start).
     private func restartIfRunning() {
-        guard store.syncRunning else { return }
+        guard store.syncRunning || store.hydrangeaMeshOffState != nil else { return }
         Task {
-            await store.stopSyncServer()
+            await store.stopSyncServer(reason: "restart for a push setting change")
             await store.startSyncServer()
         }
     }
@@ -975,7 +997,7 @@ private struct ConnectionTransportSection: View {
                 // Tailnet registers its node the moment it's enabled — independent of remote
                 // access — so the browser login opens right away. When remote access *is*
                 // running, the restart binds/unbinds the listener (and owns the node) instead.
-                if hint == .tailnet, !store.syncRunning {
+                if hint == .tailnet, !store.syncRunning, store.hydrangeaMeshOffState == nil {
                     Task { on ? await store.startTailnetNode() : await store.stopTailnetNode() }
                 } else {
                     restartIfRunning()
@@ -984,11 +1006,12 @@ private struct ConnectionTransportSection: View {
     }
 
     /// Settings are read when the sync server starts; make a method change take effect
-    /// immediately by bouncing remote access when it's running (same as the Relay toggle).
+    /// immediately by bouncing remote access when it's running (same as the Relay toggle) or
+    /// wanted but down.
     private func restartIfRunning() {
-        guard store.syncRunning else { return }
+        guard store.syncRunning || store.hydrangeaMeshOffState != nil else { return }
         Task {
-            await store.stopSyncServer()
+            await store.stopSyncServer(reason: "restart for a connection method change")
             await store.startSyncServer()
         }
     }

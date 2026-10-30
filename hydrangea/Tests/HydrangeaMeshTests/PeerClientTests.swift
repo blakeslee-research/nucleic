@@ -253,7 +253,7 @@ import HydrangeaTestSupport
             (await b.presences()).filter { $0.connected && $0.transport == .lan }
         }
         #expect(connected.first?.deviceID == a.identity.hostID)
-        #expect(dialer.dialed.count >= 4)
+        try #require(dialer.dialed.count >= 4)
         #expect(dialer.dialed[0] == lan)    // normal direct-first attempt fails
         #expect(dialer.dialed[1] == relay)  // Relay remains the fallback session
         #expect(dialer.dialed[2] == lan)    // post-Relay reachability probe

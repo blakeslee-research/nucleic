@@ -1,6 +1,11 @@
 import Foundation
 import HydrangeaPluginClaude
 import HydrangeaCore
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+import Crypto
+#endif
 
 // os.Logger on Darwin; the stderr shim in LinuxSupport.swift elsewhere.
 #if canImport(os)
@@ -46,6 +51,33 @@ public actor ClaudeCredentialBroker {
 
     typealias RefreshMaterial = ClaudeCredentialFile.RefreshMaterial
 
+    /// Where the broker reads and writes the canonical login. Production is Nucleic's own
+    /// ``ClaudeLoginKeychain`` item; tests inject an in-memory pair so no real credential is touched.
+    public struct LoginStore: Sendable {
+        public var read: @Sendable () -> String?
+        public var write: @Sendable (String) -> Bool
+
+        public init(
+            read: @escaping @Sendable () -> String?, write: @escaping @Sendable (String) -> Bool
+        ) {
+            self.read = read
+            self.write = write
+        }
+
+        public static let keychain = LoginStore(
+            read: { ClaudeLoginKeychain.read() }, write: { ClaudeLoginKeychain.write($0) })
+    }
+
+    /// The refresh token of one credential generation was rejected (`invalid_grant`): every refresh
+    /// of that generation is stopped until the store yields a different one (a mirrored seal from
+    /// the refresher, or a sign-in). Mirrors the daemon's recorded `needsLogin` status.
+    public struct NeedsLogin: Sendable, Equatable {
+        /// The rejected generation (a token-free fingerprint, see ``generation(of:)``).
+        public let generation: String
+        public let since: Date
+        public let detail: String
+    }
+
     /// Opens a URL in the user's browser. Injected by the app (`NSWorkspace`); defaults to `open(1)`
     /// so the broker works headlessly and in tests.
     public typealias URLOpener = @Sendable (URL) -> Void
@@ -68,6 +100,27 @@ public actor ClaudeCredentialBroker {
     private let refreshLeeway: TimeInterval
     private let loginTimeoutNanos: UInt64
     private var localRefreshPermitted: RefreshPolicy?
+    private let store: LoginStore
+    /// Set when the refresh token of `generation` was rejected; see ``NeedsLogin``.
+    private var rejected: NeedsLogin? {
+        didSet { if oldValue != rejected { loginNeedObserver?() } }
+    }
+    /// Why the last turn preparation could not hand out a login (see ``noteLoginState(_:)``), bound
+    /// to the credential generation it was made for. Kept until a later preparation is ready, a
+    /// sign-in succeeds, a refresh succeeds, or the store yields a different generation.
+    private var reportedLoginRequired: LoginReport? {
+        didSet { if oldValue != reportedLoginRequired { loginNeedObserver?() } }
+    }
+
+    /// A login-required report and the generation of the stored credential when it was made; nil
+    /// when there was no credential with refresh metadata to name (a missing or malformed login).
+    private struct LoginReport: Equatable {
+        let message: String
+        let generation: String?
+    }
+    private var loginNeedObserver: (@Sendable () -> Void)?
+    /// How many times a latch has been announced in the log (once per rejected generation).
+    private(set) var latchLogCount = 0
     /// Reserved for future container-side operations; the OAuth flow no longer needs it, but the
     /// app still constructs the broker with it and tests may exercise container paths.
     private let containerManager: ContainerManager?
@@ -85,7 +138,8 @@ public actor ClaudeCredentialBroker {
         now: @escaping @Sendable () -> Date = { Date() },
         refreshLeeway: TimeInterval = 30 * 60,
         loginTimeoutNanos: UInt64 = 10 * 60 * 1_000_000_000,
-        localRefreshPermitted: RefreshPolicy? = nil
+        localRefreshPermitted: RefreshPolicy? = nil,
+        loginStore: LoginStore = .keychain
     ) {
         self.containerManager = containerManager
         self.oauth = oauth
@@ -96,6 +150,7 @@ public actor ClaudeCredentialBroker {
         self.refreshLeeway = refreshLeeway
         self.loginTimeoutNanos = loginTimeoutNanos
         self.localRefreshPermitted = localRefreshPermitted
+        self.store = loginStore
     }
 
     /// Install the mesh refresh policy after construction. The app builds the broker before the
@@ -109,6 +164,35 @@ public actor ClaudeCredentialBroker {
     /// Prepare one container home for a Claude turn. Calls are actor-serialized, so two sessions
     /// can never exchange the same rotating refresh token concurrently.
     public func prepare(container spec: ContainerSpec) async -> Preparation {
+        await prepareEvaluated(container: spec).preparation
+    }
+
+    /// A preparation together with the credential generation it was evaluated against, so the
+    /// port can report a `.loginRequired` outcome back through
+    /// ``noteLoginState(_:evaluatedGeneration:)`` without a replacement that landed meanwhile
+    /// inheriting the old failure.
+    public struct EvaluatedPreparation: Sendable, Equatable {
+        public let preparation: Preparation
+        public let generation: EvaluatedGeneration
+    }
+
+    /// The generation a preparation evaluated; `value` is nil when the store held no credential
+    /// with refresh metadata to name.
+    public struct EvaluatedGeneration: Sendable, Equatable {
+        public let value: String?
+        public init(_ value: String?) { self.value = value }
+    }
+
+    /// ``prepare(container:)`` plus the generation the outcome was decided for.
+    public func prepareEvaluated(container spec: ContainerSpec) async -> EvaluatedPreparation {
+        var generation = EvaluatedGeneration(nil)
+        let preparation = await prepareBody(container: spec, evaluated: &generation)
+        return EvaluatedPreparation(preparation: preparation, generation: generation)
+    }
+
+    private func prepareBody(
+        container spec: ContainerSpec, evaluated: inout EvaluatedGeneration
+    ) async -> Preparation {
         await acquireOperation()
         defer { releaseOperation() }
 
@@ -126,7 +210,7 @@ public actor ClaudeCredentialBroker {
         }
 
         ClaudeLoginKeychain.reconcileAndExport(into: home)
-        guard let credential = ClaudeLoginKeychain.read(),
+        guard let credential = store.read(),
               ClaudeLoginKeychain.isValidLogin(credential),
               let currentAccessToken = ClaudeLoginKeychain.accessToken(credential)
         else {
@@ -135,6 +219,10 @@ public actor ClaudeCredentialBroker {
         guard let material = Self.refreshMaterial(from: credential) else {
             return .loginRequired("Claude login is missing refresh metadata")
         }
+        let generation = Self.generation(of: material.refreshToken)
+        evaluated = EvaluatedGeneration(generation)
+        releaseSupersededRejection(current: generation)
+        releaseSupersededReport(current: generation)
 
         guard Self.needsRefresh(
             expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway
@@ -144,12 +232,18 @@ public actor ClaudeCredentialBroker {
             return .ready(accessToken: currentAccessToken)
         }
 
+        // This generation's refresh token was already rejected: there is nothing to try until a
+        // newer credential lands, so serve the unexpired token or report that sign-in is needed.
+        if rejected?.generation == generation {
+            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
+        }
+
         // Near expiry, but another mesh member holds the refresh lease: don't rotate here (a second
         // refresher would revoke the holder's token). Use the current token while it is still valid
         // and let the holder's mirror-back converge us; only sign-in when nothing usable remains.
         if await localRefreshPermitted?() == false {
             claudeAuthLog.notice("Claude refresh deferred to the mesh lease holder; using current token")
-            return recoverAfterFailedRefresh(into: home)
+            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
         }
 
         // Near expiry: rotate the token ourselves against Anthropic's endpoint. No container, no
@@ -157,8 +251,16 @@ public actor ClaudeCredentialBroker {
         switch await oauth.refresh(refreshToken: material.refreshToken) {
         case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
             persistRefreshed(refreshedJSON)
+            rejected = nil
+            reportedLoginRequired = nil
             ClaudeLoginKeychain.reconcileAndExport(into: home)
-            guard let refreshed = ClaudeLoginKeychain.read(),
+            // One snapshot decides both the outcome and the generation it is reported against, so
+            // a replacement landing between two reads cannot split them.
+            let refreshedCredential = store.read()
+            evaluated = EvaluatedGeneration(
+                refreshedCredential.flatMap { Self.refreshMaterial(from: $0) }
+                    .map { Self.generation(of: $0.refreshToken) })
+            guard let refreshed = refreshedCredential,
                   let refreshedAccessToken = ClaudeLoginKeychain.accessToken(refreshed),
                   let refreshedExpiry = ClaudeLoginKeychain.expiresAt(refreshed),
                   !Self.needsRefresh(expiresAt: refreshedExpiry, now: now(), leeway: refreshLeeway)
@@ -168,17 +270,17 @@ public actor ClaudeCredentialBroker {
             return .refreshed(accessToken: refreshedAccessToken)
         case .refreshed:
             // A 2xx that isn't a usable login (should not happen) — treat as transient.
-            return recoverAfterFailedRefresh(into: home)
+            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
         case .invalidGrant:
             // The refresh token was rejected — almost always because another mesh member already
-            // rotated it and the newer credential hasn't been mirrored back yet. Recover from the
-            // store rather than blocking a turn that still has a usable access token.
-            claudeAuthLog.error(
-                "Claude refresh rejected (invalid_grant) preparing a turn — refresh token is stale or revoked")
-            return recoverAfterFailedRefresh(into: home)
+            // rotated it and the newer credential hasn't been mirrored back yet. Latch the rejected
+            // generation so it is not retried, then recover from the store rather than blocking a
+            // turn that still has a usable access token.
+            latchRejection(generation: generation)
+            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
         case .transientFailure:
             claudeAuthLog.notice("Claude refresh failed transiently preparing a turn — using current token if valid")
-            return recoverAfterFailedRefresh(into: home)
+            return recoverAfterFailedRefresh(into: home, evaluated: &evaluated)
         }
     }
 
@@ -186,15 +288,28 @@ public actor ClaudeCredentialBroker {
     /// member lands straight in the store, so re-read for it first; then hand back the current
     /// access token only while it has not actually expired — never a definitively-dead token — and
     /// require sign-in only when nothing usable remains.
-    private func recoverAfterFailedRefresh(into home: String) -> Preparation {
+    ///
+    /// That re-read is the snapshot that decides the outcome, so it also names the generation the
+    /// outcome is reported against (stamped into `evaluated`): a mirror landing across the refresh
+    /// await is reported for the generation that landed, not the one the refresh started from.
+    private func recoverAfterFailedRefresh(
+        into home: String, evaluated: inout EvaluatedGeneration
+    ) -> Preparation {
         ClaudeLoginKeychain.reconcileAndExport(into: home)
-        guard let credential = ClaudeLoginKeychain.read(),
+        let recovered = store.read()
+        evaluated = EvaluatedGeneration(
+            recovered.flatMap { Self.refreshMaterial(from: $0) }
+                .map { Self.generation(of: $0.refreshToken) })
+        guard let credential = recovered,
               ClaudeLoginKeychain.isValidLogin(credential),
               let accessToken = ClaudeLoginKeychain.accessToken(credential),
               let expiresAt = ClaudeLoginKeychain.expiresAt(credential),
               expiresAt > now().timeIntervalSince1970 * 1_000
         else {
-            return .loginRequired("Claude could not refresh the login — sign in again")
+            return .loginRequired(
+                rejected == nil
+                    ? "Claude could not refresh the login — sign in again"
+                    : "Claude rejected the stored login's refresh token — sign in again")
         }
         return .ready(accessToken: accessToken)
     }
@@ -208,13 +323,20 @@ public actor ClaudeCredentialBroker {
         await acquireOperation()
         defer { releaseOperation() }
 
-        guard let credential = ClaudeLoginKeychain.read(),
+        guard let credential = store.read(),
               ClaudeLoginKeychain.isValidLogin(credential),
               let material = Self.refreshMaterial(from: credential)
         else { return nil }
+        let generation = Self.generation(of: material.refreshToken)
+        releaseSupersededRejection(current: generation)
+        releaseSupersededReport(current: generation)
 
         guard Self.needsRefresh(expiresAt: material.expiresAt, now: now(), leeway: refreshLeeway)
         else { return ClaudeLoginKeychain.accessToken(credential) }
+
+        // This generation's refresh token was rejected: make no network call and log nothing. The
+        // unexpired access token still serves; once it expires the caller gets nil (sign in).
+        if rejected?.generation == generation { return currentAccessTokenIfUnexpired() }
 
         // Another mesh member holds the refresh lease: defer to it rather than racing a rotation.
         if await localRefreshPermitted?() == false {
@@ -225,16 +347,19 @@ public actor ClaudeCredentialBroker {
         switch await oauth.refresh(refreshToken: material.refreshToken) {
         case .refreshed(let refreshedJSON) where ClaudeLoginKeychain.isValidLogin(refreshedJSON):
             persistRefreshed(refreshedJSON)
-            let current = ClaudeLoginKeychain.read() ?? refreshedJSON
+            rejected = nil
+            reportedLoginRequired = nil
+            let current = store.read() ?? refreshedJSON
             return ClaudeLoginKeychain.accessToken(current)
         case .refreshed, .transientFailure:
             // Transient — the current token may still authenticate; hand it back only if it hasn't
             // actually expired, so a caller never fetches with a definitively-dead token.
             return currentAccessTokenIfUnexpired()
         case .invalidGrant:
-            // The lineage is dead. A mirror-back may have landed a newer token; prefer it, else the
-            // current one while valid, else nil so the caller surfaces a clean re-login.
-            claudeAuthLog.error("Claude refresh rejected (invalid_grant) out-of-turn — refresh token is stale or revoked")
+            // The lineage is dead. Latch it so the next sweep does not repeat the request. A
+            // mirror-back may have landed a newer token; prefer it, else the current one while
+            // valid, else nil so the caller surfaces a clean re-login.
+            latchRejection(generation: generation)
             return currentAccessTokenIfUnexpired()
         }
     }
@@ -243,7 +368,7 @@ public actor ClaudeCredentialBroker {
     /// so a token another mesh member just mirrored back is preferred. Returns nil when nothing
     /// usable remains, so a caller cleanly surfaces re-login instead of fetching with a dead token.
     private func currentAccessTokenIfUnexpired() -> String? {
-        guard let credential = ClaudeLoginKeychain.read(),
+        guard let credential = store.read(),
               ClaudeLoginKeychain.isValidLogin(credential),
               let expiresAt = ClaudeLoginKeychain.expiresAt(credential),
               expiresAt > now().timeIntervalSince1970 * 1_000
@@ -254,10 +379,172 @@ public actor ClaudeCredentialBroker {
     /// Persist a freshly-minted credential, newest-wins, so a token another session or a paired
     /// device landed in the meantime is never downgraded (mirrors `CredentialProvider.landUpdate`).
     private func persistRefreshed(_ json: String) {
-        guard ClaudeLoginKeychain.shouldWriteBack(
-            candidate: json, current: ClaudeLoginKeychain.read())
+        guard ClaudeLoginKeychain.shouldWriteBack(candidate: json, current: store.read())
         else { return }
-        ClaudeLoginKeychain.write(json)
+        _ = store.write(json)
+    }
+
+    // MARK: - Rejected refresh token (invalid_grant)
+
+    /// A token-free fingerprint naming one credential generation: the first 12 hex digits of the
+    /// refresh token's SHA-256. A rotation, a mirrored seal or a sign-in changes the refresh token,
+    /// so a different fingerprint means a different generation; the token itself is never logged.
+    static func generation(of refreshToken: String) -> String {
+        SHA256.hash(data: Data(refreshToken.utf8)).prefix(6)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The needs-login status while the stored credential's refresh token is the rejected one, else
+    /// nil. A newer credential in the store releases the latch first.
+    public func needsLoginStatus() -> NeedsLogin? {
+        refreshLatchActive() ? rejected : nil
+    }
+
+    /// Install the store's nudge for "the login-needed answer may have changed" (a latch set or
+    /// released, a turn preparation reporting sign-in, a sign-in). The nudge carries nothing: the
+    /// observer re-asks ``loginNeededMessage()``, so a late or reordered delivery cannot publish a
+    /// stale answer. Replaces any earlier observer; `nil` removes it.
+    public func setLoginNeedObserver(_ observer: (@Sendable () -> Void)?) {
+        loginNeedObserver = observer
+    }
+
+    /// The latch while it is also the reason a login is unusable: the rejected generation is still
+    /// the stored one and its access token has expired too. Until then the unexpired access token
+    /// still serves and the mesh may yet mirror a newer credential in, so nobody is asked to sign in.
+    public func loginRequiredStatus() -> NeedsLogin? {
+        guard let latched = needsLoginStatus() else { return nil }
+        return currentAccessTokenIfUnexpired() == nil ? latched : nil
+    }
+
+    /// The message to show while Claude needs a sign-in, else nil: a latched-and-expired credential
+    /// (with the latch detail) or what the last turn preparation reported.
+    public func loginNeededMessage() -> String? {
+        if let latched = latchedLoginMessage() { return latched }
+        // A report made for an older generation is dropped once the store yields a different one.
+        if reportedLoginRequired != nil, let current = currentGeneration() {
+            releaseSupersededReport(current: current)
+        }
+        return reportedLoginRequired?.message
+    }
+
+    /// The sign-in message while the latch is the reason the stored login is unusable (the rejected
+    /// generation is still stored and its access token has expired too), else nil. Unlike
+    /// ``loginNeededMessage()`` it ignores what a turn preparation reported, so a caller can tell
+    /// the latch is the known cause (host placement, where the CLI may otherwise use its own login).
+    public func latchedLoginMessage() -> String? {
+        guard let latched = loginRequiredStatus() else { return nil }
+        return "Claude login expired: \(latched.detail) — sign in again"
+    }
+
+    /// ``latchedLoginMessage()`` together with the generation it was decided for, read from ONE
+    /// store snapshot. Host placement reports it with ``noteLoginState(_:evaluatedGeneration:)``,
+    /// so a replacement that lands between asking and reporting is not stamped with the old failure.
+    public struct EvaluatedLoginMessage: Sendable, Equatable {
+        public let message: String
+        public let generation: EvaluatedGeneration
+        public init(message: String, generation: EvaluatedGeneration) {
+            self.message = message
+            self.generation = generation
+        }
+    }
+
+    public func latchedLoginMessageEvaluated() -> EvaluatedLoginMessage? {
+        guard rejected != nil else { return nil }
+        let credential = store.read()
+        let material = credential.flatMap { Self.refreshMaterial(from: $0) }
+        let generation = material.map { Self.generation(of: $0.refreshToken) }
+        if let generation { releaseSupersededRejection(current: generation) }
+        guard let latched = rejected else { return nil }
+        // The access token still serves while it has not expired: nobody is asked to sign in.
+        if let credential, ClaudeLoginKeychain.isValidLogin(credential),
+           let expiresAt = ClaudeLoginKeychain.expiresAt(credential),
+           expiresAt > now().timeIntervalSince1970 * 1_000 {
+            return nil
+        }
+        return EvaluatedLoginMessage(
+            message: "Claude login expired: \(latched.detail) — sign in again",
+            generation: EvaluatedGeneration(generation))
+    }
+
+    /// A turn preparation's outcome as the credential port saw it: the `.loginRequired` message, or
+    /// nil once a later preparation handed out a login. Lets a session start say why it has no
+    /// Claude credential instead of only receiving an empty environment.
+    ///
+    /// A preparation's report passes the generation it evaluated: a report whose generation is no
+    /// longer the stored one is dropped, because the credential it described was replaced (and
+    /// possibly already cleared) before the port got to report. Without one, the report is bound
+    /// to the stored generation now.
+    ///
+    /// A clear (`message == nil`) is generation-checked the same way: a `.ready`/`.refreshed` for
+    /// generation G clears only a report stamped G, so a late success for an older generation
+    /// cannot erase a newer failure. A clear that evaluated no generation (an API key outranking
+    /// the login) names no credential and clears any report, as does one passed without a
+    /// generation.
+    public func noteLoginState(_ message: String?, evaluatedGeneration: EvaluatedGeneration? = nil) {
+        guard let message else {
+            if let evaluated = evaluatedGeneration?.value,
+               let reported = reportedLoginRequired, reported.generation != evaluated {
+                return
+            }
+            reportedLoginRequired = nil
+            return
+        }
+        if let evaluatedGeneration {
+            guard evaluatedGeneration.value == currentGeneration() else { return }
+            reportedLoginRequired = LoginReport(message: message, generation: evaluatedGeneration.value)
+        } else {
+            reportedLoginRequired = LoginReport(message: message, generation: currentGeneration())
+        }
+    }
+
+    /// The generation of the credential in the store now; nil when there is none with refresh
+    /// metadata.
+    private func currentGeneration() -> String? {
+        guard let credential = store.read(),
+              let material = Self.refreshMaterial(from: credential)
+        else { return nil }
+        return Self.generation(of: material.refreshToken)
+    }
+
+    /// Drop a login-required report made for a different generation than the stored one: the
+    /// credential it described has been replaced, so its "sign in" no longer applies. A report that
+    /// named no generation is superseded by any credential that has one.
+    private func releaseSupersededReport(current generation: String) {
+        guard let reported = reportedLoginRequired, reported.generation != generation else { return }
+        reportedLoginRequired = nil
+    }
+
+    /// Whether refreshing is currently stopped for the stored credential's generation. Re-reads the
+    /// store, so a credential mirrored in from the refresher clears the latch here; the provider
+    /// credential sweep asks this before calling ``freshAccessToken()``.
+    public func refreshLatchActive() -> Bool {
+        guard rejected != nil else { return false }
+        guard let credential = store.read(),
+              let material = Self.refreshMaterial(from: credential)
+        else { return true }
+        releaseSupersededRejection(current: Self.generation(of: material.refreshToken))
+        return rejected != nil
+    }
+
+    /// Record that the refresh token of `generation` was rejected and say so once. Later attempts
+    /// at the same generation are silent (see the latch checks in ``freshAccessToken()`` and
+    /// ``prepare(container:)``).
+    private func latchRejection(generation: String) {
+        guard rejected?.generation != generation else { return }
+        rejected = NeedsLogin(
+            generation: generation, since: now(),
+            detail: "the Claude token endpoint rejected the refresh token (invalid_grant)")
+        latchLogCount += 1
+        claudeAuthLog.error(
+            "Claude refresh latched: invalid_grant for credential generation \(generation, privacy: .public); waiting for a newer credential or login")
+    }
+
+    /// Drop the latch once the store holds a different generation than the rejected one.
+    private func releaseSupersededRejection(current generation: String) {
+        guard let rejected, rejected.generation != generation else { return }
+        self.rejected = nil
+        claudeAuthLog.notice(
+            "Claude refresh latch released: newer credential generation \(generation, privacy: .public)")
     }
 
     // MARK: - Interactive sign-in
@@ -360,10 +647,12 @@ public actor ClaudeCredentialBroker {
         guard ClaudeLoginKeychain.isValidLogin(json),
               let expiry = ClaudeLoginKeychain.expiresAt(json),
               expiry > now().timeIntervalSince1970 * 1_000,
-              ClaudeLoginKeychain.write(json)
+              store.write(json)
         else {
             return .failed("Claude signed in, but Nucleic could not store the credential")
         }
+        rejected = nil
+        reportedLoginRequired = nil
         return .connected
     }
 

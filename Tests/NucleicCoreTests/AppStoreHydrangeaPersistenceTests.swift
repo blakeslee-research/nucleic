@@ -162,12 +162,13 @@ struct AppStoreHydrangeaPersistenceTests {
         let activationGate = AppNodeSuspensionGate()
         defer { Task { await activationGate.release() } }
         let transferPersistence = SessionMetadataTransferPersistence(
-            fixture.database
-        ) { sessionID, originDeviceID in
-            await activationGate.wait()
-            try await node.setSessionAttribution(
-                sessionID: sessionID, originDeviceID: originDeviceID)
-        }
+            fixture.database,
+            serializeActivation: { body in try await body() },
+            didActivate: { sessionID, originDeviceID in
+                await activationGate.wait()
+                try await node.setSessionAttribution(
+                    sessionID: sessionID, originDeviceID: originDeviceID)
+            })
         let transferredID = SessionID(rawValue: "session-transferred")
         let activation = TransferDestinationActivation(
             manifest: TransferStagedSessionManifest(
@@ -446,6 +447,197 @@ struct AppStoreHydrangeaPersistenceTests {
             == "a Hydrangea backup of this project")
         #expect(AppStore.describeProjectWriterHolder(.init(
             activeReaders: 0, activeWriterReasons: [], queuedAhead: [])) == nil)
+    }
+
+    @Test("a creation refused by the attribution gate allocates nothing and registers nothing")
+    func createSessionRefusedByTheGateLeavesNothingBehind() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let verifyingDefaults = fixture.store.hydrangeaPersistenceRuntime.verifyingDefaults
+        clearLegacyDefaults(verifyingDefaults.defaults)
+        defer { clearLegacyDefaults(verifyingDefaults.defaults) }
+        let project = try #require(await fixture.store.addProject(
+            name: "Persistence", rootPath: fixture.repo.root, defaultBranch: "main"))
+        // A directory where the attribution document belongs: the source can neither read nor
+        // adopt it, so the gate stays unverified and `prepareAndRequireVerified` answers false.
+        let paths = HydrangeaPersistencePaths(
+            durabilityStoreRoot: fixture.store.hydrangeaDurabilityStoreRoot)
+        try FileManager.default.createDirectory(
+            at: paths.sessionAttribution, withIntermediateDirectories: true)
+        let node = fixture.store.hydrangeaNodeForStart(additionalListeners: [])
+        #expect(!(await node.persistenceCoordinator.prepareAndRequireVerified(
+            .serverPrerequisites)))
+        let summariesBefore = fixture.store.summaries.count
+
+        // A worktree session, so the guard has a checkout and branch to leave uncut.
+        await #expect(throws: HydrangeaPersistenceError.self) {
+            _ = try await fixture.store.createSession(
+                in: project, title: "Refused", useWorktree: true, startRun: false)
+        }
+
+        #expect(fixture.store.summaries.count == summariesBefore)
+        #expect(try await fixture.database.loadSessions(projectID: project.id).isEmpty)
+        // No transcript was opened for it.
+        let transcripts = (fixture.repo.container as NSString).appendingPathComponent("transcripts")
+        #expect(((try? FileManager.default.contentsOfDirectory(atPath: transcripts)) ?? []).isEmpty)
+        // No checkout or branch was cut for it.
+        let branches = try await GitRunner().checked(
+            ["branch", "--list", "nucleic/*"], in: fixture.repo.root)
+        #expect(branches.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    @Test("an automatic resuscitation activation runs alone on the attribution lane")
+    func automaticResuscitationActivationSerializesOnTheAttributionLane() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let project = try #require(await store.addProject(
+            name: "Persistence", rootPath: fixture.repo.root, defaultBranch: "main"))
+        let spy = ResuscitationActivationSpy(result: true)
+        let activation = store.laneSerializedResuscitationActivation(spy)
+        let expected = SessionOwnership(ownerDeviceID: "owner-device", generation: 1)
+        let claim = SessionOwnership.claim(by: "local-device", over: expected)
+        let payload = resuscitationActivation(in: project, root: fixture.repo.root)
+
+        // A reconciliation (or any attribution body) holding the lane keeps the activation out.
+        let held = AppNodeSuspensionGate()
+        defer { Task { await held.release() } }
+        let holder = Task { @MainActor in
+            await store.withSessionAttributionLane { await held.wait() }
+        }
+        await held.waitUntilReached()
+        let activating = Task {
+            try await activation.activateResuscitation(
+                payload, expectedOwner: expected, claimingOwner: claim)
+        }
+        // The activation is queued behind the holder (admission boundary reached), so it can only
+        // run once the lane is handed over: no timed negative check is needed.
+        await waitForLaneWaiters(1, on: store)
+        #expect(await spy.calls == 0)
+        await held.release()
+        _ = await joinBounded(holder, "the lane holder", releasing: [held])
+        let activated = try await joinBounded(
+            activating, "the held-off activation", releasing: [held]).get()
+        #expect(activated)
+        #expect(await spy.calls == 1)
+        // The compare-and-set arguments pass through to the store untouched.
+        #expect(await spy.lastExpected == expected)
+        #expect(await spy.lastClaim == claim)
+
+        // While the activation is in flight it holds the lane: a lane body waits for it, and runs
+        // as soon as it returns.
+        let inFlight = AppNodeSuspensionGate()
+        defer { Task { await inFlight.release() } }
+        await spy.park(on: inFlight)
+        let second = Task {
+            try await activation.activateResuscitation(
+                payload, expectedOwner: expected, claimingOwner: claim)
+        }
+        await inFlight.waitUntilReached()
+        let probe = AppNodeCounterSignal()
+        let laneProbe = Task { @MainActor in
+            await store.withSessionAttributionLane { await probe.record() }
+        }
+        // The probe is queued behind the in-flight activation, so its body cannot have run.
+        await waitForLaneWaiters(1, on: store)
+        #expect(await probe.value() == 0)
+        await inFlight.release()
+        _ = try await joinBounded(second, "the in-flight activation", releasing: [inFlight]).get()
+        _ = await joinBounded(laneProbe, "the lane probe", releasing: [inFlight])
+        #expect(await probe.value() == 1)
+
+        // A lost compare-and-set is reported as lost, not swallowed by the lane.
+        let loser = store.laneSerializedResuscitationActivation(
+            ResuscitationActivationSpy(result: false))
+        #expect(try await loser.activateResuscitation(
+            payload, expectedOwner: expected, claimingOwner: claim) == false)
+    }
+
+    /// Wait, bounded, until `count` callers are queued behind the attribution lane's holder: each
+    /// has reached the lane's admission boundary, so it cannot run before the lane is handed over.
+    private func waitForLaneWaiters(
+        _ count: Int, on store: AppStore,
+        fileID: String = #fileID, filePath: String = #filePath, line: Int = #line,
+        column: Int = #column
+    ) async {
+        await hydrangeaWaitOrFail(
+            fileID: fileID, filePath: filePath, line: line, column: column,
+            outstanding: {
+                "lane has \(await MainActor.run { store.sessionAttributionLaneWaiterCountForTesting }) of \(count) waiters"
+            },
+            until: { await MainActor.run { store.sessionAttributionLaneWaiterCountForTesting >= count } })
+    }
+
+    /// Join `task`, but never hang on it: an independent timer (a `.timeLimit` cancellation would
+    /// not resume a checked continuation) records an issue and opens every held gate so the task
+    /// can finish and the test fails instead of stalling the serialized suite.
+    private func joinBounded<Success: Sendable, Failure: Error>(
+        _ task: Task<Success, Failure>, _ what: String,
+        releasing gates: [AppNodeSuspensionGate],
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async -> Result<Success, Failure> {
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            Issue.record(
+                "\(what) did not finish within \(timeout); releasing the held gates",
+                sourceLocation: sourceLocation)
+            for gate in gates { await gate.release() }
+            task.cancel()
+        }
+        defer { timer.cancel() }
+        return await task.result
+    }
+
+    /// Records the compare-and-set a lane-wrapped activation forwards, optionally parking inside it.
+    private actor ResuscitationActivationSpy: HydrangeaResuscitationActivationPersistence {
+        private let result: Bool
+        private var gate: AppNodeSuspensionGate?
+        private(set) var calls = 0
+        private(set) var lastExpected: SessionOwnership?
+        private(set) var lastClaim: SessionOwnership?
+
+        init(result: Bool) { self.result = result }
+
+        func park(on gate: AppNodeSuspensionGate) { self.gate = gate }
+
+        func activateResuscitation(
+            _ activation: TransferDestinationActivation,
+            expectedOwner: SessionOwnership, claimingOwner: SessionOwnership
+        ) async throws -> Bool {
+            calls += 1
+            lastExpected = expectedOwner
+            lastClaim = claimingOwner
+            if let gate { await gate.wait() }
+            return result
+        }
+    }
+
+    private func resuscitationActivation(
+        in project: Project, root: String
+    ) -> TransferDestinationActivation {
+        let rootURL = URL(fileURLWithPath: root)
+        return TransferDestinationActivation(
+            manifest: TransferStagedSessionManifest(
+                transferID: "transfer-resuscitation-lane",
+                sourceDeviceID: "owner-device",
+                record: SessionTransferRecord(
+                    sessionID: SessionID(rawValue: "session-resuscitated"),
+                    backend: .claudeCode, backendSessionID: nil, title: "Rescued",
+                    branch: "nucleic/rescued", baseSHA: "base", model: nil, effort: nil,
+                    lastSeq: 0, createdAt: now, hydrangeaOriginDeviceID: nil),
+                project: TransferDestinationProject(
+                    projectID: project.id, root: rootURL, defaultBranch: "main",
+                    worktreeBase: rootURL.appendingPathComponent("worktrees"),
+                    transcriptsRoot: rootURL.appendingPathComponent("transcripts")),
+                worktree: TransferStagedWorktree(
+                    path: rootURL.appendingPathComponent("rescued"),
+                    branch: "nucleic/rescued", baseSHA: "base"),
+                transcriptURL: rootURL.appendingPathComponent("rescued.jsonl"),
+                payloads: [], effectiveBackendSessionID: nil, nativeTranscriptPath: nil,
+                revertEpoch: 0, stagedAt: now),
+            status: .idle, activatedAt: now)
     }
 
     private func canonical<T: Encodable>(_ value: T) throws -> Data {

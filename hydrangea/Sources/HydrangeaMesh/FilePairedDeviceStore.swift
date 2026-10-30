@@ -45,6 +45,10 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
     private let persistenceDidFail: @Sendable (String) async -> Void
     private var devices: [String: PairedDevice]
     private var deadTombstones: [String: MeshTombstone]
+    /// One persist at a time. `persist()` suspends at its hooks, and actor reentrancy would let a
+    /// second upsert rewrite the files before the first one's verification read them back.
+    private var persistInFlight = false
+    private var persistWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(
         url: URL,
@@ -210,7 +214,30 @@ public actor FilePairedDeviceStore: PairedDeviceStore {
             devices: document.devices, tombstones: document.tombstones)
     }
 
+    /// Queue behind any persist in progress (FIFO). The turn is handed straight to the next waiter
+    /// on release, so `persistInFlight` stays set across the hand-off and nobody can slip in.
+    private func acquirePersistTurn() async {
+        guard persistInFlight else {
+            persistInFlight = true
+            return
+        }
+        await withCheckedContinuation { persistWaiters.append($0) }
+    }
+
+    private func releasePersistTurn() {
+        if persistWaiters.isEmpty {
+            persistInFlight = false
+        } else {
+            persistWaiters.removeFirst().resume()
+        }
+    }
+
+    /// Serialized: willWrite → write → verify of one persist completes before the next begins.
+    /// The document is snapshotted after the turn is taken, so each write carries the newest state
+    /// and the verification reads back exactly what that write put on disk.
     private func persist() async {
+        await acquirePersistTurn()
+        defer { releasePersistTurn() }
         let document = FilePairedDeviceDocument(
             devices: Array(devices.values), tombstones: Array(deadTombstones.values))
         if let rollbackURL {

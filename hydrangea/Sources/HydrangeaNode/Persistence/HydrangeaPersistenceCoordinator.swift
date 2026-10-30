@@ -986,8 +986,27 @@ public actor HydrangeaPersistenceCoordinator {
     private let preparations: [HydrangeaPersistenceSourceID: HydrangeaPersistencePreparation]
     private let servingGates: [HydrangeaPersistenceSourceID: HydrangeaPersistenceServingControl]
     private let importResources: HydrangeaPersistenceImportResources?
-    private var preparationTasks: [HydrangeaPersistenceSourceID: Task<Bool, Never>] = [:]
+    private var preparationFlights: [UInt64: PreparationFlight] = [:]
+    private var nextPreparationFlightID: UInt64 = 0
+    /// The writes of each source's most recent flight. A fresh flight starts writing only once
+    /// these have finished, so a stale flight's writes never interleave with a newer one's.
+    private var latestPreparationWrites: [HydrangeaPersistenceSourceID: Task<Bool, Never>] = [:]
+    /// Bumped by every live failure of a source (and an identity reset), before anything awaits.
+    /// A flight started at an older revision may finish its writes but never vouches for the
+    /// source: it mutates no gate, and the next caller starts a fresh flight.
+    private var preparationRevisions: [HydrangeaPersistenceSourceID: UInt64] = [:]
+    /// Moves with every live failure, every identity reset and every gate that stops verifying,
+    /// in the same actor turn that records it, and with the node's `revokeServing()`. A serving
+    /// permit is current only at the revision it was issued at. Lock-protected rather than
+    /// actor state, so the node checks a permit in the very turn it publishes `.running`.
+    nonisolated let servingRevision = HydrangeaServingRevision()
+    /// The latest decision for each source's serving gate; absent means disabled.
+    private var servingWanted: [HydrangeaPersistenceSourceID: Bool] = [:]
     private var liveFailureHandler: (@Sendable (HydrangeaPersistenceSourceID, String) async -> Void)?
+    /// Every live failure, and every failed startup preparation, is logged here at error (the
+    /// `mesh-lifecycle` category); the node points it at its recovery policy's sink. The node's
+    /// recovery re-verification is the one quiet caller: it logs its own throttled summaries.
+    private var gateFailureLog: @Sendable (String) -> Void = { writeServerLifecycleLog(.error, $0) }
     private let settingsConsumer: @Sendable (HydrangeaSettingsSnapshot) async -> Void
     private let now: @Sendable () -> Date
 
@@ -1073,6 +1092,67 @@ public actor HydrangeaPersistenceCoordinator {
         liveFailureHandler = handler
     }
 
+    func setGateFailureLog(_ log: @escaping @Sendable (String) -> Void) {
+        gateFailureLog = log
+    }
+
+    /// Re-runs preparation and verification for one source after a live failure — the step
+    /// `prepareAndRequireVerified` already takes for a failed source on every reconcile, narrowed
+    /// to one source for the node's recovery loop. True when the source now verifies (or needs
+    /// no preparation). A failed re-verification is not logged here — the loop reports it,
+    /// throttled — but a separate live failure that lands meanwhile is.
+    func reverifyFailedSource(_ source: HydrangeaPersistenceSourceID) async -> Bool {
+        guard let state = gates[source]?.state else { return false }
+        switch state {
+        case .unused, .verified:
+            return true
+        case .blocked, .preparing, .failed:
+            return await prepare(source, logsFailure: false)
+        }
+    }
+
+    /// Returns once every preparation that the node's background work started or joined has
+    /// finished its whole transaction: writes, serving and the gate's publication. The node's
+    /// `stop()` cancels that work first, and cancelled background work starts or joins nothing
+    /// (see `prepare`), so no primary-document, marker or journal write of theirs lands later.
+    func drainBackgroundPreparations() async {
+        let pending = preparationFlights.values.filter(\.background).map(\.transaction)
+        for transaction in pending { _ = await transaction.value }
+    }
+
+    /// The server's admission, decided in one actor turn: a permit while every server
+    /// prerequisite is verified (or unused), nil otherwise. The node commits a generation only
+    /// with one.
+    func admitServing() -> HydrangeaServingPermit? {
+        guard serverPrerequisitesHold else { return nil }
+        return servingRevision.permit()
+    }
+
+    /// False once a live failure, an identity reset, a gate leaving `.verified` or
+    /// `revokeServing()` has happened since the permit was issued. Needs no actor hop.
+    nonisolated func permitIsCurrent(_ permit: HydrangeaServingPermit) -> Bool {
+        servingRevision.revocation(of: permit) == nil
+    }
+
+    /// Nil while `permit` is current; otherwise why the serving revision last moved.
+    nonisolated func servingRevocation(
+        of permit: HydrangeaServingPermit
+    ) -> HydrangeaServingRevocation? {
+        servingRevision.revocation(of: permit)
+    }
+
+    /// The node's `stop()`, in its first turn: no permit issued before it stays current.
+    nonisolated func revokeServing() {
+        servingRevision.revoke(.stop)
+    }
+
+    private var serverPrerequisitesHold: Bool {
+        HydrangeaPersistenceRequirement.serverPrerequisites.sources.allSatisfy {
+            guard let state = gates[$0]?.state else { return false }
+            return state == .verified || state == .unused
+        }
+    }
+
     public func requireVerified(_ sources: HydrangeaPersistenceSourceID...) -> Bool {
         requireVerified(HydrangeaPersistenceRequirement(sources: Set(sources)))
     }
@@ -1083,6 +1163,7 @@ public actor HydrangeaPersistenceCoordinator {
 
     /// Prepares every active requirement exactly once per attempt. `unused` is a deliberately
     /// temporary Stage-7.3/7.4 pass-through; ordinary facade checks still require `verified`.
+    /// Background work that has been cancelled stops before its next source (see `prepare`).
     public func prepareAndRequireVerified(
         _ requirement: HydrangeaPersistenceRequirement
     ) async -> Bool {
@@ -1259,11 +1340,11 @@ public actor HydrangeaPersistenceCoordinator {
             let failure = HydrangeaPersistenceFailure(
                 code: .verificationFailed,
                 message: "live \(source.rawValue) mutation did not verify: \(error)")
-            if let servingGate = servingGates[source] { await servingGate.disable() }
-            transition(source, to: .failed, failure: failure)
-            if let liveFailureHandler {
-                await liveFailureHandler(source, failure.message)
-            }
+            recordLiveFailure(source, failure)
+            let handled = notifyLiveFailure(source, message: failure.message)
+            await settleServing(source)
+            // The caller's write still throws only once the node has handled the failure.
+            await handled?.value
             throw HydrangeaPersistenceError.sourceFailed(source, failure)
         }
     }
@@ -1308,6 +1389,10 @@ public actor HydrangeaPersistenceCoordinator {
         guard let importResources else {
             throw HydrangeaPersistenceError.notPrepared([.hostIdentity, .pairedDevices])
         }
+        // Before the reset's first await: no flight vouches for either source any more and no
+        // serving permit outlives the reset.
+        invalidate(.hostIdentity, because: "identity and pairing reset")
+        invalidate(.pairedDevices, because: "identity and pairing reset")
         do {
             try await importResources.resetIdentityAndPairings(legacyPort: legacyPort)
             transition(.hostIdentity, to: .blocked)
@@ -1333,78 +1418,259 @@ public actor HydrangeaPersistenceCoordinator {
         }
     }
 
-    private func pairedDevicesMutationFailed(_ message: String) async {
-        if let gate = servingGates[.pairedDevices] { await gate.disable() }
-        transition(.pairedDevices, to: .failed, failure: HydrangeaPersistenceFailure(
-            code: .verificationFailed, message: message))
-        notifyLiveFailure(.pairedDevices, message: message)
+    func pairedDevicesMutationFailed(_ message: String) async {
+        await liveMutationFailed(.pairedDevices, message: message)
     }
 
+    /// One live failure of `source`. In one actor turn: permits revoked, the gate failed and the
+    /// node notified. Only then is serving disabled, which may await.
+    func liveMutationFailed(_ source: HydrangeaPersistenceSourceID, message: String) async {
+        recordLiveFailure(source, HydrangeaPersistenceFailure(
+            code: .verificationFailed, message: message))
+        notifyLiveFailure(source, message: message)
+        await settleServing(source)
+    }
+
+    /// A secret serving store has already failed closed by itself (`failClosed`).
     private func secretMutationFailed(
         _ source: HydrangeaPersistenceSourceID, message: String
     ) async {
-        transition(source, to: .failed, failure: HydrangeaPersistenceFailure(
+        recordLiveFailure(source, HydrangeaPersistenceFailure(
             code: .verificationFailed, message: message))
         notifyLiveFailure(source, message: message)
     }
 
+    /// The synchronous half of every live failure, in one actor turn: `source` is invalidated
+    /// and its gate failed (and logged), so no permit is issued past the failure.
+    private func recordLiveFailure(
+        _ source: HydrangeaPersistenceSourceID, _ failure: HydrangeaPersistenceFailure
+    ) {
+        invalidate(source, because: failure.message)
+        transition(source, to: .failed, failure: failure)
+    }
+
+    /// No flight in flight vouches for `source` any more, its serving gate is to end disabled,
+    /// and no permit issued before stays current. Callers run this before anything awaits.
+    private func invalidate(_ source: HydrangeaPersistenceSourceID, because message: String) {
+        preparationRevisions[source, default: 0] &+= 1
+        servingWanted[source] = false
+        servingRevision.revoke(.gate(source, message: message))
+    }
+
+    /// Starts the node's handler for a live failure. Callers run this in the same actor turn
+    /// that records the failure, so the notification never waits behind the serving disable.
+    @discardableResult
     private func notifyLiveFailure(
         _ source: HydrangeaPersistenceSourceID, message: String
-    ) {
-        guard let liveFailureHandler else { return }
-        Task { await liveFailureHandler(source, message) }
+    ) -> Task<Void, Never>? {
+        guard let liveFailureHandler else { return nil }
+        return Task { await liveFailureHandler(source, message) }
     }
 
-    private func prepare(_ source: HydrangeaPersistenceSourceID) async -> Bool {
-        guard let preparation = preparations[source], let servingGate = servingGates[source] else {
+    /// Prepares `source` through its current flight (one started at the source's current
+    /// revision), starting one if there is none. The flight owns the whole transaction; a caller
+    /// only awaits its result. Cancelled background work (a recovery or watchdog that the node's
+    /// `stop()` or a newer failure retired) starts and joins nothing.
+    private func prepare(
+        _ source: HydrangeaPersistenceSourceID, logsFailure: Bool = true
+    ) async -> Bool {
+        guard let preparation = preparations[source], servingGates[source] != nil else {
             transition(source, to: .failed, failure: HydrangeaPersistenceFailure(
                 code: .verificationFailed,
-                message: "registered persistence source has no preparation or serving gate"))
+                message: "registered persistence source has no preparation or serving gate"),
+                logsFailure: logsFailure)
             return false
         }
-
-        let task: Task<Bool, Never>
-        if let inFlight = preparationTasks[source] {
-            task = inFlight
-        } else {
-            transition(source, to: .preparing)
-            let started = Task { await preparation.prepare() }
-            preparationTasks[source] = started
-            task = started
-        }
-
-        let completed = await task.value
-        preparationTasks[source] = nil
-        if completed {
-            importResources?.installFailureHandler(for: source) { [weak self] failure in
-                Task {
-                    await self?.secretMutationFailed(source, message: failure.message)
-                }
+        let background = HydrangeaBackgroundWork.isActive
+        while true {
+            if background, Task.isCancelled { return false }
+            let revision = preparationRevisions[source, default: 0]
+            if let current = preparationFlights.first(where: {
+                $0.value.source == source && $0.value.revision == revision
+            }) {
+                if background { preparationFlights[current.key]?.background = true }
+                return await current.value.transaction.value
             }
-            await servingGate.enable()
-            transition(source, to: .verified)
-            if source == .settings, let resources = importResources,
-               let snapshot = try? await resources.settingsSnapshot()
-            {
-                await settingsConsumer(snapshot)
-            }
-            return true
+            // A stale flight is never joined, but its writes finish before a fresh flight writes.
+            guard let previous = latestPreparationWrites[source] else { break }
+            _ = await previous.value
+            if latestPreparationWrites[source] == previous { latestPreparationWrites[source] = nil }
         }
-
-        await servingGate.disable()
-        transition(source, to: .failed, failure: HydrangeaPersistenceFailure(
-            code: .verificationFailed,
-            message: "startup persistence preparation did not verify"))
-        return false
+        let revision = preparationRevisions[source, default: 0]
+        nextPreparationFlightID &+= 1
+        let id = nextPreparationFlightID
+        transition(source, to: .preparing)
+        let writes = Task { await preparation.prepare() }
+        let transaction = Task {
+            await self.finishPreparationFlight(
+                id, source: source, revision: revision, writes: writes, logsFailure: logsFailure)
+        }
+        preparationFlights[id] = PreparationFlight(
+            source: source, revision: revision, writes: writes, transaction: transaction,
+            background: background)
+        latestPreparationWrites[source] = writes
+        return await transaction.value
     }
 
+    /// The rest of one flight's transaction, run by the flight itself. A flight that a live
+    /// failure overtook (its revision moved) mutates no gate and makes no serving decision: the
+    /// failure owns the gate, and the next caller starts a fresh flight.
+    private func finishPreparationFlight(
+        _ id: UInt64,
+        source: HydrangeaPersistenceSourceID,
+        revision: UInt64,
+        writes: Task<Bool, Never>,
+        logsFailure: Bool
+    ) async -> Bool {
+        defer { preparationFlights[id] = nil }
+        let completed = await writes.value
+        guard preparationRevisions[source, default: 0] == revision else { return false }
+        guard completed else {
+            transition(source, to: .failed, failure: HydrangeaPersistenceFailure(
+                code: .verificationFailed,
+                message: "startup persistence preparation did not verify"),
+                logsFailure: logsFailure)
+            servingWanted[source] = false
+            await settleServing(source)
+            return false
+        }
+        importResources?.installFailureHandler(for: source) { [weak self] failure in
+            Task {
+                await self?.secretMutationFailed(source, message: failure.message)
+            }
+        }
+        servingWanted[source] = true
+        await settleServing(source)
+        // A live failure that landed while serving was being enabled owns the gate now.
+        guard preparationRevisions[source, default: 0] == revision else { return false }
+        transition(source, to: .verified)
+        if source == .settings, let resources = importResources,
+           let snapshot = try? await resources.settingsSnapshot()
+        {
+            await settingsConsumer(snapshot)
+        }
+        return true
+    }
+
+    /// Moves `source`'s serving gate to the latest decision in `servingWanted` and keeps it
+    /// there. Gate operations can complete out of order (an enable that a live failure overtook
+    /// can land after the failure's disable), so whoever completes one applies the latest
+    /// decision again if it differs from what that operation applied. The gate therefore always
+    /// ends at the latest decision: an overtaken enable is undone, and a newer flight's enable is
+    /// never disabled.
+    private func settleServing(_ source: HydrangeaPersistenceSourceID) async {
+        guard let gate = servingGates[source] else { return }
+        var applying = servingWanted[source] ?? false
+        while true {
+            if applying { await gate.enable() } else { await gate.disable() }
+            let wanted = servingWanted[source] ?? false
+            guard wanted != applying else { return }
+            applying = wanted
+        }
+    }
+
+    /// Every transition to `.failed` is logged unless the caller reports it itself
+    /// (`logsFailure: false`, only the recovery's re-verification). A gate that stops verifying
+    /// revokes every serving permit in this same turn, however it got there.
     func transition(
         _ source: HydrangeaPersistenceSourceID,
         to state: HydrangeaPersistenceGateState,
-        failure: HydrangeaPersistenceFailure? = nil
+        failure: HydrangeaPersistenceFailure? = nil,
+        logsFailure: Bool = true
     ) {
         guard var gate = gates[source] else { return }
+        let held = gate.state == .verified || gate.state == .unused
         gate.transition(to: state, failure: failure, at: now())
         gates[source] = gate
+        if held, state != .verified, state != .unused {
+            servingRevision.revoke(.gate(source, message: failure?.message ?? "\(state)"))
+        }
+        if state == .failed, logsFailure {
+            gateFailureLog(
+                "persistence gate \(source) failed: \(failure?.message ?? "no failure recorded")")
+        }
     }
+
+    /// One preparation transaction. `writes` is `preparation.prepare()`, every write the flight
+    /// makes; `transaction` is all of it (writes, serving and the gate's publication) and is what
+    /// callers and the drain await.
+    private struct PreparationFlight {
+        let source: HydrangeaPersistenceSourceID
+        /// The source's failure revision when the flight started.
+        let revision: UInt64
+        let writes: Task<Bool, Never>
+        let transaction: Task<Bool, Never>
+        /// Started or joined on behalf of the node's background work, so `stop()` drains it.
+        var background: Bool
+    }
+}
+
+/// Issued by `HydrangeaPersistenceCoordinator.admitServing()` while every server prerequisite
+/// verifies, and current until the coordinator's serving revision moves.
+struct HydrangeaServingPermit: Sendable, Equatable {
+    fileprivate let revision: UInt64
+}
+
+/// The coordinator's serving revision, readable from any actor without a hop. The coordinator
+/// moves it in the actor turn that records a failure, a reset or a gate that stops verifying;
+/// the node's `stop()` moves it in its first turn. One lock covers every revocation and every
+/// server publication: the node checks the committed generation's permit, stores the snapshot
+/// and yields its event inside `withCurrent`, so no revocation lands between that check and the
+/// publication, and no `.running` is published after a revocation.
+final class HydrangeaServingRevision: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revision: UInt64 = 0
+    private var latest: HydrangeaServingRevocation?
+
+    func permit() -> HydrangeaServingPermit {
+        withCurrent { HydrangeaServingPermit(revision: $0.revision) }
+    }
+
+    func revoke(_ cause: HydrangeaServingRevocation) {
+        lock.lock(); defer { lock.unlock() }
+        revision &+= 1
+        latest = cause
+    }
+
+    /// Nil while `permit` is current; otherwise why the revision last moved.
+    func revocation(of permit: HydrangeaServingPermit) -> HydrangeaServingRevocation? {
+        withCurrent { $0.revocation(of: permit) }
+    }
+
+    /// Runs `body` under the lock `revoke` takes, so the revision cannot move while it runs:
+    /// whatever `body` publishes for a permit it found current is out before any later
+    /// revocation. `body` is synchronous, so it cannot await. It must not block, call out to an
+    /// observer, or call back into this revision, because the lock is not recursive.
+    func withCurrent<Result>(_ body: (Current) throws -> Result) rethrows -> Result {
+        lock.lock(); defer { lock.unlock() }
+        return try body(Current(revision: revision, latest: latest))
+    }
+
+    /// The revision as it stands inside `withCurrent`.
+    struct Current {
+        fileprivate let revision: UInt64
+        fileprivate let latest: HydrangeaServingRevocation?
+
+        /// Nil while `permit` is current; otherwise why the revision last moved.
+        func revocation(of permit: HydrangeaServingPermit) -> HydrangeaServingRevocation? {
+            permit.revision == revision ? nil : latest
+        }
+    }
+}
+
+/// Why the serving revision last moved.
+enum HydrangeaServingRevocation: Sendable, Equatable {
+    /// `source` stopped verifying: a live failure (with its message), an identity reset, or a
+    /// transition away from `.verified`.
+    case gate(HydrangeaPersistenceSourceID, message: String)
+    /// The node's `stop()`.
+    case stop
+}
+
+/// Set while the node's own background work runs: the persistence-failure recovery and the run
+/// watchdog. The coordinator tags each preparation that such work starts or joins, so `stop()`
+/// can drain them without waiting on a caller's own; once cancelled, that work starts and joins
+/// no preparation.
+enum HydrangeaBackgroundWork {
+    @TaskLocal static var isActive = false
 }

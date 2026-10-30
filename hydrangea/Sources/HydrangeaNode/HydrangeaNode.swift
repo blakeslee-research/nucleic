@@ -114,6 +114,13 @@ public actor HydrangeaNode {
     var serverResetInFlight = false
     var committedServer: HydrangeaCommittedServer?
     var prefetchedIdentity: DeviceIdentity?
+    /// Persistence-failure recovery and the run watchdog (Server/HydrangeaServerLifecycle.swift).
+    var serverRecoveryPolicy = HydrangeaServerRecoveryPolicy.standard
+    var serverRecovery: HydrangeaServerRecoveryState?
+    var serverRecoveryEpoch: UInt64 = 0
+    var serverFailureCleanup: HydrangeaServerFailureCleanup?
+    var serverWatchdogTask: Task<Void, Never>?
+    var serverDarkSince: ContinuousClock.Instant?
 
     var startingClientGenerationID: UInt64?
     var startingClientTask: Task<Void, Never>?
@@ -173,6 +180,9 @@ public actor HydrangeaNode {
     var diagnosticActiveTransports: Set<ListenerTransport> = []
     var diagnosticRows: [HydrangeaTransportHealthRow] = []
     var diagnosticLastError: HydrangeaNodeFailure?
+    var diagnosticOffReason: String?
+    var diagnosticLastTeardownReason: String?
+    var diagnosticLastTeardownAt: Date?
     var pairedDeviceSnapshot: [HydrangeaPairedDevice] = []
     var pairingWindowSnapshot: HydrangeaPairingWindow?
     var pairingWindowGenerationID: UInt64?
@@ -419,6 +429,7 @@ public actor HydrangeaNode {
             desiredRunning = true
             desiredRevision &+= 1
         }
+        startServerWatchdog()
         startHostConditionSubscription()
         startEvacuationTriggers()
         await resuscitationMonitor?.start()
@@ -431,7 +442,24 @@ public actor HydrangeaNode {
     }
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.
+    /// The node's background work (the persistence-failure recovery and the run watchdog) is
+    /// cancelled here and starts no preparation afterwards; this returns only once every
+    /// preparation that work started or joined has finished its whole transaction, and the
+    /// recovery loop has ended unless it is inside its reconcile, which can wait on a transport
+    /// login. No primary-document, marker or journal write of theirs lands after this returns,
+    /// so a storage relocation may move the store at once. A preparation that a caller's own
+    /// `start()`, `restartTransports(_:cause:)` or `resetIdentityAndPairings()` is running stays
+    /// that caller's to await.
     public func stop() async {
+        // Run intent goes first, before anything here awaits: a reconcile or a recovery attempt
+        // that resumes during the awaits below sees it and starts nothing, and a failure's
+        // cleanup in flight is fenced off (`endServerRecoveryForStop`).
+        desiredRunning = false
+        desiredRevision &+= 1
+        startingGenerationID = nil
+        stopServerWatchdog()
+        let recoveryLoop = endServerRecoveryForStop()
+        persistenceCoordinator.revokeServing()
         await resuscitationMonitor?.stop()
         await convergenceService?.stop()
         await laneService?.stop()
@@ -439,12 +467,11 @@ public actor HydrangeaNode {
         cancelDispatchScheduling()
         await stopEvacuationTriggers()
         stopHostConditionSubscription()
-        desiredRunning = false
-        desiredRevision &+= 1
-        startingGenerationID = nil
         await stopDurabilityProducer()
         await closePairingState(reason: .serverStopped, cancelHostSecret: true)
-        await tearDownCommittedServer(publishOff: true)
+        await tearDownCommittedServer(reason: .stop, publishOff: true)
+        await persistenceCoordinator.drainBackgroundPreparations()
+        await recoveryLoop?.value
         if desiredRunning { await reconcileServerIfNeeded() }
     }
 
@@ -484,16 +511,22 @@ public actor HydrangeaNode {
     }
 
     /// Atomically replaces the desired transport value and reconciles to a fresh generation.
-    public func restartTransports(_ selection: TransportSelection) async {
+    /// `cause` names who asked (a settings change, relay enforcement) in the teardown log and
+    /// `HydrangeaServerDiagnostics.lastTeardownReason`; nil records the selection change itself.
+    public func restartTransports(_ selection: TransportSelection, cause: String? = nil) async {
         guard configuration.transports != selection else {
             if desiredRunning, committedServer == nil { await reconcileServerIfNeeded() }
             return
         }
+        let previous = configuration.transports
         configuration.transports = selection
         desiredRevision &+= 1
         startingGenerationID = nil
         await closePairingState(reason: .serverRestarted, cancelHostSecret: true)
-        await tearDownCommittedServer(publishOff: false)
+        await tearDownCommittedServer(
+            reason: .restartTransports(cause: cause
+                ?? "\(Self.describe(previous)) -> \(Self.describe(selection))"),
+            publishOff: false)
         if desiredRunning { await reconcileServerIfNeeded() }
     }
 
@@ -536,7 +569,7 @@ public actor HydrangeaNode {
         serverDependencies.ownerDeviceIDProvider.invalidate()
         await closePairingState(reason: .serverRestarted, cancelHostSecret: true)
         let previousStore = committedServer?.store
-        await tearDownCommittedServer(publishOff: false)
+        await tearDownCommittedServer(reason: .identityReset, publishOff: false)
 
         do {
             try await persistenceCoordinator.resetIdentityAndPairings()
@@ -558,7 +591,8 @@ public actor HydrangeaNode {
             state: .off,
             activeTransports: [],
             rows: [],
-            lastError: nil)
+            lastError: nil,
+            offReason: "identity reset")
         eventsContinuation.yield(.pairedDevicesChanged([]))
         await serverDependencies.migrationHook.nodePairedDevicesChanged([])
         peerSnapshot = nil

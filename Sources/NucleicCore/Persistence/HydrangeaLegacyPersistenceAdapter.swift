@@ -2,6 +2,13 @@ import Foundation
 import HydrangeaMesh
 import HydrangeaContinuity
 import HydrangeaNode
+import HydrangeaCore
+// os.Logger on Darwin; the stderr shim (HydrangeaCore's PortableLogging) elsewhere.
+#if canImport(os)
+import os
+#endif
+
+private let attributionLog = Logger(subsystem: "com.nucleic", category: "persistence")
 
 public enum HydrangeaLegacyPersistenceAdapterError: Error, Sendable, Equatable {
     case invalidDocument(HydrangeaPersistenceSourceID, String)
@@ -24,6 +31,13 @@ public actor HydrangeaLegacyPersistenceAdapter: HydrangeaLegacyPersistencePort {
     private let credentialTombstoneStore: CredentialTombstoneStore
     private let settingsReader: HydrangeaLegacySettingsReader
     private let pairedDevicesURL: URL
+    /// Test seam: awaited after the attribution writes and before their read-back, the window in
+    /// which a session delete can land between this reconciliation's snapshot and its verification.
+    private var attributionBeforeReadBack: (@Sendable () async throws -> Void)?
+
+    func setAttributionBeforeReadBackForTesting(_ hook: (@Sendable () async throws -> Void)?) {
+        attributionBeforeReadBack = hook
+    }
 
     public init(
         database: any SessionMetadataStore & MeshDispatchPersisting,
@@ -116,17 +130,23 @@ public actor HydrangeaLegacyPersistenceAdapter: HydrangeaLegacyPersistencePort {
     }
 
     private func replaceAttributions(_ document: Data?) async throws {
-        let desired: [HydrangeaLegacySessionAttribution] = try decode(
+        let documentRows: [HydrangeaLegacySessionAttribution] = try decode(
             document ?? canonical([HydrangeaLegacySessionAttribution]()),
             source: .sessionAttribution)
         try requireUnique(
-            desired, source: .sessionAttribution,
+            documentRows, source: .sessionAttribution,
             key: \HydrangeaLegacySessionAttribution.sessionID)
         let current = try await database.hydrangeaSessionAttributions()
-        let desiredSessionIDs = Set(desired.map(\.sessionID))
-        guard desiredSessionIDs.isSubset(of: Set(current.map(\.sessionID))) else {
-            throw HydrangeaLegacyPersistenceAdapterError.sessionSetMismatch
+        // A session deleted after the node document last named it has no row left to attribute.
+        // Dropping it is the document catching up with the database, not a mismatch; throwing
+        // here would fail the whole persistence gate over a delete racing a new chat.
+        let liveSessionIDs = Set(current.map(\.sessionID))
+        let desired = documentRows.filter { liveSessionIDs.contains($0.sessionID) }
+        if desired.count != documentRows.count {
+            attributionLog.notice(
+                "dropped \(documentRows.count - desired.count) attribution rows whose session no longer exists")
         }
+        let desiredSessionIDs = Set(desired.map(\.sessionID))
         let adopted = current.filter { !desiredSessionIDs.contains($0.sessionID) }
         let expected = desired + adopted
         for attribution in desired {
@@ -137,10 +157,25 @@ public actor HydrangeaLegacyPersistenceAdapter: HydrangeaLegacyPersistencePort {
                 try await database.upsertHydrangeaSessionAttribution(attribution)
             }
         }
+        try await attributionBeforeReadBack?()
+        let expectedBytes = try canonicalAttributions(expected)
         guard try canonicalAttributions(try await database.hydrangeaSessionAttributions())
-            == canonicalAttributions(expected)
+            == expectedBytes
         else {
-            throw HydrangeaLegacyPersistenceAdapterError.readBackMismatch(.sessionAttribution)
+            // A session in the snapshot can be deleted before the read-back: its row is gone, so
+            // the read-back lacks it and no write could have put it back. Re-read the sessions
+            // and forgive exactly those rows; any other difference is still a mismatch.
+            let fresh = try await database.hydrangeaSessionAttributions()
+            let freshSessionIDs = Set(fresh.map(\.sessionID))
+            let surviving = expected.filter { freshSessionIDs.contains($0.sessionID) }
+            guard surviving.count != expected.count,
+                try canonicalAttributions(fresh) == canonicalAttributions(surviving)
+            else {
+                throw HydrangeaLegacyPersistenceAdapterError.readBackMismatch(.sessionAttribution)
+            }
+            attributionLog.notice(
+                "attribution read-back: \(expected.count - surviving.count) sessions were deleted during reconciliation; treated as deleted")
+            return
         }
     }
 

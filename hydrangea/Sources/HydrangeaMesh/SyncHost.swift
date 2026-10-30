@@ -192,7 +192,7 @@ public actor SyncHost {
 
     // MARK: - Lifecycle
 
-    // MARK: - Listener supervision (atlas 2026-10-28)
+    // MARK: - Listener supervision (2026-10-28 incident)
     //
     // A listener that dies underneath the host (NWListener `.failed` on ENOSPC, an interface
     // change, sleep/wake, fd exhaustion; a NIO server channel that closes) used to end the accept
@@ -309,6 +309,17 @@ public actor SyncHost {
     }
 
     public func stop() async {
+        // One persisted line per stop of a running host (the remote host, 2026-10-28: the listener closed
+        // and nothing said so). The owner's own teardown line, just before, carries its cause.
+        if listener != nil || startingListener != nil || !handlers.isEmpty {
+            let ports = supervisedRoutes.map {
+                Self.describe($0.leaf.assignedPort ?? $0.leaf.lastBoundPort)
+            }
+            supervision.log(
+                .notice,
+                "host stopping port=\(ports.isEmpty ? "none" : ports.joined(separator: ",")) "
+                    + "connections=\(handlers.count) reason=owner stop")
+        }
         startingListener = nil
         listenerEpoch &+= 1
         unsuperviseLeaves()

@@ -32,16 +32,22 @@ private func logCastError(_ message: @autoclosure () -> String) {
 public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
     private let store: any SessionMetadataStore
     private let didActivate: (@Sendable (SessionID, String?) async throws -> Void)?
+    /// Runs the activation insert and `didActivate` as one body on the session-attribution lane.
+    private let serializeActivation:
+        (@Sendable (@Sendable () async throws -> Void) async throws -> Void)?
     public init(_ store: any SessionMetadataStore) {
         self.store = store
         self.didActivate = nil
+        self.serializeActivation = nil
     }
     init(
         _ store: any SessionMetadataStore,
-        didActivate: @escaping @Sendable (SessionID, String?) async throws -> Void
+        serializeActivation: @escaping @Sendable (@Sendable () async throws -> Void) async throws -> Void,
+        didActivate: (@Sendable (SessionID, String?) async throws -> Void)? = nil
     ) {
         self.store = store
         self.didActivate = didActivate
+        self.serializeActivation = serializeActivation
     }
     public func beginTransfer(_ lock: SessionTransferLock) async throws { try await store.beginTransfer(lock) }
     public func updateTransferState(
@@ -51,10 +57,19 @@ public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
         try await store.tombstoneSource(request)
     }
     public func activateDestination(_ activation: TransferDestinationActivation) async throws {
-        try await store.activateDestination(activation)
-        try await didActivate?(
-            activation.manifest.record.sessionID,
-            activation.manifest.record.hydrangeaOriginDeviceID)
+        let store = store
+        let didActivate = didActivate
+        let activate: @Sendable () async throws -> Void = {
+            try await store.activateDestination(activation)
+            try await didActivate?(
+                activation.manifest.record.sessionID,
+                activation.manifest.record.hydrangeaOriginDeviceID)
+        }
+        if let serializeActivation {
+            try await serializeActivation(activate)
+        } else {
+            try await activate()
+        }
     }
     public func clearTransfer(transferID: String) async throws {
         try await store.clearTransfer(transferID: transferID)
@@ -2356,6 +2371,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// commit points. Public read-only so the Settings toggle can show the in-flight start
     /// as ON instead of snapping back for the whole login window.
     public internal(set) var syncStartInFlight = false
+    /// Why remote access is off while it is still wanted (a persistence gate failed and the node
+    /// is retrying, the node stopped on its own, or `startSyncServer` bailed out). Nil while
+    /// running, starting, or off by choice. Set by the node snapshot fold and `startSyncServer`.
+    public internal(set) var hydrangeaMeshOffState: HydrangeaMeshOffState?
     var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public internal(set) var pairingQR: String?
@@ -3232,6 +3251,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var containerDownload: ContainerDownloadProgress?
     /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
+    /// Why Claude needs a sign-in right now, else nil: the broker's latched-and-expired credential
+    /// (a refresh token the endpoint rejected, with no newer one mirrored in) or the reason the
+    /// last session start had no login. Folds into the `agentAuthStatus` push, so the Claude row
+    /// reads signed out and the "Log in" / "Sign in" affordance appears; cleared by a sign-in or a
+    /// newer credential. See ``refreshClaudeLoginNeeded()``.
+    public private(set) var claudeLoginNeeded: String?
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
     /// True while Nucleic is driving a Grok (x.ai) browser sign-in.
@@ -4593,6 +4618,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Claude authentication
 
+    /// Re-ask the broker whether Claude needs a sign-in and publish the answer as
+    /// ``claudeLoginNeeded``; on a change, push the new auth state to connected devices so their
+    /// Claude row flips with this Mac's. Called when the broker nudges (latch set or released, a
+    /// session start reporting sign-in) and from each credential sweep, which is also what notices
+    /// a latched credential's access token expiring.
+    func refreshClaudeLoginNeeded() async {
+        let message = await claudeCredentialBroker?.loginNeededMessage()
+        guard message != claudeLoginNeeded else { return }
+        claudeLoginNeeded = message
+        await rebroadcastAgentAuthStatus()
+    }
+
     /// Sign in to Claude through Nucleic's own OAuth flow (PKCE + loopback redirect capture). The
     /// browser stays Anthropic-owned; Nucleic owns the exchange, persistence, progress, and errors —
     /// no external terminal or `claude` CLI login. The stored credential feeds the Hydrangea mesh.
@@ -4604,6 +4641,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         claudeLoginInProgress = true
         defer { claudeLoginInProgress = false }
+        let loginNeededBefore = claudeLoginNeeded
 
         await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
         switch await claudeCredentialBroker.loginInteractively() {
@@ -4627,7 +4665,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
-            await rebroadcastAgentAuthStatus()
+            // Clearing a standing sign-in message already pushes the new auth state (here or from
+            // the broker's nudge); only push when it didn't, so the login is broadcast once.
+            await refreshClaudeLoginNeeded()
+            if claudeLoginNeeded == loginNeededBefore {
+                await rebroadcastAgentAuthStatus()
+            }
             providerCredentialEstablished(.claudeOAuth)
         case .failed(let message):
             lastError = message
@@ -7873,9 +7916,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // holds the project's store back from eviction (`storageInventory`) until its
             // tombstones are down, so peers get them before this Mac lets the project go.
             let retirement = hydrangeaRetirement(for: session, in: project)
-            let rowDeleted =
-                (try? await database.deleteSession(id: session.id, retiring: retirement)) != nil
-            try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+            // The row goes first, then the node document drops the attribution. Removing it while
+            // the row still exists makes the legacy adapter adopt the row's attribution column
+            // straight back into the document, which then names a deleted session. With the row
+            // gone the reconciliation has nothing to adopt. Both steps run on the attribution lane
+            // so no reconciliation can snapshot the row and find it gone at read-back, and no
+            // concurrent `setSessionAttribution` interleaves. A failed removal is harmless: the
+            // adapter drops rows whose session is gone on the next reconcile.
+            let rowDeleted = await withSessionAttributionLane {
+                let deleted = (try? await database.deleteSession(id: session.id, retiring: retirement)) != nil
+                try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+                return deleted
+            }
             // This cascade deliberately doesn't route through `deleteSession`, so it needs its
             // own retire or a deleted project leaks every chat's anchor refs. Aimed at the
             // project root — `discard` above just removed the checkout, and the earlier spelling
@@ -14491,6 +14543,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 code: .unsupported,
                 message: "A materialized start can't inherit another session's checkout.")
         }
+        // Presence-bearing attribution includes local/null rows: omitting a new local session
+        // would make the node document's session set diverge from the rollback column map. The
+        // preparation guard runs before anything is allocated (trunk, scratch dir, worktree,
+        // transcript, controller, registration): it only enumerates the existing attribution
+        // rows, so a refusal here leaves nothing behind to unwind.
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        guard await node.persistenceCoordinator.prepareAndRequireVerified(
+            .serverPrerequisites)
+        else {
+            throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+        }
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
@@ -14751,17 +14814,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
-        try await database.saveSession(session)
-        // Presence-bearing attribution includes local/null rows: omitting a new local session
-        // would make the node document's session set diverge from the rollback column map.
-        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-        guard await node.persistenceCoordinator.prepareAndRequireVerified(
-            .serverPrerequisites)
-        else {
-            throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+        let originDeviceID = hydrangeaOriginDeviceID
+        // The row insert and its attribution are one lane body: a reconciliation holding the lane
+        // never snapshots this session before its attribution exists, and this insert never lands
+        // between another reconciliation's snapshot and read-back.
+        try await withSessionAttributionLane {
+            try await database.saveSession(session)
+            try await node.setSessionAttribution(
+                sessionID: sessionID, originDeviceID: originDeviceID)
         }
-        try await node.setSessionAttribution(
-            sessionID: sessionID, originDeviceID: hydrangeaOriginDeviceID)
         // Keep the synchronous metadata cache complete for sessions born in this process too.
         // Restored sessions populate it during load; an idle new chat emits no event that would
         // otherwise reach `ingestUI`, leaving a selection switch with no first-frame record.
@@ -17210,6 +17271,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// The session-attribution lane: one body at a time (FIFO) among every attribution mutation
+    /// (`setSessionAttribution`, `removeSessionAttribution`) and every session-row delete. Each
+    /// of those suspends inside the node's persistence coordinator, whose reconciliation snapshots
+    /// the database's sessions and reads them back; a delete landing between the two would make
+    /// the read-back lack a session the snapshot had. Serializing them here means the delete
+    /// either finishes before a reconciliation snapshots or starts after it has read back.
+    @ObservationIgnored private var sessionAttributionLaneBusy = false
+    @ObservationIgnored private var sessionAttributionLaneWaiters: [CheckedContinuation<Void, Never>] = []
+    /// How many callers are queued behind the lane's holder; tests read it to know a contender has
+    /// reached the admission boundary before asserting that it has not run.
+    var sessionAttributionLaneWaiterCountForTesting: Int { sessionAttributionLaneWaiters.count }
+
+    /// Run `body` alone on the session-attribution lane. The turn is handed straight to the next
+    /// waiter on release, so the lane stays busy across the hand-off and nobody slips in. `body`
+    /// must not re-enter the lane.
+    func withSessionAttributionLane<T>(_ body: () async throws -> T) async rethrows -> T {
+        if sessionAttributionLaneBusy {
+            await withCheckedContinuation { sessionAttributionLaneWaiters.append($0) }
+        } else {
+            sessionAttributionLaneBusy = true
+        }
+        defer {
+            if sessionAttributionLaneWaiters.isEmpty {
+                sessionAttributionLaneBusy = false
+            } else {
+                sessionAttributionLaneWaiters.removeFirst().resume()
+            }
+        }
+        return try await body()
+    }
+
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
     /// branch + records.
     public func deleteSession(_ id: SessionID) async {
@@ -17299,9 +17391,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // didn't land leaves the chat to come back on relaunch, streams intact.
         let retirement = hydrangeaRetirement(
             for: hydrangeaRetireRecord, in: hydrangeaRetireRecord.flatMap { project($0.projectID) })
-        let rowDeleted =
-            (try? await database.deleteSession(id: id, retiring: retirement)) != nil
-        try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+        // The row first, then the attribution, both on the attribution lane: see the project-delete
+        // cascade above.
+        let rowDeleted = await withSessionAttributionLane {
+            let deleted = (try? await database.deleteSession(id: id, retiring: retirement)) != nil
+            try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+            return deleted
+        }
         // Same anchor-ref drop as archive, but permanent — there's no un-archive to come back
         // for, so nothing will ever re-anchor these objects. Aimed at the project root, because
         // `discard` above has taken the checkout away; best-effort and unawaited, like the rest
@@ -18801,7 +18897,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func quiesceForStorageRelocation(domain: StorageDomain) async {
         // The node writes shards, dispatch records and import markers, and serves them to peers.
         // Stopped for every domain: even a chats-only move takes the transcripts it's mirroring.
-        await stopSyncServer()
+        await stopSyncServer(reason: "storage relocation")
 
         // Live agents append to transcripts and to their session's home directory, and hold their
         // sandboxes open. Shut the controllers down before the engines so nothing tries to restart
@@ -22289,6 +22385,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites)
         else {
             lastError = "Hydrangea persistence prerequisites could not be verified."
+            noteSyncServerBailout(lastError ?? "")
             return
         }
         let dependencies = await node.serverDependencies
@@ -22302,6 +22399,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 ownerDeviceID: dependencies.ownerDeviceIDProvider)
         } catch {
             lastError = "Hydrangea latched durability startup failed: \(error)"
+            noteSyncServerBailout(lastError ?? "")
             return
         }
         // Lifecycle tests deliberately inject protocol-only runtimes with no concrete service.
@@ -22333,6 +22431,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lifecycleOwner = nil
             }
             await node.start()
+        } else {
+            // The coalesced credential worker retries the pass; until it succeeds the node stays
+            // unstarted and this is the only trace of why.
+            logMeshLifecycle(.notice,
+                "startSyncServer: project-key quarantine retry did not complete; "
+                + "node start deferred to the credential worker")
         }
         await refreshHydrangeaSettings()
         await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
@@ -25120,7 +25224,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .restartTransports(resolvedHydrangeaTransportSelection())
     }
 
-    public func stopSyncServer() async {
+    /// Stop remote access on purpose. `reason` names the caller in the persisted `mesh-lifecycle`
+    /// notice, so a stop that nobody asked the user about still leaves a trace. A deliberate stop
+    /// is never a wanted-off state: it clears any the node or a failed start had published.
+    public func stopSyncServer(reason: String = "unspecified") async {
+        logMeshLifecycle(.notice, "stopSyncServer reason=\(reason)")
+        hydrangeaMeshOffState = nil
         discoveryDomainHealthTask?.cancel()
         discoveryDomainHealthTask = nil
         discoveryDomainHealth = [:]
@@ -26684,6 +26793,19 @@ extension AppStore: SyncHostBridge {
         await agentLoginCoordinator.cancel(requestID: requestID)
     }
 
+    /// Claude's wire auth state given the broker's login-needed latch. A latched-and-expired login
+    /// reads as signed out so every device offers sign-in — but only when OAuth is how Claude
+    /// authenticates: a key that outranks the subscription keeps it authenticated, by key.
+    static func claudeAuthState(
+        probedAuthenticated: Bool, loginNeeded: String?, apiKeyOutranksLogin: Bool,
+        method: String?
+    ) -> (authenticated: Bool, method: String?) {
+        let latched = loginNeeded != nil
+        let authenticated = probedAuthenticated && !(latched && !apiKeyOutranksLogin)
+        let effectiveMethod = latched && apiKeyOutranksLogin ? "apiKey" : method
+        return (authenticated, authenticated ? effectiveMethod : nil)
+    }
+
     /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
     /// Agents, projected onto the wire. Claude/Codex/Grok additionally advertise whether THIS host
     /// can broker their remote sign-in (the device's "Sign in" button gates on it).
@@ -26692,7 +26814,9 @@ extension AppStore: SyncHostBridge {
         // Which auth source backs Claude/Codex/Grok ("oauth" | "apiKey") — the row's chip, and the
         // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
         // hop off the main actor, like every other credential touch.
-        let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
+        let (methods, claudeAPIKeyOutranksLogin) = await Task.detached(
+            priority: .userInitiated
+        ) { () -> ([BackendID: String], Bool) in
             func present(_ value: String?) -> Bool {
                 value.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
             }
@@ -26703,6 +26827,13 @@ extension AppStore: SyncHostBridge {
             } else if present(env["ANTHROPIC_API_KEY"]) || present(ControlAPIKeyStore.load()) {
                 methods[.claudeCode] = "apiKey"
             }
+            // The key a Claude run actually authenticates with, ranked above subscription OAuth by
+            // the credential port (a host run's `ANTHROPIC_API_KEY`) and by the broker (the key on
+            // a container spec, which only Control's API-key mode puts there). Same sources, so a
+            // latched OAuth login is irrelevant while one of them is set.
+            let claudeAPIKeyOutranksLogin =
+                present(NucleicCredentialPort.Sources().hostAnthropicAPIKey())
+                || present(NucleicCredentialPort.Sources.liveControlAnthropicAPIKey())
             let codexAuth = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".codex/auth.json").path
             if FileManager.default.fileExists(atPath: codexAuth) {
@@ -26718,7 +26849,7 @@ extension AppStore: SyncHostBridge {
                 || present(XAIControlAPIKeyStore.load()) {
                 methods[.grok] = "apiKey"
             }
-            return methods
+            return (methods, claudeAPIKeyOutranksLogin)
         }.value
         return probed.map { status in
             let provider: AgentLoginProvider
@@ -26737,10 +26868,18 @@ extension AppStore: SyncHostBridge {
                 provider = AgentLoginProvider(rawValue: status.backend.rawValue)
                 canBroker = false
             }
+            var authenticated = status.authenticated
+            var method = authenticated ? methods[status.backend] : nil
+            if status.backend == .claudeCode {
+                (authenticated, method) = Self.claudeAuthState(
+                    probedAuthenticated: status.authenticated, loginNeeded: claudeLoginNeeded,
+                    apiKeyOutranksLogin: claudeAPIKeyOutranksLogin,
+                    method: methods[status.backend])
+            }
             return WireProviderAuthStatus(
                 provider: provider, name: status.name,
-                installed: status.installed, authenticated: status.authenticated,
-                method: status.authenticated ? methods[status.backend] : nil,
+                installed: status.installed, authenticated: authenticated,
+                method: method,
                 canBrokerLogin: canBroker)
         }
     }
@@ -26977,13 +27116,21 @@ extension AppStore: SyncHostBridge {
             await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
         }
         return (
-            persistence: SessionMetadataTransferPersistence(database) { [weak self] id, origin in
-                guard let node = await self?.hydrangeaNode else {
-                    throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
-                }
-                try await node.setSessionAttribution(
-                    sessionID: id, originDeviceID: origin)
-            },
+            // The arrival's row insert and its attribution initialization are one lane body, so no
+            // reconciliation snapshot can see the new row before its attribution is in place.
+            persistence: SessionMetadataTransferPersistence(
+                database,
+                serializeActivation: { [weak self] body in
+                    guard let self else { try await body(); return }
+                    try await self.withSessionAttributionLane { try await body() }
+                },
+                didActivate: { [weak self] id, origin in
+                    guard let node = await self?.hydrangeaNode else {
+                        throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+                    }
+                    try await node.setSessionAttribution(
+                        sessionID: id, originDeviceID: origin)
+                }),
             repository: WorktreeTransferRepository(worktrees),
             mirrorSource: mirror,
             stagingRoot: storageLocations.dataRoot
@@ -27813,7 +27960,13 @@ extension AppStore: SyncHostBridge {
         }
         let resuscitator = HydrangeaSessionResuscitator(
             localDeviceID: localDeviceID,
-            persistence: SessionMetadataTransferPersistence(database),
+            // The resuscitated arrival's row insert joins the attribution lane too.
+            persistence: SessionMetadataTransferPersistence(
+                database,
+                serializeActivation: { [weak self] body in
+                    guard let self else { try await body(); return }
+                    try await self.withSessionAttributionLane { try await body() }
+                }),
             ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
             delegate: self,
             environment: environment)

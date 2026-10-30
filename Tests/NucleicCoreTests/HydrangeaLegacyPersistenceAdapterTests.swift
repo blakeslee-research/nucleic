@@ -168,7 +168,7 @@ struct HydrangeaLegacyPersistenceAdapterTests {
             == "extra-existing")
     }
 
-    @Test func attributionReconcileRejectsDocumentSessionsMissingFromTheDatabase() async throws {
+    @Test func attributionReconcileDropsDocumentSessionsMissingFromTheDatabase() async throws {
         let fixture = try makeFixture()
         defer { fixture.cleanup() }
         let project = Project(
@@ -190,11 +190,51 @@ struct HydrangeaLegacyPersistenceAdapterTests {
                 sessionID: "session-missing", originDeviceID: "missing-origin"),
         ]
 
-        await #expect(throws: HydrangeaLegacyPersistenceAdapterError.sessionSetMismatch) {
-            try await fixture.adapter.replaceDocument(
-                try JSONEncoder().encode(desired), for: .sessionAttribution)
-        }
+        // The deleted session's row is dropped instead of failing the whole gate; the live
+        // session's row is still written.
+        try await fixture.adapter.replaceDocument(
+            try JSONEncoder().encode(desired), for: .sessionAttribution)
+        #expect(try await fixture.database.hydrangeaSessionAttributions() == [
+            HydrangeaLegacySessionAttribution(
+                sessionID: existing.id.rawValue, originDeviceID: "changed-origin"),
+        ])
+    }
+
+    @Test func attributionReconcileOfOnlyDeletedSessionsKeepsLiveRowsUntouched() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-gone"), name: "Gone", rootPath: "/gone",
+            defaultBranch: "main", createdAt: now)
+        let live = Session(
+            id: SessionID(rawValue: "session-live"), projectID: project.id,
+            backend: .claudeCode, title: "Live", transcriptPath: "/tmp/live.jsonl",
+            createdAt: now, updatedAt: now)
+        let original = HydrangeaLegacySessionAttribution(
+            sessionID: live.id.rawValue, originDeviceID: "live-origin")
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(live)
+        try await fixture.database.upsertHydrangeaSessionAttribution(original)
+
+        try await fixture.adapter.replaceDocument(
+            try JSONEncoder().encode([HydrangeaLegacySessionAttribution(
+                sessionID: "session-deleted", originDeviceID: "deleted-origin")]),
+            for: .sessionAttribution)
+
         #expect(try await fixture.database.hydrangeaSessionAttributions() == [original])
+    }
+
+    @Test func attributionReconcileStillRejectsDuplicateDocumentRows() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let row = HydrangeaLegacySessionAttribution(
+            sessionID: "session-dup", originDeviceID: "origin")
+
+        await #expect(throws: HydrangeaLegacyPersistenceAdapterError.duplicateRecord(
+            .sessionAttribution, "session-dup")) {
+            try await fixture.adapter.replaceDocument(
+                try JSONEncoder().encode([row, row]), for: .sessionAttribution)
+        }
     }
 
     @Test func secretSourcesCannotEnterTheDocumentAdapter() async throws {
@@ -207,6 +247,276 @@ struct HydrangeaLegacyPersistenceAdapterTests {
         await #expect(throws: HydrangeaPersistenceError.secretJournalForbidden(.relayCredential)) {
             try await fixture.adapter.replaceDocument(Data("secret".utf8), for: .relayCredential)
         }
+    }
+
+    /// Parks the adapter between its attribution writes and its read-back, the window a session
+    /// delete can land in; `arrived()` returns once the adapter is parked, `release()` lets it go.
+    ///
+    /// `arrived()` carries its own deadline: a `.timeLimit` cancellation does not resume a checked
+    /// continuation, so an independent timer records an issue, releases the gate and resumes the
+    /// wait. A released gate no longer parks, so the adapter finishes and the test fails instead of
+    /// hanging.
+    private actor ReadBackGate {
+        private var parked: CheckedContinuation<Void, Never>?
+        private var arrival: CheckedContinuation<Void, Never>?
+        private var hasArrived = false
+        private var released = false
+
+        func park() async {
+            hasArrived = true
+            arrival?.resume()
+            arrival = nil
+            guard !released else { return }
+            await withCheckedContinuation { parked = $0 }
+        }
+
+        func arrived(
+            timeout: Duration = hydrangeaFixtureWaitTimeout,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async {
+            if hasArrived { return }
+            let timer = Task {
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled else { return }
+                await self.expireArrival(after: timeout, sourceLocation: sourceLocation)
+            }
+            defer { timer.cancel() }
+            await withCheckedContinuation { arrival = $0 }
+        }
+
+        private func expireArrival(after timeout: Duration, sourceLocation: SourceLocation) {
+            guard !hasArrived else { return }
+            Issue.record(
+                "the adapter did not reach the read-back window within \(timeout); releasing the gate",
+                sourceLocation: sourceLocation)
+            release()
+            arrival?.resume()
+            arrival = nil
+        }
+
+        func release() {
+            released = true
+            parked?.resume()
+            parked = nil
+        }
+    }
+
+    /// Join `task`, but never hang on it: an independent timer records an issue, releases the
+    /// held gate and cancels the task, so the test fails instead of stalling the suite.
+    private func joinBounded<Success: Sendable, Failure: Error>(
+        _ task: Task<Success, Failure>, _ what: String, releasing gate: ReadBackGate,
+        timeout: Duration = hydrangeaFixtureWaitTimeout,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) async -> Result<Success, Failure> {
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            Issue.record(
+                "\(what) did not finish within \(timeout); releasing the held gate",
+                sourceLocation: sourceLocation)
+            await gate.release()
+            task.cancel()
+        }
+        defer { timer.cancel() }
+        return await task.result
+    }
+
+    private func attributionSession(_ name: String, in project: Project) -> Session {
+        Session(
+            id: SessionID(rawValue: "session-\(name)"), projectID: project.id,
+            backend: .claudeCode, title: name, transcriptPath: "/tmp/\(name).jsonl",
+            createdAt: now, updatedAt: now)
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anAdoptedSessionDeletedBetweenSnapshotAndReadBackDoesNotFailTheGate() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-race"), name: "Race", rootPath: "/race",
+            defaultBranch: "main", createdAt: now)
+        let kept = attributionSession("kept", in: project)
+        let adopted = attributionSession("adopted", in: project)
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(kept)
+        try await fixture.database.saveSession(adopted)
+        try await fixture.database.upsertHydrangeaSessionAttribution(
+            HydrangeaLegacySessionAttribution(
+                sessionID: adopted.id.rawValue, originDeviceID: "adopted-origin"))
+
+        // The document names only `kept`; `adopted` is snapshotted as a row the database holds
+        // beyond the document, so the adapter expects to read it back unchanged.
+        let gate = ReadBackGate()
+        await fixture.adapter.setAttributionBeforeReadBackForTesting { await gate.park() }
+        let adapter = fixture.adapter
+        let keptSessionID = kept.id.rawValue
+        let reconcile = Task { [adapter, keptSessionID] in
+            try await adapter.replaceDocument(
+                try JSONEncoder().encode([HydrangeaLegacySessionAttribution(
+                    sessionID: keptSessionID, originDeviceID: "kept-origin")]),
+                for: .sessionAttribution)
+        }
+        await gate.arrived()
+        try await fixture.database.deleteSession(id: adopted.id)
+        await gate.release()
+
+        try await joinBounded(reconcile, "the reconciliation", releasing: gate).get()
+        #expect(try await fixture.database.hydrangeaSessionAttributions() == [
+            HydrangeaLegacySessionAttribution(
+                sessionID: kept.id.rawValue, originDeviceID: "kept-origin"),
+        ])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aDocumentSessionDeletedBetweenSnapshotAndReadBackDoesNotFailTheGate() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-race-doc"), name: "RaceDoc", rootPath: "/race-doc",
+            defaultBranch: "main", createdAt: now)
+        let kept = attributionSession("kept", in: project)
+        let doomed = attributionSession("doomed", in: project)
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(kept)
+        try await fixture.database.saveSession(doomed)
+
+        let gate = ReadBackGate()
+        await fixture.adapter.setAttributionBeforeReadBackForTesting { await gate.park() }
+        let adapter = fixture.adapter
+        let keptSessionID = kept.id.rawValue
+        let doomedSessionID = doomed.id.rawValue
+        let reconcile = Task { [adapter, keptSessionID, doomedSessionID] in
+            try await adapter.replaceDocument(
+                try JSONEncoder().encode([
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: keptSessionID, originDeviceID: "kept-origin"),
+                    HydrangeaLegacySessionAttribution(
+                        sessionID: doomedSessionID, originDeviceID: "doomed-origin"),
+                ]),
+                for: .sessionAttribution)
+        }
+        await gate.arrived()
+        try await fixture.database.deleteSession(id: doomed.id)
+        await gate.release()
+
+        try await joinBounded(reconcile, "the reconciliation", releasing: gate).get()
+        #expect(try await fixture.database.hydrangeaSessionAttributions() == [
+            HydrangeaLegacySessionAttribution(
+                sessionID: kept.id.rawValue, originDeviceID: "kept-origin"),
+        ])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aDeletionDuringReadBackDoesNotMaskARealMismatch() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-race-real"), name: "RaceReal", rootPath: "/race-real",
+            defaultBranch: "main", createdAt: now)
+        let kept = attributionSession("kept", in: project)
+        let doomed = attributionSession("doomed", in: project)
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(kept)
+        try await fixture.database.saveSession(doomed)
+
+        // Alongside the deletion, a surviving row is changed behind the adapter's back: that
+        // difference is not a deletion and must still fail the read-back.
+        let database = fixture.database
+        let doomedID = doomed.id
+        let keptID = kept.id.rawValue
+        await fixture.adapter.setAttributionBeforeReadBackForTesting {
+            try? await database.deleteSession(id: doomedID)
+            try? await database.upsertHydrangeaSessionAttribution(
+                HydrangeaLegacySessionAttribution(
+                    sessionID: keptID, originDeviceID: "tampered"))
+        }
+
+        await #expect(throws: HydrangeaLegacyPersistenceAdapterError.readBackMismatch(
+            .sessionAttribution)) {
+            try await fixture.adapter.replaceDocument(
+                try JSONEncoder().encode([HydrangeaLegacySessionAttribution(
+                    sessionID: keptID, originDeviceID: "kept-origin")]),
+                for: .sessionAttribution)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func anInsertionInsideTheReadBackWindowIsStillARealMismatch() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-insert-unserialized"), name: "Insert",
+            rootPath: "/insert", defaultBranch: "main", createdAt: now)
+        let kept = attributionSession("kept", in: project)
+        let born = attributionSession("born", in: project)
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(kept)
+
+        // The tolerance is deletion-only: a session born in the window, outside the lane that
+        // serializes insertions, is a row the snapshot never expected and must fail the gate.
+        let database = fixture.database
+        await fixture.adapter.setAttributionBeforeReadBackForTesting {
+            try? await database.saveSession(born)
+            try? await database.upsertHydrangeaSessionAttribution(
+                HydrangeaLegacySessionAttribution(
+                    sessionID: born.id.rawValue, originDeviceID: "born-origin"))
+        }
+
+        await #expect(throws: HydrangeaLegacyPersistenceAdapterError.readBackMismatch(
+            .sessionAttribution)) {
+            try await fixture.adapter.replaceDocument(
+                try JSONEncoder().encode([HydrangeaLegacySessionAttribution(
+                    sessionID: kept.id.rawValue, originDeviceID: "kept-origin")]),
+                for: .sessionAttribution)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func aSessionCreatedDuringReconciliationDoesNotFailTheGateWhenInsertionIsSerialized() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+        let project = Project(
+            id: ProjectID(rawValue: "project-insert-serialized"), name: "Insert",
+            rootPath: "/insert-serialized", defaultBranch: "main", createdAt: now)
+        let kept = attributionSession("kept", in: project)
+        let born = attributionSession("born", in: project)
+        try await fixture.database.saveProject(project)
+        try await fixture.database.saveSession(kept)
+
+        let gate = ReadBackGate()
+        await fixture.adapter.setAttributionBeforeReadBackForTesting { await gate.park() }
+        let document = try JSONEncoder().encode([HydrangeaLegacySessionAttribution(
+            sessionID: kept.id.rawValue, originDeviceID: "kept-origin")])
+        let adapter = fixture.adapter
+        let reconcile = Task { [adapter, document] in
+            try await adapter.replaceDocument(document, for: .sessionAttribution)
+        }
+        await gate.arrived()
+
+        // `AppStore.createSession` runs the row insert and its attribution as one body on the
+        // session-attribution lane, so it waits for the reconciliation that holds the lane.
+        let database = fixture.database
+        let creation = Task {
+            _ = try await self.joinBounded(reconcile, "the reconciliation", releasing: gate).get()
+            try await database.saveSession(born)
+            try await database.upsertHydrangeaSessionAttribution(
+                HydrangeaLegacySessionAttribution(
+                    sessionID: born.id.rawValue, originDeviceID: "born-origin"))
+        }
+        // Held in the read-back window, the new chat's row does not exist yet.
+        #expect(try await fixture.database.loadSession(id: born.id) == nil)
+        await gate.release()
+
+        try await joinBounded(reconcile, "the reconciliation", releasing: gate).get()
+        try await joinBounded(creation, "the session creation", releasing: gate).get()
+        #expect(try await fixture.database.hydrangeaSessionAttributions().map(\.sessionID).sorted()
+            == [born.id.rawValue, kept.id.rawValue].sorted())
+
+        // The next reconciliation adopts the new chat's row and verifies cleanly.
+        await fixture.adapter.setAttributionBeforeReadBackForTesting(nil)
+        try await fixture.adapter.replaceDocument(document, for: .sessionAttribution)
+        #expect(try await fixture.database.hydrangeaSessionAttributions().map(\.sessionID).sorted()
+            == [born.id.rawValue, kept.id.rawValue].sorted())
     }
 
     private func makeFixture() throws -> Fixture {
