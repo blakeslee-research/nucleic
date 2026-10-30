@@ -339,17 +339,33 @@ public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
     public let requestID: String
     public let heads: [HydrangeaHead]
     public let appliedProjectPins: [HydrangeaAppliedProjectPin]
+    /// Paging, for a requester that advertised `WireClientCapabilities.canPageHydrangeaHeads`: a
+    /// snapshot too large for one frame goes out as `pageCount` replies under one `requestID`,
+    /// `pageIndex` 0 first, in order on the one connection. The requester applies the union only
+    /// once the last page lands; a connection that drops first leaves nothing applied. A one-page
+    /// reply (`pageCount == 1`, the default) encodes neither field, so it is byte-identical to the
+    /// unpaged reply an older host sends.
+    public let pageIndex: Int
+    public let pageCount: Int
 
     public init(
         requestID: String, heads: [HydrangeaHead],
-        appliedProjectPins: [HydrangeaAppliedProjectPin] = []
+        appliedProjectPins: [HydrangeaAppliedProjectPin] = [],
+        pageIndex: Int = 0, pageCount: Int = 1
     ) {
         self.requestID = requestID
         self.heads = heads
         self.appliedProjectPins = appliedProjectPins
+        self.pageIndex = pageIndex
+        self.pageCount = pageCount
     }
 
-    private enum CodingKeys: String, CodingKey { case requestID, heads, appliedProjectPins }
+    /// Whether this reply completes its request: an unpaged reply, or a paged one's last page.
+    public var isLastPage: Bool { pageIndex >= pageCount - 1 }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestID, heads, appliedProjectPins, pageIndex, pageCount
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -357,16 +373,22 @@ public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
         heads = try c.decode([HydrangeaHead].self, forKey: .heads)
         appliedProjectPins = try c.decodeIfPresent(
             [HydrangeaAppliedProjectPin].self, forKey: .appliedProjectPins) ?? []
+        pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
+        pageCount = max(1, try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1)
     }
 
     /// Omits `appliedProjectPins` when empty, so a reply carrying no proof is byte-identical to the
-    /// pre-slice-3 two-field encoding.
+    /// pre-slice-3 two-field encoding. The page fields likewise appear only on a paged reply.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(requestID, forKey: .requestID)
         try c.encode(heads, forKey: .heads)
         if !appliedProjectPins.isEmpty {
             try c.encode(appliedProjectPins, forKey: .appliedProjectPins)
+        }
+        if pageCount > 1 {
+            try c.encode(pageIndex, forKey: .pageIndex)
+            try c.encode(pageCount, forKey: .pageCount)
         }
     }
 }

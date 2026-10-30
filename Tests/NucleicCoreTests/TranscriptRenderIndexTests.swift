@@ -1175,16 +1175,15 @@ import HydrangeaCore
         == .rejected(reason: TranscriptRenderIndex.seedWatermarkMissingReason))
   }
 
-  /// The emergency switch is read from the process environment, so this flips it for a moment
-  /// with no suspension point inside the window.
+  /// The emergency switch is read from the process environment, which a parallel test cannot be
+  /// kept out of (a transcript written while it is off gets no settled sidecar), so the test turns
+  /// it off through the task-local that `settledHistoryEnabled` reads first. Nothing else sees it.
   @Test func theRolloutSwitchIsReportedAsDisabled() {
-    let name = "NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS"
-    let previous = ProcessInfo.processInfo.environment[name]
-    setenv(name, "0", 1)
-    let load = TranscriptRenderIndex.Reader(
-      transcriptURL: URL(fileURLWithPath: "/nonexistent/transcript.jsonl"))
-      .loadSettledSeed(coveredBy: [])
-    if let previous { setenv(name, previous, 1) } else { unsetenv(name) }
+    let load = TranscriptRenderIndex.$settledHistoryDisabledForTesting.withValue(true) {
+      TranscriptRenderIndex.Reader(
+        transcriptURL: URL(fileURLWithPath: "/nonexistent/transcript.jsonl"))
+        .loadSettledSeed(coveredBy: [])
+    }
     #expect(load.outcome == .flagDisabled)
     #expect(load.history == nil)
   }

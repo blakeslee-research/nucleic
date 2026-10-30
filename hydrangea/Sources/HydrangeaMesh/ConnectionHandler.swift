@@ -66,6 +66,9 @@ actor ConnectionHandler {
     /// ⇒ every `trace` head is removed from heads replies and head-advanced pushes, because the
     /// client decodes heads all-or-nothing and one unknown stream would fail its whole exchange.
     private var clientServesHydrangeaTrace = false
+    /// Whether the client reassembles a paged heads reply (`canPageHydrangeaHeads`). False ⇒ a
+    /// snapshot over the frame cap is answered with an empty heads reply, never in part.
+    private var clientPagesHydrangeaHeads = false
     private var appEventTask: Task<Void, Never>?
     /// This connection's live-view scheduler (docs/REMOTE_LIVE_VIEWS.md §4). Created at hello only
     /// when we advertise `canServeLiveViews` and the client advertised `canReceiveLiveViews`; nil
@@ -330,6 +333,11 @@ actor ConnectionHandler {
         backlogWatchTask?.cancel(); backlogWatchTask = nil
         transcriptFetchTask?.cancel(); transcriptFetchTask = nil
         deferredTranscripts.removeAll()
+        for paging in hydrangeaHeadsPaging.values { paging.task.cancel() }
+        hydrangeaHeadsPaging.removeAll()
+        headAdvanceFlushTask?.cancel(); headAdvanceFlushTask = nil
+        heldHeadAdvances.removeAll()
+        heldHeadAdvanceOrder.removeAll()
         resumeCapacityWaiters(false)
         appEventTask?.cancel(); appEventTask = nil
         liveViews?.shutdown(); liveViews = nil
@@ -461,6 +469,7 @@ actor ConnectionHandler {
             hello.clientCaps?.canReadHydrangeaWriterHeads ?? false
         self.clientReceivesStepEvents = hello.clientCaps?.canReceiveStepEvents ?? false
         self.clientServesHydrangeaTrace = hello.clientCaps?.canServeHydrangeaTrace ?? false
+        self.clientPagesHydrangeaHeads = hello.clientCaps?.canPageHydrangeaHeads ?? false
         // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -777,8 +786,9 @@ actor ConnectionHandler {
                 // An end frame never waits: it is tiny, and a refusal is sent from the message
                 // loop.
                 if frame.end == nil, !(await self.waitForOutboundCapacity()) { return false }
-                await self.sendIfLive(.laneFrame(frame))
-                return true
+                // A frame refused (over the frame cap) is a failed delivery, never skipped
+                // silently: the lane would advance past a frame its follower never got.
+                return await self.sendIfLive(.laneFrame(frame))
             }
         case .laneAck(let ack):
             guard transport != .relay else { return }
@@ -880,10 +890,12 @@ actor ConnectionHandler {
             // for each entry; an empty answer encodes to the legacy reply byte-for-byte.
             let appliedPins = await bridge.hydrangeaAppliedProjectPins(
                 projectUUID: req.projectUUID)
-            send(.hydrangeaHeads(HydrangeaHeadsReply(
-                requestID: req.requestID,
-                heads: hydrangeaHeadsForClient(heads),
-                appliedProjectPins: appliedPins)))
+            sendHydrangeaHeads(
+                HydrangeaHeadsReply(
+                    requestID: req.requestID,
+                    heads: hydrangeaHeadsForClient(heads),
+                    appliedProjectPins: appliedPins),
+                projectUUID: req.projectUUID)
         case .fetchHydrangeaManifests(let req):
             await serveHydrangeaManifestFetch(req)
         case .fetchHydrangeaShards(let req):
@@ -1181,9 +1193,11 @@ actor ConnectionHandler {
     /// Send one host message if the connection is still authenticated — the async-closure
     /// variant of `send` handed to long-running bridge flows (remote agent sign-in), so a
     /// challenge/result races a teardown safely instead of writing into a closed session.
-    func sendIfLive(_ msg: HostMsg) {
-        guard session != nil else { return }
-        send(msg)
+    /// Returns whether the frame went out (false: no session, shed, or over the frame cap).
+    @discardableResult
+    func sendIfLive(_ msg: HostMsg) -> Bool {
+        guard session != nil else { return false }
+        return sendChecked(msg) == .sent
     }
 
     // MARK: - Direct-path replies (called by SyncHost's DirectHostUpgrader)
@@ -1264,6 +1278,203 @@ actor ConnectionHandler {
                 key: head.key, manifestID: head.manifestID,
                 ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq,
                 keyMissing: head.keyMissing, retention: head.retention)
+        }
+    }
+
+    /// The heads a page may carry, encoded: under 1 MiB with room for the reply's envelope, the
+    /// page fields, the applied pins on the last page and the AEAD tag.
+    static let hydrangeaHeadsPageBudget = 1024 * 1024 - 64 * 1024
+
+    /// Answer a heads fetch. A paging client gets a snapshot over `hydrangeaHeadsPageBudget` as
+    /// ordered pages under one requestID, each waiting for outbound capacity, off the message loop
+    /// so pings and other requests keep being served; a page over the cap (one head that large)
+    /// ends the stream with `hydrangeaManifestUnavailable` (no id), which that client settles nil.
+    /// So does a snapshot spanning more pages or bytes than the client assembles
+    /// (`exceedsHydrangeaHeadsBound`), refused before any page goes out.
+    ///
+    /// A client that cannot page gets the one reply, or, when that is over the frame cap, an
+    /// EMPTY reply under its requestID. Build 1025 peers and a phone client ignore an id-less
+    /// `hydrangeaManifestUnavailable`, so their fetch would never settle, and the coordinator
+    /// lane awaiting it (no deadline, never cancelled) would wedge every later reconcile and its
+    /// own shutdown. Empty settles the fetch as "this holder reports nothing", which never counts
+    /// the host as a holder. Never a partial snapshot: a truncated one reads as heads gone.
+    private func sendHydrangeaHeads(_ reply: HydrangeaHeadsReply, projectUUID: UUID?) {
+        // A newer fetch for the same scope supersedes a stream still paging an older one: the
+        // client asking again has stopped waiting for it.
+        supersedeHydrangeaHeadsPaging(projectUUID: projectUUID)
+        guard clientPagesHydrangeaHeads else {
+            if sendChecked(.hydrangeaHeads(reply)) == .refusedOverCap {
+                send(.hydrangeaHeads(HydrangeaHeadsReply(requestID: reply.requestID, heads: [])))
+                noteHeadsNeedPaging(headCount: reply.heads.count)
+            }
+            return
+        }
+        // The common case, a snapshot that fits one page, goes out as it is without being cut.
+        let whole = (try? CBOREncoder(wireDialect: wireDialect).encode(reply).count) ?? .max
+        let pages = whole <= Self.hydrangeaHeadsPageBudget
+            ? [reply]
+            : Self.hydrangeaHeadsPages(
+                reply, budget: Self.hydrangeaHeadsPageBudget, wireDialect: wireDialect)
+        guard pages.count > 1 else {
+            if sendChecked(.hydrangeaHeads(reply)) == .refusedOverCap {
+                refuseHydrangeaHeads(reply.requestID)
+            }
+            return
+        }
+        // The client drops a fetch past its assembly bound (and would settle it nil), so stop
+        // before streaming pages it will discard: refuse at once, as a page over the cap does.
+        if Self.exceedsHydrangeaHeadsBound(
+            pages, wireDialect: wireDialect,
+            maxPages: hydrangeaHeadsBound.pages, maxBytes: hydrangeaHeadsBound.bytes)
+        {
+            noteHeadsOverBound(pageCount: pages.count)
+            refuseHydrangeaHeads(reply.requestID)
+            return
+        }
+        let task = Task<Void, Never> { [weak self] in
+            await self?.streamHydrangeaHeadsPages(pages, projectUUID: projectUUID)
+        }
+        hydrangeaHeadsPaging[projectUUID] = (reply.requestID, task)
+    }
+
+    /// The heads stream paging for each fetch scope (a project, or nil for every project), at most
+    /// one per scope on this connection. `close()` cancels them all.
+    private var hydrangeaHeadsPaging: [UUID?: (requestID: String, task: Task<Void, Never>)] = [:]
+
+    /// The requestIDs of the heads streams still paging. Read by tests.
+    var hydrangeaHeadsPagingRequestIDs: [String] {
+        hydrangeaHeadsPaging.values.map(\.requestID).sorted()
+    }
+
+    private func supersedeHydrangeaHeadsPaging(projectUUID: UUID?) {
+        guard let paging = hydrangeaHeadsPaging.removeValue(forKey: projectUUID) else { return }
+        paging.task.cancel()
+        // Settles the older fetch on a client still holding its pages; one that already gave up
+        // on it ignores an unknown requestID.
+        refuseHydrangeaHeads(paging.requestID)
+    }
+
+    private func streamHydrangeaHeadsPages(
+        _ pages: [HydrangeaHeadsReply], projectUUID: UUID?
+    ) async {
+        defer {
+            if hydrangeaHeadsPaging[projectUUID]?.requestID == pages.first?.requestID {
+                hydrangeaHeadsPaging[projectUUID] = nil
+            }
+        }
+        for (index, page) in pages.enumerated() {
+            // Between pages, let the message loop and other connections in.
+            if index > 0 { await Task.yield() }
+            guard !Task.isCancelled, !closed, await waitForOutboundCapacity(), !Task.isCancelled
+            else { return }
+            switch sendChecked(.hydrangeaHeads(page)) {
+            case .sent: continue
+            case .notSent: return
+            case .refusedOverCap:
+                // One page over the cap (a single head that large): the client drops the pages
+                // it holds for this request on the refusal.
+                refuseHydrangeaHeads(page.requestID)
+                return
+            }
+        }
+    }
+
+    /// When this connection last logged that its client cannot page heads. The connection is kept
+    /// (its fetch now settles), so one connection spans the peer's stay and this limits per peer.
+    private var headsNeedPagingNoticeAt: ContinuousClock.Instant?
+    static let headsNeedPagingNoticeInterval: Duration = .seconds(600)
+    /// The last such line. Read by tests.
+    private(set) var lastHeadsNeedPagingLine: String?
+
+    private func noteHeadsNeedPaging(headCount: Int) {
+        let now = ContinuousClock.now
+        if let last = headsNeedPagingNoticeAt,
+            last.duration(to: now) < Self.headsNeedPagingNoticeInterval
+        { return }
+        headsNeedPagingNoticeAt = now
+        let line = "\(logPeer) cannot page heads (no canPageHydrangeaHeads): its \(headCount)-head "
+            + "snapshot is over the \(WireFraming.maxFrameSize)-byte frame cap, answered with an "
+            + "empty heads reply; the peer needs an update to receive heads from this host"
+        lastHeadsNeedPagingLine = line
+        backlogLog.notice("\(line, privacy: .public)")
+    }
+
+    /// The most pages and encoded bytes a paged heads reply may span: the bound the client
+    /// assembles to (`HydrangeaHeadsAssembly.maxPages` / `maxBytes`). Tests lower it.
+    private var hydrangeaHeadsBound = (
+        pages: HydrangeaHeadsAssembly.maxPages, bytes: HydrangeaHeadsAssembly.maxBytes)
+    func setHydrangeaHeadsBound(pages: Int, bytes: Int) { hydrangeaHeadsBound = (pages, bytes) }
+
+    /// Whether `pages` span more than `maxPages` pages or `maxBytes` encoded bytes, each page
+    /// measured by the encoder of `wireDialect` exactly as the client measures what it receives.
+    static func exceedsHydrangeaHeadsBound(
+        _ pages: [HydrangeaHeadsReply], wireDialect: HydrangeaWireDialect,
+        maxPages: Int, maxBytes: Int
+    ) -> Bool {
+        guard pages.count <= maxPages else { return true }
+        let encoder = CBOREncoder(wireDialect: wireDialect)
+        var total = 0
+        for page in pages {
+            total += (try? encoder.encode(page).count) ?? maxBytes + 1
+            if total > maxBytes { return true }
+        }
+        return false
+    }
+
+    /// How many times this connection logged a snapshot past the paging bound: at most once, so a
+    /// peer that asks again on every reconnect does not repeat the line. Read by tests.
+    private(set) var headsOverBoundLogCount = 0
+    private(set) var lastHeadsOverBoundLine: String?
+
+    private func noteHeadsOverBound(pageCount: Int) {
+        guard headsOverBoundLogCount == 0 else { return }
+        headsOverBoundLogCount = 1
+        let line = "\(logPeer) heads snapshot spans \(pageCount) pages, past the paging bound "
+            + "(\(hydrangeaHeadsBound.pages) pages, \(hydrangeaHeadsBound.bytes) bytes): refused "
+            + "instead of streamed, the peer settles it as an unreachable holder"
+        lastHeadsOverBoundLine = line
+        backlogLog.notice("\(line, privacy: .public)")
+    }
+
+    private func refuseHydrangeaHeads(_ requestID: String) {
+        send(.hydrangeaManifestUnavailable(HydrangeaBlobUnavailable(
+            requestID: requestID, id: nil, reason: .internalError)))
+    }
+
+    /// `reply` cut into pages whose heads encode to at most `budget` bytes each (a single head
+    /// over it gets a page of its own), in order, the applied pins riding the last page. One page
+    /// is `[reply]` itself, unpaged and byte-identical to the reply an older host sends.
+    static func hydrangeaHeadsPages(
+        _ reply: HydrangeaHeadsReply, budget: Int, wireDialect: HydrangeaWireDialect
+    ) -> [HydrangeaHeadsReply] {
+        let encoder = CBOREncoder(wireDialect: wireDialect)
+        let pinBytes = reply.appliedProjectPins.reduce(0) {
+            $0 + ((try? encoder.encode($1).count) ?? budget)
+        }
+        var groups: [[HydrangeaHead]] = []
+        var current: [HydrangeaHead] = []
+        var used = 0
+        for head in reply.heads {
+            let size = (try? encoder.encode(head).count) ?? budget
+            if !current.isEmpty, used + size > budget {
+                groups.append(current)
+                current = []
+                used = 0
+            }
+            current.append(head)
+            used += size
+        }
+        if !current.isEmpty, used + pinBytes > budget {
+            groups.append(current)
+            current = []
+        }
+        groups.append(current)
+        guard groups.count > 1 else { return [reply] }
+        return groups.enumerated().map { index, heads in
+            HydrangeaHeadsReply(
+                requestID: reply.requestID, heads: heads,
+                appliedProjectPins: index == groups.count - 1 ? reply.appliedProjectPins : [],
+                pageIndex: index, pageCount: groups.count)
         }
     }
 
@@ -1432,14 +1643,28 @@ actor ConnectionHandler {
                 guard let granted = account.tryReserve(transcriptBatchEstimate) else { return false }
                 reservation = granted
             }
-            let end = events.index(
-                stream.start, offsetBy: TranscriptChunk.maxEventsPerBatch,
-                limitedBy: events.endIndex) ?? events.endIndex
-            send(.transcriptChunk(TranscriptChunk(
-                requestID: req.requestID, sessionID: req.sessionID,
-                batchIndex: stream.batchIndex, events: Array(events[stream.start..<end]))))
+            // A batch over the frame cap is halved until it fits; the requester applies batches
+            // in arrival order and ignores `batchIndex`, so a skipped batch would commit a gap.
+            var count = TranscriptChunk.maxEventsPerBatch
+            var end: Int
+            var outcome: SendOutcome
+            repeat {
+                end = events.index(stream.start, offsetBy: count, limitedBy: events.endIndex)
+                    ?? events.endIndex
+                outcome = sendChecked(.transcriptChunk(TranscriptChunk(
+                    requestID: req.requestID, sessionID: req.sessionID,
+                    batchIndex: stream.batchIndex, events: Array(events[stream.start..<end]))))
+                count = (end - stream.start) / 2
+            } while outcome == .refusedOverCap && count > 0
             // `send` has handed the sealed frame to the channel, which charged its exact bytes.
             reservation.release()
+            guard outcome == .sent else {
+                // One event over the cap, or a batch that could not be encoded: the stream ends
+                // unavailable, never complete, so the requester keeps its mirror where it was.
+                send(.transcriptUnavailable(TranscriptUnavailable(
+                    requestID: req.requestID, sessionID: req.sessionID, reason: .internalError)))
+                return true
+            }
             stream.batchIndex += 1
             stream.start = end
             await Task.yield()  // don't starve other connections on a long transcript
@@ -1474,13 +1699,52 @@ actor ConnectionHandler {
             // Never serve a peer its own casts back — it is the authority for them.
             guard tip.originHostID != deviceID else { continue }
             let after = cursors["\(tip.originHostID)\u{1}\(tip.channel)"] ?? 0
-            for batch in await bridge.castCatchUp(
+            // Pieces a bisected batch added, so later batches keep counting up after them.
+            var extraBatches = 0
+            catchUp: for batch in await bridge.castCatchUp(
                 origin: tip.originHostID, channel: tip.channel, afterSeq: after
             ) {
-                send(.castCatchUp(batch))
+                var pending = [batch]
+                while !pending.isEmpty {
+                    let piece = pending.removeFirst()
+                    let numbered = CastCatchUp(
+                        originHostID: piece.originHostID, channel: piece.channel,
+                        mode: piece.mode, batchIndex: batch.batchIndex + extraBatches,
+                        casts: piece.casts, complete: piece.complete, tipSeq: piece.tipSeq,
+                        reset: piece.reset)
+                    switch sendChecked(.castCatchUp(numbered)) {
+                    case .sent:
+                        if !pending.isEmpty { extraBatches += 1 }
+                    case .refusedOverCap where piece.casts.count > 1:
+                        // Halve it: `reset` stays on the first half (it must precede every row
+                        // it clears) and `complete` on the second.
+                        pending.insert(contentsOf: Self.castCatchUpHalves(piece), at: 0)
+                    case .refusedOverCap, .notSent:
+                        // One cast over the cap: stop this (origin, channel) here rather than
+                        // skip it. Later casts would move the subscriber's cursor past it, a gap;
+                        // stopping leaves the cursor before it, so the next subscribe asks again.
+                        break catchUp
+                    }
+                }
                 await Task.yield()  // don't starve other connections on a large backlog
             }
         }
+    }
+
+    /// `batch` cut in two at its middle cast, both halves keeping its `batchIndex` (the caller
+    /// renumbers), the first carrying its `reset`, the second its `complete`.
+    static func castCatchUpHalves(_ batch: CastCatchUp) -> [CastCatchUp] {
+        let middle = batch.casts.count / 2
+        return [
+            CastCatchUp(
+                originHostID: batch.originHostID, channel: batch.channel, mode: batch.mode,
+                batchIndex: batch.batchIndex, casts: Array(batch.casts[..<middle]),
+                complete: false, tipSeq: batch.tipSeq, reset: batch.reset),
+            CastCatchUp(
+                originHostID: batch.originHostID, channel: batch.channel, mode: batch.mode,
+                batchIndex: batch.batchIndex, casts: Array(batch.casts[middle...]),
+                complete: batch.complete, tipSeq: batch.tipSeq, reset: false),
+        ]
     }
 
     // MARK: - Broadcast fan-out (per-subscription + verbosity filtering, SYNC §5.5)
@@ -1577,7 +1841,7 @@ actor ConnectionHandler {
             guard HydrangeaTraceHeads.mayPush(head, peerServesTrace: clientServesHydrangeaTrace)
             else { return }
             if clientReadsHydrangeaWriterHeads {
-                send(.hydrangeaHeadAdvanced(head))
+                pushHydrangeaHeadAdvanced(head)
             } else if isWriterDiscriminated(head.key) {
                 let current = hydrangeaHeadsForClient(
                     await bridge.hydrangeaHeads(projectUUID: head.key.projectUUID))
@@ -1586,10 +1850,10 @@ actor ConnectionHandler {
                         && $0.ownerGeneration == head.ownerGeneration
                         && $0.snapshotSeq == head.snapshotSeq
                 }) else { return }
-                send(.hydrangeaHeadAdvanced(projected))
+                pushHydrangeaHeadAdvanced(projected)
             } else {
                 guard let projected = hydrangeaHeadsForClient([head]).first else { return }
-                send(.hydrangeaHeadAdvanced(projected))
+                pushHydrangeaHeadAdvanced(projected)
             }
         case .hydrangeaStorageChanged(let presence):
             guard clientMirrorsHydrangea else { return }
@@ -1600,6 +1864,99 @@ actor ConnectionHandler {
             guard clientMirrorsHydrangea else { return }
             send(.hydrangeaLockLedgerAdvanced(head))
         }
+    }
+
+    // MARK: - Head-advance fan-out coalescing
+
+    /// Head advances held while the link is behind, newest per writer-discriminated stream key,
+    /// in first-held order. Heads are state, not events (§8.2): only the newest per key matters
+    /// to the client, so a slow reader gets one frame per key once it catches up instead of every
+    /// advance in between (build 1025: 14.96 MB of `hydrangeaHeadAdvanced` queued on one link,
+    /// trace heads moving once a second per session).
+    ///
+    /// The exception is equivocation: two heads at one position with different manifests are
+    /// both held and sent, in order, because the client marks the key conflicted only when it
+    /// sees both (`recordPeerHead`); collapsing them would hand it one as if it were clean.
+    private var heldHeadAdvances: [HydrangeaStoredHeadKey: [HydrangeaHead]] = [:]
+    private var heldHeadAdvanceOrder: [HydrangeaStoredHeadKey] = []
+    private var headAdvanceFlushTask: Task<Void, Never>?
+
+    /// The held advances' manifest ids in the order a flush sends them. Read by tests.
+    var heldHeadAdvanceManifestIDs: [String] {
+        heldHeadAdvanceOrder.flatMap { heldHeadAdvances[$0] ?? [] }.map(\.manifestID)
+    }
+
+    /// Whether a flush loop is waiting for the link to catch up. Read by tests.
+    var headAdvanceFlushPending: Bool { headAdvanceFlushTask != nil }
+
+    /// Send `head` now while the link keeps up; while it is behind (the snapshot rule's 2 MiB
+    /// mark), hold it in place of any older held head for its key and flush once it drains.
+    private func pushHydrangeaHeadAdvanced(_ head: HydrangeaHead) {
+        guard !closed else { return }
+        guard headAdvanceFlushTask != nil || outboundIsBehind else {
+            send(.hydrangeaHeadAdvanced(head))
+            return
+        }
+        let key = HydrangeaStoredHeadKey(head: head)
+        if let held = heldHeadAdvances[key] {
+            heldHeadAdvances[key] = Self.coalescedHeadAdvances(held, adding: head)
+        } else {
+            heldHeadAdvanceOrder.append(key)
+            heldHeadAdvances[key] = [head]
+        }
+        guard headAdvanceFlushTask == nil else { return }
+        headAdvanceFlushTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.snapshotFlushInterval)
+                guard let self, await self.flushHeldHeadAdvances() else { return }
+            }
+        }
+    }
+
+    /// Returns whether the flush loop should keep waiting.
+    private func flushHeldHeadAdvances() -> Bool {
+        guard !closed else {
+            heldHeadAdvances.removeAll()
+            heldHeadAdvanceOrder.removeAll()
+            headAdvanceFlushTask = nil
+            return false
+        }
+        guard !outboundIsBehind else { return true }
+        let order = heldHeadAdvanceOrder
+        let held = heldHeadAdvances
+        heldHeadAdvances.removeAll()
+        heldHeadAdvanceOrder.removeAll()
+        headAdvanceFlushTask = nil
+        for key in order {
+            for head in held[key] ?? [] { send(.hydrangeaHeadAdvanced(head)) }
+        }
+        return false
+    }
+
+    /// One key's held advances (oldest first) after `head` arrives. An older position never
+    /// replaces a newer one, and a repeat of a held head is dropped. A same-position head with
+    /// another manifest is kept beside it (a conflict the client must see). A newer position
+    /// replaces everything held except heads in such a conflict, which still go out first.
+    static func coalescedHeadAdvances(
+        _ held: [HydrangeaHead], adding head: HydrangeaHead
+    ) -> [HydrangeaHead] {
+        func position(_ head: HydrangeaHead) -> (UInt64, UInt64) {
+            (head.ownerGeneration, head.snapshotSeq)
+        }
+        guard let newest = held.last else { return [head] }
+        if position(head) < position(newest) { return held }
+        if position(head) == position(newest) {
+            guard !held.contains(where: {
+                position($0) == position(head) && $0.manifestID == head.manifestID
+            }) else { return held }
+            return held + [head]
+        }
+        let conflicted = held.filter { candidate in
+            held.contains {
+                position($0) == position(candidate) && $0.manifestID != candidate.manifestID
+            }
+        }
+        return conflicted + [head]
     }
 
     /// Push this device's relay credential (mesh P2). Called by `SyncHost` after
@@ -1769,9 +2126,36 @@ actor ConnectionHandler {
     }
 
     private func send(_ msg: HostMsg) {
-        guard let session, !shedForBacklog else { return }
-        guard let frame = try? session.seal(outboundMessage(msg), wireDialect: wireDialect)
-        else { return }
+        _ = sendChecked(msg)
+    }
+
+    /// `send`, telling the caller when the frame was refused for being over the frame cap — the
+    /// one outcome a reply-producing caller can still answer differently (heads: `unavailable`).
+    /// The cap is checked before sealing: a receiver closes the connection on an oversize length
+    /// prefix (build 1025: a 17.56 MB heads reply reset every inbound link seconds after its
+    /// welcome), and sealing advances the Noise nonce, so a frame cannot be sealed and dropped.
+    private func sendChecked(_ msg: HostMsg) -> SendOutcome {
+        guard let session, !shedForBacklog else { return .notSent }
+        let frame: Data
+        do {
+            frame = try session.seal(
+                outboundMessage(msg), wireDialect: wireDialect,
+                maxFrameSize: WireFraming.maxFrameSize)
+        } catch let refused as WireFraming.OutboundFrameTooLarge {
+            let named = WireFraming.OutboundFrameTooLarge(
+                kind: Self.kindName(msg), size: refused.size, limit: refused.limit)
+            if let line = frameSizeMonitor.noteRefusal(named) {
+                logFrameSize("\(line) for \(logPeer)")
+            }
+            return .refusedOverCap
+        } catch {
+            return .notSent
+        }
+        if frame.count > WireFraming.largeFrameNoticeSize,
+           let line = try? frameSizeMonitor.admit(kind: Self.kindName(msg), size: frame.count)
+        {
+            logFrameSize("\(line) for \(logPeer)")
+        }
         // Control admission: this frame (length prefix included) must fit under the full peer and
         // process limits. Otherwise it is dropped and the connection shed, which keeps the cap
         // strict; the client reconnects and resyncs.
@@ -1784,15 +2168,34 @@ actor ConnectionHandler {
                 reason: peerOver
                     ? "peer budget \(budget.peerLimit / Self.mebibyte) MiB"
                     : "process budget \(budget.processLimit / Self.mebibyte) MiB")
-            return
+            return .notSent
         }
         connection.send(frame)
-        guard let backlog = connection.outboundBacklogBytes else { return }
+        guard let backlog = connection.outboundBacklogBytes else { return .sent }
         bytesSentSinceSample += frame.count
         if backlog > backlogWatchFloor {
             queuedBytesByKind[Self.kindName(msg), default: 0] += frame.count
         }
         noteBacklog(backlog)
+        return .sent
+    }
+
+    enum SendOutcome: Equatable {
+        case sent
+        /// No session yet, the connection is shed, or encoding failed.
+        case notSent
+        /// Over `WireFraming.maxFrameSize`: never sealed, the connection untouched.
+        case refusedOverCap
+    }
+
+    /// Large-frame and refused-frame lines (kind and size, never payloads), rate-limited per kind.
+    private var frameSizeMonitor = OutboundFrameSizeMonitor()
+    /// The last frame-size line this connection logged. Read by tests.
+    private(set) var lastFrameSizeLine: String?
+
+    private func logFrameSize(_ line: String) {
+        lastFrameSizeLine = line
+        backlogLog.notice("\(line, privacy: .public)")
     }
 
     // MARK: - Outbound backpressure

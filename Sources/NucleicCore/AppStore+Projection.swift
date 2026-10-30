@@ -534,16 +534,20 @@ extension AppStore {
             return
         }
         let publishStart = ContinuousClock.now
+        // Cleared first so only a derive this accept ran is reported: an unchanged or stale result
+        // derives nothing, and must not inherit the previous fold's figure.
+        sidebarLastDeriveDuration = nil
         let disposition = projectionAcceptFold(result, inputs: inputs)
         if disposition == .published { projectionTrackPeerCompletions() }
         let publishDuration = ContinuousClock.now - publishStart
+        let deriveDuration = sidebarLastDeriveDuration
         projectionFoldTelemetry.record(
             NucleicProjectionFoldTelemetry.Publication(
                 trigger: trigger, generation: result.generation, disposition: disposition,
                 folded: result.folded, queue: result.queueDuration, snapshot: snapshotDuration,
                 fold: result.foldDuration, publish: publishDuration,
                 foldedOnMainThread: result.foldedOnMainThread, pendingAge: pendingAge,
-                coalesced: result.coalesced),
+                coalesced: result.coalesced, derive: deriveDuration),
             now: ContinuousClock.now)
     }
 

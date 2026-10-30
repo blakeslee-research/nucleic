@@ -2065,4 +2065,137 @@ private final class FlakyPeerDialer: PeerDialer, @unchecked Sendable {
         await b.stop()
         await host.stop()
     }
+
+    // MARK: Redial damping (Canary 1025)
+
+    /// A host that closes every connection seconds after its welcome must not be redialed every
+    /// 1.5 s: the short session counts as a failure, so the delay climbs.
+    @Test func aSessionClosedFiveSecondsAfterItsWelcomeCountsAsAFailure() {
+        #expect(PeerRedialDamping.consecutiveFailures(after: 0, sessionLived: .seconds(5)) == 1)
+        #expect(PeerRedialDamping.consecutiveFailures(after: 1, sessionLived: .seconds(5)) == 2)
+        #expect(PeerRedialDamping.consecutiveFailures(after: 2, sessionLived: .seconds(29)) == 3)
+        // No session at all is a failure, as before.
+        #expect(PeerRedialDamping.consecutiveFailures(after: 3, sessionLived: nil) == 4)
+        #expect(PeerRedialDamping.isShortSession(.seconds(5)))
+        #expect(!PeerRedialDamping.isShortSession(nil))
+    }
+
+    @Test func aSessionThatLastsSixtySecondsResetsTheBackoff() {
+        #expect(PeerRedialDamping.consecutiveFailures(after: 7, sessionLived: .seconds(60)) == 0)
+        #expect(PeerRedialDamping.consecutiveFailures(after: 7, sessionLived: .seconds(30)) == 0)
+        #expect(!PeerRedialDamping.isShortSession(.seconds(60)))
+    }
+
+    @Test func theDampedDelayIsLinearAndCapped() {
+        let cap = Duration.seconds(30)
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 0, cap: cap) == .seconds(1.5))
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 1, cap: cap) == .seconds(1.5))
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 2, cap: cap) == .seconds(3))
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 3, cap: cap) == .seconds(4.5))
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 40, cap: cap) == cap)
+        // The 1025 loop: five sessions of ~5 s each now wait 1.5, 3, 4.5, 6, 7.5 s, not 1.5 s each.
+        var failures = 0
+        var delays: [Duration] = []
+        for _ in 0..<5 {
+            failures = PeerRedialDamping.consecutiveFailures(
+                after: failures, sessionLived: .seconds(5))
+            delays.append(PeerRedialDamping.delay(consecutiveFailures: failures, cap: cap))
+        }
+        #expect(delays == [.seconds(1.5), .seconds(3), .seconds(4.5), .seconds(6), .seconds(7.5)])
+    }
+
+    /// The damping is logged once per run of short sessions, in `mesh-dial`, not once per redial.
+    @Test func shortSessionsLogTheDampingOnce() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let hostIdentity = DeviceIdentity()
+        let hostStore = InMemoryPairedDeviceStore()
+        let listener = ManualListener()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: hostStore, dedupGrace: .milliseconds(50))
+        try await host.start(listener: listener)
+        let bIdentity = DeviceIdentity()
+        await hostStore.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let bStore = await pairedStore(
+            hostIdentity: hostIdentity, addresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: listener)
+        let b = makeClient(dialer: dialer, identity: bIdentity, store: bStore)
+        let log = DialLogBox()
+        await b.setDialLog { log.append($0) }
+        _ = await b.start()
+
+        let first = await poll(timeout: .seconds(5)) { (await b.presences()).filter(\.connected) }
+        #expect(!first.isEmpty)
+        // Three sessions, each severed at once: the cap (50 ms here) keeps the redials quick.
+        for _ in 0..<3 {
+            let dialsBefore = dialer.dialed.count
+            dialer.lastChannel?.close()
+            let back = await poll(timeout: .seconds(5)) {
+                (await b.presences()).filter { $0.connected && dialer.dialed.count > dialsBefore }
+            }
+            #expect(!back.isEmpty)
+        }
+
+        let damping = log.lines.filter { $0.contains("counting short sessions as failed dials") }
+        #expect(damping.count == 1)
+        #expect(damping.first?.contains("after its welcome, under 30 s") == true)
+        await b.stop()
+        await host.stop()
+    }
+
+    /// A peer that cannot be reached, behind a long backoff cap: dials at 0 s, then 1.5 s, then
+    /// waits 3 s. Returns once the loop is in that wait.
+    private func backedOffClient() async -> (PeerClient, LoopbackPeerDialer) {
+        let hostIdentity = DeviceIdentity()
+        let store = await pairedStore(
+            hostIdentity: hostIdentity, addresses: PeerAddresses(lanHint: "unrouted.local:41000"))
+        let dialer = LoopbackPeerDialer()  // no route: every dial fails
+        let client = PeerClient(
+            identity: DeviceIdentity(), store: store, dialer: dialer,
+            config: PeerClient.Config(
+                deviceID: "mac-b", deviceLabel: "Mac B",
+                maxReconnectDelay: .seconds(60), idleRecheckDelay: .milliseconds(50)))
+        _ = await client.start()
+        let two = await poll(timeout: .seconds(5)) { dialer.dialed.count >= 2 ? [true] : [] }
+        #expect(two == [true])
+        // Barrier: the loop has counted the second failure and is in its 3 s sleep.
+        let sleeping = await poll { await client.redialBackoffSleeping }
+        #expect(sleeping.count == 1)
+        #expect(dialer.dialed.count == 2)
+        return (client, dialer)
+    }
+
+    /// Asserts the next dial comes well inside `within` (each wait here would otherwise be at
+    /// least 3 s), then the one after it inside one 1.5 s step (it would otherwise be 4.5 s).
+    private func expectRedialsStartedOver(_ dialer: LoopbackPeerDialer) async {
+        let before = dialer.dialed.count
+        let started = ContinuousClock.now
+        let next = await poll(timeout: .seconds(2)) { dialer.dialed.count > before ? [true] : [] }
+        #expect(next == [true])
+        #expect(started.duration(to: .now) < .seconds(2))
+        let reset = ContinuousClock.now
+        let after = await poll(timeout: .seconds(4)) {
+            dialer.dialed.count > before + 1 ? [true] : []
+        }
+        #expect(after == [true])
+        #expect(reset.duration(to: .now) < .seconds(3))
+    }
+
+    /// A network change ends the backoff sleep at once and starts the failure count over: what
+    /// failed on the old path says nothing about the new one.
+    @Test func aNetworkPathChangeWakesTheBackoffAndResetsTheCount() async throws {
+        let (client, dialer) = await backedOffClient()
+        await client.networkPathChanged()
+        await expectRedialsStartedOver(dialer)
+        await client.stop()
+    }
+
+    @Test func aWakeWakesTheBackoffAndResetsTheCount() async throws {
+        let (client, dialer) = await backedOffClient()
+        await client.refreshAfterWake(reconnectStaleTransports: false)
+        await expectRedialsStartedOver(dialer)
+        await client.stop()
+    }
 }

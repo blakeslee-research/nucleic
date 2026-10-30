@@ -5579,12 +5579,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ) async -> SessionController? {
         if let controller = controllers[id] { return controller }
         guard !sessionIsTransferClaimed(id) else { return nil }
+        // Another path is already installing this session (it consumed the startup entry, or it
+        // is an on-demand hydration): share that install rather than decoding or preparing again.
+        if let installing = controllerInstallTasks[id] { return await installing.value }
 
         if let preparation = startupSessionPreparation,
            startupHydrationSessions[id] != nil
         {
             guard let prepared = await preparation.value(for: id, prioritizing: prioritizing)
-            else { return controllers[id] }
+            else { return await controllerInstallTasks[id]?.value ?? controllers[id] }
             await installStartupPreparedSession(prepared, from: preparation)
             return controllers[id]
         }
@@ -5641,6 +5644,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         _ prepared: PreparedSession, from preparation: SessionPreparationPool
     ) async {
         guard let session = startupHydrationSessions.removeValue(forKey: prepared.id) else {
+            // The other consumer removed the entry and is mid-install; wait for its controller so
+            // a caller that reads `controllers[id]` next finds it.
+            _ = await controllerInstallTasks[prepared.id]?.value
             await preparation.release(prepared.id)
             if prepared.id == openSessionID, controllers[prepared.id] != nil,
                openTranscriptReadySessionID != prepared.id
@@ -5658,8 +5664,41 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Install one prepared history into a controller and refresh only the derived metadata that
     /// required that history. The method is shared by eager recovery and later on-demand hydration.
+    ///
+    /// Single-flight per session: the sidecar preparation inside is an `await`, so a second caller
+    /// arriving during it (the stream consumer and the selected-chat waiter both receive the same
+    /// prepared value at launch) would otherwise either see the startup entry gone and give up with
+    /// no controller, or prepare again after the first install opened its appender. The first
+    /// caller registers the install task before its first suspension; every later one awaits it.
     @discardableResult
     private func installPreparedSession(
+        _ prepared: PreparedSession, for storedSession: Session, wasNormalized: Bool,
+        pendingApprovals approvals: [ApprovalRequest]
+    ) async -> SessionController? {
+        let id = prepared.id
+        if let controller = controllers[id] { return controller }
+        if let installing = controllerInstallTasks[id] { return await installing.value }
+        let task = Task { [self] () -> SessionController? in
+            let installed = await performInstallPreparedSession(
+                prepared, for: storedSession, wasNormalized: wasNormalized,
+                pendingApprovals: approvals)
+            controllerInstallTasks[id] = nil
+            return installed
+        }
+        controllerInstallTasks[id] = task
+        return await task.value
+    }
+
+    /// In-flight `installPreparedSession` per session, registered in the same main-actor slice
+    /// that consumed the startup entry and cleared by the task itself when it finishes.
+    @ObservationIgnored private var controllerInstallTasks:
+        [SessionID: Task<SessionController?, Never>] = [:]
+    /// Sidecar preparations started, and an optional suspension point inside each, so a test can
+    /// hold the first install in flight while a second caller arrives.
+    @ObservationIgnored private(set) var sidecarPreparationCountForTesting = 0
+    @ObservationIgnored var sidecarPreparationGateForTesting: (@Sendable () async -> Void)?
+
+    private func performInstallPreparedSession(
         _ prepared: PreparedSession, for storedSession: Session, wasNormalized: Bool,
         pendingApprovals approvals: [ApprovalRequest]
     ) async -> SessionController? {
@@ -5677,11 +5716,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             session.lastTurnDisposition = HeuristicTurnClassifier.classify(reply)
             changed = true
         }
+        // Hydration's settled-sidecar repair (a rebuild is ~0.8 s on a 50k-event chat) runs off the
+        // main actor and is awaited here, before the writer opens; a controller another path
+        // installed during the wait wins.
+        sidecarPreparationCountForTesting += 1
+        if let gate = sidecarPreparationGateForTesting { await gate() }
+        let sidecarsPrepared = await prepareSidecarsOffMain(
+            for: session, events: prepared.events, storageFault: prepared.storageFault)
+        if let controller = controllers[prepared.id] { return controller }
         let controller: SessionController
         do {
             guard let reconstructed = try reconstructController(
                 for: session, in: project, events: prepared.events, pendingApprovals: approvals,
-                storageFault: prepared.storageFault)
+                storageFault: prepared.storageFault, sidecarsPrepared: sidecarsPrepared)
             else {
                 summaries.removeAll { $0.id == session.id }
                 persistedSessionRecords[session.id] = nil
@@ -5929,6 +5976,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .add(request, sessionID: nil)
     }
 
+    /// The settled-sidecar repair `reconstructController` would run on the main actor, run on a
+    /// background queue instead and awaited, for the callers that are async. True when the repair
+    /// ran (pass it as `sidecarsPrepared`); false for a read-only root or an undecodable header,
+    /// where `reconstructController` opens no appending writer and repairs nothing. The caller
+    /// must re-check that no controller appeared during the await.
+    func prepareSidecarsOffMain(
+        for session: Session, events: [AgentEvent], storageFault: TranscriptStorageFault?
+    ) async -> Bool {
+        if dataRootVerdict.isReadOnly { return false }
+        if case .headerCorrupt = storageFault { return false }
+        await TranscriptRenderIndex.prepareSidecarsForAppenderOffMain(
+            transcriptURL: URL(fileURLWithPath: session.transcriptPath), events: events,
+            session: session.id.rawValue)
+        return true
+    }
+
     /// Nil when the transcript is gone; throws `AgentPluginRegistryError.notInstalled` when no linked
     /// plugin serves the session's backend (A2 P9e).
     /// `storageFault` comes from the hydrate read: a header that does not decode gets a read-only
@@ -5936,7 +5999,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     func reconstructController(
         for session: Session, in project: Project, events: [AgentEvent],
         pendingApprovals: [ApprovalRequest] = [], warmedBackend: (any AgentBackend)? = nil,
-        storageFault: TranscriptStorageFault? = nil
+        storageFault: TranscriptStorageFault? = nil, sidecarsPrepared: Bool = false
     ) throws -> SessionController? {
         let url = URL(fileURLWithPath: session.transcriptPath)
         // Never reuse a seq the row already counted: the record that held it may be the torn or
@@ -6007,8 +6070,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // repaired here, synchronously, before they open — and never again from a later
             // refresh (`reloadOpen` only reads and reports it). A missing, merely partial or
             // rejected sidecar is not damage and is left alone.
-            TranscriptRenderIndex.prepareSidecarsForAppender(
-                transcriptURL: url, events: events, session: session.id.rawValue)
+            if !sidecarsPrepared {
+                TranscriptRenderIndex.prepareSidecarsForAppender(
+                    transcriptURL: url, events: events, session: session.id.rawValue)
+            }
             guard let owned = try? TranscriptWriter.appOwned(
                 appendingTo: url, lastSeq: lastSeq, initialHistory: events)
             else { return nil }  // transcript file gone — skip (reconcile would clean it up)
@@ -13957,7 +14022,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// rows folded under that local project (item 1). Live rows (from a connected runner) supersede
     /// the cached snapshot the mirror persists for an instant cold-start render (item 4). Each row
     /// carries the runner's label so `SessionRow` draws the globe.
-    private func foldedCloudSessions(originProjectID: ProjectID) -> [SessionSummary] {
+    func foldedCloudSessions(originProjectID: ProjectID) -> [SessionSummary] {
         var rows: [SessionID: SessionSummary] = [:]
         // Cached snapshots first (present even before the mesh connects).
         for mirror in hydrangeaMirrors.values
@@ -14125,10 +14190,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         access(keyPath: \.meshPeers)
         access(keyPath: \.hydrangeaMirrors)
         access(keyPath: \.projects)
+        let answering = projectionAnswers
+        // Once the projection answers, the pool is its rows alone, so the cache is validated by
+        // those rows rather than by a counter — see `archivedSummaries(for:candidates:)`.
+        if answering {
+            return archivedSummaries(
+                for: project, candidates: sidebarPoolIndex().archivedCandidates(for: project))
+        }
         let epoch = ProjectionBridgeEpoch(
             foldCount: projectionFoldCount, summariesGeneration: summariesGeneration,
             meshNamingGeneration: meshNamingGeneration, localHostID: projectionLocalHostID)
-        let answering = projectionAnswers
         if archivedSummariesCacheEpoch != epoch || archivedSummariesCacheAnswering != answering {
             archivedSummariesCache.removeAll(keepingCapacity: true)
             archivedSummariesCacheEpoch = epoch
@@ -14142,12 +14213,61 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         archivedSummariesCache[key] = archived
         return archived
     }
+
+    /// The archived chats of a project the projection answers for, newest activity first, given the
+    /// pool's archived rows in pool order (`SidebarPoolIndex.archivedCandidates`).
+    ///
+    /// Memoised per project, and the memo is keyed on **what the answer is a function of** — those
+    /// candidate rows, each with the host label it folds under — not on a counter. The old epoch
+    /// carried `projectionFoldCount`, which `projectionAcceptFold` advances immediately before it
+    /// derives the sidebar, so the first read of every derive missed by construction and the memo
+    /// never served a fold. A fold that moves a streaming chat's `lastSeq` leaves every archived row
+    /// equal, so it now hits; archiving, unarchiving, renaming or moving an archived chat changes
+    /// a candidate, so it misses. The candidates are cheap to gather (no `SessionSummary` is built,
+    /// nothing is sorted) and an equal array is a field-wise comparison of values already in memory.
+    ///
+    /// The only thing outside the rows is this Mac's host id (it decides which rows are local), so
+    /// a change of it drops the memo wholesale.
+    func archivedSummaries(
+        for project: ProjectSummary, candidates: [SidebarPoolIndex.ArchivedCandidate]
+    ) -> [SessionSummary] {
+        let localHostID = projectionLocalHostID
+        if archivedProjectionCacheHostID != localHostID {
+            archivedProjectionCache.removeAll(keepingCapacity: true)
+            archivedProjectionCacheHostID = localHostID
+        }
+        let key = ProjectionBridgeProjectKey(projectID: project.id, hostID: project.hostID)
+        if let cached = archivedProjectionCache[key], cached.candidates == candidates {
+            archivedSummariesCacheHits += 1
+            return cached.summaries
+        }
+        archivedSummariesCacheMisses += 1
+        let summaries = SidebarPoolIndex.archivedSummaries(
+            from: candidates, localHostID: localHostID)
+        archivedProjectionCache[key] = SidebarPoolIndex.ArchivedCacheEntry(
+            candidates: candidates, summaries: summaries)
+        return summaries
+    }
     /// `archivedSummaries(for: ProjectSummary)` memo, dropped wholesale when its epoch (or whether
-    /// the projection is answering yet) moves.
+    /// the projection is answering yet) moves. Only the pre-first-fold fallback uses it.
     @ObservationIgnored private var archivedSummariesCache:
         [ProjectionBridgeProjectKey: [SessionSummary]] = [:]
     @ObservationIgnored private var archivedSummariesCacheEpoch: ProjectionBridgeEpoch?
     @ObservationIgnored private var archivedSummariesCacheAnswering = false
+    /// The projection-answering memo: per project, the candidate rows the answer was built from.
+    @ObservationIgnored private var archivedProjectionCache:
+        [ProjectionBridgeProjectKey: SidebarPoolIndex.ArchivedCacheEntry] = [:]
+    @ObservationIgnored private var archivedProjectionCacheHostID: String?
+    /// Reads of the projection-answering memo that were served from it, and that rebuilt. Tests pin
+    /// a streamed chat's folds at hits only, and an archived chat's change at one miss.
+    @ObservationIgnored var archivedSummariesCacheHits = 0
+    @ObservationIgnored var archivedSummariesCacheMisses = 0
+    /// Which projects' archived rows the sidebar draws, set by the view as the user expands a
+    /// project's "Archived" group or searches (`AppStore+SidebarPresentation.swift`).
+    @ObservationIgnored var sidebarArchiveDemand = SidebarArchiveDemand()
+    /// How long the last `refreshSidebarPresentation` took on the main actor, derive + equality
+    /// gate + assignment; `projectionPublish` reads it into the fold telemetry.
+    @ObservationIgnored var sidebarLastDeriveDuration: Duration?
 
     /// The most-recently-active non-archived chats across every project — this Mac's and
     /// every connected peer's (mesh session sync), so Recents reads as one coherent surface
@@ -27335,11 +27455,17 @@ extension AppStore: SyncHostBridge {
         } catch TranscriptReadError.headerCorrupt(let reason) {
             storageFault = .headerCorrupt(reason: reason)
         } catch {}
+        let sidecarsPrepared = await prepareSidecarsOffMain(
+            for: session, events: events, storageFault: storageFault)
+        if controllers[session.id] != nil {
+            await warmedBackend?.shutdown()
+            return
+        }
         let reconstructed: SessionController?
         do {
             reconstructed = try reconstructController(
                 for: session, in: project, events: events, warmedBackend: warmedBackend,
-                storageFault: storageFault)
+                storageFault: storageFault, sidecarsPrepared: sidecarsPrepared)
         } catch {
             // The arrival names a backend this build does not link (A2 P9e): surfaced, not retargeted.
             await warmedBackend?.shutdown()
@@ -28000,8 +28126,11 @@ extension AppStore: SyncHostBridge {
                 NSFilePathErrorKey: mirror.path, NSLocalizedFailureReasonErrorKey: report.summary,
             ])
         }
+        let sidecarsPrepared = await prepareSidecarsOffMain(
+            for: session, events: events, storageFault: nil)
         guard let controller = try reconstructController(
-            for: session, in: project, events: events, warmedBackend: backend) else { return nil }
+            for: session, in: project, events: events, warmedBackend: backend,
+            sidecarsPrepared: sidecarsPrepared) else { return nil }
         let run = await controller.preparedPrewarmRunSpec()
         return (backend, AgentPrewarmRequest(identity: identity, run: run))
     }

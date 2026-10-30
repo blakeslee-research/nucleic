@@ -212,7 +212,15 @@ public struct SidebarSessionPresentation: Sendable, Equatable, Identifiable {
 public struct SidebarProjectSection: Sendable, Equatable, Identifiable {
     public let project: ProjectSummary
     public let active: [SidebarSessionPresentation]
+    /// The archived chats, newest activity first — **only when the sidebar draws them**: this
+    /// project's "Archived" group is expanded, or a search is live (`SidebarArchiveDemand`).
+    /// Otherwise empty, because a row nobody draws is a `SidebarSessionPresentation` built and a
+    /// value compared for nothing, and a long-lived store archives thousands. The collapsed
+    /// header's number is `archivedCount`.
     public let archived: [SidebarSessionPresentation]
+    /// How many archived chats the project holds, whether or not `archived` carries their rows.
+    /// Equals `archived.count` whenever the rows are built.
+    public let archivedCount: Int
     /// Whether any non-archived chat in this project is mid-turn (`AppStore.isAnySessionRunning`),
     /// resolved when the snapshot is derived. Only an nvrsion project's Integrate button draws it,
     /// so it is `false` for every other project rather than a scan of `summaries` nobody reads.
@@ -225,11 +233,13 @@ public struct SidebarProjectSection: Sendable, Equatable, Identifiable {
 
     public init(
         project: ProjectSummary, active: [SidebarSessionPresentation],
-        archived: [SidebarSessionPresentation], isAnySessionRunning: Bool = false
+        archived: [SidebarSessionPresentation], archivedCount: Int? = nil,
+        isAnySessionRunning: Bool = false
     ) {
         self.project = project
         self.active = active
         self.archived = archived
+        self.archivedCount = archivedCount ?? archived.count
         self.isAnySessionRunning = isAnySessionRunning
     }
 }
@@ -307,6 +317,34 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
         isAnySessionRunning: (ProjectSummary) -> Bool = { _ in false },
         windowContext: SidebarWindowContext = .default
     ) {
+        self.init(
+            projects: projects,
+            projectPools: { project in
+                let pool = pools(project)
+                return SidebarProjectPool(
+                    active: pool.active, archivedCount: pool.archived.count,
+                    archived: pool.archived)
+            },
+            recents: recents, recentCount: recentCount, projection: projection,
+            localHostID: localHostID, resolveProject: resolveProject,
+            arrivedByResuscitation: arrivedByResuscitation,
+            isAnySessionRunning: isAnySessionRunning, windowContext: windowContext)
+    }
+
+    /// The same derivation over pools that say how many archived chats a project holds and carry
+    /// their rows only when the caller wants them drawn (see ``SidebarProjectSection/archived``).
+    public init(
+        projects: [ProjectSummary],
+        projectPools pools: (ProjectSummary) -> SidebarProjectPool,
+        recents: [SessionSummary],
+        recentCount: Int,
+        projection: NucleicProjection,
+        localHostID: String,
+        resolveProject: (ProjectID) -> ProjectSummary?,
+        arrivedByResuscitation: (SessionID) -> Bool,
+        isAnySessionRunning: (ProjectSummary) -> Bool = { _ in false },
+        windowContext: SidebarWindowContext = .default
+    ) {
         func row(_ summary: SessionSummary) -> SidebarSessionPresentation {
             SidebarSessionPresentation(
                 summary: summary,
@@ -321,7 +359,7 @@ public struct SidebarPresentationSnapshot: Sendable, Equatable {
                 let pool = pools(project)
                 return SidebarProjectSection(
                     project: project, active: pool.active.map(row),
-                    archived: pool.archived.map(row),
+                    archived: pool.archived.map(row), archivedCount: pool.archivedCount,
                     isAnySessionRunning: isAnySessionRunning(project))
             },
             recents: recents.map(row),
@@ -438,6 +476,250 @@ public struct SidebarProjectionLookups: Sendable, Equatable {
     }
 }
 
+// MARK: - Project pools, grouped once
+
+/// One project's chats as `SidebarPresentationSnapshot` consumes them: the active pool in
+/// `sidebarOrder`, how many archived chats there are, and those archived chats (newest activity
+/// first) **only when the caller asked for them** — otherwise `archived` is empty and the count is
+/// all that is known.
+public struct SidebarProjectPool: Sendable {
+    public var active: [SessionSummary]
+    public var archivedCount: Int
+    public var archived: [SessionSummary]
+
+    public init(active: [SessionSummary], archivedCount: Int, archived: [SessionSummary]) {
+        self.active = active
+        self.archivedCount = archivedCount
+        self.archived = archived
+    }
+}
+
+/// Which projects' archived chats the Sessions tab draws: the ones whose "Archived" group the user
+/// has expanded, and every project while a search is live (a search forces the group open).
+/// `RootView` reports both through `AppStore.setSidebarArchiveExpanded` / `setSidebarSearchLive`;
+/// the derivation builds archived rows for exactly these and keeps only a count for the rest.
+public struct SidebarArchiveDemand: Sendable, Equatable {
+    public var expanded: Set<ProjectID>
+    public var searching: Bool
+
+    public init(expanded: Set<ProjectID> = [], searching: Bool = false) {
+        self.expanded = expanded
+        self.searching = searching
+    }
+
+    /// Keyed by `ProjectID` alone, the way the view keys its expansion (`expandedArchive`).
+    public func wants(_ project: ProjectSummary) -> Bool {
+        searching || expanded.contains(project.id)
+    }
+}
+
+/// The folded rows grouped once, so every project's pool is a lookup instead of a scan.
+///
+/// Each project used to rebuild its own pool from the whole projection — twice per derive, once for
+/// the active chats and once for the archived — and a local project walked **every** peer row,
+/// resolving each against the project list, so a derive cost projects × rows with a `SessionSummary`
+/// built for every survivor and every sort swapping those whole values. Here one pass over the rows
+/// buckets them by origin and, for a peer's rows, by the local project they fold under (each
+/// distinct peer project resolved once); a project's pool is then its buckets, ordered by
+/// lightweight keys (a flag and a date) and bridged to `SessionSummary` only for the rows kept.
+///
+/// Pool membership, ordering and tie-breaks are those of `AppStore.sessionPool(of:)` +
+/// `summaries(for:)` / `archivedSummaries(for:)`; `SidebarPresentationSnapshotTests` holds a copy
+/// of that algorithm and compares.
+struct SidebarPoolIndex {
+    private struct Origin: Hashable {
+        let hostID: String
+        let projectID: ProjectID
+    }
+
+    private struct PeerProject: Hashable {
+        let hostID: String
+        let projectID: ProjectID
+        let name: String
+    }
+
+    /// One chat in a project's pool, reduced to what ordering and filtering read.
+    private struct Entry {
+        let favorite: Bool
+        /// `lastUserMessageAt ?? createdAt`, the active pool's sort key.
+        let orderDate: Date
+        let updatedAt: Date
+        let archived: Bool
+        let isWorker: Bool
+        /// Index into `rows`, or `-1` for a cloud-runner summary (`cloud` indexes the caller's).
+        let row: Int
+        let cloud: Int
+        /// The peer a row is folded in from under a local project, whose label the row carries.
+        let foldedHostID: String?
+    }
+
+    /// An archived chat as the archived pool reads it: the row and the host label it folds under.
+    /// Equality is the cache's validity test — everything the bridged `SessionSummary` is built from.
+    struct ArchivedCandidate: Equatable {
+        let row: NucleicSessionRow
+        let foldedHostLabel: String?
+    }
+
+    /// The memo `AppStore.archivedSummaries(for:candidates:)` keeps per project.
+    struct ArchivedCacheEntry {
+        let candidates: [ArchivedCandidate]
+        let summaries: [SessionSummary]
+    }
+
+    private let rows: [NucleicSessionRow]
+    private let localHostID: String
+    private let byOrigin: [Origin: [Int]]
+    private let peerRowsByLocalProject: [ProjectID: [Int]]
+    private let hostLabels: [String: String]
+
+    /// - Parameters:
+    ///   - localProject: the local project a peer's row folds under, if any
+    ///     (`AppStore.localProjectID(forPeerProject:on:named:)`); asked once per distinct
+    ///     (host, project, name).
+    ///   - hostLabel: the label a folded row carries (`AppStore.meshHostLabel`); asked once per host.
+    init(
+        rows: [NucleicSessionRow], localHostID: String,
+        localProject: (NucleicSessionRow) -> ProjectID?, hostLabel: (String) -> String
+    ) {
+        var byOrigin: [Origin: [Int]] = [:]
+        var peerRows: [ProjectID: [Int]] = [:]
+        var labels: [String: String] = [:]
+        var resolved: [PeerProject: ProjectID?] = [:]
+        for (index, row) in rows.enumerated() {
+            byOrigin[Origin(hostID: row.hostID, projectID: row.projectID), default: []]
+                .append(index)
+            guard row.hostID != localHostID else { continue }
+            let key = PeerProject(
+                hostID: row.hostID, projectID: row.projectID, name: row.projectName)
+            let local: ProjectID?
+            if let hit = resolved[key] {
+                local = hit
+            } else {
+                local = localProject(row)
+                resolved[key] = .some(local)
+            }
+            guard let local else { continue }
+            peerRows[local, default: []].append(index)
+            if labels[row.hostID] == nil { labels[row.hostID] = hostLabel(row.hostID) }
+        }
+        self.rows = rows
+        self.localHostID = localHostID
+        self.byOrigin = byOrigin
+        self.peerRowsByLocalProject = peerRows
+        self.hostLabels = labels
+    }
+
+    private func entry(row index: Int, foldedFrom hostID: String? = nil) -> Entry {
+        let row = rows[index]
+        return Entry(
+            favorite: row.favorite, orderDate: row.lastUserMessageAt ?? row.createdAt,
+            updatedAt: row.updatedAt, archived: row.archived, isWorker: row.isWorker,
+            row: index, cloud: -1, foldedHostID: hostID)
+    }
+
+    /// A project's whole pool in pool order, the shape `projectionSessionPoolUncached` returns: a
+    /// peer's project is that host's rows; a local one is this Mac's rows followed by what folds
+    /// under it — the cloud-runner summaries, then the peers' rows, one per session id with the
+    /// later origin winning.
+    private func entries(for project: ProjectSummary, cloud: [SessionSummary]) -> [Entry] {
+        if let hostID = project.hostID {
+            return (byOrigin[Origin(hostID: hostID, projectID: project.id)] ?? [])
+                .map { entry(row: $0) }
+        }
+        var pool = (byOrigin[Origin(hostID: localHostID, projectID: project.id)] ?? [])
+            .map { entry(row: $0) }
+        var slot: [SessionID: Int] = [:]
+        var folded: [Entry] = []
+        func fold(_ entry: Entry, id: SessionID) {
+            if let at = slot[id] {
+                folded[at] = entry
+            } else {
+                slot[id] = folded.count
+                folded.append(entry)
+            }
+        }
+        for (index, summary) in cloud.enumerated() {
+            fold(
+                Entry(
+                    favorite: summary.favorite,
+                    orderDate: summary.lastUserMessageAt ?? summary.createdAt,
+                    updatedAt: summary.updatedAt, archived: summary.archived,
+                    isWorker: summary.isWorker, row: -1, cloud: index, foldedHostID: nil),
+                id: summary.id)
+        }
+        for index in peerRowsByLocalProject[project.id] ?? [] {
+            fold(entry(row: index, foldedFrom: rows[index].hostID), id: rows[index].sessionID)
+        }
+        pool.append(contentsOf: folded)
+        return pool
+    }
+
+    private func summary(_ entry: Entry, cloud: [SessionSummary]) -> SessionSummary {
+        guard entry.row >= 0 else { return cloud[entry.cloud] }
+        var summary = SessionSummary(row: rows[entry.row], localHostID: localHostID)
+        if let host = entry.foldedHostID { summary.foldedHostLabel = hostLabels[host] }
+        return summary
+    }
+
+    /// A project's chats split the way the sidebar draws them. Active chats are bridged and in
+    /// `sidebarOrder` (favorites pinned, then the newest user message, falling back to creation;
+    /// ties keep pool order). Archived chats are only counted, and gathered as candidates when
+    /// `wantsArchivedRows`; `archivedSummaries(from:localHostID:)` bridges and orders them.
+    ///
+    /// Workers belong to neither. A cloud-runner summary is never archived
+    /// (`AppStore.foldedCloudSessions` drops those), so the archived side reads rows only.
+    func pool(
+        for project: ProjectSummary, cloud: [SessionSummary], wantsArchivedRows: Bool
+    ) -> (active: [SessionSummary], archivedCount: Int, candidates: [ArchivedCandidate]) {
+        var active: [Entry] = []
+        var archivedCount = 0
+        var candidates: [ArchivedCandidate] = []
+        for entry in entries(for: project, cloud: cloud) where !entry.isWorker {
+            if !entry.archived {
+                active.append(entry)
+            } else if entry.row >= 0 {
+                archivedCount += 1
+                if wantsArchivedRows { candidates.append(candidate(entry)) }
+            }
+        }
+        let keys = active.map { (favorite: $0.favorite, date: $0.orderDate) }
+        let order = active.indices.sorted { lhs, rhs in
+            if keys[lhs].favorite != keys[rhs].favorite { return keys[lhs].favorite }
+            if keys[lhs].date != keys[rhs].date { return keys[lhs].date > keys[rhs].date }
+            return lhs < rhs
+        }
+        return (order.map { summary(active[$0], cloud: cloud) }, archivedCount, candidates)
+    }
+
+    private func candidate(_ entry: Entry) -> ArchivedCandidate {
+        ArchivedCandidate(
+            row: rows[entry.row], foldedHostLabel: entry.foldedHostID.flatMap { hostLabels[$0] })
+    }
+
+    /// The archived rows of a project in pool order — `pool(for:)`'s candidates without the
+    /// active side, for the standalone `archivedSummaries(for:)` read.
+    func archivedCandidates(for project: ProjectSummary) -> [ArchivedCandidate] {
+        entries(for: project, cloud: [])
+            .filter { $0.archived && !$0.isWorker && $0.row >= 0 }
+            .map(candidate)
+    }
+
+    /// Bridge candidates and order them newest activity first (ties keep pool order).
+    static func archivedSummaries(
+        from candidates: [ArchivedCandidate], localHostID: String
+    ) -> [SessionSummary] {
+        let dates = candidates.map(\.row.updatedAt)
+        let order = candidates.indices.sorted { lhs, rhs in
+            dates[lhs] != dates[rhs] ? dates[lhs] > dates[rhs] : lhs < rhs
+        }
+        return order.map { index in
+            var summary = SessionSummary(row: candidates[index].row, localHostID: localHostID)
+            if let label = candidates[index].foldedHostLabel { summary.foldedHostLabel = label }
+            return summary
+        }
+    }
+}
+
 // MARK: - Collapse protection over presentation rows
 
 extension AppStore {
@@ -483,9 +765,20 @@ extension AppStore {
             return found
         }
 
+        // Pools: once the projection answers, one pass over its rows serves every project (see
+        // `SidebarPoolIndex`), and archived rows are built only for the projects the view draws
+        // them for. Before the first fold the pre-fold derivation still answers, project by project.
+        let demand = sidebarArchiveDemand
+        let index = projectionAnswers ? sidebarPoolIndex() : nil
         let snapshot = SidebarPresentationSnapshot(
             projects: ordered,
-            pools: { (self.summaries(for: $0), self.archivedSummaries(for: $0)) },
+            projectPools: { project in
+                if let index { return self.sidebarProjectPool(project, index: index, demand: demand) }
+                let archived = self.archivedSummaries(for: project)
+                return SidebarProjectPool(
+                    active: self.summaries(for: project), archivedCount: archived.count,
+                    archived: demand.wants(project) ? archived : [])
+            },
             recents: recentSummaries(),
             recentCount: recentCount(now: now()),
             projection: projection,
@@ -505,6 +798,31 @@ extension AppStore {
         let lookups = SidebarProjectionLookups(
             projection: projection, localHostID: localHostID, controlledProjectIDs: controlled)
         return (snapshot, lookups)
+    }
+
+    /// The projection's rows grouped for the pool reads (see `SidebarPoolIndex`).
+    func sidebarPoolIndex() -> SidebarPoolIndex {
+        SidebarPoolIndex(
+            rows: projection.sessionRows, localHostID: projectionLocalHostID,
+            localProject: {
+                self.localProjectID(
+                    forPeerProject: $0.projectID, on: $0.hostID, named: $0.projectName)
+            },
+            hostLabel: { self.meshHostLabel($0) })
+    }
+
+    /// One project's pool from the shared index: active chats in order, the archived count, and the
+    /// archived rows — through the per-project memo — only if `demand` has them drawn.
+    func sidebarProjectPool(
+        _ project: ProjectSummary, index: SidebarPoolIndex, demand: SidebarArchiveDemand
+    ) -> SidebarProjectPool {
+        let wantsArchived = demand.wants(project)
+        let cloud = project.hostID == nil ? foldedCloudSessions(originProjectID: project.id) : []
+        let pool = index.pool(for: project, cloud: cloud, wantsArchivedRows: wantsArchived)
+        return SidebarProjectPool(
+            active: pool.active, archivedCount: pool.archivedCount,
+            archived: wantsArchived
+                ? archivedSummaries(for: project, candidates: pool.candidates) : [])
     }
 
     /// The window title and accent for the current selection — `RootView.windowTitle` and
@@ -549,6 +867,10 @@ extension AppStore {
     /// Returns whether the snapshot itself was assigned.
     @discardableResult
     func refreshSidebarPresentation() -> Bool {
+        let started = ContinuousClock.now
+        // The whole refresh is timed — derive, the equality gate and the assignment — because the
+        // gate walks every row the derive built and is part of what the main actor pays.
+        defer { sidebarLastDeriveDuration = ContinuousClock.now - started }
         let derived = deriveSidebarPresentation()
         sidebarPresentationDerived = true
         sidebarPresentationLastRefreshAt = ContinuousClock.now
@@ -558,6 +880,39 @@ extension AppStore {
         sidebarPresentationAssignments += 1
         sidebarPresentation = derived.snapshot
         return true
+    }
+
+    /// The view expanded or collapsed a project's "Archived" group. Archived rows are derived only
+    /// for expanded projects, so this re-derives **synchronously** — from the button's own action —
+    /// and the rows are in the snapshot the very render the expansion triggers.
+    public func setSidebarArchiveExpanded(_ expanded: Bool, for projectID: ProjectID) {
+        var demand = sidebarArchiveDemand
+        if expanded { demand.expanded.insert(projectID) } else { demand.expanded.remove(projectID) }
+        applySidebarArchiveDemand(demand)
+    }
+
+    /// Whether the omnisearch has a live query: a search draws every project's matching archived
+    /// chats, so the archived rows are derived for all projects while it lasts.
+    public func setSidebarSearchLive(_ live: Bool) {
+        var demand = sidebarArchiveDemand
+        demand.searching = live
+        applySidebarArchiveDemand(demand)
+    }
+
+    /// The window that reported the demand is gone: drop every expansion and the search flag so the
+    /// derivation stops building archived rows nobody draws (and stops holding ids of groups that
+    /// no longer exist). Re-derives only when something was set.
+    public func resetSidebarArchiveDemand() {
+        applySidebarArchiveDemand(SidebarArchiveDemand())
+    }
+
+    private func applySidebarArchiveDemand(_ demand: SidebarArchiveDemand) {
+        guard demand != sidebarArchiveDemand else { return }
+        sidebarArchiveDemand = demand
+        // Before the first derivation there is nothing published to correct; the first read derives
+        // with this demand.
+        guard sidebarPresentationDerived else { return }
+        refreshSidebarPresentation()
     }
 
     /// First read of `sidebarPresentation` / `projectionLookups`, before any publication or input

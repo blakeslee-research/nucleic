@@ -40,9 +40,16 @@ public enum TranscriptRenderIndex {
     transcriptURL.deletingPathExtension().appendingPathExtension("render-settled.jsonl")
   }
 
+  /// Turns the switch off for the current task only. A test that needs the disabled path uses this
+  /// instead of flipping `NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS`: the environment is process-wide,
+  /// so a test running in parallel that writes a transcript inside that window gets no settled
+  /// sidecar (`missing`). A task-local value cannot leak into another test.
+  @TaskLocal static var settledHistoryDisabledForTesting = false
+
   /// Emergency rollout switch. The canonical transcript and ordinary render index remain fully
   /// usable when this is disabled; only settled-prefix seeding is bypassed.
   public static var settledHistoryEnabled: Bool {
+    if settledHistoryDisabledForTesting { return false }
     let environment = ProcessInfo.processInfo.environment
     if let value = environment["NUCLEIC_TRANSCRIPT_SETTLED_SNAPSHOTS"]?.lowercased(),
       ["0", "false", "no", "off"].contains(value)
@@ -172,6 +179,87 @@ public enum TranscriptRenderIndex {
 
   private static let seedBookkeeping = SeedBookkeeping()
 
+  /// Single-flight for sidecar rebuilds, per transcript path and sidecar kind.
+  ///
+  /// A rebuild atomically swaps the file it writes. Two rebuilds of one transcript that interleave
+  /// (the launch backfill on two preparation lanes, then hydration's repair) swap it under each
+  /// other, and the first one's appender hits `ReplacedError` and detaches mid-rebuild. So at most
+  /// one rebuild per key runs at a time:
+  ///
+  /// - a caller whose `signature` (what it is rebuilding from) equals the one in flight awaits it
+  ///   and shares its result, success or failure, without rebuilding again;
+  /// - a caller with a different signature (a longer history, a revert) waits for the one in
+  ///   flight to finish, then runs its own, so a stale rebuild is never taken for its own.
+  ///
+  /// Callers block their thread while they wait. Main never does (hydration awaits
+  /// ``prepareSidecarsForAppenderOffMain(transcriptURL:events:session:)``), but the startup
+  /// preparation lanes and `ensureController`'s decode are `Task.detached`, so a rebuild leader
+  /// may run on a cooperative thread. That cannot deadlock: a leader runs its body and never
+  /// awaits another flight, so every flight finishes without help from the threads parked on it.
+  final class RebuildFlights: @unchecked Sendable {
+    private final class Flight {
+      let signature: String
+      var finished = false
+      var failure: Error?
+      init(signature: String) { self.signature = signature }
+    }
+
+    private let condition = NSCondition()
+    private var inFlight: [String: Flight] = [:]
+    private var waiting: [String: Int] = [:]
+
+    /// Runs `body` unless an identical request is in flight, in which case this awaits it.
+    /// Returns whether this call ran `body`.
+    @discardableResult
+    func run(key: String, signature: String, _ body: () throws -> Void) throws -> Bool {
+      condition.lock()
+      while let flight = inFlight[key] {
+        waiting[key, default: 0] += 1
+        while !flight.finished { condition.wait() }
+        waiting[key, default: 1] -= 1
+        guard flight.signature == signature else { continue }
+        // A rebuild its own task cancelled says nothing about this caller's: run it again.
+        if flight.failure is CancellationError, !Task.isCancelled { continue }
+        let failure = flight.failure
+        condition.unlock()
+        if let failure { throw failure }
+        return false
+      }
+      let flight = Flight(signature: signature)
+      inFlight[key] = flight
+      condition.unlock()
+
+      var failure: Error?
+      do { try body() } catch { failure = error }
+
+      condition.lock()
+      flight.failure = failure
+      flight.finished = true
+      inFlight[key] = nil
+      condition.broadcast()
+      condition.unlock()
+      if let failure { throw failure }
+      return true
+    }
+
+    /// Blocks until no flight for `key` is running. For a reader that must not sample a file a
+    /// rebuild is still writing: the settled file is swapped in before the rebuild appends to it.
+    func waitIdle(key: String) {
+      condition.lock()
+      while let flight = inFlight[key] {
+        while !flight.finished { condition.wait() }
+      }
+      condition.unlock()
+    }
+
+    /// Callers currently blocked on a flight for `key`.
+    func waiterCount(forKey key: String) -> Int {
+      condition.lock()
+      defer { condition.unlock() }
+      return waiting[key] ?? 0
+    }
+  }
+
   private static func fileFingerprint(_ url: URL) -> [String]? {
     guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else {
       return nil
@@ -249,6 +337,10 @@ public enum TranscriptRenderIndex {
     transcriptURL: URL, events: [AgentEvent], session: String
   ) -> SidecarPreparation {
     let reader = Reader(transcriptURL: transcriptURL)
+    // A pool lane mid-rebuild has swapped the settled file in and is still appending to it, so a
+    // load now could read a valid partial prefix, return without joining, and leave the appender
+    // opening on a file the lane is still writing. Wait the flight out before sampling.
+    rebuildFlights.waitIdle(key: "settled:\(transcriptURL.path)")
     let found = reader.loadSettledSeed(coveredBy: events).outcome
     guard isDamagedSeed(found) else {
       logSeedOutcome(found, session: session, source: "hydrate")
@@ -257,9 +349,13 @@ public enum TranscriptRenderIndex {
     let started = ContinuousClock.now
     let indexValid =
       (try? reader.validate(expectedLastSequence: events.last?.seq ?? 0)) != nil
+    var joined = false
     do {
       if indexValid {
-        try rebuildSettledHistory(transcriptURL: transcriptURL, events: events)
+        // Single-flight: when the launch backfill is already rebuilding this transcript, this
+        // awaits it (`joined`) rather than swapping the file a second time, and then just reloads.
+        joined = !(try rebuildSettledHistoryReportingFlight(
+          transcriptURL: transcriptURL, events: events))
       } else {
         try rebuild(transcriptURL: transcriptURL, events: events)
       }
@@ -275,11 +371,41 @@ public enum TranscriptRenderIndex {
     let foundDescription = found.description
     let nowDescription = outcome.description
     let indexRebuilt = !indexValid
+    // `found` and `now` carry the validator's reason (its `corrupt:`/`stale:` text names the
+    // offending event's seq and the chunk's range), so a repair that changes nothing says why.
     settledLog.notice(
-      "settled_sidecar_repaired session=\(session, privacy: .public) found=\(foundDescription, privacy: .public) now=\(nowDescription, privacy: .public) index_rebuilt=\(indexRebuilt) elapsed_ms=\(elapsed)")
+      "settled_sidecar_repaired session=\(session, privacy: .public) found=\(foundDescription, privacy: .public) now=\(nowDescription, privacy: .public) index_rebuilt=\(indexRebuilt) joined=\(joined) elapsed_ms=\(elapsed)")
+    if isDamagedSeed(outcome) {
+      // The rebuild reproduced a sidecar its own validator rejects: the writer and the reader
+      // disagree, which no further rebuild can fix.
+      settledLog.error(
+        "settled_sidecar_still_invalid session=\(session, privacy: .public) now=\(nowDescription, privacy: .public)")
+    }
     logSeedOutcome(outcome, session: session, source: "hydrate")
     return SidecarPreparation(found: found, outcome: outcome, rebuilt: true)
   }
+
+  /// ``prepareSidecarsForAppender(transcriptURL:events:session:)`` run on a background queue and
+  /// awaited, so the main actor hydrating a session never holds main for the seed load, the
+  /// rebuild or a wait on another thread's rebuild (the 50k-event chat held main ~0.76 s).
+  /// Same sequencing contract: it returns before the caller opens the writer.
+  @discardableResult
+  public static func prepareSidecarsForAppenderOffMain(
+    transcriptURL: URL, events: [AgentEvent], session: String
+  ) async -> SidecarPreparation {
+    await withCheckedContinuation { continuation in
+      sidecarRepairQueue.async {
+        continuation.resume(
+          returning: prepareSidecarsForAppender(
+            transcriptURL: transcriptURL, events: events, session: session))
+      }
+    }
+  }
+
+  /// Concurrent so repairs of different sessions overlap; each blocks on its own flight, never on
+  /// the cooperative pool.
+  private static let sidecarRepairQueue = DispatchQueue(
+    label: "com.nucleic.settled-sidecar-repair", qos: .userInitiated, attributes: .concurrent)
 
   public struct Header: Sendable, Codable, Equatable {
     public let schemaVersion: Int
@@ -937,17 +1063,10 @@ public enum TranscriptRenderIndex {
             chunk.renderIndexByteEndOffset > prior.renderIndexByteEndOffset
           else { throw IndexError.corrupt("settled-turn watermarks do not advance") }
         }
-        guard chunk.events.allSatisfy({
-          $0.sessionID == header.transcriptID && $0.backend == header.backend
-            && $0.seq >= chunk.lowerSequence && $0.seq <= chunk.upperSequence
-        }), chunk.midTurn == true || chunk.events.contains(where: {
-          // A completed-turn chunk ends at its terminal record. A mid-turn chunk ends at a
-          // projector seal point instead, whose last event compaction may legitimately drop.
-          guard $0.seq == chunk.upperSequence else { return false }
-          if case .runFinished = $0.kind { return true }
-          return false
-        })
-        else { throw IndexError.corrupt("settled event lies outside its canonical sequence range") }
+        if let violation = Self.settledChunkViolation(chunk, header: header) {
+          throw IndexError.corrupt(
+            "settled event lies outside its canonical sequence range: \(violation)")
+        }
         compactEvents.append(contentsOf: chunk.events)
         latest = chunk
         guard chunk.upperSequence < UInt64.max else {
@@ -990,6 +1109,46 @@ public enum TranscriptRenderIndex {
           canonicalByteOffset: latest.canonicalByteEndOffset,
           renderIndexByteOffset: latest.renderIndexByteEndOffset),
         stoppedEarly: stoppedEarly)
+    }
+
+    /// Why a settled chunk's events do not belong to its declared `[lower, upper]` range, or nil
+    /// when they do. The first offender wins and the text names it: the reason, the offending
+    /// event's seq, and the chunk's range, so a sidecar that fails on a real chat says which
+    /// condition failed instead of one catch-all sentence.
+    ///
+    /// - `foreign_session` / `foreign_backend`: an event written under another identity (a chat
+    ///   that was handed over or switched backend).
+    /// - `seq_out_of_range`: an event outside the chunk's range (a duplicate or misnumbered seq).
+    /// - `missing_terminal_run_finished`: a completed-turn chunk with no `runFinished` at its upper
+    ///   seq. A mid-turn chunk ends at a projector seal point instead, whose last event compaction
+    ///   may legitimately drop, so it is exempt.
+    fileprivate static func settledChunkViolation(
+      _ chunk: SettledTurn, header: SettledHistoryHeader
+    ) -> String? {
+      let range = "chunk=[\(chunk.lowerSequence), \(chunk.upperSequence)]"
+      for event in chunk.events {
+        if event.sessionID != header.transcriptID {
+          return "reason=foreign_session seq=\(event.seq) \(range) "
+            + "session=\(event.sessionID.rawValue) expected=\(header.transcriptID.rawValue)"
+        }
+        if event.backend != header.backend {
+          return "reason=foreign_backend seq=\(event.seq) \(range) "
+            + "backend=\(event.backend) expected=\(header.backend)"
+        }
+        if event.seq < chunk.lowerSequence || event.seq > chunk.upperSequence {
+          return "reason=seq_out_of_range seq=\(event.seq) \(range)"
+        }
+      }
+      guard chunk.midTurn != true else { return nil }
+      let terminated = chunk.events.contains {
+        guard $0.seq == chunk.upperSequence else { return false }
+        if case .runFinished = $0.kind { return true }
+        return false
+      }
+      if terminated { return nil }
+      let last = chunk.events.last.map { String($0.seq) } ?? "none"
+      return "reason=missing_terminal_run_finished seq=\(chunk.upperSequence) \(range) "
+        + "events=\(chunk.events.count) last_compact_seq=\(last)"
     }
 
     /// The settled prefix for a transcript whose controller already holds `events` in memory
@@ -1252,6 +1411,17 @@ public enum TranscriptRenderIndex {
     transcriptURL: URL, events knownEvents: [AgentEvent]? = nil,
     report: TranscriptReadReport? = nil
   ) throws {
+    try rebuildFlights.run(
+      key: "index:\(transcriptURL.path)",
+      signature: knownEvents.map { "\($0.count):\($0.last?.seq ?? 0)" } ?? "none"
+    ) {
+      try runIndexRebuild(transcriptURL: transcriptURL, events: knownEvents, report: report)
+    }
+  }
+
+  private static func runIndexRebuild(
+    transcriptURL: URL, events knownEvents: [AgentEvent]?, report: TranscriptReadReport?
+  ) throws {
     let canonical = try Data(contentsOf: transcriptURL, options: .mappedIfSafe)
     guard let headerLF = canonical.firstIndex(of: 0x0A) else {
       throw IndexError.corrupt("canonical transcript has no header line")
@@ -1407,9 +1577,40 @@ public enum TranscriptRenderIndex {
   /// a valid render index. Used when an older installation has a P1 index but no P5 companion —
   /// the one-time backfill — and it checkpoints a turn that never finished (``SettledCheckpointPolicy``)
   /// exactly as the live writer would, so a long single-turn history is not left uncheckpointed.
+  ///
+  /// Single-flight per transcript (``RebuildFlights``): a second request for the same events while
+  /// one runs awaits it instead of swapping the file again under it, and a request for different
+  /// events runs after it. Two interleaved rebuilds are what stranded the first one's appender
+  /// (`settled_checkpoint_detached reason=file_replaced`).
   public static func rebuildSettledHistory(
     transcriptURL: URL, events: [AgentEvent],
     policy: SettledCheckpointPolicy = .standard
+  ) throws {
+    try rebuildSettledHistoryReportingFlight(
+      transcriptURL: transcriptURL, events: events, policy: policy)
+  }
+
+  /// ``rebuildSettledHistory(transcriptURL:events:policy:)`` that says whether this call did the
+  /// rebuild (`true`) or awaited an identical one already in flight (`false`). A failed rebuild
+  /// throws to every caller that shared it.
+  @discardableResult
+  static func rebuildSettledHistoryReportingFlight(
+    transcriptURL: URL, events: [AgentEvent],
+    policy: SettledCheckpointPolicy = .standard
+  ) throws -> Bool {
+    try rebuildFlights.run(
+      key: "settled:\(transcriptURL.path)",
+      signature: "\(events.count):\(events.last?.seq ?? 0):\(policy)"
+    ) {
+      try runSettledHistoryRebuild(transcriptURL: transcriptURL, events: events, policy: policy)
+    }
+  }
+
+  /// Rebuild requests in flight, per transcript and sidecar. See ``RebuildFlights``.
+  static let rebuildFlights = RebuildFlights()
+
+  private static func runSettledHistoryRebuild(
+    transcriptURL: URL, events: [AgentEvent], policy: SettledCheckpointPolicy
   ) throws {
     guard settledHistoryEnabled else {
       try? invalidateSettledHistory(for: transcriptURL)
@@ -1603,6 +1804,17 @@ public enum TranscriptRenderIndex {
       case .thinkingTokens:
         continue
       }
+    }
+    // A completed turn's chunk is defined by its terminal record: it is what closes the chunk
+    // (`consume`) and what the reader requires at the chunk's upper seq. `flatItems` drops a clean
+    // `runFinished` that only paused for an armed watch (`isBackgroundWaitEnd`, a turn ending on
+    // `nucleic_monitor`), because it draws nothing, so without this every monitor-armed turn was
+    // written without its terminal event and then failed validation on read. Replaying it is
+    // rendering-neutral: the projection filters it again when the seed is folded.
+    if let terminal = indexed.last?.event, case .runFinished = terminal.kind,
+      !output.contains(where: { $0.seq == terminal.seq })
+    {
+      output.append(terminal)
     }
     if let latestUsage {
       // Metadata needs the latest context-window reading, but ordinary projection filters this
