@@ -25,6 +25,12 @@ private let hookPassthroughLog = Logger(subsystem: "com.nucleic", category: "age
 /// hook configuration (``hostHooks(for:event:home:)``) and runs every matching `command` hook on
 /// this Mac with that input on stdin, so the hook sees the same JSON it would from a host run.
 ///
+/// The hook also sees the same *surroundings*. Monitors identify the agent from them: its process
+/// (the nearest ancestor named like the CLI) and its terminal (`TERM_PROGRAM`). Each run's hooks
+/// therefore run under a ``StandIn``, a live host process named for the agent that lasts as long as
+/// the run, with Nucleic as the terminal, so a sandboxed session shows up as an agent running in
+/// Nucleic rather than as an orphaned event.
+///
 /// The passthrough is observational: the agent never waits on a host hook, and a hook's output or
 /// decision (`deny`, extra context) is not carried back. Monitoring and notification hooks are
 /// what it is for; a hook that must gate the agent belongs in the project's own settings, which the
@@ -106,6 +112,10 @@ public enum AgentHookPassthrough {
             case .codex: return [".codex/hooks.json"]
             }
         }
+
+        /// What the host stand-in for this agent shows as in `ps`. Contains the CLI's own name, which
+        /// is what a hook looking for its agent's process matches on.
+        public var standInProcessName: String { "nucleic-\(rawValue)-agent" }
     }
 
     /// One relayed event: which agent fired it and the hook input it fired with.
@@ -220,24 +230,71 @@ public enum AgentHookPassthrough {
 
     /// Runs host hooks one event at a time per session, in the order the events arrived, so a
     /// status hook never sees `Stop` overtake the `PreToolUse` before it. Sessions run in parallel.
+    ///
+    /// Each session's hooks run under that session's ``StandIn``, a host process that stands for the
+    /// sandboxed agent for as long as its run lasts.
     public final class Runner: @unchecked Sendable {
         private let lock = NSLock()
         private var queues: [String: DispatchQueue] = [:]
+        private var standIns: [String: StandIn] = [:]
         private let home: String
+        private let environment: [String: String]
 
-        public init(home: String = NSHomeDirectory()) {
+        public init(
+            home: String = NSHomeDirectory(),
+            environment: [String: String] = AgentHookPassthrough.standInEnvironment()
+        ) {
             self.home = home
+            self.environment = environment
         }
 
         /// Queue `call`'s matching host hooks behind the session's earlier events. Returns at once.
         public func dispatch(_ call: Call, session: SessionID) {
-            let home = self.home
-            queue(for: session).async {
+            queue(for: session).async { [self] in
                 let hooks = AgentHookPassthrough.hostHooks(for: call.agent, input: call.input, home: home)
-                for hook in hooks {
-                    AgentHookPassthrough.run(hook, call: call, session: session, home: home)
-                }
+                for hook in hooks { run(hook, call: call, session: session) }
             }
+        }
+
+        /// The session's run is over: once its queued hooks have run, end its stand-in, so a hook
+        /// that looks for the agent's process finds it gone, as it would for a CLI that exited.
+        public func endSession(_ session: SessionID) {
+            queue(for: session).async { [self] in takeStandIn(session)?.close() }
+        }
+
+        /// Run one hook under the session's stand-in, starting it on first use. A stand-in that has
+        /// died is replaced once; a hook that still cannot run is dropped.
+        private func run(_ hook: HostHook, call: Call, session: SessionID) {
+            let request = StandIn.Request(
+                command: hook.command, input: call.body,
+                cwd: AgentHookPassthrough.workingDirectory(for: call, home: home),
+                exports: AgentHookPassthrough.hookExports(for: call, session: session, home: home),
+                timeoutSeconds: hook.timeoutSeconds, event: call.event ?? "?")
+            for _ in 0..<2 {
+                guard let standIn = standIn(for: session, agent: call.agent) else { return }
+                if standIn.run(request) { return }
+                takeStandIn(session)?.close()
+            }
+        }
+
+        private func standIn(for session: SessionID, agent: Agent) -> StandIn? {
+            lock.lock()
+            let existing = standIns[session.rawValue]
+            lock.unlock()
+            if let existing, existing.agent == agent { return existing }
+            existing?.close()
+            guard let started = StandIn(agent: agent, home: home, environment: environment)
+            else { return nil }
+            lock.lock()
+            standIns[session.rawValue] = started
+            lock.unlock()
+            return started
+        }
+
+        private func takeStandIn(_ session: SessionID) -> StandIn? {
+            lock.lock()
+            defer { lock.unlock() }
+            return standIns.removeValue(forKey: session.rawValue)
         }
 
         /// The session's serial queue. Kept for the life of the process rather than dropped at the
@@ -253,17 +310,204 @@ public enum AgentHookPassthrough {
         }
     }
 
-    /// The environment a host hook runs with: Nucleic's own, with the login-shell PATH a GUI app
-    /// lacks, plus what the agent itself would have set for a host run.
-    static func hookEnvironment(
-        for call: Call, session: SessionID, cwd: String,
-        base: [String: String] = ProcessInfo.processInfo.environment
+    /// The host process that stands for a sandboxed agent while its hooks run.
+    ///
+    /// A hook run from a terminal learns two things about the agent from its surroundings, and
+    /// monitoring tools depend on both: the agent's **process**, found by walking up from the
+    /// hook's parent to the first process named like the agent (Top Shelf's hook matches `*claude*` /
+    /// `*codex*` in `ps -o comm=`), and its **terminal**, from `TERM_PROGRAM`. A sandboxed agent's
+    /// real process lives in the container, where a host pid would mean nothing, so the stand-in
+    /// supplies both truthfully for the host:
+    ///
+    /// - It is a `bash` loop renamed with `exec -a` to ``Agent/standInProcessName`` (`ps` shows that
+    ///   name on macOS and Linux), a child of Nucleic, alive from the run's first hook event until
+    ///   the run ends (``Runner/endSession(_:)``) or Nucleic exits (its stdin closes). Every hook is
+    ///   its descendant, so the ancestor walk lands on it: a live pid whose owning app is Nucleic.
+    /// - Its environment names Nucleic as the terminal (``standInEnvironment(base:bundle:)``), so a
+    ///   tool that labels or focuses the agent's terminal points at Nucleic.
+    ///
+    /// Protocol on its pipes, one request at a time: Nucleic writes a request directory's path; the
+    /// loop starts `/bin/sh <dir>/hook.sh < <dir>/input.json` in the background, prints
+    /// `started <pid>`, waits for it, and prints `done`. Timeouts are Nucleic's: it signals the pid.
+    final class StandIn: @unchecked Sendable {
+        struct Request {
+            let command: String
+            let input: Data
+            let cwd: String
+            let exports: [String: String]
+            let timeoutSeconds: Int
+            let event: String
+        }
+
+        /// The loop the renamed bash runs. Kept to builtins so nothing else shows up as the agent.
+        static let loopSource = """
+            while IFS= read -r dir; do
+              /bin/sh "$dir/hook.sh" < "$dir/input.json" > /dev/null 2>&1 &
+              echo "started $!"
+              wait "$!" 2>/dev/null
+              echo done
+            done
+            """
+
+        let agent: Agent
+        private let process = Process()
+        private let requests = Pipe()
+        private let replies = Pipe()
+        private let lines = LineReader()
+
+        init?(agent: Agent, home: String, environment: [String: String]) {
+            #if os(Windows)
+            return nil
+            #else
+            self.agent = agent
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = [
+                "-c",
+                "exec -a \(agent.standInProcessName) /bin/bash -c \(AgentHookPassthrough.shellQuote(Self.loopSource))",
+            ]
+            process.environment = environment
+            process.currentDirectoryURL = URL(fileURLWithPath: home)
+            process.standardInput = requests
+            process.standardOutput = replies
+            process.standardError = FileHandle.nullDevice
+            let lines = self.lines
+            replies.fileHandleForReading.readabilityHandler = { handle in
+                lines.append(handle.availableData)
+            }
+            do {
+                try process.run()
+            } catch {
+                hookPassthroughLog.error(
+                    "agent hook stand-in could not start: \(error.localizedDescription, privacy: .public)")
+                replies.fileHandleForReading.readabilityHandler = nil
+                return nil
+            }
+            #endif
+        }
+
+        var pid: Int32 { process.processIdentifier }
+
+        /// Run one hook to completion (or its timeout). False when the stand-in itself is gone or
+        /// wedged, so the caller can replace it; a hook that fails or times out is still `true`.
+        func run(_ request: Request) -> Bool {
+            let fm = FileManager.default
+            let dir = fm.temporaryDirectory
+                .appendingPathComponent("nucleic-agent-hooks", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? fm.removeItem(at: dir) }
+            do {
+                try fm.createDirectory(
+                    at: dir, withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700])
+                // The input can carry the user's prompt, so the directory is the user's alone (0700).
+                try request.input.write(to: dir.appendingPathComponent("input.json"))
+                try Self.script(for: request).write(
+                    to: dir.appendingPathComponent("hook.sh"), atomically: true, encoding: .utf8)
+                try requests.fileHandleForWriting.write(contentsOf: Data((dir.path + "\n").utf8))
+            } catch {
+                // A stand-in that is still running failed on our side (the hook is dropped); one that
+                // is not is gone and gets replaced.
+                return process.isRunning
+            }
+            guard let started = lines.next(timeoutSeconds: 5), started.hasPrefix("started "),
+                let child = Int32(started.dropFirst("started ".count))
+            else { return false }
+            if lines.next(timeoutSeconds: request.timeoutSeconds) == nil {
+                kill(child, SIGTERM)
+                hookPassthroughLog.error(
+                    "agent hook timed out after \(request.timeoutSeconds)s for \(request.event, privacy: .public)")
+                return lines.next(timeoutSeconds: 5) != nil
+            }
+            return true
+        }
+
+        /// End the stand-in: closing its stdin ends the loop after the hook in flight.
+        func close() {
+            try? requests.fileHandleForWriting.close()
+        }
+
+        /// `hook.sh`: start in the event's directory with the per-event variables, then run the
+        /// user's command exactly as written in their settings.
+        static func script(for request: Request) -> String {
+            let q = AgentHookPassthrough.shellQuote
+            var lines = ["cd \(q(request.cwd)) 2>/dev/null || cd \"$HOME\""]
+            for (key, value) in request.exports.sorted(by: { $0.key < $1.key }) {
+                lines.append("export \(key)=\(q(value))")
+            }
+            lines.append(request.command)
+            return lines.joined(separator: "\n") + "\n"
+        }
+    }
+
+    /// Lines from a stand-in's stdout, waited for with a deadline.
+    final class LineReader: @unchecked Sendable {
+        private let lock = NSLock()
+        private let available = DispatchSemaphore(value: 0)
+        private var buffer = Data()
+        private var lines: [String] = []
+        private var closed = false
+
+        func append(_ data: Data) {
+            lock.lock()
+            if data.isEmpty {
+                closed = true
+            } else {
+                buffer.append(data)
+                while let newline = buffer.firstIndex(of: UInt8(ascii: "\n")) {
+                    lines.append(String(decoding: buffer[buffer.startIndex..<newline], as: UTF8.self))
+                    buffer.removeSubrange(buffer.startIndex...newline)
+                }
+            }
+            lock.unlock()
+            available.signal()
+        }
+
+        /// The next line, or nil once the stream has closed or `timeoutSeconds` pass without one.
+        func next(timeoutSeconds: Int) -> String? {
+            let deadline = DispatchTime.now() + .seconds(timeoutSeconds)
+            while true {
+                lock.lock()
+                if !lines.isEmpty {
+                    let line = lines.removeFirst()
+                    lock.unlock()
+                    return line
+                }
+                let isClosed = closed
+                lock.unlock()
+                if isClosed || available.wait(timeout: deadline) == .timedOut { return nil }
+            }
+        }
+    }
+
+    /// The stand-in's environment, which every hook inherits: Nucleic's own, with the login-shell
+    /// PATH a GUI app lacks, and Nucleic named as the agent's terminal, the way Terminal, iTerm or
+    /// VS Code name themselves to a CLI they host (`TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, and the
+    /// launching app's `__CFBundleIdentifier`).
+    public static func standInEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment, bundle: Bundle = .main
     ) -> [String: String] {
         var env = LoginShellPATH.augment(base)
-        if call.agent == .claude { env["CLAUDE_PROJECT_DIR"] = cwd }
+        let info = bundle.infoDictionary ?? [:]
+        env["TERM_PROGRAM"] =
+            (info["CFBundleDisplayName"] as? String) ?? (info["CFBundleName"] as? String) ?? "Nucleic"
+        if let version = info["CFBundleShortVersionString"] as? String {
+            env["TERM_PROGRAM_VERSION"] = version
+        } else {
+            env.removeValue(forKey: "TERM_PROGRAM_VERSION")
+        }
+        if let identifier = bundle.bundleIdentifier { env["__CFBundleIdentifier"] = identifier }
         env["NUCLEIC_AGENT_HOOK_PASSTHROUGH"] = "1"
-        env["NUCLEIC_SESSION_ID"] = session.rawValue
         return env
+    }
+
+    /// The per-event variables a hook gets on top of the stand-in's environment: what the agent
+    /// itself sets for a hook, plus the Nucleic session it belongs to.
+    static func hookExports(for call: Call, session: SessionID, home: String) -> [String: String] {
+        var exports = ["NUCLEIC_SESSION_ID": session.rawValue]
+        if call.agent == .claude {
+            exports["CLAUDE_PROJECT_DIR"] = workingDirectory(for: call, home: home)
+        }
+        return exports
     }
 
     /// The directory a host hook starts in: the event's `cwd` (sandboxes mount worktrees at their
@@ -276,51 +520,6 @@ public enum AgentHookPassthrough {
             return cwd
         }
         return home
-    }
-
-    /// Run one host hook to completion (or its timeout) with the event's input on stdin. Output is
-    /// discarded: nothing is carried back to the agent.
-    static func run(_ hook: HostHook, call: Call, session: SessionID, home: String) {
-        #if os(Windows)
-        _ = (hook, call, session, home)
-        #else
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", hook.command]
-        let cwd = workingDirectory(for: call, home: home)
-        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-        process.environment = hookEnvironment(for: call, session: session, cwd: cwd)
-        let stdin = Pipe()
-        process.standardInput = stdin
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        do {
-            try process.run()
-        } catch {
-            hookPassthroughLog.error(
-                "agent hook could not start for \(call.event ?? "?", privacy: .public): \(error.localizedDescription, privacy: .public)"
-            )
-            return
-        }
-        // A hook that exits without reading stdin closes the pipe; the write then fails with EPIPE,
-        // which is the hook's choice, not an error.
-        try? stdin.fileHandleForWriting.write(contentsOf: call.body)
-        try? stdin.fileHandleForWriting.close()
-        if exited.wait(timeout: .now() + .seconds(hook.timeoutSeconds)) == .timedOut {
-            process.terminate()
-            hookPassthroughLog.error(
-                "agent hook timed out after \(hook.timeoutSeconds)s for \(call.event ?? "?", privacy: .public)"
-            )
-            return
-        }
-        if process.terminationStatus != 0 {
-            hookPassthroughLog.info(
-                "agent hook exited \(process.terminationStatus) for \(call.event ?? "?", privacy: .public)"
-            )
-        }
-        #endif
     }
 
     // MARK: - Container install (root-owned, seeded once per container)
@@ -437,7 +636,7 @@ public enum AgentHookPassthrough {
 
     private static func base64(_ s: String) -> String { Data(s.utf8).base64EncodedString() }
 
-    private static func shellQuote(_ s: String) -> String {
+    static func shellQuote(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 

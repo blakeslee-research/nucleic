@@ -460,6 +460,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         guard let entry = entries.removeValue(forKey: lease.token) else { return }
         // Only this run's token: a shared control-container server keeps serving the other sessions.
         await entry.server.unregister(token: lease.token)
+        // The run's agent is gone, so its host stand-in goes too (after any hooks still queued).
+        AgentHookPassthrough.runner.endSession(entry.session)
         if entry.ownsServer { await entry.server.stop() }
     }
 
