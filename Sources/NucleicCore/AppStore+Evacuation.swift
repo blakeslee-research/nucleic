@@ -351,6 +351,33 @@ extension AppStore {
 
 // MARK: - Automatic failover (B4's activation port, adopted)
 
+/// The automatic failover's activation port with its one call run on the session-attribution lane.
+/// The wrapped store's atomic ownership compare-and-set is called unchanged inside the lane body;
+/// this adds only the serialization. `serialize` must run `body` alone on the lane.
+struct LaneSerializedResuscitationActivation: HydrangeaResuscitationActivationPersistence {
+    private let base: any HydrangeaResuscitationActivationPersistence
+    private let serialize: @Sendable (@Sendable () async throws -> Bool) async throws -> Bool
+
+    init(
+        _ base: any HydrangeaResuscitationActivationPersistence,
+        serialize: @escaping @Sendable (@Sendable () async throws -> Bool) async throws -> Bool
+    ) {
+        self.base = base
+        self.serialize = serialize
+    }
+
+    func activateResuscitation(
+        _ activation: TransferDestinationActivation,
+        expectedOwner: SessionOwnership, claimingOwner: SessionOwnership
+    ) async throws -> Bool {
+        let base = base
+        return try await serialize {
+            try await base.activateResuscitation(
+                activation, expectedOwner: expectedOwner, claimingOwner: claimingOwner)
+        }
+    }
+}
+
 extension AppStore {
     static let automaticFailoverDefaultsKey = "nucleic.resuscitation.automaticProjectIDs"
 
@@ -374,6 +401,18 @@ extension AppStore {
         await applyHydrangeaAutomaticFailover()
     }
 
+    /// `base` with each activation run alone on the session-attribution lane. The lane body is the
+    /// store's own compare-and-set call, so the atomic ownership check is untouched and nothing in
+    /// the body re-enters the lane.
+    func laneSerializedResuscitationActivation(
+        _ base: any HydrangeaResuscitationActivationPersistence
+    ) -> LaneSerializedResuscitationActivation {
+        LaneSerializedResuscitationActivation(base, serialize: { [weak self] body in
+            guard let self else { return try await body() }
+            return try await self.withSessionAttributionLane { try await body() }
+        })
+    }
+
     /// Hands the node the persisted opt-in set, and installs the automatic monitor when the set is
     /// non-empty. Called once the device identity resolves and again when the set changes. An
     /// empty set installs nothing, so the default build runs no monitor at all.
@@ -383,8 +422,12 @@ extension AppStore {
         let ids = automaticFailoverProjectIDs
         if !ids.isEmpty, !hydrangeaAutomaticFailoverInstalled,
            let localDeviceID = hydrangeaOwnerDeviceIDProvider.value(),
-           let activation = database as? any HydrangeaResuscitationActivationPersistence
+           let rawActivation = database as? any HydrangeaResuscitationActivationPersistence
         {
+            // The automatic path's compare-and-set insert is a session-row write like the manual
+            // path's `activateDestination`, so it runs on the attribution lane too: a mirror-only
+            // rescue must not land a row between a reconciliation's snapshot and its read-back.
+            let activation = laneSerializedResuscitationActivation(rawActivation)
             hydrangeaAutomaticFailoverInstalled = true
             await node.installResuscitationMonitor(
                 localDeviceID: localDeviceID,

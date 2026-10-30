@@ -1,4 +1,6 @@
 import Foundation
+import NucleicCore
+import Observation
 import os
 
 /// Body-evaluation and cell-update counters for the main-thread saturation investigation.
@@ -55,6 +57,38 @@ enum UIUpdateCounters {
         case geometryWrite
         /// A geometry/preference callback whose value already matched state, so no write happened.
         case geometryWriteSkipped
+        /// `SidebarSessionContextMenu.body` — a row's context menu being built. The row builder only
+        /// constructs the (lazy) view; this should stay near zero unless the user right-clicks.
+        case sidebarMenuBody
+        // Dependency probe (see ``watchRootDependencies(store:panels:)``): how many times each
+        // observable input of `RootView` changed in the window. Compare with `root` and `tree`: a
+        // dependency whose count tracks them is what re-runs the window.
+        /// `AppStore.openSession` — replaced on every streamed event (`Session.lastSeq`).
+        case rootDepOpenSession
+        /// `AppStore.summaries` — rewritten on every transcript event.
+        case rootDepSummaries
+        /// `AppStore.projection` — replaced by every accepted fold.
+        case rootDepProjection
+        /// `AppStore.meshPeers` — a peer's presence card.
+        case rootDepMeshPeers
+        /// `AppStore.projects`.
+        case rootDepProjects
+        /// The selection: `openSessionID`, `openHostID`, `openProjectID`, the pending chats, the
+        /// project and pull-request pages.
+        case rootDepNav
+        /// `AppStore.sidebarPresentation` — a snapshot assignment (the window title/accent ride on it).
+        case rootDepSnapshot
+        /// The banners and sheets: `lastError`, the read-only notice, the conflict and key-sharing
+        /// prompts, the quick to-do sheets.
+        case rootDepNotices
+        /// The sidebar header's badges: `deadlockedSessions`, `needsAttentionBadgeCount`.
+        case rootDepBadges
+        /// `AppStore.sessionsWaitingForAccess` — each row's hourglass reads it.
+        case rootDepLocks
+        /// `PanelLayoutStore.hasVMMonitor` — the panel layout changing.
+        case rootDepPanels
+        /// The 60 s collapse tick assigning `sidebarCollapseNow`.
+        case rootDepTick
 
         var label: String {
             switch self {
@@ -72,6 +106,19 @@ enum UIUpdateCounters {
             case .tableCellSkip: "cellSkip"
             case .geometryWrite: "geoWrite"
             case .geometryWriteSkipped: "geoSkip"
+            case .sidebarMenuBody: "menuBody"
+            case .rootDepOpenSession: "root_dep_openSession"
+            case .rootDepSummaries: "root_dep_summaries"
+            case .rootDepProjection: "root_dep_projection"
+            case .rootDepMeshPeers: "root_dep_meshPeers"
+            case .rootDepProjects: "root_dep_projects"
+            case .rootDepNav: "root_dep_nav"
+            case .rootDepSnapshot: "root_dep_snapshot"
+            case .rootDepNotices: "root_dep_notices"
+            case .rootDepBadges: "root_dep_badges"
+            case .rootDepLocks: "root_dep_locks"
+            case .rootDepPanels: "root_dep_panels"
+            case .rootDepTick: "root_dep_tick"
             }
         }
     }
@@ -107,6 +154,86 @@ enum UIUpdateCounters {
         hit(differs ? .geometryWrite : .geometryWriteSkipped)
         return differs
     }
+
+    // MARK: RootView dependency probe
+
+    /// Names what re-runs `RootView.body`, and the sidebar tree it hosts.
+    ///
+    /// `root` and `tree` say *how often* the window's body ran; they cannot say *why*. SwiftUI
+    /// re-runs a body when any observable property it read changes, and `RootView` reads a long
+    /// tail of them directly and through helpers (`windowTitle`, `palette`, `projectSummary`,
+    /// `openSessionHasWorkers`, the row builders). This registers one Observation one-shot per
+    /// input, over the same accessor the view reads, and bumps that input's `root_dep_*` counter
+    /// each time it changes (re-armed after every change, so a hot input costs one hop per change
+    /// and a quiet one costs nothing).
+    ///
+    /// Read the line as a comparison, not a sum: `root=+18 root_dep_projection=+13` says the
+    /// projection's fold is what runs the window; `root=+1 root_dep_projection=+13` says it no
+    /// longer does. An input that changes a lot without `root` moving is read by no body that
+    /// matters. `root_dep_tick` counts the 60 s `@State` write directly, since that one is not an
+    /// observable.
+    ///
+    /// Idempotent and a no-op when counting is off. Arming is deferred a couple of seconds so the
+    /// first reads (the sidebar snapshot's lazy derivation among them) are not counted as changes.
+    @MainActor
+    @discardableResult
+    static func watchRootDependencies(store: AppStore, panels: PanelLayoutStore) -> Bool {
+        guard enabled, !rootProbeStarted else { return false }
+        rootProbeStarted = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            rootProbeReaders = [
+                .rootDepOpenSession: { _ = store.openSession },
+                .rootDepSummaries: { _ = store.summaries },
+                .rootDepProjection: { _ = store.projection },
+                .rootDepMeshPeers: { _ = store.meshPeers },
+                .rootDepProjects: { _ = store.projects },
+                .rootDepNav: {
+                    _ = store.openSessionID
+                    _ = store.openHostID
+                    _ = store.openProjectID
+                    _ = store.openPendingNewChat
+                    _ = store.openPendingHydrangea
+                    _ = store.openProjectPullRequests
+                    _ = store.openPullRequestDetail
+                },
+                .rootDepSnapshot: { _ = store.sidebarPresentation },
+                .rootDepNotices: {
+                    _ = store.lastError
+                    _ = store.dataRootReadOnlyNotice
+                    _ = store.pendingConflict
+                    _ = store.projectKeySharingRequest
+                    _ = store.quickTodoPresented
+                    _ = store.editingTodoID
+                },
+                .rootDepBadges: {
+                    _ = store.deadlockedSessions
+                    _ = store.needsAttentionBadgeCount
+                },
+                .rootDepLocks: { _ = store.sessionsWaitingForAccess },
+                .rootDepPanels: { _ = panels.hasVMMonitor },
+            ]
+            for counter in Array(rootProbeReaders.keys) { armRootProbe(counter) }
+        }
+        return true
+    }
+
+    /// One probe's registration: read the input under Observation tracking, count its next change,
+    /// and register again. The change callback runs where the mutation does, so it only counts and
+    /// hops; the re-read (which sees the new value, as it must) happens on the main actor.
+    @MainActor
+    private static func armRootProbe(_ counter: Counter) {
+        guard let read = rootProbeReaders[counter] else { return }
+        withObservationTracking {
+            read()
+        } onChange: {
+            hit(counter)
+            Task { @MainActor in armRootProbe(counter) }
+        }
+    }
+
+    @MainActor private static var rootProbeStarted = false
+    @MainActor private static var rootProbeReaders: [Counter: @MainActor () -> Void] = [:]
 
     // MARK: Summary
 

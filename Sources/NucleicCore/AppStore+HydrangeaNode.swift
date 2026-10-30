@@ -7,6 +7,86 @@ import HydrangeaMesh
 import HydrangeaContinuity
 import HydrangeaHostSensing
 import HydrangeaNode
+#if canImport(os)
+import os
+#endif
+
+/// Why remote access is off while the app still wants it on: the node reports it down now (a
+/// live persistence-gate failure it is recovering from, a start that failed, or a stop it did not
+/// take on its own) or `startSyncServer` bailed out before starting it. Published on
+/// `AppStore.hydrangeaMeshOffState`; nil while the server runs, starts, or was stopped by choice
+/// (`stopSyncServer`, which clears it).
+public struct HydrangeaMeshOffState: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        /// A persistence gate failed live; the node is re-verifying it and will restart the server.
+        case recovering
+        /// The node is off for a reason it did not choose (and is not retrying a gate for).
+        case stopped
+        /// `startSyncServer` returned early without starting the node.
+        case startFailed
+    }
+
+    public var kind: Kind
+    /// The node's off-reason (or the start bail-out text), without the node's "; recovering" tail.
+    public var reason: String
+    /// The node's `lastTeardownReason`, as logged.
+    public var teardownReason: String?
+    /// The persistence gates recovery is waiting to verify.
+    public var recoveringSources: [String]
+    public var recoveryAttempts: Int
+    /// The red-bubble text the failure set on `lastError`, so recovery can clear exactly that.
+    public var failureMessage: String?
+
+    public init(
+        kind: Kind, reason: String, teardownReason: String? = nil,
+        recoveringSources: [String] = [], recoveryAttempts: Int = 0, failureMessage: String? = nil
+    ) {
+        self.kind = kind
+        self.reason = reason
+        self.teardownReason = teardownReason
+        self.recoveringSources = recoveringSources
+        self.recoveryAttempts = recoveryAttempts
+        self.failureMessage = failureMessage
+    }
+
+    /// `Persistence gate <src> failed: <message>` split into its source and message.
+    static func gateFailure(in text: String) -> (source: String, message: String)? {
+        let prefix = "Persistence gate "
+        guard text.hasPrefix(prefix) else { return nil }
+        let rest = text.dropFirst(prefix.count)
+        guard let range = rest.range(of: " failed: ") else { return nil }
+        return (String(rest[..<range.lowerBound]), String(rest[range.upperBound...]))
+    }
+
+    /// How the node words `offReason` when the snapshot is just the teardown it took on purpose.
+    static let teardownNotePrefix = "torn down reason="
+
+    /// Teardowns the node follows with its own restart, so an off that follows one is a start that
+    /// failed. Labels the failure only; whether one is shown never depends on the teardown history.
+    static func isSelfHealing(teardownReason: String?) -> Bool {
+        guard let teardownReason else { return false }
+        return teardownReason == "stop" || teardownReason == "identityReset"
+            || teardownReason.hasPrefix("restartTransports")
+    }
+
+    /// One line for the Remote Access status row.
+    public var summary: String {
+        switch kind {
+        case .recovering:
+            let retry = recoveryAttempts > 0
+                ? "retrying (attempt \(recoveryAttempts + 1))" : "retrying shortly"
+            return "Remote access stopped: \(reason) — \(retry)"
+        case .stopped:
+            return "Remote access stopped: \(reason)"
+        case .startFailed:
+            return "Remote access couldn't start: \(reason)"
+        }
+    }
+}
+
+enum MeshLifecycleLogLevel: Sendable { case notice, error }
+
+private let appMeshLifecycleLog = Logger(subsystem: "com.nucleic", category: "mesh-lifecycle")
 
 /// Narrow node-owned settings facade. It exists so app consumers cannot accidentally regain a
 /// direct UserDefaults authority while the legacy mirror remains writable for rollback.
@@ -480,8 +560,9 @@ extension AppStore {
                     detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
             } else if wasRunning, snapshot.state == .off {
                 noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh service stopped", state: .idle)
-                meshDiag(.peer, "mesh service stopped")
+                noteHydrangeaMeshServiceStopped(snapshot)
             }
+            foldHydrangeaMeshOffState(snapshot)
         }
 
         if lease != nil || event?.containsPairedDevices == true {
@@ -1052,6 +1133,146 @@ extension AppStore: HydrangeaDispatchDelegate, HydrangeaSessionDiagnosticsProvid
     }
 }
 
+// MARK: - Mesh stop visibility
+
+@MainActor
+extension AppStore {
+    /// Test seam: receives every line `logMeshLifecycle` writes, so tests assert on what reached
+    /// the persisted `mesh-lifecycle` category without reading the unified log.
+    static var meshLifecycleLogSink: ((MeshLifecycleLogLevel, String) -> Void)?
+
+    /// The app's persisted mesh-lifecycle trail (`com.nucleic` / `mesh-lifecycle`, the node's
+    /// category). `.notice` and `.error` both persist; the diagnostics ring alone does not.
+    func logMeshLifecycle(_ level: MeshLifecycleLogLevel, _ message: String) {
+        switch level {
+        case .notice: appMeshLifecycleLog.notice("\(message, privacy: .public)")
+        case .error: appMeshLifecycleLog.error("\(message, privacy: .public)")
+        }
+        Self.meshLifecycleLogSink?(level, message)
+    }
+
+    /// `startSyncServer` returned without starting the node. The `lastError` it just set is the
+    /// only other trace, and it is overwritten by the next error; this one persists, and the
+    /// state lets Settings offer a restart.
+    func noteSyncServerBailout(_ message: String) {
+        logMeshLifecycle(.error, "startSyncServer bailed out: \(message)")
+        meshDiag(.peer, level: .error, "mesh service did not start", detail: message)
+        hydrangeaMeshOffState = HydrangeaMeshOffState(
+            kind: .startFailed, reason: message, failureMessage: message)
+    }
+
+    /// The running → off transition. Persisted at `.notice` with the node's teardown reason (the
+    /// ring entry alone was `.info`, so an unattended stop left no trace). An unexpected stop is a
+    /// ring warning; the stops the node follows with its own restart stay `.info`.
+    func noteHydrangeaMeshServiceStopped(_ snapshot: HydrangeaServerDiagnostics) {
+        let selfHealing = !snapshot.desiredRunning
+            || HydrangeaMeshOffState.isSelfHealing(teardownReason: snapshot.lastTeardownReason)
+        let detail = [
+            snapshot.lastTeardownReason.map { "reason=\($0)" },
+            snapshot.offReason.map { "off=\($0)" },
+        ].compactMap { $0 }.joined(separator: " ")
+        meshDiag(.peer, level: selfHealing ? .info : .warning, "mesh service stopped",
+            detail: detail.isEmpty ? nil : detail)
+        logMeshLifecycle(.notice,
+            "mesh service stopped reason=\(snapshot.lastTeardownReason ?? "unknown") "
+            + "offReason=\(snapshot.offReason ?? "none") "
+            + "recovering=\(snapshot.recoveringSources.map(\.rawValue).joined(separator: ",")) "
+            + "attempts=\(snapshot.recoveryAttempts)")
+    }
+
+    /// Project the node's off-reason and recovery state into `hydrangeaMeshOffState`, log the
+    /// failure once per change (the node republishes diagnostics on every presence update), and
+    /// clear the red bubble the failure raised once the server runs again.
+    func foldHydrangeaMeshOffState(_ snapshot: HydrangeaServerDiagnostics) {
+        let previous = hydrangeaMeshOffState
+        let next: HydrangeaMeshOffState?
+        switch snapshot.state {
+        case .starting:
+            return
+        case .running:
+            next = nil
+        case .off:
+            // Derived from the node's own run intent (`desiredRunning`, which every start path
+            // sets and `stop()` clears) and the current failure; `lastTeardownReason` is history
+            // (it stays set once the server runs again) and only labels the failure.
+            let sources = snapshot.recoveringSources.map(\.rawValue)
+            let reason = (snapshot.offReason ?? snapshot.lastError?.message).map {
+                $0.hasSuffix("; recovering") ? String($0.dropLast("; recovering".count)) : $0
+            }
+            // The node's own note for a deliberate teardown, with no error beside it, is the
+            // stop itself and not a failure to run.
+            let isTeardownNote = snapshot.lastError == nil
+                && snapshot.offReason?.hasPrefix(HydrangeaMeshOffState.teardownNotePrefix) == true
+            if !snapshot.desiredRunning {
+                // Remote access is off by choice: nothing is wanted, so whatever reason or
+                // recovery state the snapshot still carries is not a failure to run. The bail-out
+                // `startSyncServer` took is the exception: it stopped the node before returning,
+                // and that stop is not a choice to leave remote access off.
+                if previous?.kind == .startFailed { return }
+                next = nil
+            } else if !sources.isEmpty || snapshot.offReason?.hasSuffix("; recovering") == true {
+                // A recovery is in flight now. The node's first publication of a live failure
+                // names it in `offReason` ("; recovering") before the recovery has begun and the
+                // sources are filled in, so the tail counts even with none listed.
+                next = HydrangeaMeshOffState(
+                    kind: .recovering, reason: reason ?? "unknown",
+                    teardownReason: snapshot.lastTeardownReason, recoveringSources: sources,
+                    recoveryAttempts: snapshot.recoveryAttempts,
+                    failureMessage: snapshot.lastError?.message)
+            } else if let reason, !isTeardownNote {
+                // The node is off with a reason now. After a deliberate teardown that is the
+                // replacement start failing; otherwise the server stopped on its own.
+                next = HydrangeaMeshOffState(
+                    kind: HydrangeaMeshOffState.isSelfHealing(
+                        teardownReason: snapshot.lastTeardownReason) ? .startFailed : .stopped,
+                    reason: reason, teardownReason: snapshot.lastTeardownReason,
+                    recoveryAttempts: snapshot.recoveryAttempts,
+                    failureMessage: snapshot.lastError?.message)
+            } else if previous?.kind == .startFailed {
+                // The node reports the stop `startSyncServer` took before bailing out; that is not
+                // a choice to leave remote access off.
+                return
+            } else {
+                next = nil
+            }
+        }
+        guard next != previous else { return }
+        hydrangeaMeshOffState = next
+
+        if let next {
+            let changed = previous == nil || previous?.kind != next.kind
+                || previous?.reason != next.reason
+                || previous?.failureMessage != next.failureMessage
+            guard changed else { return }
+            if let gate = next.failureMessage.flatMap(HydrangeaMeshOffState.gateFailure(in:)) {
+                logMeshLifecycle(.error,
+                    "persistence gate failed source=\(gate.source) message=\(gate.message) "
+                    + "teardown=\(next.teardownReason ?? "none") "
+                    + (next.kind == .recovering
+                        ? "recovering=\((next.recoveringSources.isEmpty ? [gate.source] : next.recoveringSources).joined(separator: ","))"
+                        : "not recovering"))
+            } else {
+                logMeshLifecycle(.error,
+                    "mesh service off: \(next.reason) teardown=\(next.teardownReason ?? "none")")
+            }
+        } else if let previous, snapshot.state == .running {
+            let after: String
+            switch previous.kind {
+            case .recovering: after = "persistence failure"
+            case .stopped: after = "unexpected stop"
+            case .startFailed: after = "failed start"
+            }
+            logMeshLifecycle(.notice,
+                "mesh service recovered after \(after) "
+                + "reason=\(previous.reason) attempts=\(previous.recoveryAttempts)")
+            meshDiag(.peer, "mesh service recovered", detail: previous.reason)
+            if let failureMessage = previous.failureMessage, lastError == failureMessage {
+                lastError = nil
+            }
+        }
+    }
+}
+
 // MARK: - Checkpoint 2b client folding
 
 @MainActor
@@ -1560,7 +1781,8 @@ private extension PeerClient.PeerPresence {
             canMaterializeProjects: peer.canMaterializeProjects,
             canRouteIntelligence: peer.canRouteIntelligence,
             hydrangeaStorage: peer.hydrangeaStorage,
-            lastError: peer.lastError)
+            lastError: peer.lastError,
+            dialFailure: peer.dialFailure)
     }
 }
 

@@ -49,7 +49,9 @@ public struct NucleicWorkspaceProvisioner: WorkspaceProvisioner {
     /// keeping the old run-then-report shim would keep committing under the user's name unasked.
     /// `6` locks down agent containers (``CommandInterceptor/agentLockdownScript()``): a reused clone
     /// keeping its sudoers grant and real shells would keep both holes open.
-    public static let seedRecipe = 6
+    /// `7` adds the agent hook passthrough's relay and its managed hooks (``AgentHookPassthrough``)
+    /// for Claude and Codex.
+    public static let seedRecipe = 7
 
     /// The recipe *as recorded*, which is the version plus any seeded content that follows a live
     /// setting rather than the app build. Today that is the ``ContainerServiceSettings/legacyShell``
@@ -108,6 +110,10 @@ public struct NucleicWorkspaceProvisioner: WorkspaceProvisioner {
             // locking's scope), and root-owned for the same reason hydrashell's policy is: a gate the
             // gated party can rewrite is not a gate.
             script += "; " + CodexToolGate.installScript() + " || true"
+            // The agent hook passthrough's relay and Claude's managed hooks for it. Installed
+            // unconditionally and inert until a run's hook env names the relay's URL, so turning
+            // the setting on or off never needs a reseed.
+            script += "; " + AgentHookPassthrough.installScript() + " || true"
         }
         return script
     }

@@ -153,7 +153,7 @@ extension HydrangeaNode {
         expectedRevision: UInt64
     ) async {
         let generationID = server.generationID
-        guard currentCommittedServer(expectedGenerationID: generationID) != nil,
+        guard servingCommittedServer(expectedGenerationID: generationID) != nil,
               desiredRevision == expectedRevision,
               committedClient == nil,
               !Task.isCancelled
@@ -377,8 +377,15 @@ extension HydrangeaNode {
             }
         }
         if server.transports.committedTransportIsActive(.lan) {
+            // Subscribed before the task starts, so a restart during the first push isn't missed.
+            let listenerRestarts = server.transports.listenerRestarts
             committed.lanAddressTask = Task { [weak self] in
                 await self?.repushLANAddressWhenAssigned(generationID: generationID)
+                // The host rebound a dead LAN listener, maybe on a new port: peers must learn it.
+                for await _ in listenerRestarts {
+                    guard !Task.isCancelled, let self else { return }
+                    await self.repushLANAddressWhenAssigned(generationID: generationID)
+                }
             }
         }
         if server.transports.committedTransportIsActive(.tailnet) {
@@ -812,6 +819,7 @@ extension MeshPeer {
             canMaterializeProjects: presence.canMaterializeProjects,
             canRouteIntelligence: presence.canRouteIntelligence,
             hydrangeaStorage: presence.hydrangeaStorage,
-            lastError: presence.lastError)
+            lastError: presence.lastError,
+            dialFailure: presence.dialFailure)
     }
 }

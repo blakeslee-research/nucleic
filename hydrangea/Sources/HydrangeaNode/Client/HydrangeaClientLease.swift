@@ -131,6 +131,16 @@ public actor HydrangeaNodeClientLease {
             generationID: generationID)
     }
 
+    /// Why a lock acquire against `deviceID` would go unanswered right now (read-only). A released
+    /// lease or a torn-down client reports `.unknownPeer`, which is also what an acquire's `nil`
+    /// would mean there.
+    public func hydrangeaLockAuthorityConnection(
+        to deviceID: String
+    ) async -> PeerClient.LockAuthorityConnection {
+        await node?.hydrangeaLockAuthorityConnection(to: deviceID, generationID: generationID)
+            ?? .unknownPeer
+    }
+
     @discardableResult
     public func hydrangeaLockRelease(
         projectUUID: UUID,
@@ -311,6 +321,16 @@ extension HydrangeaNode {
             onQueued: onQueued)
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return nil }
         return result
+    }
+
+    func hydrangeaLockAuthorityConnection(
+        to deviceID: String,
+        generationID: UInt64
+    ) async -> PeerClient.LockAuthorityConnection {
+        guard let client = currentCommittedClient(expectedGenerationID: generationID) else {
+            return .unknownPeer
+        }
+        return await client.runtime.lockAuthorityConnection(to: deviceID)
     }
 
     func hydrangeaLockRelease(

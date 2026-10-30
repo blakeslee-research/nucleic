@@ -331,7 +331,8 @@ public enum CodexToolGate {
 
     /// The managed config declaring the `PreToolUse` hook for every codex in the container.
     /// `matcher = "*"` so it fires for each tool call; a call that isn't a mutation is answered
-    /// without touching the lock system.
+    /// without touching the lock system. The file also carries the agent hook passthrough's relay
+    /// hooks (``AgentHookPassthrough/codexManagedHooksSource()``), inert unless a run enables them.
     static func managedConfigSource() -> String {
         """
         # Codex managed config — written by Nucleic (docs/LOCKING.md §4.6). Root-owned so the
@@ -343,6 +344,10 @@ public enum CodexToolGate {
         type = "command"
         command = "node \(hookScriptPath)"
         timeout = \(hookTimeoutSeconds)
+
+        # Agent hook passthrough (AgentHookPassthrough): relays each event to the host, where the
+        # user's own ~/.codex/hooks.json runs. Exits at once unless the run enables it.
+        \(AgentHookPassthrough.codexManagedHooksSource())
         """
     }
 

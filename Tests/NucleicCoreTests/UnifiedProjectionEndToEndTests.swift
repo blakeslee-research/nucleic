@@ -294,8 +294,26 @@ struct UnifiedProjectionEndToEndTests {
             let oldConnection = try #require(
                 await viewer.projectionStore.currentConnection(for: ownerHostID))
             fixture.viewerEndpoint.dialer.disconnectAndBlock()
+            // The viewer holds a dropped host's rows, marked stale, through the 15 s wall-clock
+            // reconnect grace (`SidebarMeshStatus.reconnectGrace`, stamped in
+            // `meshPeerMissingSince` when `meshPeers` flips) and only then retires them — via a
+            // `Task.sleep` that needs a main-actor turn. That made this wait cost the grace plus
+            // main-actor starvation, and the slot was held throughout. The grace has a single
+            // clock, `meshPeerMissingSince`, so once the drop is observed lapse it by backdating
+            // that stamp and running the same expiry pass the timer runs. The assertion below is
+            // unchanged: the lapsed host's rows are gone and the viewer's own survive.
+            try await requireEventually("B never observed A's transport drop") {
+                await MainActor.run {
+                    viewer.meshPeers.first { $0.deviceID == ownerHostID }?.connected == false
+                }
+            }
             try await requireEventually("B's disconnected rows stayed visible on A") {
                 await MainActor.run {
+                    viewer.meshPeerMissingSince[ownerHostID] = Date().addingTimeInterval(
+                        -SidebarMeshStatus.reconnectGrace - 1)
+                }
+                await viewer.projectionExpireStalePeers()
+                return await MainActor.run {
                     !viewer.projectionRows.contains { $0.hostID == ownerHostID }
                         && viewer.projectionRows.contains {
                             $0.hostID == viewerHostID && $0.sessionID == viewerSession

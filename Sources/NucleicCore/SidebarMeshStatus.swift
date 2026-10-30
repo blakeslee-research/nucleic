@@ -12,16 +12,60 @@ public struct SidebarMeshStatusRow: Identifiable, Equatable, Sendable {
         case offline
     }
 
+    /// Why an offline Mac cannot be reached, from the last redial `PeerClient` recorded for it.
+    /// Absent until a redial has failed.
+    ///
+    /// `retrying` is the coarse form of the redial loop's attempt clock: whether the last attempt
+    /// is recent. The attempt time itself is deliberately not here — it advances every 1.5 s and
+    /// would make an otherwise unchanged row compare unequal on each retry.
+    public struct Unreachable: Equatable, Sendable {
+        /// When the Mac went missing (or, if it never connected this launch, when the mesh started).
+        public let since: Date
+        public let reason: PeerDialFailure.Reason
+        /// The endpoint the last attempt tried, without secrets; nil for "no address".
+        public let endpoint: String?
+        public let retrying: Bool
+
+        /// "connection refused, retrying" — the parenthesised part of the row.
+        public var detail: String { retrying ? "\(reason.phrase), retrying" : reason.phrase }
+    }
+
     /// The paired Mac's device id.
     public let id: String
     public let label: String
     public let state: State
+    public let unreachable: Unreachable?
+
+    public init(id: String, label: String, state: State, unreachable: Unreachable? = nil) {
+        self.id = id
+        self.label = label
+        self.state = state
+        self.unreachable = unreachable
+    }
+}
+
+extension SidebarMeshStatusRow {
+    /// The offline row's text. With a recorded dial failure it says why and since when —
+    /// "Studio unreachable since 6:05 PM (connection refused, retrying)" — instead of leaving a
+    /// Mac that is refusing connections looking merely absent.
+    public func offlineText(
+        formatTime: (Date) -> String = { $0.formatted(date: .omitted, time: .shortened) }
+    ) -> String {
+        guard let unreachable else {
+            return "\(label) is offline — its chats will appear when it reconnects"
+        }
+        return "\(label) unreachable since \(formatTime(unreachable.since)) (\(unreachable.detail))"
+    }
 }
 
 /// The pure fold behind ``AppStore/sidebarMeshStatus``.
 enum SidebarMeshStatus {
     /// How long a missing Mac reads as "Reconnecting…" before it is called offline.
     static let reconnectGrace: TimeInterval = 15
+
+    /// How recent a Mac's last redial attempt must be for its offline row to say "retrying". The
+    /// loop's backoff caps at 30 s, so five minutes without an attempt means it is not running.
+    static let retryingFreshness: TimeInterval = 300
 
     /// How much of the reconnect grace a Mac that dropped at `missingSince` has left at `now`, or
     /// nil once it has lapsed — or when the Mac has not been seen dropping at all, which has no
@@ -49,7 +93,8 @@ enum SidebarMeshStatus {
         missingSince: [String: Date],
         meshStartedAt: Date?,
         launchedAt: Date,
-        now: Date
+        now: Date,
+        dialFailures: [String: PeerDialFailure] = [:]
     ) -> (rows: [SidebarMeshStatusRow], nextDeadline: Date?) {
         var rows: [SidebarMeshStatusRow] = []
         var nextDeadline: Date?
@@ -57,14 +102,23 @@ enum SidebarMeshStatus {
             let since = missingSince[mac.id] ?? meshStartedAt ?? launchedAt
             let deadline = since.addingTimeInterval(reconnectGrace)
             let state: SidebarMeshStatusRow.State
+            var unreachable: SidebarMeshStatusRow.Unreachable?
             if now < deadline {
                 state = .reconnecting
                 nextDeadline = min(nextDeadline ?? deadline, deadline)
             } else {
                 state = .offline
+                if let failure = dialFailures[mac.id] {
+                    unreachable = SidebarMeshStatusRow.Unreachable(
+                        since: min(since, failure.firstFailureAt), reason: failure.reason,
+                        endpoint: failure.endpoint,
+                        retrying: now.timeIntervalSince(failure.lastAttemptAt) < retryingFreshness)
+                }
             }
             let label = mac.label.isEmpty ? "another Mac" : mac.label
-            rows.append(SidebarMeshStatusRow(id: mac.id, label: label, state: state))
+            rows.append(
+                SidebarMeshStatusRow(
+                    id: mac.id, label: label, state: state, unreachable: unreachable))
         }
         rows.sort { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
         return (rows, nextDeadline)
@@ -182,7 +236,10 @@ extension AppStore {
             missingSince: meshPeerMissingSince,
             meshStartedAt: meshStartedAt,
             launchedAt: sidebarLaunchedAt,
-            now: Date())
+            now: Date(),
+            dialFailures: Dictionary(
+                meshPeers.lazy.compactMap { peer in peer.dialFailure.map { (peer.deviceID, $0) } },
+                uniquingKeysWith: { first, _ in first }))
         if rows != sidebarMeshStatus { sidebarMeshStatus = rows }
 
         sidebarMeshStatusTimer?.cancel()

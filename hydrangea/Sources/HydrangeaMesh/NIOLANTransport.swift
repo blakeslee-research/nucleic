@@ -19,7 +19,7 @@ import Musl
 /// endpoint stays undialable here. Peers reach this listener through the addresses the node
 /// publishes (the pairing payload's LAN candidates, the paired-device row's `PeerAddresses`, the
 /// rendezvous record), which is the same set a Mac falls back to when mDNS is blocked.
-public final class NIOLANListener: SyncListener, @unchecked Sendable {
+public final class NIOLANListener: SupervisedSyncListener, @unchecked Sendable {
     private let preferredPorts: [UInt16]
     private let bindHosts: [String]
     private let lock = NSLock()
@@ -62,17 +62,75 @@ public final class NIOLANListener: SyncListener, @unchecked Sendable {
         lock.withLock { self.continuation = continuation }
         let channel: any Channel
         do {
-            channel = try bind()
+            channel = try bindLastPortFirst()
         } catch {
             lock.withLock { self.continuation = nil }
             continuation.finish()
             throw error
         }
-        lock.withLock { serverChannel = channel }
-        channel.closeFuture.whenComplete { [weak self] _ in
-            self?.finishStream()
+        lock.withLock {
+            serverChannel = channel
+            lastBound = channel.localAddress?.port.flatMap { UInt16(exactly: $0) }
+        }
+        channel.closeFuture.whenComplete { [weak self] result in
+            self?.serverChannelClosed(channel, result: result)
         }
         return stream
+    }
+
+    /// Told why the accept stream ended when the server channel closes without `stop()`
+    /// (atlas 2026-10-28: a dead listener used to finish its stream silently).
+    private var terminationHandler: (@Sendable (SyncListenerTermination) -> Void)?
+    private var lastBound: UInt16?
+
+    public var lastBoundPort: UInt16? { lock.withLock { lastBound } }
+
+    public var supervisedLeaves: [SupervisedListenerRoute] {
+        [SupervisedListenerRoute(leaf: self) { try self.start() }]
+    }
+
+    public func setTerminationHandler(_ handler: (@Sendable (SyncListenerTermination) -> Void)?) {
+        lock.withLock { terminationHandler = handler }
+    }
+
+    /// A rebind tries the port it last held first, so peers keep the address they know.
+    private func bindLastPortFirst() throws -> any Channel {
+        if let port = lock.withLock({ lastBound }), port != 0 {
+            for host in bindHosts {
+                if let channel = try? makeBootstrap().bind(host: host, port: Int(port)).wait() {
+                    return channel
+                }
+            }
+        }
+        return try bind()
+    }
+
+    private func serverChannelClosed(_ channel: any Channel, result: Result<Void, any Error>) {
+        // `stop()` clears `serverChannel` before closing, and an earlier start's channel is no
+        // longer current: neither is a termination to report.
+        let handler = lock.withLock { () -> (@Sendable (SyncListenerTermination) -> Void)?? in
+            guard let current = serverChannel, current === channel else { return .none }
+            serverChannel = nil
+            return .some(terminationHandler)
+        }
+        guard let handler else { return }
+        finishStream()
+        let reason: SyncListenerTermination
+        switch result {
+        case .success:
+            reason = .serverChannelClosed
+        case .failure(let error as IOError):
+            reason = .failed(domain: "IOError", code: Int(error.errnoCode), errno: error.errnoCode)
+        case .failure(let error):
+            let nsError = error as NSError
+            reason = .failed(domain: nsError.domain, code: nsError.code, errno: nil)
+        }
+        handler?(reason)
+    }
+
+    /// Close the server socket without `stop()`, as a failing interface or fd exhaustion would.
+    func closeServerChannelUnderneath() {
+        lock.withLock { serverChannel }?.close(promise: nil)
     }
 
     public func stop() {

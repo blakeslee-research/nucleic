@@ -1,5 +1,11 @@
 import Foundation
 import HydrangeaProtocol
+// The portable `Logger` stand-in on platforms without `os`.
+import HydrangeaCore
+
+#if canImport(os)
+import os
+#endif
 
 /// The Mac-side sync server (SYNC_PROTOCOL §1: "host is the single authority"). Owns the
 /// listener, the paired-device pins, and the active pairing secret; spawns a
@@ -186,7 +192,78 @@ public actor SyncHost {
 
     // MARK: - Lifecycle
 
+    // MARK: - Listener supervision (2026-10-28 incident)
+    //
+    // A listener that dies underneath the host (NWListener `.failed` on ENOSPC, an interface
+    // change, sleep/wake, fd exhaustion; a NIO server channel that closes) used to end the accept
+    // loop silently while `listener` stayed set, so the machine refused every peer until relaunch.
+    // Each supervised leaf (`SyncListener.supervisedLeaves`) now reports why its accept stream
+    // ended; the host tears it down, rebinds it after a bounded backoff, accepts on its fresh
+    // stream and tells the owner to republish addresses.
+
+    /// Backoff, clock and log sink for listener restarts. Tests inject their own.
+    private var supervision = SyncListenerSupervisionPolicy.standard
+    /// Told after every successful rebind so the owner republishes addresses (the port may move).
+    private var listenerRestartHandler: (@Sendable (SyncListenerRestart) async -> Void)?
+    /// Bumped by every start and stop, so a termination or rebind from an earlier lifecycle is
+    /// dropped instead of resurrecting a listener the owner stopped.
+    private var listenerEpoch: UInt64 = 0
+    private var supervisedRoutes: [SupervisedListenerRoute] = []
+    private var leafSupervision: [Int: LeafSupervision] = [:]
+    /// The top-level accept stream ended without `stop()`. With supervised leaves beneath it that
+    /// is expected (their rebound streams are accepted separately); without any, the listener is
+    /// dead and the next `start` replaces it rather than refusing.
+    private var acceptStreamEnded = false
+    private var listenerRestartCount = 0
+    private var lastListenerTermination: SyncListenerTermination?
+
+    private struct LeafSupervision {
+        /// Accepts on the leaf's rebound stream (the original one runs through `acceptTask`).
+        var acceptTask: Task<Void, Never>?
+        /// Non-nil while the leaf is down and waiting out its backoff.
+        var recovery: Task<Void, Never>?
+        var upSince: ContinuousClock.Instant
+        /// Restart attempts since the leaf last stayed up `stableUptime`: drives the backoff.
+        var streak = 0
+        /// Consecutive rebinds that threw.
+        var failures = 0
+        var lastPersistentFailureLog: ContinuousClock.Instant?
+        /// Why the leaf last went down, for the restart log.
+        var reason: SyncListenerTermination?
+    }
+
+    /// Install the hook told after a dead listener is rebound (the node republishes its addresses).
+    public func setListenerRestartHandler(
+        _ handler: (@Sendable (SyncListenerRestart) async -> Void)?
+    ) {
+        listenerRestartHandler = handler
+    }
+
+    public func setListenerSupervisionPolicy(_ policy: SyncListenerSupervisionPolicy) {
+        supervision = policy
+    }
+
+    /// Listener restarts and the current outage, for the process footprint line
+    /// (`listenerRestarts=`). Read-only.
+    public func listenerSupervisionDiagnostics() -> SyncListenerSupervisionSnapshot {
+        SyncListenerSupervisionSnapshot(
+            restarts: listenerRestartCount,
+            recovering: leafSupervision.values.filter { $0.recovery != nil }.count,
+            consecutiveFailures: leafSupervision.values.map(\.failures).max() ?? 0,
+            lastTermination: lastListenerTermination,
+            acceptStreamDead: listener != nil && acceptStreamEnded && supervisedRoutes.isEmpty)
+    }
+
     public func start(listener: any SyncListener) async throws {
+        if self.listener != nil {
+            // A retained listener whose accept stream died with nothing beneath it to rebind is
+            // replaced, not kept as a reason to refuse; one with a leaf in backoff rebinds now.
+            if acceptStreamEnded, supervisedRoutes.isEmpty {
+                retireDeadListener()
+            } else {
+                expediteLeafRecovery()
+            }
+        }
         guard self.listener == nil, startingListener == nil else { return }
         startingListener = listener
 
@@ -202,20 +279,27 @@ public actor SyncHost {
         // after that stop — owns the lifecycle; do not resurrect this attempt when the bridge resumes.
         guard startingListener === listener, self.listener == nil else { return }
 
+        listenerEpoch &+= 1
+        let epoch = listenerEpoch
+        // Armed before the bind: a listener can fail the moment it starts.
+        superviseLeaves(listener.supervisedLeaves, epoch: epoch)
         let connections: AsyncStream<any FrameChannel>
         do {
             connections = try listener.start()
         } catch {
+            unsuperviseLeaves()
             if startingListener === listener { startingListener = nil }
             throw error
         }
         self.listener = listener
         startingListener = nil
+        acceptStreamEnded = false
 
         acceptTask = Task { [weak self] in
             for await connection in connections {
                 await self?.accept(connection)
             }
+            await self?.acceptStreamFinished(epoch: epoch)
         }
         broadcastTask = Task { [weak self] in
             for await broadcast in broadcasts {
@@ -225,7 +309,21 @@ public actor SyncHost {
     }
 
     public func stop() async {
+        // One persisted line per stop of a running host (the remote host, 2026-10-28: the listener closed
+        // and nothing said so). The owner's own teardown line, just before, carries its cause.
+        if listener != nil || startingListener != nil || !handlers.isEmpty {
+            let ports = supervisedRoutes.map {
+                Self.describe($0.leaf.assignedPort ?? $0.leaf.lastBoundPort)
+            }
+            supervision.log(
+                .notice,
+                "host stopping port=\(ports.isEmpty ? "none" : ports.joined(separator: ",")) "
+                    + "connections=\(handlers.count) reason=owner stop")
+        }
         startingListener = nil
+        listenerEpoch &+= 1
+        unsuperviseLeaves()
+        acceptStreamEnded = false
         acceptTask?.cancel(); acceptTask = nil
         broadcastTask?.cancel(); broadcastTask = nil
         listener?.stop(); listener = nil
@@ -234,6 +332,165 @@ public actor SyncHost {
         handlersByDevice.removeAll()
         pairingSecret = nil
     }
+
+    private func superviseLeaves(_ routes: [SupervisedListenerRoute], epoch: UInt64) {
+        unsuperviseLeaves()
+        supervisedRoutes = routes
+        let now = supervision.now()
+        for (index, route) in routes.enumerated() {
+            leafSupervision[index] = LeafSupervision(upSince: now)
+            route.leaf.setTerminationHandler { [weak self] reason in
+                Task { await self?.leafTerminated(index, reason: reason, epoch: epoch) }
+            }
+        }
+    }
+
+    private func unsuperviseLeaves() {
+        for route in supervisedRoutes { route.leaf.setTerminationHandler(nil) }
+        for state in leafSupervision.values {
+            state.acceptTask?.cancel()
+            state.recovery?.cancel()
+        }
+        supervisedRoutes = []
+        leafSupervision = [:]
+    }
+
+    /// Stop and forget a top-level listener whose accept stream already ended, keeping every live
+    /// connection, so `start` can bind a fresh one.
+    private func retireDeadListener() {
+        supervision.log(.notice, "listener restart requested after its accept stream ended")
+        listenerEpoch &+= 1
+        unsuperviseLeaves()
+        acceptTask?.cancel(); acceptTask = nil
+        broadcastTask?.cancel(); broadcastTask = nil
+        listener?.stop(); listener = nil
+        acceptStreamEnded = false
+    }
+
+    private func acceptStreamFinished(epoch: UInt64) {
+        guard epoch == listenerEpoch, listener != nil else { return }
+        acceptStreamEnded = true
+        guard supervisedRoutes.isEmpty else { return }
+        supervision.log(
+            .error,
+            "listener accept stream ended without stop and nothing beneath it can be rebound; "
+                + "the next start replaces it")
+    }
+
+    private func leafTerminated(_ index: Int, reason: SyncListenerTermination, epoch: UInt64) {
+        guard epoch == listenerEpoch, index < supervisedRoutes.count,
+              var state = leafSupervision[index], state.recovery == nil
+        else { return }
+        let route = supervisedRoutes[index]
+        if supervision.now() - state.upSince >= supervision.stableUptime { state.streak = 0 }
+        state.acceptTask?.cancel()
+        state.acceptTask = nil
+        state.reason = reason
+        lastListenerTermination = reason
+        supervision.log(
+            .error,
+            "listener terminated port=\(Self.describe(route.leaf.lastBoundPort)) reason=\(reason); "
+                + "rebinding")
+        // Tear the dead listener down (an NWListener that failed must still be cancelled).
+        route.leaf.stop()
+        state.recovery = Task { [weak self] in
+            await self?.recoverLeaf(index, after: reason, epoch: epoch, immediate: false)
+        }
+        leafSupervision[index] = state
+    }
+
+    /// A `start` arrived while a leaf waits out its backoff: try the rebind now (a failure
+    /// resumes the backoff where it was).
+    private func expediteLeafRecovery() {
+        let epoch = listenerEpoch
+        for (index, var state) in leafSupervision {
+            guard let recovery = state.recovery, let reason = state.reason else { continue }
+            // The cancelled wait had already counted the attempt it never made.
+            recovery.cancel()
+            state.streak = max(0, state.streak - 1)
+            state.recovery = Task { [weak self] in
+                await self?.recoverLeaf(index, after: reason, epoch: epoch, immediate: true)
+            }
+            leafSupervision[index] = state
+        }
+    }
+
+    private func recoverLeaf(
+        _ index: Int, after reason: SyncListenerTermination, epoch: UInt64, immediate: Bool
+    ) async {
+        var skipDelay = immediate
+        while true {
+            guard epoch == listenerEpoch, !Task.isCancelled,
+                  var state = leafSupervision[index]
+            else { return }
+            state.streak += 1
+            let attempt = state.streak
+            leafSupervision[index] = state
+            if !skipDelay {
+                let delay = state.failures >= supervision.persistentFailureThreshold
+                    ? supervision.maxBackoff
+                    : supervision.backoff(attempt: attempt)
+                do { try await supervision.sleep(delay) } catch { return }
+            }
+            skipDelay = false
+            guard epoch == listenerEpoch, !Task.isCancelled, index < supervisedRoutes.count,
+                  var current = leafSupervision[index]
+            else { return }
+            let route = supervisedRoutes[index]
+            do {
+                let stream = try route.restart()
+                leafRebound(index, route: route, stream: stream, after: reason, attempt: attempt)
+                return
+            } catch {
+                current.failures += 1
+                let now = supervision.now()
+                let port = Self.describe(route.leaf.lastBoundPort)
+                if current.failures < supervision.persistentFailureThreshold {
+                    supervision.log(
+                        .error,
+                        "listener rebind failed port=\(port) attempt=\(attempt) "
+                            + "failures=\(current.failures) error=\(error)")
+                } else if current.lastPersistentFailureLog.map({
+                    now - $0 >= supervision.persistentLogInterval
+                }) ?? true {
+                    current.lastPersistentFailureLog = now
+                    supervision.log(
+                        .error,
+                        "listener still down port=\(port) failures=\(current.failures) "
+                            + "error=\(error); retrying every \(supervision.maxBackoff)")
+                }
+                leafSupervision[index] = current
+            }
+        }
+    }
+
+    private func leafRebound(
+        _ index: Int, route: SupervisedListenerRoute, stream: AsyncStream<any FrameChannel>,
+        after reason: SyncListenerTermination, attempt: Int
+    ) {
+        guard var state = leafSupervision[index] else { return }
+        state.recovery = nil
+        state.failures = 0
+        state.lastPersistentFailureLog = nil
+        state.upSince = supervision.now()
+        state.acceptTask = Task { [weak self] in
+            for await connection in stream {
+                await self?.accept(connection)
+            }
+        }
+        leafSupervision[index] = state
+        listenerRestartCount += 1
+        let port = route.leaf.assignedPort ?? route.leaf.lastBoundPort
+        supervision.log(
+            .notice,
+            "listener restarted port=\(Self.describe(port)) after=\(reason) attempt=\(attempt)")
+        if let listenerRestartHandler {
+            let restart = SyncListenerRestart(port: port, reason: reason, attempt: attempt)
+            Task { await listenerRestartHandler(restart) }
+        }
+    }
+
+    private static func describe(_ port: UInt16?) -> String { port.map(String.init) ?? "pending" }
 
     private func accept(_ connection: any FrameChannel) {
         // Relay connections get the multipath wrapper (Hydrangea direct, SYNC §3.3) — a pure
@@ -300,6 +557,7 @@ public actor SyncHost {
     func register(_ handler: ConnectionHandler, deviceID: String) {
         handlers.insert(handler)
         guard !deviceID.isEmpty else { return }
+        liveHandlersByDevice[deviceID, default: []].insert(handler.id)
         if let old = handlersByDevice[deviceID], old != handler {
             let grace = dedupGrace
             Task { [weak old] in
@@ -377,8 +635,38 @@ public actor SyncHost {
         }
     }
 
+    /// Every registered connection per device, superseded ones included (`handlersByDevice` keeps
+    /// only the newest): a device's last connection has ended only once this set is empty.
+    private var liveHandlersByDevice: [String: Set<UUID>] = [:]
+    private var peerConnectionsEndedHandler: (@Sendable (String) async -> Void)?
+
+    /// Called with a device ID once that device's last registered connection has closed, however
+    /// it closed. The node removes the device's lane outboxes then. Once per drop: a device that
+    /// reconnects first is not reported. Replaces any earlier handler.
+    public func setPeerConnectionsEndedHandler(_ handler: (@Sendable (String) async -> Void)?) {
+        peerConnectionsEndedHandler = handler
+    }
+
+    /// Whether `deviceID` holds any registered connection right now.
+    public func hasConnection(deviceID: String) -> Bool {
+        liveHandlersByDevice[deviceID] != nil
+    }
+
     func unregister(_ handler: ConnectionHandler, deviceID: String) {
         handlers.remove(handler)
+        // Once per handler: a second unregister finds it gone and reports nothing.
+        if !deviceID.isEmpty, liveHandlersByDevice[deviceID]?.remove(handler.id) != nil,
+           liveHandlersByDevice[deviceID]?.isEmpty == true
+        {
+            liveHandlersByDevice[deviceID] = nil
+            if let ended = peerConnectionsEndedHandler {
+                Task { [weak self] in
+                    // A redial that registered meanwhile keeps the device.
+                    guard await self?.hasConnection(deviceID: deviceID) == false else { return }
+                    await ended(deviceID)
+                }
+            }
+        }
         if let upgrader = directUpgraders.removeValue(forKey: handler.id) {
             Task { await upgrader.cancel() }
         }
@@ -801,4 +1089,134 @@ public actor SyncHost {
 
     func activePairingSecret() -> Data? { pairingSecret }
     func didPair() { pairingSecret = nil }
+}
+
+// MARK: - Listener supervision types (atlas 2026-10-28)
+
+/// Listener lifecycle: a listener that died, the reason, and each rebind. Separate from
+/// `mesh-backpressure` so a refused-connection incident reads from one category.
+let meshLifecycleLog = Logger(subsystem: "com.nucleic", category: "mesh-lifecycle")
+
+/// Why a listener's accept stream ended without `stop()`.
+public enum SyncListenerTermination: Sendable, Equatable, CustomStringConvertible {
+    /// The listener failed: the error's domain and code, and the POSIX errno when the failure
+    /// carries one (ENOSPC, EMFILE, EADDRNOTAVAIL after an interface change).
+    case failed(domain: String, code: Int, errno: Int32?)
+    /// The system cancelled the listener underneath its owner.
+    case cancelled
+    /// The server socket closed without `stop()` (the NIO listener).
+    case serverChannelClosed
+
+    public var description: String {
+        switch self {
+        case .failed(let domain, let code, let errno):
+            "failed(domain=\(domain) code=\(code)\(errno.map { " errno=\($0)" } ?? ""))"
+        case .cancelled: "cancelled"
+        case .serverChannelClosed: "serverChannelClosed"
+        }
+    }
+}
+
+/// A listener that binds a socket itself (the LAN listeners) and can say why its accept stream
+/// ended, so `SyncHost` can rebind it.
+public protocol SupervisedSyncListener: SyncListener {
+    /// The live port, nil while unbound.
+    var assignedPort: UInt16? { get }
+    /// The port the most recent start bound, kept after the listener dies: the first port a
+    /// rebind tries, and the one the termination log names.
+    var lastBoundPort: UInt16? { get }
+    /// Install, or clear with nil, the observer told why the accept stream ended. Called at most
+    /// once per `start()`, never for a stream `stop()` finished, from any thread.
+    func setTerminationHandler(_ handler: (@Sendable (SyncListenerTermination) -> Void)?)
+}
+
+/// One supervised leaf and how to restart it as the host should see it.
+public struct SupervisedListenerRoute: Sendable {
+    public let leaf: any SupervisedSyncListener
+    /// Start the leaf again and return its accept stream through every wrapper above it (the
+    /// blackout drill filter), but not through a composite, whose merged stream is still open.
+    public let restart: @Sendable () throws -> AsyncStream<any FrameChannel>
+
+    public init(
+        leaf: any SupervisedSyncListener,
+        restart: @escaping @Sendable () throws -> AsyncStream<any FrameChannel>
+    ) {
+        self.leaf = leaf
+        self.restart = restart
+    }
+}
+
+/// A dead listener the host rebound.
+public struct SyncListenerRestart: Sendable, Equatable {
+    /// The port now bound; nil until a Network.framework listener asked for `.any` is ready.
+    public let port: UInt16?
+    public let reason: SyncListenerTermination
+    /// Restart attempts since the listener last stayed up `stableUptime`.
+    public let attempt: Int
+}
+
+public enum SyncListenerSupervisionLogLevel: Sendable {
+    case notice, error
+}
+
+/// How `SyncHost` rebinds a dead listener: 1 s, 2 s, 4 s … capped at 30 s, reset once a rebound
+/// listener stays up 60 s; after 10 failed rebinds in a row it keeps trying at the cap and logs
+/// once a minute. It never gives up while the host runs.
+public struct SyncListenerSupervisionPolicy: Sendable {
+    public var initialBackoff: Duration
+    public var maxBackoff: Duration
+    public var stableUptime: Duration
+    public var persistentFailureThreshold: Int
+    public var persistentLogInterval: Duration
+    public var sleep: @Sendable (Duration) async throws -> Void
+    public var now: @Sendable () -> ContinuousClock.Instant
+    public var log: @Sendable (SyncListenerSupervisionLogLevel, String) -> Void
+
+    public init(
+        initialBackoff: Duration = .seconds(1),
+        maxBackoff: Duration = .seconds(30),
+        stableUptime: Duration = .seconds(60),
+        persistentFailureThreshold: Int = 10,
+        persistentLogInterval: Duration = .seconds(60),
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        /// Nil writes to the `mesh-lifecycle` logger.
+        log: (@Sendable (SyncListenerSupervisionLogLevel, String) -> Void)? = nil
+    ) {
+        self.initialBackoff = initialBackoff
+        self.maxBackoff = maxBackoff
+        self.stableUptime = stableUptime
+        self.persistentFailureThreshold = persistentFailureThreshold
+        self.persistentLogInterval = persistentLogInterval
+        self.sleep = sleep
+        self.now = now
+        self.log = log ?? { level, message in
+            switch level {
+            case .notice: meshLifecycleLog.notice("\(message, privacy: .public)")
+            case .error: meshLifecycleLog.error("\(message, privacy: .public)")
+            }
+        }
+    }
+
+    public static let standard = SyncListenerSupervisionPolicy()
+
+    /// The wait before restart attempt `attempt` (1-based): doubling from `initialBackoff`,
+    /// capped at `maxBackoff`.
+    public func backoff(attempt: Int) -> Duration {
+        let doublings = max(0, min(attempt - 1, 30))
+        return min(initialBackoff * (1 << doublings), maxBackoff)
+    }
+}
+
+/// Listener supervision counters for the footprint line.
+public struct SyncListenerSupervisionSnapshot: Sendable, Equatable {
+    /// Successful rebinds since the host was created.
+    public var restarts: Int
+    /// Supervised listeners down right now, waiting out a backoff.
+    public var recovering: Int
+    /// The longest current run of failed rebinds.
+    public var consecutiveFailures: Int
+    public var lastTermination: SyncListenerTermination?
+    /// The top-level accept stream ended with nothing beneath it to rebind (until the next start).
+    public var acceptStreamDead: Bool
 }

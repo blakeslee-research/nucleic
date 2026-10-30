@@ -395,3 +395,141 @@ import HydrangeaProtocol
         #expect(snapshot.summary.hasSuffix("outboxReservedBytes=7600 outboxesParked=1"))
     }
 }
+
+// MARK: - A peer that is gone (atlas, 2026-10-28)
+
+/// A follower whose connection went while its sink held a frame (a link paused on back-pressure
+/// that never drains): the in-sink frame is cancelled and its bytes released when the peer's last
+/// connection ends, not when (if ever) the sink returns; the footprint line shows the stuck peer.
+extension HydrangeaNodeLanesOutboxTests {
+    @Test func aSinkThatNeverReturnsIsCancelledWhenThePeerIsGone() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 256 * Self.MiB, peerLimit: 64 * Self.MiB,
+            processHeadroom: 16 * Self.MiB, peerHeadroom: 8 * Self.MiB)
+        let owner = try await Owner.make(budget: budget, ringBytes: 8 * Self.MiB)
+        defer { owner.cleanup() }
+        let peer = SyncLanePeer(deviceID: "standby-mac", grantedScope: .control)
+        let account = budget.account(peer: "standby-mac")
+
+        // The link never lets go: the reset sits in the sink, the window fills behind it.
+        let held = HeldSink()
+        await owner.lanes.serve(
+            LaneFollowRequest(subject: Self.subject), from: peer,
+            sink: { frame in await held.pass(frame) })
+        for round in 0..<8 {
+            try owner.write("capture-\(round).bin", Self.blob(round, bytes: 256 * 1024))
+            await owner.scan()
+        }
+        await Self.settle()
+        let stuck = try #require(await owner.lanes.outboxDiagnostics().first)
+        #expect(stuck.pendingFrames == HydrangeaNodeLanes.outboxWindow)
+        #expect(stuck.reservedBytes > 0)
+        #expect(account.reservedBytes == stuck.reservedBytes)
+
+        // The frame in the sink ages on the lanes' clock; past the no-progress deadline the
+        // footprint line names the peer as stalled.
+        owner.clock.advance(by: .seconds(121))
+        let aged = try #require(await owner.lanes.outboxDiagnostics().first)
+        let age = try #require(aged.oldestQueuedAgeMs)
+        #expect(age >= 121_000)
+        let line = HydrangeaQueueDiagnostics.make(outboxes: [aged], connections: [])
+        #expect(line.stalledPeers == 1)
+        #expect(line.peerQueueAges == [.init(peer: "standby-mac", oldestQueuedAgeMs: age, stalled: true)])
+        #expect(line.summary.hasSuffix(" stalledPeers=1 stalled=[standby-mac:\(age)ms]"))
+
+        // Its last connection ends: every queued frame and the one in the sink are cancelled and
+        // their bytes released now, with the sink still holding on.
+        let cancelledBefore = await owner.lanes.stats.outboxFramesCancelled
+        await owner.lanes.peerGone("standby-mac")
+        await Self.settle()
+        #expect(account.reservedBytes == 0)
+        #expect(account.charged == 0)
+        #expect(await owner.lanes.outboxDiagnostics().isEmpty)
+        let cancelled = await owner.lanes.stats.outboxFramesCancelled - cancelledBefore
+        #expect(cancelled == HydrangeaNodeLanes.outboxWindow)
+        #expect(await held.frames.isEmpty)
+
+        // Again, and from the sink-closed path: nothing more to release.
+        await owner.lanes.peerGone("standby-mac")
+        #expect(await owner.lanes.stats.outboxFramesCancelled - cancelledBefore == cancelled)
+
+        // The stale sink returns late: its frame was released once already, and stays released.
+        await held.setOpen()
+        await Self.settle()
+        #expect(await held.frames.count == 1)
+        #expect(account.reservedBytes == 0)
+        #expect(account.charged == 0)
+        #expect(await owner.lanes.outboxDiagnostics().isEmpty)
+
+        // The peer comes back: its next attach opens a fresh outbox, as any attach does.
+        let fresh = HeldSink()
+        await fresh.setOpen()
+        await owner.lanes.serve(
+            LaneFollowRequest(subject: Self.subject), from: peer,
+            sink: { frame in await fresh.pass(frame) })
+        await Self.settle()
+        #expect(await owner.lanes.outboxDiagnostics().count == 1)
+        #expect(await fresh.frames.isEmpty == false)
+    }
+
+    @Test func aPeerGoneForAnotherPeerLeavesThisOneAlone() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 256 * Self.MiB, peerLimit: 64 * Self.MiB,
+            processHeadroom: 16 * Self.MiB, peerHeadroom: 8 * Self.MiB)
+        let owner = try await Owner.make(budget: budget, ringBytes: 8 * Self.MiB)
+        defer { owner.cleanup() }
+        let held = HeldSink()
+        await owner.lanes.serve(
+            LaneFollowRequest(subject: Self.subject),
+            from: SyncLanePeer(deviceID: "standby-mac", grantedScope: .control),
+            sink: { frame in await held.pass(frame) })
+        await Self.settle()
+        let before = try #require(await owner.lanes.outboxDiagnostics().first)
+
+        await owner.lanes.peerGone("someone-else")
+        let after = try #require(await owner.lanes.outboxDiagnostics().first)
+        #expect(after.reservedBytes == before.reservedBytes)
+        #expect(after.oldestQueuedAgeMs != nil)
+        await held.setOpen()
+    }
+
+    @Test func theFootprintLineFlagsAStalledPeerAndLeavesAHealthyLineAlone() {
+        let healthy = HydrangeaQueueDiagnostics.make(
+            outboxes: [
+                HydrangeaLaneOutboxSnapshot(
+                    lane: "root:AAAAAAAA", peer: "fast", pendingFrames: 1, pendingBytes: 500,
+                    oldestQueuedAgeMs: 1_500)
+            ],
+            connections: [
+                ConnectionBacklogSnapshot(
+                    peer: "aa11 (lan)", backlogBytes: 3_000, transport: .lan, device: "aa11",
+                    oldestQueuedAgeMs: 2_000)
+            ])
+        #expect(healthy.stalledPeers == 0)
+        #expect(healthy.peerQueueAges.map(\.peer) == ["aa11", "fast"])
+        #expect(!healthy.summary.contains("stalled"))
+        #expect(healthy.summary.hasSuffix("outboxesParked=0"))
+
+        // One device, a connection backlog past the deadline and a young lane frame: one peer,
+        // at its oldest age.
+        let stuck = HydrangeaQueueDiagnostics.make(
+            outboxes: [
+                HydrangeaLaneOutboxSnapshot(
+                    lane: "root:AAAAAAAA", peer: "atlas", pendingFrames: 4, pendingBytes: 11_000,
+                    oldestQueuedAgeMs: 5_000),
+                HydrangeaLaneOutboxSnapshot(
+                    lane: "root:AAAAAAAA", peer: "fast", pendingFrames: 0, pendingBytes: 0),
+            ],
+            connections: [
+                ConnectionBacklogSnapshot(
+                    peer: "atlas (lan)", backlogBytes: 22_000, bulkPaused: true, transport: .lan,
+                    device: "atlas", oldestQueuedAgeMs: HydrangeaQueueDiagnostics.stalledAfterMs + 1)
+            ])
+        #expect(HydrangeaQueueDiagnostics.stalledAfterMs == 120_000)
+        #expect(stuck.stalledPeers == 1)
+        #expect(stuck.peerQueueAges == [
+            .init(peer: "atlas", oldestQueuedAgeMs: 120_001, stalled: true)
+        ])
+        #expect(stuck.summary.hasSuffix("outboxesParked=0 stalledPeers=1 stalled=[atlas:120001ms]"))
+    }
+}

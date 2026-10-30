@@ -115,6 +115,10 @@ struct SidebarPeerDisconnectGraceTests {
         #expect(host.capabilities != nil)
         #expect(host.availability == .ready)
 
+        // The store's first projection use (the `connect` above) binds this Mac's loopback, and
+        // that bind holds publication until its staged fold lands; `projectionPublish` returns at
+        // once inside the hold. Wait the bind out, so the publish below is the one that lands.
+        _ = await store.projectionLocalBinding()
         await store.projectionPublish()
         #expect(store.projectionRows.filter { $0.hostID == studio }.count == 2)
         #expect(store.projection.updateRequiredEntries.isEmpty)

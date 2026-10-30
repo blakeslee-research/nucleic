@@ -253,7 +253,7 @@ import HydrangeaTestSupport
             (await b.presences()).filter { $0.connected && $0.transport == .lan }
         }
         #expect(connected.first?.deviceID == a.identity.hostID)
-        #expect(dialer.dialed.count >= 4)
+        try #require(dialer.dialed.count >= 4)
         #expect(dialer.dialed[0] == lan)    // normal direct-first attempt fails
         #expect(dialer.dialed[1] == relay)  // Relay remains the fallback session
         #expect(dialer.dialed[2] == lan)    // post-Relay reachability probe
@@ -1875,5 +1875,194 @@ import HydrangeaTestSupport
                 tailnet,
                 relay,
             ])
+    }
+}
+
+// MARK: - Dial failures (atlas 2026-10-28: "Connection refused" was discarded by `try?`)
+
+/// Collects the dial log lines `PeerClient` writes.
+private final class DialLogBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+    func append(_ line: String) { lock.withLock { storage.append(line) } }
+    var lines: [String] { lock.withLock { storage } }
+}
+
+/// Every dial throws the same error.
+private struct FailingPeerDialer: PeerDialer {
+    let error: any Error
+    func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel { throw error }
+}
+
+/// Fails the first dials of one endpoint, then routes to a listener.
+private final class FlakyPeerDialer: PeerDialer, @unchecked Sendable {
+    private let inner = LoopbackPeerDialer()
+    private let lock = NSLock()
+    private var remaining: Int
+    init(failing count: Int) { remaining = count }
+    func route(host: String, to listener: ManualListener) { inner.route(host: host, to: listener) }
+
+    func dial(_ endpoint: PeerEndpoint) async throws -> any FrameChannel {
+        let fail = lock.withLock { () -> Bool in
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return true
+        }
+        if fail {
+            throw PeerDialError.unreachable(
+                "posix(POSIXErrorCode(rawValue: \(ECONNREFUSED)): Connection refused)")
+        }
+        return try await inner.dial(endpoint)
+    }
+}
+
+@Suite struct PeerClientDialFailureTests {
+    private func makeClient(
+        dialer: any PeerDialer, identity: DeviceIdentity = DeviceIdentity(),
+        store: any PairedDeviceStore
+    ) -> PeerClient {
+        PeerClient(
+            identity: identity, store: store, dialer: dialer,
+            config: PeerClient.Config(
+                deviceID: identity.hostID, deviceLabel: "Mac B",
+                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50)))
+    }
+
+    private func pairedStore(
+        hostIdentity: DeviceIdentity, addresses: PeerAddresses?
+    ) async -> InMemoryPairedDeviceStore {
+        let store = InMemoryPairedDeviceStore()
+        await store.upsert(PairedDevice(
+            deviceID: hostIdentity.hostID, label: "Mac A",
+            staticPublicKey: hostIdentity.staticPublicKey, scope: .control, pairedAt: Date(),
+            kind: .mac, capabilities: .hostAndAgents, addresses: addresses))
+        return store
+    }
+
+    @Test func classifiesARefusedConnectionByErrnoAndByText() {
+        let byErrno = PeerDialFailure.classify(
+            NSError(domain: NSPOSIXErrorDomain, code: Int(ECONNREFUSED)))
+        #expect(byErrno.reason == .refused)
+        #expect(byErrno.errnoCode == ECONNREFUSED)
+        #expect(byErrno.errorDomain == NSPOSIXErrorDomain)
+
+        // The production dialers wrap the transport error's description.
+        let wrapped = PeerDialFailure.classify(PeerDialError.unreachable(
+            "posix(POSIXErrorCode(rawValue: \(ECONNREFUSED)): Connection refused)"))
+        #expect(wrapped.reason == .refused)
+        #expect(wrapped.errnoCode == ECONNREFUSED)
+
+        let textOnly = PeerDialFailure.classify(PeerDialError.unreachable("connection refused"))
+        #expect(textOnly.reason == .refused)
+        #expect(textOnly.errnoCode == nil)
+
+        #expect(PeerDialFailure.classify(PeerDialError.timedOut).reason == .timedOut)
+        #expect(PeerDialFailure.classify(PeerDialError.unreachable("No route to host")).reason
+            == .unreachable)
+        #expect(PeerDialFailure.classify(PeerDialError.unreachable("scripted")).reason == .other)
+    }
+
+    @Test func anEndpointDescriptionNeverCarriesTheRelayToken() {
+        let relay = PeerEndpoint.relay(baseURLString: nil, membershipToken: "s3cret-token")
+        #expect(relay.dialDescription == "relay")
+        #expect(PeerEndpoint.lan(host: "192.168.1.5", port: 43763).dialDescription
+            == "lan 192.168.1.5:43763")
+    }
+
+    @Test func theDialLogLimiterAllowsFivePerMinuteAndReportsTheSuppressedCount() {
+        var limiter = PeerDialLogLimiter()
+        let t0 = ContinuousClock.now
+        for second in 0..<5 {
+            #expect(limiter.admit(at: t0.advanced(by: .seconds(second))) == 0)
+        }
+        for second in 5..<8 {
+            #expect(limiter.admit(at: t0.advanced(by: .seconds(second))) == nil)
+        }
+        #expect(limiter.suppressed == 3)
+        // The window lapses 60 s after its first line; the next line says what was skipped.
+        #expect(limiter.admit(at: t0.advanced(by: .seconds(60))) == 3)
+        #expect(limiter.suppressed == 0)
+        #expect(limiter.admit(at: t0.advanced(by: .seconds(61))) == 0)
+    }
+
+    @Test func aRefusedPeerPublishesItsLastDialErrorAndLogsAtMostFivePerWindow() async throws {
+        let host = DeviceIdentity()
+        let store = await pairedStore(
+            hostIdentity: host, addresses: PeerAddresses(lanHint: "192.168.1.5:43763"))
+        let refusal = PeerDialError.unreachable(
+            "posix(POSIXErrorCode(rawValue: \(ECONNREFUSED)): Connection refused)")
+        let b = makeClient(dialer: FailingPeerDialer(error: refusal), store: store)
+        let log = DialLogBox()
+        await b.setDialLog { log.append($0) }
+        _ = await b.start()
+
+        let failures = await poll(timeout: .seconds(10)) {
+            (await b.presences()).compactMap(\.dialFailure).filter { $0.attempts >= 9 }
+        }
+        let failure = try #require(failures.first)
+        #expect(failure.reason == .refused)
+        #expect(failure.endpoint == "lan 192.168.1.5:43763")
+        #expect(failure.errnoCode == ECONNREFUSED)
+        let presence = try #require(await b.presences().first { $0.deviceID == host.hostID })
+        #expect(!presence.connected)
+
+        // Nine-plus attempts, five lines: the rest are counted, not written.
+        let lines = log.lines
+        #expect(lines.count == 5)
+        #expect(lines[0].contains("dial failed via lan 192.168.1.5:43763: connection refused"))
+        #expect(lines[0].contains("errno \(ECONNREFUSED)"))
+        #expect(lines[0].contains("[attempt 1]"))
+
+        // The published failure is the run's identity: a later attempt is not a different value.
+        let later = try #require(await b.presences().compactMap(\.dialFailure).first)
+        #expect(later == failure)
+        #expect(later.firstFailureAt == failure.firstFailureAt)
+        await b.stop()
+    }
+
+    @Test func aPeerWithNoKnownAddressPublishesNoAddress() async throws {
+        let store = await pairedStore(hostIdentity: DeviceIdentity(), addresses: nil)
+        let b = makeClient(dialer: FailingPeerDialer(error: PeerDialError.timedOut), store: store)
+        let log = DialLogBox()
+        await b.setDialLog { log.append($0) }
+        _ = await b.start()
+
+        let failures = await poll { (await b.presences()).compactMap(\.dialFailure) }
+        #expect(failures.first?.reason == .noAddress)
+        #expect(failures.first?.endpoint == nil)
+        #expect(log.lines.first?.contains("no address") == true)
+        await b.stop()
+    }
+
+    @Test func aPeerThatComesBackLogsOneReconnectLineAndClearsTheFailure() async throws {
+        let bridge = FakeSyncBridge(localAddresses: nil)
+        let hostIdentity = DeviceIdentity()
+        let hostStore = InMemoryPairedDeviceStore()
+        let listener = ManualListener()
+        let host = SyncHost(
+            identity: hostIdentity, bridge: bridge, store: hostStore, dedupGrace: .milliseconds(50))
+        try await host.start(listener: listener)
+        let bIdentity = DeviceIdentity()
+        await hostStore.upsert(PairedDevice(
+            deviceID: bIdentity.hostID, label: "Mac B", staticPublicKey: bIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let bStore = await pairedStore(
+            hostIdentity: hostIdentity, addresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let dialer = FlakyPeerDialer(failing: 3)
+        dialer.route(host: "mac-a.local", to: listener)
+        let b = makeClient(dialer: dialer, identity: bIdentity, store: bStore)
+        let log = DialLogBox()
+        await b.setDialLog { log.append($0) }
+        _ = await b.start()
+
+        let connected = await poll { (await b.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == hostIdentity.hostID)
+        #expect(connected.first?.dialFailure == nil)
+        let lines = log.lines
+        #expect(lines.count == 4)
+        #expect(lines.prefix(3).allSatisfy { $0.contains("dial failed via lan mac-a.local:41000") })
+        #expect(lines[3].contains("reconnected after 3 attempts"))
+        await b.stop()
+        await host.stop()
     }
 }

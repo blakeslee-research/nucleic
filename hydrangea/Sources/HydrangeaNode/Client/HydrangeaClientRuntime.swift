@@ -210,6 +210,7 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func start() async throws -> AsyncStream<[PeerClient.PeerPresence]>
     func stop() async
     func presences() async -> [PeerClient.PeerPresence]
+    func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection
     func reconcile() async
     func pair(with code: String) async throws -> PeerClient.PeerPresence
     func pushRoster(_ push: MeshRosterPush) async
@@ -295,6 +296,13 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
+}
+
+extension HydrangeaPeerClientRuntime {
+    /// Runtimes that cannot say why an acquire went unanswered (test fixtures) report no peer.
+    func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection {
+        .unknownPeer
+    }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -399,6 +407,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     func start() async throws -> AsyncStream<[PeerClient.PeerPresence]> { await client.start() }
     func stop() async { await client.stop() }
     func presences() async -> [PeerClient.PeerPresence] { await client.presences() }
+    func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection {
+        await client.lockAuthorityConnection(to: deviceID)
+    }
     func reconcile() async { await client.reconcile() }
     func pair(with code: String) async throws -> PeerClient.PeerPresence {
         try await client.pair(with: code)

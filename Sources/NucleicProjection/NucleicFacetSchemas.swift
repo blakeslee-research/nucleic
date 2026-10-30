@@ -262,6 +262,51 @@ public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
     /// their own at `releasesAtMs`; until then the card names the Mac and offers a take-over.
     /// Absent from owners that predate it.
     public let unreachableHolders: [UnreachableHolder]?
+    /// Set while the chat is waiting on a lock authority it cannot reach (the wait is on the
+    /// authority, not on a holder). Absent from owners that predate it, and when the wait is the
+    /// ordinary queue.
+    public let authorityWait: AuthorityWait?
+
+    /// A wait on an unreachable lock authority: who, since when, how many tries, and why not.
+    public struct AuthorityWait: Sendable, Codable, Equatable {
+        /// The authority's display name.
+        public let hostLabel: String
+        public let hostID: String
+        /// When the wait began, in milliseconds since 1970; the card derives elapsed time from it.
+        public let sinceMs: Int64
+        public let attempts: Int
+        /// The last failure, e.g. "dial refused (192.168.1.4:43763)"; absent before the first.
+        public let lastError: String?
+        /// The bound has passed with no answer: the card offers "Keep waiting" / "Cancel". Without
+        /// a choice the wait just continues.
+        public let decisionDue: Bool
+
+        public init(
+            hostLabel: String, hostID: String, sinceMs: Int64, attempts: Int,
+            lastError: String? = nil, decisionDue: Bool = false
+        ) {
+            self.hostLabel = hostLabel
+            self.hostID = hostID
+            self.sinceMs = sinceMs
+            self.attempts = attempts
+            self.lastError = lastError
+            self.decisionDue = decisionDue
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case hostLabel, hostID, sinceMs, attempts, lastError, decisionDue
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            hostID = try container.decode(String.self, forKey: .hostID)
+            hostLabel = container.decodeLenient(String.self, forKey: .hostLabel) ?? hostID
+            sinceMs = container.decodeLenient(Int64.self, forKey: .sinceMs) ?? 0
+            attempts = container.decodeLenient(Int.self, forKey: .attempts) ?? 0
+            lastError = container.decodeLenient(String.self, forKey: .lastError)
+            decisionDue = container.decodeLenient(Bool.self, forKey: .decisionDue) ?? false
+        }
+    }
 
     public struct UnreachableHolder: Sendable, Codable, Equatable {
         public let sessionID: String
@@ -284,17 +329,18 @@ public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
 
     public init(
         files: [String], holders: [String], sinceMs: Int64, deadlocked: Bool? = nil,
-        unreachableHolders: [UnreachableHolder]? = nil
+        unreachableHolders: [UnreachableHolder]? = nil, authorityWait: AuthorityWait? = nil
     ) {
         self.files = files
         self.holders = holders
         self.sinceMs = sinceMs
         self.deadlocked = deadlocked
         self.unreachableHolders = unreachableHolders
+        self.authorityWait = authorityWait
     }
 
     private enum CodingKeys: String, CodingKey {
-        case files, holders, sinceMs, deadlocked, unreachableHolders
+        case files, holders, sinceMs, deadlocked, unreachableHolders, authorityWait
     }
 
     public init(from decoder: Decoder) throws {
@@ -305,6 +351,7 @@ public struct NucleicLockWaitFacet: Sendable, Codable, Equatable {
         deadlocked = container.decodeLenient(Bool.self, forKey: .deadlocked)
         unreachableHolders = container.decodeLenient(
             [UnreachableHolder].self, forKey: .unreachableHolders)
+        authorityWait = container.decodeLenient(AuthorityWait.self, forKey: .authorityWait)
     }
 }
 

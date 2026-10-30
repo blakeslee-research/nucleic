@@ -132,22 +132,22 @@ struct ContainerNamingGoldenTests {
         let store = try #require(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         await ContainerServiceSettings.withDefaults(store) {
-            #expect(NucleicWorkspaceProvisioner.seedRecipe == 6)
-            #expect(NucleicWorkspaceProvisioner.seedRecipeStamp == "6")
+            #expect(NucleicWorkspaceProvisioner.seedRecipe == 7)
+            #expect(NucleicWorkspaceProvisioner.seedRecipeStamp == "7")
             let spec = ContainerSpec(
                 name: "nucleic-abcdef12", image: "img", mounts: [], workdir: "/w", env: [:],
                 idleTimeout: 60, agentHomeStaging: "/s", agentHomeWritable: "/h",
                 installGitInterceptor: true, runAsUID: 502, runAsGID: 20)
             let seed = NucleicWorkspaceProvisioner().seed(for: spec)
-            #expect(seed.recipe == "6")
+            #expect(seed.recipe == "7")
             #expect(seed.script.hasPrefix("git config --system --add safe.directory '*' 2>/dev/null || true; "))
             #expect(seed.script.contains(
                 "echo \"nucleic:x:502:20:Nucleic Agent:/tmp:$s\" >> /etc/passwd 2>/dev/null; } || true"))
             #expect(seed.script.contains(" | base64 -d > /usr/local/bin/git && chmod 0755 /usr/local/bin/git"))
             #expect(seed.script.contains(" | base64 -d > /usr/local/bin/gh && chmod 0755 /usr/local/bin/gh"))
             store.set(true, forKey: ContainerServiceSettings.legacyShellKey)
-            #expect(NucleicWorkspaceProvisioner.seedRecipeStamp == "6+legacyShell")
-            #expect(NucleicWorkspaceProvisioner().seed(for: spec).recipe == "6+legacyShell")
+            #expect(NucleicWorkspaceProvisioner.seedRecipeStamp == "7+legacyShell")
+            #expect(NucleicWorkspaceProvisioner().seed(for: spec).recipe == "7+legacyShell")
         }
     }
 

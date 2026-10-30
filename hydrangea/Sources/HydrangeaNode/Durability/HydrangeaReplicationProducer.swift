@@ -371,20 +371,26 @@ extension HydrangeaNode {
     }
 
     func stopDurabilityProducer() async {
-        await durabilityRuntimeBox.beginStoppingProduction()
+        // Everything this shutdown stops is taken in its first turn, before anything awaits: the
+        // epoch, the ingress, the producer and the announcement pump. A start that lands during
+        // the awaits below (a restart overlapping a parked shutdown) gets a producer and pump of
+        // its own, and this shutdown never touches them.
         activeDurabilityProducerGenerationID = nil
         durabilityAnnouncementIngress.invalidate()
-
         let producer = durabilityProducerTask
         durabilityProducerTask = nil
+        let pump = durabilityAnnouncementPumpTask
+        durabilityAnnouncementPumpTask = nil
+        await durabilityRuntimeBox.beginStoppingProduction()
+
         producer?.cancel()
         await producer?.value
         await durabilityRuntimeBox.drainProducingOperations()
 
-        let pump = durabilityAnnouncementPumpTask
-        durabilityAnnouncementPumpTask = nil
         pump?.cancel()
         await pump?.value
+        // A producer started meanwhile owns the announcements and the diagnostics now.
+        guard activeDurabilityProducerGenerationID == nil else { return }
         pendingDurabilityAnnouncements.removeAll()
         handledDurabilityAnnouncements.removeAll()
         await publishDurabilityDiagnostics(

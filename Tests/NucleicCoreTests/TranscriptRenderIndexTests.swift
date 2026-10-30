@@ -1202,4 +1202,132 @@ import HydrangeaCore
     #expect(Outcome.flagDisabled.description == "flagDisabled")
     #expect(Outcome.rejected(reason: "y").description == "rejected(y)")
   }
+
+  // MARK: - A known-bad sidecar is neither re-read nor re-logged
+
+  /// A running chat re-asks for its seed on every refresh. A persistent bad outcome says so once
+  /// per chat; a changed outcome (and a return to a prior one) is news again.
+  @Test func aPersistentBadOutcomeIsLoggedOncePerSession() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let good = try Data(contentsOf: settledURL)
+    let session = "seed-log-\(UUID().uuidString)"
+    let other = "seed-log-other-\(UUID().uuidString)"
+
+    try Data("not a header\n".utf8).write(to: settledURL)
+    var logged: [Bool] = []
+    for _ in 0..<6 {
+      let load = reader.loadSettledSeed(coveredBy: events)
+      guard case .invalid(let reason) = load.outcome else {
+        Issue.record("expected invalid, got \(load.outcome)")
+        return
+      }
+      #expect(reason.contains("corrupt"))
+      logged.append(
+        TranscriptRenderIndex.logSeedOutcome(load.outcome, session: session, source: "live"))
+    }
+    #expect(logged == [true, false, false, false, false, false])
+    // The key is the chat: another chat with the same outcome is its own first line.
+    #expect(
+      TranscriptRenderIndex.logSeedOutcome(
+        .invalid(reason: "corrupt: invalid settled-history header"), session: other,
+        source: "live"))
+
+    // A repaired sidecar is a different outcome …
+    try good.write(to: settledURL)
+    let repaired = reader.loadSettledSeed(coveredBy: events)
+    #expect(repaired.history != nil)
+    #expect(TranscriptRenderIndex.logSeedOutcome(repaired.outcome, session: session, source: "live"))
+    #expect(!TranscriptRenderIndex.logSeedOutcome(repaired.outcome, session: session, source: "preview"))
+    // … and damage after it is news again.
+    try Data("not a header\n".utf8).write(to: settledURL)
+    let again = reader.loadSettledSeed(coveredBy: events)
+    #expect(TranscriptRenderIndex.logSeedOutcome(again.outcome, session: session, source: "live"))
+  }
+
+  /// The second ask is answered from memory — it does not read the files again — until one of
+  /// them changes. (An empty history reads as `missing` on any fresh read, so getting `invalid`
+  /// back for it can only be the remembered outcome.)
+  @Test func aSidecarFoundInvalidIsAnsweredFromMemoryUntilItChanges() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let reader = TranscriptRenderIndex.Reader(transcriptURL: url)
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let good = try Data(contentsOf: settledURL)
+    try Data("not a header\n".utf8).write(to: settledURL)
+
+    let first = reader.loadSettledSeed(coveredBy: events)
+    #expect(TranscriptRenderIndex.isDamagedSeed(first.outcome))
+    #expect(reader.loadSettledSeed(coveredBy: []).outcome == first.outcome)
+
+    try good.write(to: settledURL)
+    #expect(reader.loadSettledSeed(coveredBy: []).outcome == .missing)
+    #expect(reader.loadSettledSeed(coveredBy: events).history != nil)
+
+    // Deleting the damaged file is a change too.
+    try Data("not a header\n".utf8).write(to: settledURL)
+    #expect(TranscriptRenderIndex.isDamagedSeed(reader.loadSettledSeed(coveredBy: events).outcome))
+    try TranscriptRenderIndex.invalidateSettledHistory(for: url)
+    #expect(reader.loadSettledSeed(coveredBy: events).outcome == .missing)
+  }
+
+  private func fileNumber(_ url: URL) throws -> UInt {
+    let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+    return try #require((attributes[.systemFileNumber] as? NSNumber)?.uintValue)
+  }
+
+  /// Only damage is rebuilt at hydration. A sidecar that is merely partial (the canonical file
+  /// ran ahead of the index snapshot; a later chunk is still being written), has nothing to seed
+  /// from (missing), or is valid but not for this in-memory history (rejected) is left exactly as
+  /// it is: the first three are a live writer's business, the last is a cache miss.
+  @Test func aMerelyPartialMissingOrRejectedSidecarIsNotRebuilt() async throws {
+    let (url, header) = fixture()
+    defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    let events = try await writeSettledTranscript(to: url, header: header)
+    let settledURL = TranscriptRenderIndex.settledHistoryURL(for: url)
+    let indexURL = TranscriptRenderIndex.url(for: url)
+    func untouched(_ events: [AgentEvent], expecting: (TranscriptRenderIndex.SettledSeedOutcome) -> Bool)
+      throws
+    {
+      let settledBytes = try? Data(contentsOf: settledURL)
+      let settledNumber = try? fileNumber(settledURL)
+      let indexNumber = try fileNumber(indexURL)
+      let preparation = TranscriptRenderIndex.prepareSidecarsForAppender(
+        transcriptURL: url, events: events, session: "keep-\(UUID().uuidString)")
+      #expect(!preparation.rebuilt)
+      #expect(expecting(preparation.outcome), "unexpected \(preparation.outcome)")
+      #expect((try? Data(contentsOf: settledURL)) == settledBytes)
+      #expect((try? fileNumber(settledURL)) == settledNumber)
+      #expect(try fileNumber(indexURL) == indexNumber)
+    }
+
+    // Rejected: an in-memory history that stops inside the first chunk.
+    try untouched(events.filter { $0.seq < 2 }) {
+      if case .rejected = $0 { true } else { false }
+    }
+
+    // Partial: the canonical file ran ahead of the index snapshot.
+    let handle = try FileHandle(forWritingTo: url)
+    try handle.seekToEnd()
+    try handle.write(contentsOf: Data("\n".utf8))
+    try handle.close()
+    try untouched(events) {
+      if case .used(_, let partial?) = $0 { partial == TranscriptRenderIndex.partialCanonicalGrewReason } else { false }
+    }
+
+    // Partial: a trailing chunk the writer is still appending.
+    let data = try Data(contentsOf: settledURL)
+    try (data + Data("{\"lowerSequence\":".utf8)).write(to: settledURL)
+    try untouched(events) {
+      if case .used(_, let partial?) = $0 { partial.contains(TranscriptRenderIndex.partialChunkInFlightReason) } else { false }
+    }
+
+    // Missing: nothing to repair.
+    try TranscriptRenderIndex.invalidateSettledHistory(for: url)
+    try untouched(events) { $0 == .missing }
+  }
 }

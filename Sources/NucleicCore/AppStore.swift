@@ -32,16 +32,22 @@ private func logCastError(_ message: @autoclosure () -> String) {
 public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
     private let store: any SessionMetadataStore
     private let didActivate: (@Sendable (SessionID, String?) async throws -> Void)?
+    /// Runs the activation insert and `didActivate` as one body on the session-attribution lane.
+    private let serializeActivation:
+        (@Sendable (@Sendable () async throws -> Void) async throws -> Void)?
     public init(_ store: any SessionMetadataStore) {
         self.store = store
         self.didActivate = nil
+        self.serializeActivation = nil
     }
     init(
         _ store: any SessionMetadataStore,
-        didActivate: @escaping @Sendable (SessionID, String?) async throws -> Void
+        serializeActivation: @escaping @Sendable (@Sendable () async throws -> Void) async throws -> Void,
+        didActivate: (@Sendable (SessionID, String?) async throws -> Void)? = nil
     ) {
         self.store = store
         self.didActivate = didActivate
+        self.serializeActivation = serializeActivation
     }
     public func beginTransfer(_ lock: SessionTransferLock) async throws { try await store.beginTransfer(lock) }
     public func updateTransferState(
@@ -51,10 +57,19 @@ public struct SessionMetadataTransferPersistence: HydrangeaTransferPersistence {
         try await store.tombstoneSource(request)
     }
     public func activateDestination(_ activation: TransferDestinationActivation) async throws {
-        try await store.activateDestination(activation)
-        try await didActivate?(
-            activation.manifest.record.sessionID,
-            activation.manifest.record.hydrangeaOriginDeviceID)
+        let store = store
+        let didActivate = didActivate
+        let activate: @Sendable () async throws -> Void = {
+            try await store.activateDestination(activation)
+            try await didActivate?(
+                activation.manifest.record.sessionID,
+                activation.manifest.record.hydrangeaOriginDeviceID)
+        }
+        if let serializeActivation {
+            try await serializeActivation(activate)
+        } else {
+            try await activate()
+        }
     }
     public func clearTransfer(transferID: String) async throws {
         try await store.clearTransfer(transferID: transferID)
@@ -2356,6 +2371,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// commit points. Public read-only so the Settings toggle can show the in-flight start
     /// as ON instead of snapping back for the whole login window.
     public internal(set) var syncStartInFlight = false
+    /// Why remote access is off while it is still wanted (a persistence gate failed and the node
+    /// is retrying, the node stopped on its own, or `startSyncServer` bailed out). Nil while
+    /// running, starting, or off by choice. Set by the node snapshot fold and `startSyncServer`.
+    public internal(set) var hydrangeaMeshOffState: HydrangeaMeshOffState?
     var syncStopRequested = false
     /// The active pairing QR string to render (nil unless an "Add iPhone" window is open).
     public internal(set) var pairingQR: String?
@@ -2626,6 +2645,57 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     @ObservationIgnored var sidebarPresentationTrackingArmed = false
     @ObservationIgnored var sidebarPresentationLastRefreshAt: ContinuousClock.Instant?
     @ObservationIgnored var sidebarPresentationTrailingRefresh: Task<Void, Never>?
+
+    /// What the detail view and its panels draw or act on for the OPEN chat, as a comparable value
+    /// (see `AppStore+OpenSessionPresentation.swift`) — the detail view's counterpart of
+    /// `sidebarPresentation`, with the same rule: derived when a fold is published, assigned only
+    /// when it differs, and free of every field that moves per transcript event. Views read this
+    /// instead of `openProjection`, which reads the whole `projection`.
+    ///
+    /// Hand-rolled accessors for the reason `sidebarPresentation` has them, plus one: the getter
+    /// refuses a snapshot of a chat that is no longer open (the re-derivation that follows a
+    /// selection change is a main-actor hop behind it) and derives the right one instead, untracked.
+    /// Reading `openSessionID` / `openHostID` to check is also what makes every reader follow a
+    /// selection change.
+    public internal(set) var openSessionPresentation: OpenSessionPresentation {
+        get {
+            if !openSessionPresentationDerived { deriveInitialOpenSessionPresentation() }
+            access(keyPath: \.openSessionPresentation)
+            let stored = openSessionPresentationStorage
+            if stored.isFor(sessionID: openSessionID, remoteHostID: openHostID) { return stored }
+            return deriveOpenSessionPresentationUntracked().presentation
+        }
+        set {
+            withMutation(keyPath: \.openSessionPresentation) {
+                openSessionPresentationStorage = newValue
+            }
+        }
+    }
+    @ObservationIgnored var openSessionPresentationStorage: OpenSessionPresentation = .empty
+    /// The open chat's whole worker tree, for the Workers panel (which draws a worker's
+    /// `updatedAt`, so unlike `openSessionPresentation` it follows a worker streaming). Same
+    /// accessors and the same identity check.
+    public internal(set) var openSessionWorkers: OpenSessionWorkers {
+        get {
+            if !openSessionPresentationDerived { deriveInitialOpenSessionPresentation() }
+            access(keyPath: \.openSessionWorkers)
+            let stored = openSessionWorkersStorage
+            if stored.isFor(sessionID: openSessionID, remoteHostID: openHostID) { return stored }
+            return deriveOpenSessionPresentationUntracked().workers
+        }
+        set {
+            withMutation(keyPath: \.openSessionWorkers) { openSessionWorkersStorage = newValue }
+        }
+    }
+    @ObservationIgnored var openSessionWorkersStorage: OpenSessionWorkers = .empty
+    /// Whether either value above has been derived at least once.
+    @ObservationIgnored var openSessionPresentationDerived = false
+    /// Assignments performed. A fold that only moves the open chat's `lastSeq` leaves them where
+    /// they were; tests pin that against `projectionFoldCount`.
+    @ObservationIgnored var openSessionPresentationAssignments = 0
+    @ObservationIgnored var openSessionWorkersAssignments = 0
+    /// Whether a one-shot observation of `openSessionID` / `openHostID` is live.
+    @ObservationIgnored var openSessionPresentationTrackingArmed = false
 
     /// The open chat's folded transcript, or `nil` when nothing is open. Fed incrementally from
     /// the content store for local and remote chats alike. Same hand-rolled accessors as
@@ -3031,10 +3101,49 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             public let since: Date
             public let releasesAt: Date
         }
+        /// A wait on a lock authority this host cannot reach (§17.3) — no holder to name, the
+        /// authority itself is the thing being waited on. `since` is when the wait began.
+        public struct AuthorityWait: Sendable, Equatable {
+            public let hostLabel: String
+            public let hostID: String
+            public let attempts: Int
+            public let lastError: String?
+            /// The bound has passed with no answer: the card offers Keep waiting / Cancel.
+            public let decisionDue: Bool
+        }
         public let files: [String]
         public let holders: [Holder]
         public let since: Date
+        public var authorityWait: AuthorityWait?
+
+        init(files: [String], holders: [Holder], since: Date, authorityWait: AuthorityWait? = nil) {
+            self.files = files
+            self.holders = holders
+            self.since = since
+            self.authorityWait = authorityWait
+        }
     }
+    /// The user's answer to a wait on an unreachable lock authority (see
+    /// ``AppStore/resolveLockAuthorityWait(sessionID:_:)``).
+    public enum LockAuthorityDecision: Sendable, Equatable {
+        /// Reset the bound and keep retrying.
+        case keepWaiting
+        /// End the wait; the edit fails with a typed error and nothing is locked.
+        case cancel
+    }
+    /// Pending answers, consumed by the `proxyArbitrate` loop that owns the wait.
+    @ObservationIgnored var lockAuthorityDecisions: [SessionID: LockAuthorityDecision] = [:]
+    /// A scripted stand-in for the mesh reads and the 3 s retry pause of `proxyArbitrate`, so a
+    /// test can drive an authority wait without a node. Nil in the app.
+    struct LockAuthorityWire {
+        var acquire:
+            @MainActor (_ authority: String, _ paths: [String], _ onQueued: @escaping @Sendable () -> Void)
+                async -> HydrangeaLockDecisionMsg.Outcome?
+        var connection: @MainActor (_ authority: String) async -> PeerClient.LockAuthorityConnection
+        var currentAuthority: @MainActor () async -> String?
+        var pause: @MainActor () async -> Void
+    }
+    @ObservationIgnored var lockAuthorityWire: LockAuthorityWire?
     /// Published on each chat's `com.nucleic.session` facet (`lockWait`) so a peer shows the same
     /// contention card; a change republishes the chats whose wait changed.
     public private(set) var lockWaits: [SessionID: LockWaitInfo] = [:] {
@@ -3142,6 +3251,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public private(set) var containerDownload: ContainerDownloadProgress?
     /// True while Nucleic is driving a Claude browser sign-in.
     public private(set) var claudeLoginInProgress = false
+    /// Why Claude needs a sign-in right now, else nil: the broker's latched-and-expired credential
+    /// (a refresh token the endpoint rejected, with no newer one mirrored in) or the reason the
+    /// last session start had no login. Folds into the `agentAuthStatus` push, so the Claude row
+    /// reads signed out and the "Log in" / "Sign in" affordance appears; cleared by a sign-in or a
+    /// newer credential. See ``refreshClaudeLoginNeeded()``.
+    public private(set) var claudeLoginNeeded: String?
     /// True while Nucleic is driving a Codex (ChatGPT) browser sign-in.
     public private(set) var codexLoginInProgress = false
     /// True while Nucleic is driving a Grok (x.ai) browser sign-in.
@@ -4503,6 +4618,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     // MARK: - Claude authentication
 
+    /// Re-ask the broker whether Claude needs a sign-in and publish the answer as
+    /// ``claudeLoginNeeded``; on a change, push the new auth state to connected devices so their
+    /// Claude row flips with this Mac's. Called when the broker nudges (latch set or released, a
+    /// session start reporting sign-in) and from each credential sweep, which is also what notices
+    /// a latched credential's access token expiring.
+    func refreshClaudeLoginNeeded() async {
+        let message = await claudeCredentialBroker?.loginNeededMessage()
+        guard message != claudeLoginNeeded else { return }
+        claudeLoginNeeded = message
+        await rebroadcastAgentAuthStatus()
+    }
+
     /// Sign in to Claude through Nucleic's own OAuth flow (PKCE + loopback redirect capture). The
     /// browser stays Anthropic-owned; Nucleic owns the exchange, persistence, progress, and errors —
     /// no external terminal or `claude` CLI login. The stored credential feeds the Hydrangea mesh.
@@ -4514,6 +4641,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         claudeLoginInProgress = true
         defer { claudeLoginInProgress = false }
+        let loginNeededBefore = claudeLoginNeeded
 
         await noteToOpenSession("Opening Claude sign-in in your browser…", icon: "key.fill")
         switch await claudeCredentialBroker.loginInteractively() {
@@ -4537,7 +4665,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             await noteToOpenSession(
                 "Claude sign-in complete — retry your message to continue.", icon: "checkmark.seal.fill")
-            await rebroadcastAgentAuthStatus()
+            // Clearing a standing sign-in message already pushes the new auth state (here or from
+            // the broker's nudge); only push when it didn't, so the login is broadcast once.
+            await refreshClaudeLoginNeeded()
+            if claudeLoginNeeded == loginNeededBefore {
+                await rebroadcastAgentAuthStatus()
+            }
             providerCredentialEstablished(.claudeOAuth)
         case .failed(let message):
             lastError = message
@@ -5866,6 +5999,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             else { return nil }
             writer = readOnly
         } else {
+            // Sequencing: this is the one moment no sidecar appender exists for the session. The
+            // writer below opens the render-index and settled appenders, which pin the files they
+            // open and extend them for the life of the controller; a rebuild after that would
+            // swap a file under them (the settled appender then detaches for good), and the
+            // dashboard repair is exempt for the same reason. So a damaged settled sidecar is
+            // repaired here, synchronously, before they open — and never again from a later
+            // refresh (`reloadOpen` only reads and reports it). A missing, merely partial or
+            // rejected sidecar is not damage and is left alone.
+            TranscriptRenderIndex.prepareSidecarsForAppender(
+                transcriptURL: url, events: events, session: session.id.rawValue)
             guard let owned = try? TranscriptWriter.appOwned(
                 appendingTo: url, lastSeq: lastSeq, initialHistory: events)
             else { return nil }  // transcript file gone — skip (reconcile would clean it up)
@@ -7773,9 +7916,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // holds the project's store back from eviction (`storageInventory`) until its
             // tombstones are down, so peers get them before this Mac lets the project go.
             let retirement = hydrangeaRetirement(for: session, in: project)
-            let rowDeleted =
-                (try? await database.deleteSession(id: session.id, retiring: retirement)) != nil
-            try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+            // The row goes first, then the node document drops the attribution. Removing it while
+            // the row still exists makes the legacy adapter adopt the row's attribution column
+            // straight back into the document, which then names a deleted session. With the row
+            // gone the reconciliation has nothing to adopt. Both steps run on the attribution lane
+            // so no reconciliation can snapshot the row and find it gone at read-back, and no
+            // concurrent `setSessionAttribution` interleaves. A failed removal is harmless: the
+            // adapter drops rows whose session is gone on the next reconcile.
+            let rowDeleted = await withSessionAttributionLane {
+                let deleted = (try? await database.deleteSession(id: session.id, retiring: retirement)) != nil
+                try? await hydrangeaNode?.removeSessionAttribution(sessionID: session.id)
+                return deleted
+            }
             // This cascade deliberately doesn't route through `deleteSession`, so it needs its
             // own retire or a deleted project leaks every chat's anchor refs. Aimed at the
             // project root — `discard` above just removed the checkout, and the earlier spelling
@@ -11026,22 +11178,43 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// Returns nil when `authority` stopped being the authority mid-wait (§17.3 succession) — the
     /// caller re-resolves rather than this function guessing at the replacement.
-    private func proxyArbitrate(
+    func proxyArbitrate(
         sessionID: SessionID, controller: SessionController, projectUUID: UUID,
         domain: LockDomain, files: [String], authority: String,
         requesterID: SessionID, requester: SessionController, toolUseID: String?
     ) async -> ArbitrationOutcome? {
         // The "Waiting for the lock authority…" activity line, while one is open.
         var unreachableActivityID: String?
+        // The open wait on an unreachable authority: attempts, last cause, throttles, the bound at
+        // which the user is offered a choice. Nil while the authority answers.
+        var unreachableWait: LockAuthorityWaitTracker?
+        var lastPublishedAt: Date?
+        var publishedDecisionDue = false
         defer {
             sessionsWaitingForAccess.remove(sessionID)
             lockWaits[sessionID] = nil
+            lockAuthorityDecisions[sessionID] = nil
+        }
+        /// Close the unreachable episode with its one-line summary, settling the live line.
+        func endUnreachableWait(_ end: LockAuthorityWaitTracker.End) async {
+            guard let episode = unreachableWait else { return }
+            unreachableWait = nil
+            let activityID = unreachableActivityID
+            unreachableActivityID = nil
+            let cancelled = end == .cancelledByUser || end == .sessionEnded
+            await controller.note(
+                episode.summary(end, at: now()),
+                icon: cancelled ? "xmark.circle" : "checkmark.circle",
+                activity: activityID.map { NoteActivity(id: $0, phase: .finished) })
         }
         while true {
             // A dead session stops asking; the authority's own reap/lifecycle paths clear its
             // remote record (its wire waiter, if parked, resolves when this connection drops).
-            if await lockWaiterIsDead(sessionID) { return ArbitrationOutcome(.cancelled) }
-            let outcome = await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
+            if await lockWaiterIsDead(sessionID) {
+                await endUnreachableWait(.sessionEnded)
+                return ArbitrationOutcome(.cancelled)
+            }
+            let outcome = await lockAuthorityAcquire(
                 projectUUID: projectUUID, domainRef: domain.ref,
                 sessionID: sessionID.rawValue, paths: files, from: authority,
                 onQueued: { [weak self] in
@@ -11053,18 +11226,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     }
                 })
             switch outcome {
-            case .queued, nil:
-                break
-            default:
-                if let id = unreachableActivityID {
-                    unreachableActivityID = nil
-                    await controller.note(
-                        "The lock authority (\(authority)) is reachable again.",
-                        icon: "checkmark.circle", activity: NoteActivity(id: id, phase: .finished))
-                }
-            }
-            switch outcome {
             case .granted:
+                await endUnreachableWait(.acquired)
                 recordProxiedLockGrant(
                     sessionID: sessionID, projectUUID: projectUUID, domain: domain,
                     authorityID: authority, paths: files)
@@ -11100,31 +11263,141 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                             parentRef: await controller.snapshot.session.parentRef))
                 }
             case .cancelled, .released, .refused:
+                await endUnreachableWait(.answered)
                 return ArbitrationOutcome(.cancelled)
             case .queued, nil:
                 // `queued` never arrives as the final answer; nil = the authority is
                 // unreachable / predates the verb / the wire dropped mid-wait. Never fail
-                // open: surface once, then keep retrying until connectivity returns or the
-                // session dies (§17.8 row 1's acquire-side analogue).
-                if unreachableActivityID == nil {
-                    let id = UUID().uuidString
-                    unreachableActivityID = id
-                    await controller.note(
-                        "Waiting for the lock authority (\(authority)) — it is currently "
-                            + "unreachable. Edits to locked files resume when it reconnects.",
-                        icon: "hourglass",
-                        activity: NoteActivity(
-                            id: id, phase: .started,
-                            settledText: "Waited for the lock authority (\(authority)) to reconnect."))
+                // open: surface it, then keep retrying until connectivity returns, the session
+                // dies, the authority changes, or the user cancels the wait (§17.8 row 1's
+                // acquire-side analogue). With no choice made the wait simply continues.
+                let current = now()
+                let connection = await lockAuthorityConnection(to: authority)
+                let label = LockAuthorityWaitTracker.label(for: connection)
+                var episode =
+                    unreachableWait
+                    ?? LockAuthorityWaitTracker(
+                        authorityID: authority,
+                        authorityLabel: LockAuthorityWaitTracker.displayName(
+                            label: label, authorityID: authority),
+                        startedAt: current)
+                episode.recordAttempt(
+                    cause: LockAuthorityWaitTracker.cause(for: connection), authorityLabel: label)
+                if let decision = lockAuthorityDecisions.removeValue(forKey: sessionID) {
+                    switch decision {
+                    case .keepWaiting:
+                        episode.keepWaiting(at: current)
+                    case .cancel:
+                        // The user ended the wait. The edit fails with a typed error the agent
+                        // reads as a tool failure naming the authority; nothing is locked here
+                        // and no existing claim is released.
+                        unreachableWait = episode
+                        let failure = LockAuthorityUnavailable(
+                            authorityID: authority, authorityLabel: episode.authorityLabel,
+                            files: files.sorted(), waited: episode.elapsed(at: current),
+                            lastCause: episode.lastCause)
+                        await endUnreachableWait(.cancelledByUser)
+                        return ArbitrationOutcome(.cancelled, denialNotice: failure.agentNotice)
+                    }
                 }
-                try? await Task.sleep(for: .seconds(3))
+                let decisionDue = episode.decisionDue(at: current)
+                // The card refreshes its detail at most every 15 s; its elapsed clock runs off
+                // `since`, so it needs no republish in between. A change in whether the choice is
+                // on offer is always published.
+                // The local reconcile pass re-derives both sets from the local queue, which this
+                // remote wait is not in, so a pass that dropped the card is healed here.
+                sessionsWaitingForAccess.insert(sessionID)
+                if LockAuthorityWaitTracker.shouldPublish(lastPublishedAt: lastPublishedAt, at: current)
+                    || decisionDue != publishedDecisionDue
+                    || lockWaits[sessionID]?.authorityWait == nil
+                {
+                    lastPublishedAt = current
+                    publishedDecisionDue = decisionDue
+                    lockWaits[sessionID] = LockWaitInfo(
+                        files: files.sorted(), holders: [], since: episode.startedAt,
+                        authorityWait: LockWaitInfo.AuthorityWait(
+                            hostLabel: episode.authorityLabel, hostID: authority,
+                            attempts: episode.attempts, lastError: episode.lastCause,
+                            decisionDue: decisionDue))
+                }
+                if episode.shouldReport(at: current) {
+                    episode.markReported(at: current)
+                    if unreachableActivityID == nil {
+                        let id = UUID().uuidString
+                        unreachableActivityID = id
+                        await controller.note(
+                            episode.waitingLine(at: current),
+                            icon: "hourglass",
+                            activity: NoteActivity(
+                                id: id, phase: .started,
+                                settledText:
+                                    "Waited for the lock authority \(episode.authorityLabel) to reconnect."))
+                    } else {
+                        await controller.note(episode.waitingLine(at: current), icon: "hourglass")
+                    }
+                }
+                if episode.takeDecisionAnnouncement(at: current) {
+                    await controller.note(
+                        "Still waiting for the lock authority \(episode.authorityLabel) after "
+                            + "\(LockAuthorityWaitTracker.durationText(episode.elapsed(at: current))). "
+                            + "Choose Keep waiting or Cancel on the chat's lock card; it keeps "
+                            + "waiting until you choose.",
+                        icon: "hourglass")
+                }
+                unreachableWait = episode
+                await lockAuthorityRetryPause()
+                if Task.isCancelled {
+                    await endUnreachableWait(.sessionEnded)
+                    return ArbitrationOutcome(.cancelled)
+                }
                 // Re-check *who* we are waiting for, not just whether it answered. A device that
                 // has left the mesh is never coming back to answer this, and §17.3 succeeds it
                 // rather than waiting; hand that decision back to the caller.
-                guard await remoteLockAuthority(projectUUID: projectUUID) == authority
-                else { return nil }
+                let nowAuthority = await currentLockAuthority(projectUUID: projectUUID)
+                guard nowAuthority == authority else {
+                    var successor: String?
+                    if let nowAuthority {
+                        let state = await lockAuthorityConnection(to: nowAuthority)
+                        successor = LockAuthorityWaitTracker.displayName(
+                            label: LockAuthorityWaitTracker.label(for: state),
+                            authorityID: nowAuthority)
+                    }
+                    await endUnreachableWait(.authorityChanged(to: successor))
+                    return nil
+                }
             }
         }
+    }
+
+    // The four reads `proxyArbitrate` makes of the mesh, each routed through `lockAuthorityWire`
+    // when a test has scripted one.
+
+    private func lockAuthorityAcquire(
+        projectUUID: UUID, domainRef: String, sessionID: String, paths: [String],
+        from authority: String, onQueued: @escaping @Sendable () -> Void
+    ) async -> HydrangeaLockDecisionMsg.Outcome? {
+        if let wire = lockAuthorityWire { return await wire.acquire(authority, paths, onQueued) }
+        return await hydrangeaNodeClientLease?.hydrangeaLockAcquire(
+            projectUUID: projectUUID, domainRef: domainRef, sessionID: sessionID, paths: paths,
+            from: authority, onQueued: onQueued)
+    }
+
+    private func lockAuthorityConnection(to authority: String) async
+        -> PeerClient.LockAuthorityConnection
+    {
+        if let wire = lockAuthorityWire { return await wire.connection(authority) }
+        return await hydrangeaNodeClientLease?.hydrangeaLockAuthorityConnection(to: authority)
+            ?? .unknownPeer
+    }
+
+    private func currentLockAuthority(projectUUID: UUID) async -> String? {
+        if let wire = lockAuthorityWire { return await wire.currentAuthority() }
+        return await remoteLockAuthority(projectUUID: projectUUID)
+    }
+
+    private func lockAuthorityRetryPause() async {
+        if let wire = lockAuthorityWire { return await wire.pause() }
+        try? await Task.sleep(for: .seconds(3))
     }
 
     /// The sessions holding locks that overlap `files` in `domain`, with their sidebar titles —
@@ -12050,7 +12323,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Mesh-wide (design §10): this Mac's own queue plus every peer waiter the shared ledger
         // fold reports, so a chat blocked on another Mac shows its waiting indicator here too.
         await refreshMeshLockFold()
-        sessionsWaitingForAccess = Set(raw.waits.map(\.session)).union(projectionMeshLockWaiters)
+        // A wait on an unreachable lock authority is never in the local queue; `proxyArbitrate`
+        // owns its lifecycle, so the pass keeps it (else the card flickers until the next retry).
+        sessionsWaitingForAccess = Set(raw.waits.map(\.session))
+            .union(lockWaits.filter { $0.value.authorityWait != nil }.keys)
+            .union(projectionMeshLockWaiters)
         deadlockedSessions = await lockManager.deadlockedSessions()
             .union(projectionMeshDeadlocks)
         // Keep the banner truthful: drop wait-info for anything no longer actually queued (its
@@ -12103,6 +12380,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await reconcileLocks()
     }
 
+    /// The user's answer to a chat waiting on an unreachable lock authority: "Keep waiting"
+    /// (resets the bound) or "Cancel" (ends the wait; the edit fails with a typed error naming the
+    /// authority, nothing is locked locally and no held lock is released). Ignored when the chat is
+    /// not on such a wait; the wait loop picks it up within its 3 s retry. Until an answer
+    /// arrives the wait just continues — it is fail-closed.
+    public func resolveLockAuthorityWait(sessionID: SessionID, _ decision: LockAuthorityDecision) {
+        guard lockWaits[sessionID]?.authorityWait != nil else { return }
+        lockAuthorityDecisions[sessionID] = decision
+    }
+
     /// Re-derive every parked chat's `LockWaitInfo` from the live lock table, dropping the ones
     /// no longer queued.
     ///
@@ -12113,7 +12400,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// at locks nobody holds). Recomputing here — the pass that already reads `rawState` — walks
     /// the name down the queue with the lock, and refreshes holder titles that were renamed
     /// mid-wait for free.
-    private func refreshLockWaits(
+    func refreshLockWaits(
         _ raw: (holds: [HydrangeaLockManager.RawHold], waits: [HydrangeaLockManager.RawWait])
     ) {
         guard !lockWaits.isEmpty else { return }
@@ -12123,7 +12410,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         for (session, wait) in lockWaits {
             // No longer in any queue: its arbitrate resolved on another path (granted, cancelled,
             // reaped), so the banner has nothing left to describe.
-            guard let domain = domainOfWaiter[session] else { continue }
+            // An authority wait is not in any local queue by design; its `proxyArbitrate` loop
+            // owns it and clears it on exit.
+            guard let domain = domainOfWaiter[session] else {
+                if wait.authorityWait != nil { refreshed[session] = wait }
+                continue
+            }
             let holders = holders(
                 in: raw.holds, domain: domain, overlapping: wait.files, excluding: session)
             // `since` is the wait's own clock, not the holder's — a new blocker taking over does
@@ -14251,6 +14543,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 code: .unsupported,
                 message: "A materialized start can't inherit another session's checkout.")
         }
+        // Presence-bearing attribution includes local/null rows: omitting a new local session
+        // would make the node document's session set diverge from the rollback column map. The
+        // preparation guard runs before anything is allocated (trunk, scratch dir, worktree,
+        // transcript, controller, registration): it only enumerates the existing attribution
+        // rows, so a refusal here leaves nothing behind to unwind.
+        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
+        guard await node.persistenceCoordinator.prepareAndRequireVerified(
+            .serverPrerequisites)
+        else {
+            throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+        }
         let sessionID = SessionID.generate()
         // Orchestra: the parent chat is the *supervisor*, so it runs the configured supervisor
         // model rather than the composer's pick (its workers run the worker model — see
@@ -14511,17 +14814,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             now: now)
         controllers[sessionID] = controller
         sessionsCreatedThisRun.insert(sessionID)  // all its tool groups are live, never "history"
-        try await database.saveSession(session)
-        // Presence-bearing attribution includes local/null rows: omitting a new local session
-        // would make the node document's session set diverge from the rollback column map.
-        let node = hydrangeaNode ?? hydrangeaNodeForStart(additionalListeners: [])
-        guard await node.persistenceCoordinator.prepareAndRequireVerified(
-            .serverPrerequisites)
-        else {
-            throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+        let originDeviceID = hydrangeaOriginDeviceID
+        // The row insert and its attribution are one lane body: a reconciliation holding the lane
+        // never snapshots this session before its attribution exists, and this insert never lands
+        // between another reconciliation's snapshot and read-back.
+        try await withSessionAttributionLane {
+            try await database.saveSession(session)
+            try await node.setSessionAttribution(
+                sessionID: sessionID, originDeviceID: originDeviceID)
         }
-        try await node.setSessionAttribution(
-            sessionID: sessionID, originDeviceID: hydrangeaOriginDeviceID)
         // Keep the synchronous metadata cache complete for sessions born in this process too.
         // Restored sessions populate it during load; an idle new chat emits no event that would
         // otherwise reach `ingestUI`, leaving a selection switch with no first-frame record.
@@ -16970,6 +17271,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
     }
 
+    /// The session-attribution lane: one body at a time (FIFO) among every attribution mutation
+    /// (`setSessionAttribution`, `removeSessionAttribution`) and every session-row delete. Each
+    /// of those suspends inside the node's persistence coordinator, whose reconciliation snapshots
+    /// the database's sessions and reads them back; a delete landing between the two would make
+    /// the read-back lack a session the snapshot had. Serializing them here means the delete
+    /// either finishes before a reconciliation snapshots or starts after it has read back.
+    @ObservationIgnored private var sessionAttributionLaneBusy = false
+    @ObservationIgnored private var sessionAttributionLaneWaiters: [CheckedContinuation<Void, Never>] = []
+    /// How many callers are queued behind the lane's holder; tests read it to know a contender has
+    /// reached the admission boundary before asserting that it has not run.
+    var sessionAttributionLaneWaiterCountForTesting: Int { sessionAttributionLaneWaiters.count }
+
+    /// Run `body` alone on the session-attribution lane. The turn is handed straight to the next
+    /// waiter on release, so the lane stays busy across the hand-off and nobody slips in. `body`
+    /// must not re-enter the lane.
+    func withSessionAttributionLane<T>(_ body: () async throws -> T) async rethrows -> T {
+        if sessionAttributionLaneBusy {
+            await withCheckedContinuation { sessionAttributionLaneWaiters.append($0) }
+        } else {
+            sessionAttributionLaneBusy = true
+        }
+        defer {
+            if sessionAttributionLaneWaiters.isEmpty {
+                sessionAttributionLaneBusy = false
+            } else {
+                sessionAttributionLaneWaiters.removeFirst().resume()
+            }
+        }
+        return try await body()
+    }
+
     /// Delete a chat (any row, not just the open one): stop it, remove its worktree +
     /// branch + records.
     public func deleteSession(_ id: SessionID) async {
@@ -17059,9 +17391,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // didn't land leaves the chat to come back on relaunch, streams intact.
         let retirement = hydrangeaRetirement(
             for: hydrangeaRetireRecord, in: hydrangeaRetireRecord.flatMap { project($0.projectID) })
-        let rowDeleted =
-            (try? await database.deleteSession(id: id, retiring: retirement)) != nil
-        try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+        // The row first, then the attribution, both on the attribution lane: see the project-delete
+        // cascade above.
+        let rowDeleted = await withSessionAttributionLane {
+            let deleted = (try? await database.deleteSession(id: id, retiring: retirement)) != nil
+            try? await hydrangeaNode?.removeSessionAttribution(sessionID: id)
+            return deleted
+        }
         // Same anchor-ref drop as archive, but permanent — there's no un-archive to come back
         // for, so nothing will ever re-anchor these objects. Aimed at the project root, because
         // `discard` above has taken the checkout away; best-effort and unawaited, like the rest
@@ -18561,7 +18897,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func quiesceForStorageRelocation(domain: StorageDomain) async {
         // The node writes shards, dispatch records and import markers, and serves them to peers.
         // Stopped for every domain: even a chats-only move takes the transcripts it's mirroring.
-        await stopSyncServer()
+        await stopSyncServer(reason: "storage relocation")
 
         // Live agents append to transcripts and to their session's home directory, and hold their
         // sandboxes open. Shut the controllers down before the engines so nothing tries to restart
@@ -19531,8 +19867,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // cold-open preview is the only other place a settled prefix is read, and it never runs
         // when a controller is live — so without this a running chat projects from event 0 every
         // time (`settled_events=0`). A miss is an ordinary cache miss, never an error — but it is
-        // classified (`SettledSeedOutcome`) and logged once per open so a soak can tell a missing
-        // sidecar from a stale or rejected one.
+        // classified (`SettledSeedOutcome`) and logged once per chat and outcome so a soak can
+        // tell a missing sidecar from a stale or rejected one. This only reads: the controller's
+        // appenders are open on these files, so a damaged sidecar is repaired when the controller
+        // is built (`prepareSidecarsForAppender`) and never from a refresh; the seed loader
+        // remembers a sidecar it found invalid, so this re-asks without re-reading it.
         if openTranscriptSettledHistory == nil {
             if TranscriptRenderIndex.settledHistoryEnabled {
                 let transcriptURL = URL(fileURLWithPath: snapshot.session.transcriptPath)
@@ -22046,6 +22385,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard await node.persistenceCoordinator.prepareAndRequireVerified(.serverPrerequisites)
         else {
             lastError = "Hydrangea persistence prerequisites could not be verified."
+            noteSyncServerBailout(lastError ?? "")
             return
         }
         let dependencies = await node.serverDependencies
@@ -22059,6 +22399,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 ownerDeviceID: dependencies.ownerDeviceIDProvider)
         } catch {
             lastError = "Hydrangea latched durability startup failed: \(error)"
+            noteSyncServerBailout(lastError ?? "")
             return
         }
         // Lifecycle tests deliberately inject protocol-only runtimes with no concrete service.
@@ -22090,6 +22431,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lifecycleOwner = nil
             }
             await node.start()
+        } else {
+            // The coalesced credential worker retries the pass; until it succeeds the node stays
+            // unstarted and this is the only trace of why.
+            logMeshLifecycle(.notice,
+                "startSyncServer: project-key quarantine retry did not complete; "
+                + "node start deferred to the credential worker")
         }
         await refreshHydrangeaSettings()
         await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
@@ -24877,7 +25224,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             .restartTransports(resolvedHydrangeaTransportSelection())
     }
 
-    public func stopSyncServer() async {
+    /// Stop remote access on purpose. `reason` names the caller in the persisted `mesh-lifecycle`
+    /// notice, so a stop that nobody asked the user about still leaves a trace. A deliberate stop
+    /// is never a wanted-off state: it clears any the node or a failed start had published.
+    public func stopSyncServer(reason: String = "unspecified") async {
+        logMeshLifecycle(.notice, "stopSyncServer reason=\(reason)")
+        hydrangeaMeshOffState = nil
         discoveryDomainHealthTask?.cancel()
         discoveryDomainHealthTask = nil
         discoveryDomainHealth = [:]
@@ -25945,7 +26297,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             holders: wait.holders.map(\.title),
             sinceMs: ms(wait.since),
             deadlocked: isSessionInFileLockDeadlock(id),
-            unreachableHolders: unreachable.isEmpty ? nil : unreachable)
+            unreachableHolders: unreachable.isEmpty ? nil : unreachable,
+            authorityWait: wait.authorityWait.map {
+                NucleicLockWaitFacet.AuthorityWait(
+                    hostLabel: $0.hostLabel, hostID: $0.hostID, sinceMs: ms(wait.since),
+                    attempts: $0.attempts, lastError: $0.lastError, decisionDue: $0.decisionDue)
+            })
     }
 
     /// The lock queue moved for some chats: republish their summaries so the `waitingForAccess`
@@ -26436,6 +26793,19 @@ extension AppStore: SyncHostBridge {
         await agentLoginCoordinator.cancel(requestID: requestID)
     }
 
+    /// Claude's wire auth state given the broker's login-needed latch. A latched-and-expired login
+    /// reads as signed out so every device offers sign-in — but only when OAuth is how Claude
+    /// authenticates: a key that outranks the subscription keeps it authenticated, by key.
+    static func claudeAuthState(
+        probedAuthenticated: Bool, loginNeeded: String?, apiKeyOutranksLogin: Bool,
+        method: String?
+    ) -> (authenticated: Bool, method: String?) {
+        let latched = loginNeeded != nil
+        let authenticated = probedAuthenticated && !(latched && !apiKeyOutranksLogin)
+        let effectiveMethod = latched && apiKeyOutranksLogin ? "apiKey" : method
+        return (authenticated, authenticated ? effectiveMethod : nil)
+    }
+
     /// The host's per-provider install/auth state for the `agentAuthStatus` push — Settings ▸
     /// Agents, projected onto the wire. Claude/Codex/Grok additionally advertise whether THIS host
     /// can broker their remote sign-in (the device's "Sign in" button gates on it).
@@ -26444,7 +26814,9 @@ extension AppStore: SyncHostBridge {
         // Which auth source backs Claude/Codex/Grok ("oauth" | "apiKey") — the row's chip, and the
         // implicit ack when a phone-set key lands (REMOTE_AGENT_LOGIN §8). Keychain/file reads
         // hop off the main actor, like every other credential touch.
-        let methods = await Task.detached(priority: .userInitiated) { () -> [BackendID: String] in
+        let (methods, claudeAPIKeyOutranksLogin) = await Task.detached(
+            priority: .userInitiated
+        ) { () -> ([BackendID: String], Bool) in
             func present(_ value: String?) -> Bool {
                 value.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
             }
@@ -26455,6 +26827,13 @@ extension AppStore: SyncHostBridge {
             } else if present(env["ANTHROPIC_API_KEY"]) || present(ControlAPIKeyStore.load()) {
                 methods[.claudeCode] = "apiKey"
             }
+            // The key a Claude run actually authenticates with, ranked above subscription OAuth by
+            // the credential port (a host run's `ANTHROPIC_API_KEY`) and by the broker (the key on
+            // a container spec, which only Control's API-key mode puts there). Same sources, so a
+            // latched OAuth login is irrelevant while one of them is set.
+            let claudeAPIKeyOutranksLogin =
+                present(NucleicCredentialPort.Sources().hostAnthropicAPIKey())
+                || present(NucleicCredentialPort.Sources.liveControlAnthropicAPIKey())
             let codexAuth = FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".codex/auth.json").path
             if FileManager.default.fileExists(atPath: codexAuth) {
@@ -26470,7 +26849,7 @@ extension AppStore: SyncHostBridge {
                 || present(XAIControlAPIKeyStore.load()) {
                 methods[.grok] = "apiKey"
             }
-            return methods
+            return (methods, claudeAPIKeyOutranksLogin)
         }.value
         return probed.map { status in
             let provider: AgentLoginProvider
@@ -26489,10 +26868,18 @@ extension AppStore: SyncHostBridge {
                 provider = AgentLoginProvider(rawValue: status.backend.rawValue)
                 canBroker = false
             }
+            var authenticated = status.authenticated
+            var method = authenticated ? methods[status.backend] : nil
+            if status.backend == .claudeCode {
+                (authenticated, method) = Self.claudeAuthState(
+                    probedAuthenticated: status.authenticated, loginNeeded: claudeLoginNeeded,
+                    apiKeyOutranksLogin: claudeAPIKeyOutranksLogin,
+                    method: methods[status.backend])
+            }
             return WireProviderAuthStatus(
                 provider: provider, name: status.name,
-                installed: status.installed, authenticated: status.authenticated,
-                method: status.authenticated ? methods[status.backend] : nil,
+                installed: status.installed, authenticated: authenticated,
+                method: method,
                 canBrokerLogin: canBroker)
         }
     }
@@ -26729,13 +27116,21 @@ extension AppStore: SyncHostBridge {
             await self?.mirroredTranscriptForTransfer(sessionID, minSeq: minSeq)
         }
         return (
-            persistence: SessionMetadataTransferPersistence(database) { [weak self] id, origin in
-                guard let node = await self?.hydrangeaNode else {
-                    throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
-                }
-                try await node.setSessionAttribution(
-                    sessionID: id, originDeviceID: origin)
-            },
+            // The arrival's row insert and its attribution initialization are one lane body, so no
+            // reconciliation snapshot can see the new row before its attribution is in place.
+            persistence: SessionMetadataTransferPersistence(
+                database,
+                serializeActivation: { [weak self] body in
+                    guard let self else { try await body(); return }
+                    try await self.withSessionAttributionLane { try await body() }
+                },
+                didActivate: { [weak self] id, origin in
+                    guard let node = await self?.hydrangeaNode else {
+                        throw HydrangeaPersistenceError.notPrepared([.sessionAttribution])
+                    }
+                    try await node.setSessionAttribution(
+                        sessionID: id, originDeviceID: origin)
+                }),
             repository: WorktreeTransferRepository(worktrees),
             mirrorSource: mirror,
             stagingRoot: storageLocations.dataRoot
@@ -27565,7 +27960,13 @@ extension AppStore: SyncHostBridge {
         }
         let resuscitator = HydrangeaSessionResuscitator(
             localDeviceID: localDeviceID,
-            persistence: SessionMetadataTransferPersistence(database),
+            // The resuscitated arrival's row insert joins the attribution lane too.
+            persistence: SessionMetadataTransferPersistence(
+                database,
+                serializeActivation: { [weak self] body in
+                    guard let self else { try await body(); return }
+                    try await self.withSessionAttributionLane { try await body() }
+                }),
             ownership: SessionMetadataOwnershipPersistence(database, localDeviceID: localDeviceID),
             delegate: self,
             environment: environment)

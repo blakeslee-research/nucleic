@@ -162,6 +162,19 @@ actor ConnectionHandler {
     private var capacityWaiters: [CheckedContinuation<Bool, Never>] = []
     private var bulkPaused = false
     private var bulkPausedAt: ContinuousClock.Instant?
+    /// While bulk streams are paused: when the transport last wrote any of the backlog (or the
+    /// pause began). A pause that sees nothing written for `bulkNoProgressDeadline` closes the
+    /// connection, whatever its size: below the limit nothing else would ever give its bytes back.
+    private var bulkProgressAt: ContinuousClock.Instant?
+    private let bulkNoProgressDeadline: Duration
+    /// When the backlog was last empty or last had something written: its oldest byte has waited
+    /// at least since then (diagnostics; nil while nothing is queued).
+    private var backlogProgressAt: ContinuousClock.Instant?
+    /// The backpressure clock (`ContinuousClock.now` outside tests).
+    private let backpressureNow: @Sendable () -> ContinuousClock.Instant
+    /// `run` is awaiting `host.register`: a close meanwhile leaves the unregister to `run`, so the
+    /// host never registers a handler after it was unregistered.
+    private var registering = false
     private var backlogWatchTask: Task<Void, Never>?
     // Progress, from the backlog the channel reports and the bytes this handler handed it: what
     // the last sample saw plus what was sent since, less what it reports now, is what the
@@ -222,10 +235,14 @@ actor ConnectionHandler {
         outboundBacklogLimit: Int = SyncHost.defaultOutboundBacklogLimit,
         outboundStallWindow: Duration = SyncHost.defaultOutboundBacklogStallWindow,
         bulkHighWater: Int = SyncHost.defaultBulkBacklogHighWater,
-        budget: OutboundByteBudget = .process
+        budget: OutboundByteBudget = .process,
+        bulkNoProgressDeadline: Duration = SyncHost.defaultBulkNoProgressDeadline,
+        now: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
     ) {
         self.connection = connection
         self.budget = budget
+        self.bulkNoProgressDeadline = bulkNoProgressDeadline
+        self.backpressureNow = now
         // Until the handshake names the device, this connection's bytes count in the process total
         // on an anonymous account (`handshake()` re-binds it to the device's shared one).
         let anonymous = budget.anonymousAccount()
@@ -277,7 +294,17 @@ actor ConnectionHandler {
             let secure = try await handshake()
             self.session = secure
             try await helloWelcome()
+            // A connection closed during the handshake (liveness, a shed) is never registered.
+            guard !closed else { throw SyncTransportError.connectionClosed }
+            registering = true
             await host?.register(self, deviceID: deviceID)
+            registering = false
+            if closed {
+                // Closed while registering: `close` left the unregister to this, so it lands after
+                // the register and the host keeps no handler for a closed connection.
+                await host?.unregister(self, deviceID: deviceID)
+                throw SyncTransportError.connectionClosed
+            }
             startAppEventStreamIfNegotiated()
             registerIntelligenceWorkerIfOffered()
             try await messageLoop()
@@ -289,6 +316,11 @@ actor ConnectionHandler {
         await close()
     }
 
+    /// Idempotent, whatever closes it (the transport ending, liveness, a shed, a stuck pause, a
+    /// dedup, `SyncHost.stop`): the first call releases everything this connection holds and the
+    /// rest return at once. Bulk streams parked on capacity resume with false, so a lane sink
+    /// reports the connection gone and its outbox releases what it reserved; the channel's close
+    /// gives the backlog's bytes back to the account (`OutboundBacklog.close`, itself once only).
     func close() async {
         guard !closed else { return }
         closed = true
@@ -302,7 +334,8 @@ actor ConnectionHandler {
         appEventTask?.cancel(); appEventTask = nil
         liveViews?.shutdown(); liveViews = nil
         withdrawIntelligenceWorker()
-        await host?.unregister(self, deviceID: deviceID)
+        // Mid-register, `run` unregisters once the register has landed.
+        if !registering { await host?.unregister(self, deviceID: deviceID) }
         // Closing the channel drops its write queue and releases whatever it still charged to
         // `account`; a stream parked on `account.reserve` was cancelled above and resolved nil.
         connection.close()
@@ -1789,13 +1822,18 @@ actor ConnectionHandler {
 
     /// One backlog sample, after a send or on the watch's tick: tracks progress, engages or
     /// releases the bulk streams' pause, and closes a connection that is past the limit and
-    /// stuck, or past the hard ceiling.
+    /// stuck, past the hard ceiling, or paused with nothing written for `bulkNoProgressDeadline`.
     private func noteBacklog(_ backlog: Int) {
         guard !closed, !shedForBacklog else { return }
         let written = lastBacklogSample + bytesSentSinceSample - backlog
         lastBacklogSample = backlog
         bytesSentSinceSample = 0
-        let now = ContinuousClock.now
+        let now = backpressureNow()
+        if backlog == 0 {
+            backlogProgressAt = nil
+        } else if backlogProgressAt == nil || written > 0 {
+            backlogProgressAt = now
+        }
         if backlog > outboundBacklogHardLimit {
             shed(backlog: backlog, reason: "past the hard ceiling of \(outboundBacklogHardLimit) bytes")
             return
@@ -1813,6 +1851,7 @@ actor ConnectionHandler {
         if !bulkPaused, backlog > bulkHighWater {
             bulkPaused = true
             bulkPausedAt = now
+            bulkProgressAt = now
             let line = "back-pressure engaged for \(logPeer): backlog \(backlog) bytes, "
                 + "high water \(bulkHighWater)"
             backlogLog.info("\(line, privacy: .public)")
@@ -1820,10 +1859,22 @@ actor ConnectionHandler {
             bulkPaused = false
             let held = bulkPausedAt.map { $0.duration(to: now) } ?? .zero
             bulkPausedAt = nil
+            bulkProgressAt = nil
             let line = "back-pressure released for \(logPeer): backlog \(backlog) bytes, "
                 + "held \(held)"
             backlogLog.info("\(line, privacy: .public)")
             resumeCapacityWaiters(true)
+        } else if bulkPaused {
+            // Below the limit the stall rule above never fires, so a pause the transport stopped
+            // draining (the peer went, its socket did not say so) held its streams, its backlog
+            // and their budget for good (2026-10-28: 22.8 MB for over an hour). Any byte written
+            // restarts the deadline; a slow link that drains keeps its connection.
+            if written > 0 { bulkProgressAt = now }
+            if let since = bulkProgressAt, since.duration(to: now) >= bulkNoProgressDeadline {
+                shed(backlog: backlog, reason: "no progress: bulk streams paused with nothing "
+                    + "written for \(bulkNoProgressDeadline)")
+                return
+            }
         }
         if backlog <= backlogWatchFloor {
             queuedBytesByKind.removeAll()
@@ -2040,11 +2091,17 @@ public struct ConnectionBacklogSnapshot: Sendable, Equatable {
     public var shed: Bool
     /// The channel's transport, when it names one.
     public var transport: SyncTransportHint?
+    /// The authenticated device ID's first 16 characters (empty before the handshake): the key
+    /// the footprint line groups a device's connections and lane outboxes by.
+    public var device: String
+    /// How long the oldest unwritten byte has waited, at least: since the backlog was last empty
+    /// or last had anything written. Nil while nothing is queued or the channel cannot tell.
+    public var oldestQueuedAgeMs: Int?
 
     public init(
         peer: String, backlogBytes: Int? = nil, diagnosticBufferedBytes: Int? = nil,
         bytesByKind: [String: Int] = [:], bulkPaused: Bool = false, shed: Bool = false,
-        transport: SyncTransportHint? = nil
+        transport: SyncTransportHint? = nil, device: String = "", oldestQueuedAgeMs: Int? = nil
     ) {
         self.peer = peer
         self.backlogBytes = backlogBytes
@@ -2053,16 +2110,42 @@ public struct ConnectionBacklogSnapshot: Sendable, Equatable {
         self.bulkPaused = bulkPaused
         self.shed = shed
         self.transport = transport
+        self.device = device
+        self.oldestQueuedAgeMs = oldestQueuedAgeMs
     }
+}
+
+extension SyncHost {
+    /// How long a connection's bulk streams may stay paused on back-pressure with the transport
+    /// writing none of its backlog before the connection is closed (`no progress`), at any
+    /// backlog size. The 30 s stall rule applies only past the 128 MiB limit, so a stuck pause
+    /// below it held its bytes forever (2026-10-28). Four times that window: a link that is
+    /// merely slow writes something well inside it. The footprint line flags a peer whose oldest
+    /// queued byte is older than this as stalled.
+    public static let defaultBulkNoProgressDeadline: Duration = .seconds(120)
 }
 
 extension ConnectionHandler {
     /// This connection's outbound queue right now (diagnostics only).
     func backlogDiagnostics() -> ConnectionBacklogSnapshot {
-        ConnectionBacklogSnapshot(
-            peer: logPeer, backlogBytes: connection.outboundBacklogBytes,
+        let backlog = connection.outboundBacklogBytes
+        var oldestQueuedAgeMs: Int?
+        if let backlog, backlog > 0 {
+            // Read-only: a backlog below what the last sample left (plus what was sent since)
+            // was written meanwhile, so its oldest byte is fresh.
+            if backlog < lastBacklogSample + bytesSentSinceSample {
+                oldestQueuedAgeMs = 0
+            } else if let since = backlogProgressAt {
+                let age = since.duration(to: backpressureNow())
+                oldestQueuedAgeMs = Int(age.components.seconds * 1000)
+                    + Int(age.components.attoseconds / 1_000_000_000_000_000)
+            }
+        }
+        return ConnectionBacklogSnapshot(
+            peer: logPeer, backlogBytes: backlog,
             diagnosticBufferedBytes: connection.diagnosticBufferedBytes,
             bytesByKind: queuedBytesByKind, bulkPaused: bulkPaused, shed: shedForBacklog,
-            transport: connection.transport)
+            transport: connection.transport, device: String(deviceID.prefix(16)),
+            oldestQueuedAgeMs: oldestQueuedAgeMs)
     }
 }

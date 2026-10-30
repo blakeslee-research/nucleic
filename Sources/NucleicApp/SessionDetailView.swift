@@ -1717,7 +1717,7 @@ struct SessionDetailView: View {
     /// owner publishes spend (§10, "keep the existing local source where the projection can't
     /// supply an input").
     private var workerTokens: WorkerTokenRollup? {
-        if let rollup = store.openProjection?.workerTree.tokenRollup {
+        if let rollup = store.openSessionPresentation.workerTokenRollup {
             return WorkerTokenRollup(workers: rollup.workers, tokens: rollup.tokens)
         }
         guard let id = session?.id else { return nil }
@@ -1886,12 +1886,11 @@ struct SessionDetailView: View {
     /// is looked up on the open chat's own host — the same path for a local or a peer's worker.
     private var spawningParent: SessionSummary? {
         guard let parent = session?.spawnedBySessionID else { return nil }
-        let local = store.projectionLocalHostID
-        // The parent comes from the store's worker-parent lookup (derived with the sidebar
-        // snapshot): this view observes that value, which changes when a parent appears or is
+        // The parent comes from the open chat's snapshot (derived with it, on the chat's own
+        // host): this view observes that value, which changes when the parent appears or is
         // renamed — not the whole projection, which changes on every streamed event.
-        if let summary = store.workerParentSummary(parent, on: store.openHostID ?? local) {
-            return summary
+        if let link = store.openSessionPresentation.workerParent, link.summary.id == parent {
+            return link.summary
         }
         return store.openHostID == nil ? store.summaries.first { $0.id == parent } : nil
     }
@@ -3075,10 +3074,7 @@ struct SessionDetailView: View {
     private var openLockWait: NucleicLockWaitFacet? {
         guard let id = session?.id else { return nil }
         guard store.openHostID != nil else { return store.lockWaitFacet(for: id) }
-        guard let row = store.openProjection?.row else { return nil }
-        if let wait = row.facet?.lockWait { return wait }
-        return row.waitingForAccess == true
-            ? NucleicLockWaitFacet(files: [], holders: [], sinceMs: 0) : nil
+        return store.openSessionPresentation.publishedLockWait
     }
 
     /// The live platform-command hang alert the open chat should answer, when there is one. A
@@ -3124,7 +3120,9 @@ struct SessionDetailView: View {
     /// Context Switch is the lowest-priority composer reveal.
     private var visibleContextSwitchOffer: NucleicContextSwitchOfferFacet? {
         guard !isArchived, canAnswerOpenCards, !openCardsBlocked else { return nil }
-        guard store.openHostID == nil else { return store.openProjection?.contextSwitchOffer }
+        guard store.openHostID == nil else {
+            return store.openSessionPresentation.contextSwitchOffer
+        }
         guard let sessionID = session?.id,
               let offer = store.openContextSwitchOffer, offer.sessionID == sessionID
         else { return nil }
@@ -3134,7 +3132,9 @@ struct SessionDetailView: View {
     /// Like Context Switch, an informational follow-up that yields to active blockers.
     private var visibleAutoshipPRSuggestion: NucleicAutoshipPRSuggestionFacet? {
         guard !isArchived, canAnswerOpenCards, !openCardsBlocked else { return nil }
-        guard store.openHostID == nil else { return store.openProjection?.autoshipPRSuggestion }
+        guard store.openHostID == nil else {
+            return store.openSessionPresentation.autoshipPRSuggestion
+        }
         return store.openAutoshipPRSuggestion.map(AppStore.autoshipPRSuggestionFacet)
     }
 
@@ -3143,7 +3143,7 @@ struct SessionDetailView: View {
     /// so there is no competing blocker to defer to — the only thing that hides it is the host pane.
     private var visibleProjectMisroute: NucleicProjectMisrouteFacet? {
         guard !isArchived, canAnswerOpenCards else { return nil }
-        guard store.openHostID == nil else { return store.openProjection?.projectMisroute }
+        guard store.openHostID == nil else { return store.openSessionPresentation.projectMisroute }
         guard let sessionID = session?.id,
               let alert = store.openProjectMisroute, alert.sessionID == sessionID
         else { return nil }
@@ -3186,7 +3186,7 @@ struct SessionDetailView: View {
             }
             return
         }
-        guard let key = store.openProjection?.key else { return }
+        guard let key = store.openSessionPresentation.key else { return }
         // A handover takes the unsent draft with it, as the local Switch does — but only to an
         // owner that reads `pendingDraft`; an older one would drop it, so it stays here instead.
         let takesDraft = (action == .accept || action == .useDigest)
@@ -3209,7 +3209,7 @@ struct SessionDetailView: View {
             case .app(_, .failed):
                 // A failed handover the owner took the draft into keeps it on its card (the
                 // stashed draft Cancel returns); any other refusal never took it.
-                let kept = store.openProjection?.contextSwitchOffer?.stashedDraft ?? ""
+                let kept = store.openSessionPresentation.contextSwitchOffer?.stashedDraft ?? ""
                 if takesDraft, !kept.contains(captured.trimmingCharacters(in: .whitespacesAndNewlines)) {
                     appendPulledPrompt(captured, to: &draft)
                 }
@@ -3234,7 +3234,7 @@ struct SessionDetailView: View {
             }
             return
         }
-        guard let key = store.openProjection?.key else { return }
+        guard let key = store.openSessionPresentation.key else { return }
         let sendsCarry = action == .restartInSuggestedProject
             && store.ownerRouter.ownerAccepts(hostID, \.misrouteCarryChoice)
         routeCard(
@@ -3268,7 +3268,7 @@ struct SessionDetailView: View {
             beginPullRequest(suggestionID: facet.suggestionID)
             return
         }
-        guard let key = store.openProjection?.key else { return }
+        guard let key = store.openSessionPresentation.key else { return }
         routeCard(
             "pr:\(facet.suggestionID)",
             .autoshipPRSuggestion(session: key, suggestionID: facet.suggestionID, action: action))
@@ -3284,7 +3284,7 @@ struct SessionDetailView: View {
             openingPullRequest = true
             return
         }
-        guard let key = store.openProjection?.key else { return }
+        guard let key = store.openSessionPresentation.key else { return }
         let command: NucleicAppCommand = suggestionID.map {
             .autoshipPRSuggestion(session: key, suggestionID: $0, action: .openPullRequest)
         } ?? .openPullRequest(session: key)
@@ -3304,17 +3304,18 @@ struct SessionDetailView: View {
                 if let project = store.project(session.projectID) {
                     OpenPullRequestSheet(session: session, project: project)
                 }
-            } else if let projection = store.openProjection {
-                let suggestion = projection.autoshipPRSuggestion.flatMap {
+            } else if let peer = store.openSessionPresentation.key {
+                let open = store.openSessionPresentation
+                let suggestion = open.autoshipPRSuggestion.flatMap {
                     $0.suggestionID == pullRequestSuggestionID ? $0 : nil
                 }
                 OpenPullRequestSheet(
-                    session: session, peer: projection.key, ownerLabel: openStallOwnerLabel,
+                    session: session, peer: peer, ownerLabel: openStallOwnerLabel,
                     suggestionID: suggestion?.suggestionID,
-                    nvrsionActive: projection.project?.nvrsionActive == true,
-                    base: suggestion?.proposedBase ?? projection.row.facet?.pullRequestBase
-                        ?? projection.project?.shipBase ?? "",
-                    detailRoot: store.project(projection.row.projectID)?.rootPath)
+                    nvrsionActive: open.projectNvrsionActive == true,
+                    base: suggestion?.proposedBase ?? open.pullRequestBase
+                        ?? open.projectShipBase ?? "",
+                    detailRoot: open.projectID.flatMap { store.project($0)?.rootPath })
             }
         }
     }
@@ -3346,11 +3347,12 @@ struct SessionDetailView: View {
         // The projected row carries the same status/disposition pair the sidebar label reads, for
         // either origin — so a peer's chat announces its watch here too. Before the first fold the
         // local session object answers the identical question.
-        guard let row = store.openProjection?.row else {
+        let open = store.openSessionPresentation
+        guard open.isProjected else {
             return session?.status == .awaitingInput
                 && session?.lastTurnDisposition == .waitingBackground
         }
-        return row.status == .awaitingInput && row.disposition == .waitingBackground
+        return open.isMonitoring
     }
 
     /// This chat's in-flight Orchestra workers, or nil when none are running.
@@ -3361,7 +3363,7 @@ struct SessionDetailView: View {
     /// reports its fan-out exactly as a local one does — and "hasn't begun yet" needs no queue map
     /// from this side, since the owner stamps `.queued` into the workers it publishes (§10.3).
     private var workingWorkers: WorkerProgress? {
-        guard !isArchived, let progress = store.openProjection?.workerTree.currentWaveProgress
+        guard !isArchived, let progress = store.openSessionPresentation.currentWaveProgress
         else { return nil }
         return progress.isActive ? progress : nil
     }
@@ -3381,7 +3383,7 @@ struct SessionDetailView: View {
     /// worker has none and the banner stays empty rather than needing an origin test here.
     private func refreshWorkerLockWaits() async {
         guard !isArchived, isOrchestra, let sessionID = store.openSessionID,
-            let tree = store.openProjection?.workerTree
+            let tree = store.openSessionWorkers.tree
         else {
             if !workerLockWaits.isEmpty { workerLockWaits = [] }
             return
@@ -3706,7 +3708,13 @@ struct SessionDetailView: View {
                     if let wait = openLockWait {
                         LockContentionBanner(
                             wait: wait,
-                            onTakeOver: lockTakeOver)
+                            onTakeOver: lockTakeOver,
+                            // Only the owning Mac's loop can act on the answer, so a peer-owned
+                            // chat shows the wait without the buttons.
+                            onAuthorityDecision: store.openHostID != nil ? nil : { decision in
+                                guard let id = session?.id else { return }
+                                store.resolveLockAuthorityWait(sessionID: id, decision)
+                            })
                             .transition(ComposerMotion.inputTransition(reduceMotion))
                     }
                     // A host command that looks wedged is the same shape of ask as a permission
@@ -4749,7 +4757,11 @@ actor TranscriptProjectionWorker {
         /// Tool-call ids of every group entry in `items`, nested ones included: the only cached
         /// presentations a lock line reaches.
         var groupCallIDs: Set<String> = []
-        var cost: TranscriptRenderCost = .empty
+        /// `items`' render cost with every presentation warm, per Markdown cache state measured
+        /// since the prefix was built. The state is an input of the cost alone, so a flip
+        /// re-measures the prefix's cost once instead of dropping the prefix; a row committed
+        /// while its presentation was cold is stored at the weight it has once warm.
+        var costs: [TranscriptRenderCost.MarkdownCacheState: TranscriptRenderCost] = [:]
         /// `orchestraReplyQuestions`'s state after the prefix's events, so a reply in the tail is
         /// paired with a question an earlier, sealed supervise result surfaced.
         var orchestra = TranscriptCardPresentationBuilder.OrchestraPairing.empty
@@ -4763,14 +4775,24 @@ actor TranscriptProjectionWorker {
     /// Inputs that change what a sealed row's derived results are, beyond the projector's epoch.
     /// Lock lines are not here: they reach only group presentations and segment revisions, so a
     /// change drops the prefix only when it touches a cached group (`lockLinesChanged`) and
-    /// otherwise just the segment revisions.
+    /// otherwise just the segment revisions. The Markdown cache state is not here either: it is
+    /// an input of the render cost only (`SealedPostPass.costs`), and it flips at every streamed
+    /// revision after first paint (`markdownReadyProjectionVersion == token.version`).
     private struct PostPassKey: Equatable {
         let showDebug: Bool
         let showLock: Bool
         let worktreeRoot: String?
         let projectRoot: String?
-        let markdownCacheWarm: Bool
         let textOnly: Bool
+
+        /// The first field that differs from `other`, for the `post_pass_reset` log field.
+        func changedField(from other: Self) -> String {
+            if showDebug != other.showDebug { return "showDebug" }
+            if showLock != other.showLock { return "showLock" }
+            if worktreeRoot != other.worktreeRoot { return "worktreeRoot" }
+            if projectRoot != other.projectRoot { return "projectRoot" }
+            return "textOnly"
+        }
     }
 
     private var sealedPostPass = SealedPostPass()
@@ -4785,6 +4807,9 @@ actor TranscriptProjectionWorker {
     private var lastCardPresentations: TranscriptCardPresentations?
     private var lastCardRoots: (worktree: String?, project: String?)?
     private var loggedSeedOutcome: TranscriptRenderIndex.SettledSeedOutcome?
+    /// When a fast pass last logged its `projection` line at notice level (one per window, so a
+    /// soak log shows the steady state's work fields without the per-tick volume).
+    private var lastProjectionLogAt: ContinuousClock.Instant?
     /// Once a session takes the native-list path, keep that hierarchy stable as Markdown and
     /// presentation caches warm or a tail revision becomes temporarily cheaper.
     private var hasVirtualized = false
@@ -4842,12 +4867,18 @@ actor TranscriptProjectionWorker {
         // Every post-pass below is the old whole-list pass restricted to the rows that sealed
         // since the last commit plus the live tail; the sealed prefix's results are cached in
         // `sealedPostPass` and only dropped when `key` changes, a lock line of a cached group
-        // changes, or the projector refolds.
+        // changes, or the projector refolds. `resetReason` is the first of those this pass hit
+        // (`post_pass_reset`), so a soak log says which input keeps a prefix from being reused.
+        var resetReason: String?
+        func reset(_ reason: String) {
+            if resetReason == nil { resetReason = reason }
+            resetSealedPostPass()
+        }
         let key = PostPassKey(
             showDebug: showDebug, showLock: showLock, worktreeRoot: worktreeRoot,
-            projectRoot: projectRoot, markdownCacheWarm: markdownCacheWarm, textOnly: textOnly)
+            projectRoot: projectRoot, textOnly: textOnly)
         if sealedPostPassKey != key {
-            resetSealedPostPass()
+            reset(sealedPostPassKey.map { "key:\($0.changedField(from: key))" } ?? "first")
             sealedPostPassKey = key
         }
         let lockToken: UInt64
@@ -4857,7 +4888,7 @@ actor TranscriptProjectionWorker {
             if Self.lockLinesChanged(
                 from: lastLockLines, to: lockLines, touching: sealedPostPass.groupCallIDs)
             {
-                resetSealedPostPass()
+                reset("lock")
             }
             lockToken = Self.lockToken(lockLines)
             lastLockLines = lockLines
@@ -4870,7 +4901,7 @@ actor TranscriptProjectionWorker {
         }
         var plan = sealedCursor.plan(seal, items: projected.items)
         if sealedPostPass.rows != plan.reusedRows || sealedPostPass.events != plan.reusedEvents {
-            resetSealedPostPass()
+            reset(plan.rebuildReason.map { "rebuilt:\($0.rawValue)" } ?? "mismatch")
             plan = sealedCursor.plan(seal, items: projected.items)
         }
 
@@ -4889,7 +4920,7 @@ actor TranscriptProjectionWorker {
             sealedPostPass.authResolvedSeq, in: newlySealedVisible)
         var resolvedSeq = Self.latestAuthResolution(prefixAuthSeq, in: tailVisible)
         if plan.reusedRows > 0, sealedPostPass.appliedResolvedSeq != resolvedSeq {
-            resetSealedPostPass()
+            reset("auth")
             plan = sealedCursor.plan(seal, items: projected.items)
             newlySealedVisible = visibleRows(projected.items[plan.reusedRows..<seal.sealedRows])
             prefixAuthSeq = Self.latestAuthResolution(
@@ -4952,12 +4983,16 @@ actor TranscriptProjectionWorker {
             coldToolIDs: coldToolIDs,
             coldGroupIDs: coldGroupIDs)
 
-        // A row that is cold in this pass has a weight that will change once it is warm, so the
-        // newly sealed rows join the cached prefix only once they are not cold. Until then they
-        // stay in the work region, which costs nothing but a repeat of their own few rows.
-        let commits = !textOnly && !Self.containsColdPresentation(
+        // The newly sealed rows always join the cached prefix (the text baseline excepted). A row
+        // that is cold in this pass has a weight that changes once it is warm, but that weight is
+        // the cost's alone: the prefix stores the warm cost (`SealedPostPass.costs`), so a cold
+        // row no longer holds the commit back. Holding it back made the first pass after opening
+        // a chat, where every card is cold, commit nothing, and the next pass walk everything.
+        let commits = !textOnly
+        let newlySealedCold = Self.containsColdPresentation(
             newlySealedFinal, toolIDs: coldToolIDs, groupIDs: coldGroupIDs)
-        let committedRows = sealedPostPass.items.count + (commits ? newlySealedFinal.count : 0)
+        let reusedRows = sealedPostPass.items.count
+        let committedRows = reusedRows + (commits ? newlySealedFinal.count : 0)
 
         // All variants consume this exact projection. Only the text baseline derives a smaller
         // presentation list; production/skeleton/generic retain identical row identities. (The
@@ -4978,9 +5013,26 @@ actor TranscriptProjectionWorker {
         let tailCost = renderCostBuilder.update(
             items: costTail, cardPresentations: cardPresentations,
             markdownCacheState: markdownState)
+        // The cached rows' cost under this pass's Markdown state; the first pass under a state the
+        // prefix has not been measured in re-measures the cost of its rows (nothing else of them).
+        // Cached rows are never cold: the builder was not handed them.
+        let warmCards = TranscriptCardPresentations(
+            tools: allTools, groups: allGroups, nodeRevisions: allNodeRevisions,
+            coldToolIDs: [], coldGroupIDs: [])
+        let sealedCost: TranscriptRenderCost
+        if sealedPostPass.items.isEmpty {
+            sealedCost = .empty
+        } else if let cached = sealedPostPass.costs[markdownState] {
+            sealedCost = cached
+        } else {
+            sealedCost = TranscriptRenderCost.measure(
+                sealedPostPass.items, cardPresentations: warmCards,
+                markdownCacheState: markdownState)
+            sealedPostPass.costs[markdownState] = sealedCost
+        }
         let prefixCost = costNewlySealed.isEmpty
-            ? sealedPostPass.cost
-            : Self.merged(sealedPostPass.cost, newlySealedCost, markdownCacheState: markdownState)
+            ? sealedCost
+            : Self.merged(sealedCost, newlySealedCost, markdownCacheState: markdownState)
         let renderCost = Self.merged(prefixCost, tailCost, markdownCacheState: markdownState)
         if renderCost.shouldVirtualize { hasVirtualized = true }
         let usesVirtualizedLayout = hasVirtualized
@@ -5052,7 +5104,23 @@ actor TranscriptProjectionWorker {
             sealedPostPass.events = seal.sealedEvents
             sealedPostPass.authResolvedSeq = prefixAuthSeq
             sealedPostPass.appliedResolvedSeq = resolvedSeq
-            sealedPostPass.cost = prefixCost
+            // Every state the prefix carries a cost for is extended by the newly sealed rows at
+            // their warm weight; this pass's own measurement is that weight unless a row was cold.
+            var costs = sealedPostPass.costs
+            costs[markdownState] = sealedCost
+            for (state, cost) in costs {
+                if state == markdownState && !newlySealedCold {
+                    costs[state] = prefixCost
+                } else if !newlySealedFinal.isEmpty {
+                    costs[state] = Self.merged(
+                        cost,
+                        TranscriptRenderCost.measure(
+                            newlySealedFinal, cardPresentations: warmCards,
+                            markdownCacheState: state),
+                        markdownCacheState: state)
+                }
+            }
+            sealedPostPass.costs = costs
             sealedPostPass.metadata = newlySealedMetadata
             for segment in uncachedRevisionSegments where segment.range.upperBound <= committedRows {
                 if let revision = segmentContentRevisions[segment.id] {
@@ -5088,12 +5156,20 @@ actor TranscriptProjectionWorker {
         // `work_*` is what this pass's post-passes walked.
         let sealedRows = sealedPostPass.items.count
         let workEvents = projectionEvents.count - plan.reusedEvents
+        // `reused_rows` is the cached display prefix this pass started from (`sealed_rows` is
+        // after its commit); `post_pass_reset` is why that prefix was dropped (`none` when it was
+        // not), `markdown` the cost's Markdown state. Numbers and fixed vocabulary only.
+        let fields = "events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(sealedRows) reused_rows=\(reusedRows) projected_rows=\(projected.items.count) projected_sealed_rows=\(seal.sealedRows) work_rows=\(workItems.count) work_events=\(workEvents) post_pass_reset=\(resetReason ?? "none") markdown=\(markdownState.rawValue) refolds=\(seal.refolds) post_pass_ms=\(String(format: "%.1f", postPassMilliseconds)) elapsed_ms=\(String(format: "%.1f", milliseconds))"
+        let now = ContinuousClock.now
         if milliseconds >= 50 {
-            logger.notice(
-                "slow_projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(sealedRows) projected_rows=\(projected.items.count) projected_sealed_rows=\(seal.sealedRows) work_rows=\(workItems.count) work_events=\(workEvents) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+            logger.notice("slow_projection \(fields, privacy: .public)")
+        } else if lastProjectionLogAt.map({ now - $0 >= .seconds(5) }) ?? true {
+            // A soak log keeps notice-level lines only: one fast pass per window shows whether the
+            // steady state reuses the prefix.
+            lastProjectionLogAt = now
+            logger.notice("projection \(fields, privacy: .public)")
         } else {
-            logger.debug(
-                "projection events=\(projectionEvents.count) settled_events=\(settledHistory?.events.count ?? 0) settled_watermark=\(settledHistory?.watermarkSequence ?? 0) rows=\(items.count) render_weight=\(renderCost.totalWeight) max_row_weight=\(renderCost.maximumRowWeight) virtualized=\(usesVirtualizedLayout) tail_events=\(seal.tailEvents) sealed_rows=\(sealedRows) projected_rows=\(projected.items.count) projected_sealed_rows=\(seal.sealedRows) work_rows=\(workItems.count) work_events=\(workEvents) refolds=\(seal.refolds) post_pass_ms=\(postPassMilliseconds, format: .fixed(precision: 1)) elapsed_ms=\(milliseconds, format: .fixed(precision: 1))")
+            logger.debug("projection \(fields, privacy: .public)")
         }
         let shapeStarted = ContinuousClock.now
         let benchmarkStatistics = benchmark.isEnabled
@@ -6120,6 +6196,9 @@ struct LockContentionBanner: View {
     /// Release an unreachable holder's locks now. Nil hides the button (a peer-owned chat: only
     /// the lock authority's Mac can take a holder's files).
     var onTakeOver: ((String) -> Void)? = nil
+    /// Answer a wait on an unreachable lock authority (Keep waiting / Cancel). Nil hides the
+    /// buttons (a peer-owned chat: only the owning Mac's wait loop can act on the answer).
+    var onAuthorityDecision: ((AppStore.LockAuthorityDecision) -> Void)? = nil
 
     private var deadlocked: Bool { wait.deadlocked == true }
     private var unreachable: [NucleicLockWaitFacet.UnreachableHolder] {
@@ -6166,6 +6245,68 @@ struct LockContentionBanner: View {
     }
 
     var body: some View {
+        if let authority = wait.authorityWait {
+            authorityBody(authority)
+        } else {
+            contentionBody
+        }
+    }
+
+    /// The wait is on the project's lock authority, not on a holder: who it is, how long, how many
+    /// tries, why the last one failed. After the bound the user may keep waiting or cancel; with no
+    /// choice the wait continues, and cancelling never takes the lock locally.
+    private func authorityBody(_ authority: NucleicLockWaitFacet.AuthorityWait) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                "Waiting for lock authority \(authority.hostLabel) (\(authority.hostID.prefix(8)))",
+                systemImage: "wifi.slash")
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(palette.attention)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                let waited = max(0, Int(context.date.timeIntervalSince1970 - Double(authority.sinceMs) / 1000))
+                Text(authorityDetail(authority, waitedSeconds: waited))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if authority.decisionDue, let onAuthorityDecision {
+                HStack(spacing: 8) {
+                    Button("Keep waiting") { onAuthorityDecision(.keepWaiting) }
+                        .controlSize(.small)
+                        .help("Keep retrying. You will be asked again in a minute.")
+                    Button("Cancel") { onAuthorityDecision(.cancel) }
+                        .controlSize(.small)
+                        .help("Give up on this edit. The agent is told the lock authority was "
+                            + "unreachable; no lock is taken on this Mac.")
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(AppTheme.composerFill, in: .rect(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(AppTheme.composerStroke, lineWidth: 1))
+    }
+
+    /// "Edits to src/a.swift resume when it reconnects. Waited 1m 12s · 24 attempts · last error:
+    /// dial refused (192.168.1.4:43763)."
+    private func authorityDetail(
+        _ authority: NucleicLockWaitFacet.AuthorityWait, waitedSeconds: Int
+    ) -> String {
+        let waited = waitedSeconds < 60
+            ? "\(waitedSeconds)s" : "\(waitedSeconds / 60)m \(waitedSeconds % 60)s"
+        var parts = [
+            "Waited \(waited)",
+            "\(authority.attempts) attempt\(authority.attempts == 1 ? "" : "s")",
+        ]
+        if let error = authority.lastError { parts.append("last error: \(error)") }
+        let files = wait.files.isEmpty ? "" : "\(fileList) can't be locked until it answers. "
+        return files + "This chat resumes automatically when it reconnects. "
+            + parts.joined(separator: " · ") + "."
+    }
+
+    private var contentionBody: some View {
         VStack(alignment: .leading, spacing: 6) {
             Label(
                 deadlocked ? "Deadlocked on file locks" : "Waiting for file access",
@@ -7269,14 +7410,12 @@ extension AppStore {
     /// The worker that raised `request`, when the chat presenting it is that worker's supervisor —
     /// the "From worker: …" attribution above a fanned-out permission gate or question.
     ///
-    /// Read from the open chat's projection, where the fold already resolved per presented request
+    /// Read from the open chat's snapshot, where the fold already resolved per presented request
     /// which worker in the lineage raised it (`NucleicPresentedApproval.worker`). A peer's fan-out
     /// therefore attributes its cards exactly as this Mac's does; the previous read scanned local
     /// summaries and could only ever name a worker running here.
     fileprivate func presentedWorkerTitle(for request: ApprovalRequest) -> String? {
-        openProjection?.presentedApprovals
-            .first { $0.approval.id == request.id && $0.fromWorker }?
-            .worker?.title
+        openSessionPresentation.workerTitleByApprovalID[request.id]
     }
 }
 

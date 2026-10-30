@@ -333,6 +333,37 @@ struct NucleicFacetTests {
         #expect(host.nucleicFacet == NucleicPeerFacet())
     }
 
+    @Test("a lock wait on an unreachable authority round-trips, and an older owner's omits it")
+    func lockWaitAuthorityRoundTrip() {
+        let wait = NucleicLockWaitFacet(
+            files: ["a.swift"], holders: [], sinceMs: 1_700_000_000_000,
+            authorityWait: NucleicLockWaitFacet.AuthorityWait(
+                hostLabel: "atlas", hostID: "device-atlas", sinceMs: 1_700_000_000_000,
+                attempts: 24, lastError: "connection refused (10.0.0.2:43763)", decisionDue: true))
+        let facet = NucleicSessionFacet(waitingForAccess: true, lockWait: wait)
+        let map = NucleicFacetCodec.setting(facet, namespace: NucleicFacetNamespace.session)
+        let decoded: NucleicSessionFacet? = NucleicFacetCodec.decode(
+            from: map, namespace: NucleicFacetNamespace.session)
+            .value
+        #expect(decoded?.lockWait?.authorityWait == wait.authorityWait)
+
+        // A card from an owner that predates the field, and one whose field is malformed, both
+        // still decode as an ordinary wait.
+        for authorityWait in [JSONValue.null, ["hostLabel": "atlas"], "junk"] as [JSONValue] {
+            let older: [String: JSONValue] = [
+                NucleicFacetNamespace.session: [
+                    "version": 1,
+                    "lockWait": ["files": ["a.swift"], "authorityWait": authorityWait],
+                ]
+            ]
+            let legacy: NucleicSessionFacet? = NucleicFacetCodec.decode(
+                from: older, namespace: NucleicFacetNamespace.session)
+                .value
+            #expect(legacy?.lockWait?.files == ["a.swift"])
+            #expect(legacy?.lockWait?.authorityWait == nil)
+        }
+    }
+
     private func makeSession(
         effort: String?,
         routedLevel: Int?,

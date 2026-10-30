@@ -1,6 +1,12 @@
 import Foundation
+// The portable `Logger` stand-in on platforms without `os`.
+import HydrangeaCore
 import HydrangeaProtocol
 import HydrangeaTransfer
+
+#if canImport(os)
+import os
+#endif
 
 /// Shared vocabulary between the accepting host (`ConnectionHandler`) and the joining client
 /// (`PeerClient`) for the Mac-pairing ceremony.
@@ -303,6 +309,9 @@ public actor PeerClient {
         /// The peer's current Hydrangea storage posture, learned from Welcome or a live update.
         public var hydrangeaStorage: WireHydrangeaStoragePresence?
         public var lastError: String?
+        /// Why the last redial failed, while this peer is unreachable (nil while connected, and for a
+        /// peer whose first dial has not failed yet). Cleared when a session is established.
+        public var dialFailure: PeerDialFailure?
 
         public init(
             deviceID: String, label: String, kind: PeerKind = .mac,
@@ -326,7 +335,8 @@ public actor PeerClient {
             canMaterializeProjects: Bool = false,
             canRouteIntelligence: Bool = false,
             hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
-            lastError: String? = nil
+            lastError: String? = nil,
+            dialFailure: PeerDialFailure? = nil
         ) {
             self.deviceID = deviceID
             self.label = label
@@ -355,6 +365,7 @@ public actor PeerClient {
             self.canRouteIntelligence = canRouteIntelligence
             self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
+            self.dialFailure = dialFailure
         }
     }
 
@@ -558,7 +569,21 @@ public actor PeerClient {
         return stream
     }
 
+    /// Where `stop()` reports itself (the `mesh-lifecycle` category). Tests capture it.
+    private var lifecycleLog: @Sendable (String) -> Void = { message in
+        meshLifecycleLog.notice("\(message, privacy: .public)")
+    }
+
+    func setLifecycleLog(_ log: @escaping @Sendable (String) -> Void) { lifecycleLog = log }
+
     public func stop() {
+        // One persisted line per stop of a running client: closing every outbound connection is
+        // half of a whole-generation teardown (a peer, 2026-10-28).
+        if running {
+            lifecycleLog(
+                "peer client stopping peers=\(presence.count) loops=\(loops.count) "
+                    + "connections=\(liveClients.count)")
+        }
         running = false
         for task in loops.values { task.cancel() }
         loops.removeAll()
@@ -589,6 +614,36 @@ public actor PeerClient {
 
     /// Current presence list (pull companion to the `start()` stream).
     public func presences() -> [PeerPresence] { sortedPresence() }
+
+    /// What a lock acquire against a device would meet right now (HYDRANGEA_SHARDING §17.5): the
+    /// `nil` `hydrangeaLockAcquire` returns carries no cause, so the app asks here while it keeps
+    /// waiting for an unreachable authority and tells the user why.
+    public enum LockAuthorityConnection: Sendable, Equatable {
+        /// A live session that can serve locks. A `nil` acquire in this state means the wire
+        /// dropped mid-wait.
+        case connected(label: String?)
+        /// No live session; `dialFailure` is the last redial's reason when one has failed.
+        case notConnected(label: String?, dialFailure: PeerDialFailure?)
+        /// Connected, but the peer predates the lock verbs.
+        case peerCannotServeLocks(label: String?)
+        /// Not a peer this host knows.
+        case unknownPeer
+    }
+
+    /// Read-only: the lock-acquire reachability of `deviceID`, from the same state the acquire
+    /// itself consults.
+    public func lockAuthorityConnection(to deviceID: String) -> LockAuthorityConnection {
+        let known = presence[deviceID]
+        let label = known?.label
+        guard liveClients[deviceID] != nil else {
+            guard known != nil else { return .unknownPeer }
+            return .notConnected(label: label, dialFailure: known?.dialFailure)
+        }
+        guard peerCapabilities[deviceID]?.canServeHydrangea == true else {
+            return .peerCannotServeLocks(label: label)
+        }
+        return .connected(label: label)
+    }
 
     public struct PathHeartbeatConfig: Sendable {
         public var hub: PathHeartbeatHub
@@ -1484,6 +1539,93 @@ public actor PeerClient {
 
     // MARK: - Per-peer connection management
 
+    /// Told the device ID each time an outbound session to that peer ends (one that reached its
+    /// welcome). It says nothing about the peer's inbound connection to this host.
+    private var peerDisconnectedHandler: (@Sendable (String) async -> Void)?
+
+    /// Installs the outbound-disconnect hook. Replaces any earlier one.
+    public func setPeerDisconnectedHandler(_ handler: (@Sendable (String) async -> Void)?) {
+        peerDisconnectedHandler = handler
+    }
+
+    // MARK: Dial failures
+
+    /// One peer's unbroken run of failed redials: the failure published on its presence, and the
+    /// bookkeeping behind its rate-limited log. Dropped, with one log line, when a session lands.
+    private struct DialStreak {
+        var failure: PeerDialFailure
+        let startedAt: ContinuousClock.Instant
+        var limiter = PeerDialLogLimiter()
+    }
+
+    private var dialStreaks: [String: DialStreak] = [:]
+    private var dialLog: @Sendable (String) -> Void = { message in
+        peerDialLogger.notice("\(message, privacy: .public)")
+    }
+
+    /// Redirects the dial-failure log lines (tests); production writes them to `mesh-dial`.
+    func setDialLog(_ log: @escaping @Sendable (String) -> Void) { dialLog = log }
+
+    /// `dialWithDeadline`, but a failure is recorded against the peer — which endpoint, and why —
+    /// instead of vanishing. Nil still means "try the next candidate"; the backoff is the caller's.
+    private func dialRecordingFailure(
+        _ endpoint: PeerEndpoint, deviceID: String
+    ) async -> (any FrameChannel)? {
+        do {
+            return try await dialWithDeadline(endpoint)
+        } catch {
+            // A cancelled loop (unpair, stop) failed nothing; it is just being torn down.
+            if !Task.isCancelled {
+                noteDialFailure(deviceID: deviceID, endpoint: endpoint, error: error)
+            }
+            return nil
+        }
+    }
+
+    /// Fold one failed attempt into the peer's streak and log it, rate-limited. Returns the
+    /// failure to publish on the presence.
+    @discardableResult
+    private func noteDialFailure(
+        deviceID: String, endpoint: PeerEndpoint?, error: (any Error)? = nil,
+        reason: PeerDialFailure.Reason? = nil
+    ) -> PeerDialFailure? {
+        guard !Task.isCancelled else { return dialStreaks[deviceID]?.failure }
+        let wall = Date()
+        let instant = ContinuousClock.now
+        let classified = error.map(PeerDialFailure.classify)
+        let failure = PeerDialFailure(
+            reason: reason ?? classified?.reason ?? .other,
+            endpoint: endpoint?.dialDescription,
+            errnoCode: classified?.errnoCode,
+            errorDomain: classified?.errorDomain,
+            errorCode: classified?.errorCode,
+            attempts: (dialStreaks[deviceID]?.failure.attempts ?? 0) + 1,
+            firstFailureAt: dialStreaks[deviceID]?.failure.firstFailureAt ?? wall,
+            lastAttemptAt: wall)
+        var streak = dialStreaks[deviceID]
+            ?? DialStreak(failure: failure, startedAt: instant)
+        streak.failure = failure
+        let skipped = streak.limiter.admit(at: instant)
+        dialStreaks[deviceID] = streak
+        if let skipped {
+            dialLog(failure.logLine(peer: deviceID, suppressed: skipped))
+        }
+        return failure
+    }
+
+    /// A session was established: close the peer's streak with one line saying how long it took.
+    private func noteReconnected(deviceID: String) {
+        guard let streak = dialStreaks.removeValue(forKey: deviceID) else { return }
+        let seconds = Int((ContinuousClock.now - streak.startedAt).components.seconds)
+        var line =
+            "peer \(PeerDialFailure.shortID(deviceID)) reconnected after "
+            + "\(streak.failure.attempts) attempts, \(seconds) s"
+        if streak.limiter.suppressed > 0 {
+            line += " (\(streak.limiter.suppressed) failures were not logged)"
+        }
+        dialLog(line)
+    }
+
     /// One peer's dial-forever loop. The shared planner prefers live/persisted LAN, then Tailnet,
     /// then Relay. A Relay session still runs the existing post-connect LAN/STUN optimization.
     private func manage(deviceID: String) async {
@@ -1536,10 +1678,12 @@ public actor PeerClient {
                 skipLANOptimization.insert(deviceID)
             }
             guard !endpoints.isEmpty else {
+                let failure = noteDialFailure(deviceID: deviceID, endpoint: nil, reason: .noAddress)
                 setPresence(deviceID) {
                     $0.connected = false
                     $0.transport = nil
                     $0.lastError = "No known addresses yet — connect it to this Mac once, or re-pair."
+                    $0.dialFailure = failure
                 }
                 try? await Task.sleep(for: config.idleRecheckDelay)
                 continue
@@ -1553,9 +1697,8 @@ public actor PeerClient {
                 // be true for an attempt that offered better than v1.
                 var attemptVersion = config.outboundProtocolVersion
                 while true {
-                    guard let dialed = try? await dialWithDeadline(endpoint) else {
-                        continue dialLoop
-                    }
+                    guard let dialed = await dialRecordingFailure(endpoint, deviceID: deviceID)
+                    else { continue dialLoop }
                     // Relay sessions ride the multipath mux (Hydrangea direct, SYNC §3.3) so a
                     // background hole punch can migrate their frames off the relay. Passthrough
                     // until armed at `.ready`, so a non-upgrading session is byte-identical.
@@ -1588,7 +1731,13 @@ public actor PeerClient {
                         sawSession = true
                         break dialLoop  // session lived and died; restart the candidate list fresh
                     }
-                    guard await client.shouldRetryAtLegacyVersion() else { continue dialLoop }
+                    guard await client.shouldRetryAtLegacyVersion() else {
+                        // Connected, but no session came of it (dead port behind a live host, a
+                        // revoked pin): still a failed attempt, recorded against this endpoint.
+                        noteDialFailure(
+                            deviceID: deviceID, endpoint: endpoint, reason: .sessionFailed)
+                        continue dialLoop
+                    }
                     attemptVersion = SyncProtocol.legacyVersion
                 }
             }
@@ -1601,11 +1750,20 @@ public actor PeerClient {
             // seconds, and a viewer that dropped its chats at once showed a flash of "gone" for
             // every transport blip. After the window they leave the mesh view and the union's stats.
             let now = ContinuousClock.now
-            if sawSession { heldSince = now }
+            if sawSession {
+                heldSince = now
+                // Outbound only: the inbound `SyncHost` connection from the same device may live
+                // on, so the node keys nothing that frees bytes on this alone.
+                if let peerDisconnectedHandler {
+                    Task { await peerDisconnectedHandler(deviceID) }
+                }
+            }
             let holding = heldSince.map { now - $0 < config.disconnectRetention } ?? false
+            let failure = dialStreaks[deviceID]?.failure
             setPresence(deviceID) {
                 $0.connected = false
                 $0.transport = nil
+                $0.dialFailure = failure
                 if !holding {
                     $0.sessions = []
                     $0.dashboard = nil
@@ -1668,6 +1826,7 @@ public actor PeerClient {
                     break eventLoop
                 }
                 becameReady = true
+                noteReconnected(deviceID: deviceID)
                 liveClients[deviceID] = client
                 peerCapabilities[deviceID] = welcome.capabilities
                 if welcome.capabilities.canFollowLanes {
@@ -1700,6 +1859,7 @@ public actor PeerClient {
                     $0.canRouteIntelligence = welcome.capabilities.canRouteIntelligence
                     $0.hydrangeaStorage = welcome.capabilities.hydrangeaStorage
                     $0.lastError = nil
+                    $0.dialFailure = nil
                 }
                 if transport == .lan { skipLANOptimization.remove(deviceID) }
                 if let heartbeat = pathHeartbeat {
@@ -2285,6 +2445,194 @@ public actor PeerClient {
         }
         guard !host.isEmpty else { return nil }
         return (host, port)
+    }
+}
+
+// MARK: - Dial failures
+
+/// `PeerClient`'s dial diagnostics: `notice` lines from the redial loop, one category so an
+/// unreachable peer reads from one place.
+let peerDialLogger = Logger(subsystem: "com.nucleic", category: "mesh-dial")
+
+/// Why a paired peer cannot be reached right now: the last failed redial, kept on its presence.
+///
+/// Equality is the failure's identity — what is failing, where, and since when — and leaves out
+/// `attempts` and `lastAttemptAt`, which advance on every retry. A retry loop republishing the same
+/// failure every 1.5 s must not read as a change to anything that compares presences (the
+/// sidebar's row would redraw on every attempt). Read the counters as plain fields.
+public struct PeerDialFailure: Sendable, Codable, Equatable {
+    public enum Reason: String, Sendable, Codable {
+        /// The host answered and refused the connection (ECONNREFUSED): up, but not listening.
+        case refused
+        case timedOut
+        /// No address is known for the peer, so there was nothing to dial.
+        case noAddress
+        /// No route to the host or network (EHOSTUNREACH, ENETUNREACH, host or network down).
+        case unreachable
+        /// The connection opened but no session came of it.
+        case sessionFailed
+        case other
+
+        /// The short phrase the log and the sidebar's unreachable row use.
+        public var phrase: String {
+            switch self {
+            case .refused: "connection refused"
+            case .timedOut: "timed out"
+            case .noAddress: "no address"
+            case .unreachable: "host unreachable"
+            case .sessionFailed: "connected, but no session started"
+            case .other: "connection failed"
+            }
+        }
+    }
+
+    public let reason: Reason
+    /// The endpoint that failed, as ``PeerEndpoint/dialDescription`` spells it; nil when there was
+    /// nothing to dial. Never carries a token or other secret.
+    public let endpoint: String?
+    /// The POSIX errno, when the failure carried one.
+    public let errnoCode: Int32?
+    public let errorDomain: String?
+    public let errorCode: Int?
+    /// Failed attempts in this unbroken run, one per endpoint tried.
+    public let attempts: Int
+    /// When this run of failures began; the run ends when a session is established.
+    public let firstFailureAt: Date
+    public let lastAttemptAt: Date
+
+    public init(
+        reason: Reason, endpoint: String? = nil, errnoCode: Int32? = nil,
+        errorDomain: String? = nil, errorCode: Int? = nil, attempts: Int = 1,
+        firstFailureAt: Date, lastAttemptAt: Date? = nil
+    ) {
+        self.reason = reason
+        self.endpoint = endpoint
+        self.errnoCode = errnoCode
+        self.errorDomain = errorDomain
+        self.errorCode = errorCode
+        self.attempts = attempts
+        self.firstFailureAt = firstFailureAt
+        self.lastAttemptAt = lastAttemptAt ?? firstFailureAt
+    }
+
+    public static func == (lhs: PeerDialFailure, rhs: PeerDialFailure) -> Bool {
+        lhs.reason == rhs.reason && lhs.endpoint == rhs.endpoint
+            && lhs.errnoCode == rhs.errnoCode && lhs.errorDomain == rhs.errorDomain
+            && lhs.errorCode == rhs.errorCode && lhs.firstFailureAt == rhs.firstFailureAt
+    }
+
+    /// The first eight characters of a device ID: enough to tell peers apart in a log.
+    static func shortID(_ deviceID: String) -> String { String(deviceID.prefix(8)) }
+
+    func logLine(peer deviceID: String, suppressed: Int) -> String {
+        var line = "peer \(Self.shortID(deviceID)) dial failed"
+        if let endpoint { line += " via \(endpoint)" }
+        line += ": \(reason.phrase)"
+        if let errnoCode { line += " (errno \(errnoCode))" }
+        line += " [attempt \(attempts)]"
+        if suppressed > 0 { line += " (\(suppressed) earlier failures not logged)" }
+        return line
+    }
+
+    /// What a thrown dial error says: a reason, and whichever of errno, domain and code it carries.
+    /// The production dialers wrap a transport error's text in `PeerDialError.unreachable`, so the
+    /// errno is recovered from the text when the error itself isn't a POSIX one.
+    static func classify(_ error: any Error) -> (
+        reason: Reason, errnoCode: Int32?, errorDomain: String?, errorCode: Int?
+    ) {
+        let ns = error as NSError
+        var errnoCode: Int32?
+        var text = "\(error)"
+        if ns.domain == NSPOSIXErrorDomain { errnoCode = Int32(truncatingIfNeeded: ns.code) }
+        if let dial = error as? PeerDialError {
+            switch dial {
+            case .timedOut:
+                return (.timedOut, nil, ns.domain, ns.code)
+            case .unreachable(let detail):
+                text = detail
+            }
+        }
+        let lowered = text.lowercased()
+        if errnoCode == nil { errnoCode = embeddedErrno(in: lowered) }
+        let reason: Reason
+        if let errnoCode, let byErrno = Self.reason(forErrno: errnoCode) {
+            reason = byErrno
+        } else if lowered.contains("refused") {
+            reason = .refused
+        } else if lowered.contains("timed out") || lowered.contains("timeout")
+            || lowered.contains("timedout")
+        {
+            reason = .timedOut
+        } else if lowered.contains("unreachable") || lowered.contains("no route")
+            || lowered.contains("host is down") || lowered.contains("network is down")
+        {
+            reason = .unreachable
+        } else {
+            reason = .other
+        }
+        return (reason, errnoCode, ns.domain, ns.code)
+    }
+
+    private static func reason(forErrno code: Int32) -> Reason? {
+        switch code {
+        case ECONNREFUSED: .refused
+        case ETIMEDOUT: .timedOut
+        case EHOSTUNREACH, ENETUNREACH, EHOSTDOWN, ENETDOWN: .unreachable
+        default: nil
+        }
+    }
+
+    /// The errno in a transport error's description — `POSIXErrorCode(rawValue: 61)`,
+    /// `errnoCode: 111` — if it names one.
+    private static func embeddedErrno(in lowered: String) -> Int32? {
+        for marker in ["rawvalue: ", "errnocode: ", "errno: ", "errno "] {
+            guard let range = lowered.range(of: marker) else { continue }
+            let digits = lowered[range.upperBound...].prefix { $0.isNumber }
+            if let value = Int32(digits) { return value }
+        }
+        return nil
+    }
+}
+
+extension PeerEndpoint {
+    /// The endpoint as a log line or the sidebar can show it: where it points, never the relay
+    /// membership token or anything else that authenticates.
+    public var dialDescription: String {
+        switch self {
+        case .lan(let host, let port): "lan \(host):\(port)"
+        case .tailnet(let host, let port): "tailnet \(host):\(port)"
+        case .bonjour(let serviceName, _): "bonjour \(serviceName)"
+        case .relay: "relay"
+        }
+    }
+}
+
+/// The dial-failure log's rate limit: at most 5 lines per 60 s for one peer, then silence, with the
+/// count of what was skipped reported on the next line that is let through.
+struct PeerDialLogLimiter: Sendable {
+    static let maxLines = 5
+    static let window: Duration = .seconds(60)
+
+    private var windowStart: ContinuousClock.Instant?
+    private var emitted = 0
+    /// Failures skipped since the last line that was logged.
+    private(set) var suppressed = 0
+
+    /// Whether a failure at `now` may be logged. Non-nil admits it, carrying the number of earlier
+    /// failures that went unlogged (and clears it); nil means skip this one.
+    mutating func admit(at now: ContinuousClock.Instant) -> Int? {
+        if let start = windowStart, now - start >= Self.window {
+            windowStart = nil
+            emitted = 0
+        }
+        guard emitted < Self.maxLines else {
+            suppressed += 1
+            return nil
+        }
+        if windowStart == nil { windowStart = now }
+        emitted += 1
+        defer { suppressed = 0 }
+        return suppressed
     }
 }
 

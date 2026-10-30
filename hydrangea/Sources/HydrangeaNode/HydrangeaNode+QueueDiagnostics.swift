@@ -28,11 +28,15 @@ public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
     public var parked: Bool
     /// Productions for this follower that admission refused, since the outbox opened.
     public var admissionsRefused: Int
+    /// How long the frame in the sink has been there: the oldest this outbox holds, since the
+    /// rest queued behind it. Nil while the sink holds nothing.
+    public var oldestQueuedAgeMs: Int?
 
     public init(
         lane: String, peer: String, pendingFrames: Int, pendingBytes: Int, queuedBytes: Int = 0,
         sentBytes: Int = 0, peakPendingFrames: Int = 0, peakPendingBytes: Int = 0,
-        reservedBytes: Int = 0, parked: Bool = false, admissionsRefused: Int = 0
+        reservedBytes: Int = 0, parked: Bool = false, admissionsRefused: Int = 0,
+        oldestQueuedAgeMs: Int? = nil
     ) {
         self.lane = lane
         self.peer = peer
@@ -45,6 +49,7 @@ public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
         self.reservedBytes = reservedBytes
         self.parked = parked
         self.admissionsRefused = admissionsRefused
+        self.oldestQueuedAgeMs = oldestQueuedAgeMs
     }
 }
 
@@ -77,6 +82,32 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// follower is parked on a refused admission (memory brief F).
     public var laneOutboxReservedBytes = 0
     public var laneOutboxesParked = 0
+    /// Per peer device (its 16-character ID), the age of the oldest frame queued for it across
+    /// its connections' backlogs and its lane outboxes' sinks, oldest first; only peers with
+    /// something queued. `stalled` once that age passes `stalledAfterMs`.
+    public var peerQueueAges: [PeerQueueAge] = []
+    public var stalledPeers = 0
+    /// Successful listener rebinds since the host was created, and the listeners down right now
+    /// (supervised ones waiting out a backoff, plus a dead accept stream). Both are `0` on a
+    /// healthy node, and the summary leaves them out then.
+    public var listenerRestarts = 0
+    public var listenerDown = 0
+
+    /// The no-progress deadline (`SyncHost.defaultBulkNoProgressDeadline`, 120 s): a queue that old
+    /// has stopped moving, and a stuck connection is closed about then.
+    public static let stalledAfterMs =
+        Int(SyncHost.defaultBulkNoProgressDeadline.components.seconds) * 1000
+
+    public struct PeerQueueAge: Sendable, Equatable {
+        public var peer: String
+        public var oldestQueuedAgeMs: Int
+        public var stalled: Bool
+        public init(peer: String, oldestQueuedAgeMs: Int, stalled: Bool) {
+            self.peer = peer
+            self.oldestQueuedAgeMs = oldestQueuedAgeMs
+            self.stalled = stalled
+        }
+    }
 
     public struct KindBytes: Sendable, Equatable {
         public var kind: String
@@ -108,9 +139,13 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
 
     public static func make(
         outboxes: [HydrangeaLaneOutboxSnapshot], connections: [ConnectionBacklogSnapshot],
-        topCount: Int = defaultTopCount
+        topCount: Int = defaultTopCount, listener: SyncListenerSupervisionSnapshot? = nil
     ) -> HydrangeaQueueDiagnostics {
         var result = HydrangeaQueueDiagnostics()
+        if let listener {
+            result.listenerRestarts = listener.restarts
+            result.listenerDown = listener.recovering + (listener.acceptStreamDead ? 1 : 0)
+        }
         result.laneOutboxCount = outboxes.count
         for outbox in outboxes {
             result.laneOutboxPendingFrames += outbox.pendingFrames
@@ -161,12 +196,43 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
             .sorted { ($0.bytes, $1.kind) > ($1.bytes, $0.kind) }
         result.topPeers = Array(
             peers.sorted { ($0.bytes, $1.peer) > ($1.bytes, $0.peer) }.prefix(topCount))
+
+        var ages: [String: Int] = [:]
+        for outbox in outboxes {
+            guard let age = outbox.oldestQueuedAgeMs else { continue }
+            ages[outbox.peer] = max(ages[outbox.peer] ?? 0, age)
+        }
+        for connection in connections {
+            guard let age = connection.oldestQueuedAgeMs else { continue }
+            let peer = connection.device.isEmpty ? connection.peer : connection.device
+            ages[peer] = max(ages[peer] ?? 0, age)
+        }
+        result.peerQueueAges = ages.map {
+            PeerQueueAge(peer: $0.key, oldestQueuedAgeMs: $0.value, stalled: $0.value > stalledAfterMs)
+        }.sorted { ($0.oldestQueuedAgeMs, $1.peer) > ($1.oldestQueuedAgeMs, $0.peer) }
+        result.stalledPeers = result.peerQueueAges.filter(\.stalled).count
         return result
     }
 
     /// `key=value` fields for the footprint line, all counts in bytes or items. The top lists
-    /// follow as `topLanes=[…]`, `topPeers=[…]` and `kinds=[…]`, each `none` when empty.
+    /// follow as `topLanes=[…]`, `topPeers=[…]` and `kinds=[…]`, each `none` when empty. With a
+    /// stalled peer, `stalledPeers=N stalled=[peer:AGEms,…]` closes the line; a healthy line
+    /// leaves both out. ` listenerRestarts=N listenerDown=M` follows only once either is non-zero.
     public var summary: String {
+        var line = baseSummary
+        let stalled = peerQueueAges.filter(\.stalled)
+        if !stalled.isEmpty {
+            let list = stalled.prefix(HydrangeaQueueDiagnostics.defaultTopCount)
+                .map { "\($0.peer):\($0.oldestQueuedAgeMs)ms" }.joined(separator: ",")
+            line += " stalledPeers=\(stalledPeers) stalled=[\(list)]"
+        }
+        if listenerRestarts != 0 || listenerDown != 0 {
+            line += " listenerRestarts=\(listenerRestarts) listenerDown=\(listenerDown)"
+        }
+        return line
+    }
+
+    private var baseSummary: String {
         let lanes = topLanes.isEmpty ? "none" : topLanes.map {
             "\($0.lane)>\($0.peer.prefix(8)):\($0.pendingBytes)B/\($0.pendingFrames)f"
         }.joined(separator: ",")
@@ -191,6 +257,8 @@ extension HydrangeaNode {
     public func queueDiagnostics() async -> HydrangeaQueueDiagnostics {
         let outboxes = await laneService?.outboxDiagnostics() ?? []
         let connections = await committedServer?.host.connectionBacklogDiagnostics() ?? []
-        return HydrangeaQueueDiagnostics.make(outboxes: outboxes, connections: connections)
+        let listener = await committedServer?.host.listenerSupervisionDiagnostics()
+        return HydrangeaQueueDiagnostics.make(
+            outboxes: outboxes, connections: connections, listener: listener)
     }
 }

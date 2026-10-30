@@ -234,6 +234,14 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         if let preToolUse = callbacks.preToolUse {
             await server.registerPreToolUse(token: token) { call in await preToolUse(call) }
         }
+        // The agent hook passthrough: the container's relay posts here only when the hook env names
+        // the route (``hookEnv``), so registering it for every interceptor container is inert.
+        if case .container(let spec) = request.placement, spec.installGitInterceptor {
+            let session = request.sessionID
+            await server.registerAgentHook(token: token) { call in
+                AgentHookPassthrough.runner.dispatch(call, session: session)
+            }
+        }
         var launchSpec = request.extensions[MCPLaunchKey.self]
         var skippedServers: [SkippedServer] = []
         if let platform {
@@ -452,6 +460,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
         guard let entry = entries.removeValue(forKey: lease.token) else { return }
         // Only this run's token: a shared control-container server keeps serving the other sessions.
         await entry.server.unregister(token: lease.token)
+        // The run's agent is gone, so its host stand-in goes too (after any hooks still queued).
+        AgentHookPassthrough.runner.endSession(entry.session)
         if entry.ownsServer { await entry.server.stop() }
     }
 
@@ -491,7 +501,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             guard spec.installGitInterceptor else { return [:] }
             return CommandInterceptor.hookEnv(
                 host: "127.0.0.1", port: port, token: token, sessionID: request.sessionID,
-                commandTracing: ContainerServiceSettings.commandTracingEnabled)
+                commandTracing: ContainerServiceSettings.commandTracingEnabled,
+                agentHookPassthrough: AgentHookPassthrough.isEnabled)
         case .host:
             guard CommandInterceptor.hostIsHydrangeaOS else { return [:] }
             return CommandInterceptor.hookEnv(

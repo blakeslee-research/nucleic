@@ -3237,6 +3237,7 @@ private struct AgentsSettingsTab: View {
     private var externalSkillsModels = ExternalAgentIntegration.skills.defaultModelSelection
     @AppStorage(ExternalAgentIntegration.plugins.defaultsKey)
     private var externalPluginModels = ExternalAgentIntegration.plugins.defaultModelSelection
+    @AppStorage(AgentHookPassthrough.enabledKey) private var agentHookPassthrough = false
     @AppStorage(ACPAgent.genericExecutableDefaultsKey) private var genericACPExecutable = ""
     @AppStorage(ACPAgent.genericArgumentsDefaultsKey) private var genericACPArguments = ""
     @AppStorage(ContainerServiceSettings.gptViaClaudeEnabledKey) private var gptViaClaude = false
@@ -3462,6 +3463,18 @@ private struct AgentsSettingsTab: View {
                         + "~/.claude.json, project Claude config and .mcp.json servers, and Codex "
                         + "sessions take their own ~/.codex/config.toml servers. Nucleic-owned "
                         + "servers are still injected and still gated.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Run my agent hooks on this Mac for sandboxed sessions", isOn: $agentHookPassthrough)
+                Text(
+                    "Sandboxed Claude Code and Codex sessions report each hook event to Nucleic, "
+                        + "which runs the matching command hooks from your ~/.claude/settings.json "
+                        + "and ~/.codex/hooks.json here, with the same input. Each running "
+                        + "session appears to its hooks as a live agent process in Nucleic, so Mac "
+                        + "apps that watch agents through hooks, such as Bartender's Top Shelf, "
+                        + "track sandboxed sessions. Hooks only observe: their output and decisions "
+                        + "don't reach the agent, and the sandbox stops running its own copy of "
+                        + "them. Takes effect from each session's next turn.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

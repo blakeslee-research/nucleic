@@ -742,4 +742,119 @@ extension NucleicProjectionFoldMemoTests {
         _ = Self.memoFold(snapshot, local: "b", memo)
         #expect(memo.testInstrumentation?.rowConstructions == 10)
     }
+
+    // MARK: - Readiness needs evidence (atlas 2026-10-28)
+    //
+    // A peer that stopped answering showed "Update Nucleic on <peer>" although it ran a current
+    // build: a disconnect clears the facets the product half of readiness is decided on, so the
+    // missing metadata read as an old build. Only a live, authenticated connection can prove one.
+
+    /// `host` with its connectivity replaced (the fixture builds connected hosts).
+    private static func relinked(
+        _ host: HydrangeaHostProjection, _ connectivity: HydrangeaProjectionConnectivity
+    ) -> HydrangeaHostProjection {
+        HydrangeaHostProjection(
+            id: host.id, hostLabel: host.hostLabel, capabilities: host.capabilities,
+            projects: host.projects, sessions: host.sessions, dashboard: host.dashboard,
+            approvalsBySubscription: host.approvalsBySubscription, peerFacets: host.peerFacets,
+            connectivity: connectivity, availability: host.availability, revision: host.revision,
+            tree: host.tree, dependencyTree: host.dependencyTree,
+            sessionsByProject: host.sessionsByProject)
+    }
+
+    @Test("a failing verdict is update-required only on a live connection, else unknown")
+    func readinessNeedsALiveConnection() {
+        let capabilities = ProjectionFixture.capabilities()
+        let noFacets: [String: JSONValue]? = nil
+        let connected = HydrangeaProjectionConnectivity.connected(transport: .lan)
+        #expect(
+            NucleicProjectionReadiness.evaluate(
+                capabilities: capabilities, peerFacets: noFacets, connectivity: connected)
+                == .requiresUpdate(.missingProductFacet))
+        #expect(
+            NucleicProjectionReadiness.evaluate(
+                capabilities: ProjectionFixture.capabilities(false), peerFacets: noFacets,
+                connectivity: connected) == .requiresUpdate(.missingGenericCapability))
+        for link in [HydrangeaProjectionConnectivity.disconnected, .connecting] {
+            #expect(
+                NucleicProjectionReadiness.evaluate(
+                    capabilities: capabilities, peerFacets: noFacets, connectivity: link)
+                    == .unknown(.notConnected))
+            #expect(
+                NucleicProjectionReadiness.evaluate(
+                    capabilities: nil, peerFacets: noFacets, connectivity: link)
+                    == .unknown(.notConnected))
+        }
+        // Metadata that evaluates ready stays ready on any link: held rows keep showing.
+        #expect(
+            NucleicProjectionReadiness.evaluate(
+                capabilities: capabilities, peerFacets: ProjectionFixture.readyPeerFacets,
+                connectivity: .connecting) == .ready)
+    }
+
+    @Test("a dropped peer with cleared metadata is unknown: no entry, no rows, nothing claimed")
+    func aDisconnectedPeerIsNotUpdateRequired() {
+        let dropped = Self.relinked(
+            ProjectionFixture.host(
+                "atlas", label: "atlas", sessions: [ProjectionFixture.session("a")],
+                peerFacets: nil),
+            .disconnected)
+        let projection = NucleicProjectionFold.fold(
+            rows: ProjectionFixture.snapshot([dropped]), localHostID: "me")
+
+        #expect(projection.updateRequiredEntries.isEmpty)
+        #expect(projection.sessionRows.isEmpty)
+        let host = projection.hosts.first
+        #expect(host?.id == "atlas")
+        #expect(host?.readiness == .unknown(.notConnected))
+        #expect(host?.updateRequired == nil)
+        #expect(host?.isReady == false)
+    }
+
+    @Test("an unsupported version on a live connection is still proven update-required")
+    func aLivePeerWithAnUnsupportedVersionRequiresUpdate() {
+        let future: [String: JSONValue] = [
+            NucleicFacetNamespace.projection: [
+                "version": 99, "sessionFacet": 1, "projectFacet": 1,
+            ]
+        ]
+        let live = ProjectionFixture.host("new", label: "New Mac", sessions: [], peerFacets: future)
+        let projection = NucleicProjectionFold.fold(
+            rows: ProjectionFixture.snapshot([live]), localHostID: "me")
+        #expect(projection.updateRequiredEntries.map(\.hostID) == ["new"])
+        #expect(projection.updateRequiredEntries.first?.reason == .unsupportedProductFacetVersion)
+
+        // The same metadata, once the link drops, proves nothing about the build.
+        let dropped = NucleicProjectionFold.fold(
+            rows: ProjectionFixture.snapshot([Self.relinked(live, .disconnected)]),
+            localHostID: "me")
+        #expect(dropped.updateRequiredEntries.isEmpty)
+        #expect(dropped.hosts.first?.readiness == .unknown(.notConnected))
+    }
+
+    @Test("a peer held through its reconnect grace keeps folding its rows")
+    func aHeldReadyPeerStaysReady() {
+        let held = Self.relinked(
+            ProjectionFixture.host("studio", sessions: [ProjectionFixture.session("a")]),
+            .connecting)
+        let projection = NucleicProjectionFold.fold(
+            rows: ProjectionFixture.snapshot([held]), localHostID: "me")
+        #expect(projection.updateRequiredEntries.isEmpty)
+        #expect(projection.sessionRows.map(\.sessionID.rawValue) == ["a"])
+        #expect(projection.hosts.first?.readiness == .ready)
+    }
+
+    @Test("an unknown host folds identically with and without the memo and is not memoized")
+    func unknownHostsAgreeWithTheReferenceFold() {
+        let memo = NucleicProjectionFoldMemo()
+        let dropped = Self.relinked(
+            ProjectionFixture.host("atlas", sessions: [], peerFacets: nil), .disconnected)
+        let snapshot = ProjectionFixture.snapshot([
+            dropped, ProjectionFixture.host("ok", sessions: [ProjectionFixture.session("a")]),
+        ])
+        // `memoFold` itself asserts equality with the reference fold.
+        let memoized = Self.memoFold(snapshot, memo)
+        #expect(memo.hostEntryCount == 1)
+        #expect(memoized.hosts.map(\.readiness) == [.unknown(.notConnected), .ready])
+    }
 }
