@@ -1534,7 +1534,9 @@ struct SessionDetailView: View {
         // Autoship is a Nucleic Control capability. Enabling it is blocked off-control; a
         // stale "on" (persisted before this gate, or a project that left control) can still
         // be turned off, so only disable the toggle when off-control AND currently off.
-        let controlled = project?.isNucleicControlled == true
+        // Resolved through the projection, not `project` (this Mac's list only): on a peer-owned
+        // chat `project` is nil, which would leave Ship stuck off on a remote device.
+        let controlled = isControlProject
         let inheritedDestination = project?.resolvedAutoShipDestination ?? .merge(GitRef("main"))
         let inherited = Self.shipDestinationLabel(inheritedDestination)
         let override = session?.shipBranch
