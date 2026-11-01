@@ -2975,6 +2975,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         meshPeers = peers
     }
 
+    /// Test hook: inject the provider probe's result. The live path fills `connectedProviders` from
+    /// `ProviderAvailability.probeAll()`, which reads the host's CLIs and credentials.
+    func setConnectedProvidersForTesting(_ providers: Set<BackendID>) {
+        connectedProviders = providers
+    }
+
     /// Test hook: treat the in-memory mirror as already loaded, so `refreshHydrangeaMirrors()` runs
     /// its reconcile instead of bailing at the load guard. The live path flips this inside
     /// `loadHydrangeaMirrors()`, which needs a Hydrangea node to read the persisted copy from; a
@@ -15323,7 +15329,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// What the supervisor cannot state is a model. That stays entirely with the router, the only
     /// place that can weigh the user's connected providers, pin, and live quota — see
-    /// ``OrchestraTaskIntent``. One model is off the table before the router even looks: an
+    /// ``OrchestraTaskIntent``. The Settings provider pin ("Claude only" / "OpenAI only") is passed
+    /// exactly as the new-chat composer passes it, so a worker can't land on a provider the user
+    /// excluded. One model is off the table before the router even looks: an
     /// Orchestra supervisor's own SKU is reserved for it (``orchestraReservedWorkerModel``), and a
     /// pin that lands on it is routed around rather than honored.
     ///
@@ -15354,6 +15362,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             purpose: purpose,
             level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
+            pinned: intelligencePinnedProvider,
+            degraded: degradedRoutingProviders,
             limits: intelligenceRoutingLimits,
             excluding: reserved.map {
                 IntelligenceRouter.Exclusion(model: $0, reason: "reserved for the supervisor")
