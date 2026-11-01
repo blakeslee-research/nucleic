@@ -1601,6 +1601,9 @@ actor HydrangeaNodeLanes {
 
     private func capture(_ subject: LaneSubject, scope: Set<String>?) async {
         guard let path = served[subject]?.path else { return }
+        let activeTask = HydrangeaActiveTasks.shared.begin(
+            "lane-capture \(Self.outboxLaneLabel(subject))")
+        defer { HydrangeaActiveTasks.shared.end(activeTask) }
         // One listing per served lane would otherwise run at once; the gate bounds them.
         let listing = await LaneCaptureGate.shared.run {
             await LaneCapturer.list(root: path, scope: scope)

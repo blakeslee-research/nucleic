@@ -59,6 +59,9 @@ actor HydrangeaReplicationGeneration {
             },
             transportClass: { [weak self] peer in
                 await self?.transportClass(for: peer) ?? .direct
+            },
+            fetchRetainedRoots: { [weak self] peer, head, known in
+                await self?.fetchRetainedRoots(for: head, known: known, from: peer)
             })
         // C3 §3.2: `trace` heads never reach the main coordinator (and so never the main root's
         // `heads.json`); the trace coordinator syncs them into the `hydrangea-trace/` root.
@@ -172,6 +175,21 @@ actor HydrangeaReplicationGeneration {
         let value = await runtime.fetchHydrangeaHeads(
             projectUUID: projectUUID,
             from: deviceID)
+        guard await operationIsCurrent() else { return nil }
+        return value
+    }
+
+    /// A bounded head's full retained roots through the peer's roots view, admitted and drained
+    /// like every other transport fetch, so the coordinator completes a large lane's head on its
+    /// first restore instead of waiting on the client's background page-in.
+    private func fetchRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot], from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        guard await beginOperation() else { return nil }
+        defer { finishOperation() }
+        guard await operationIsCurrent() else { return nil }
+        let value = await runtime.fetchHydrangeaRetainedRoots(
+            for: head, known: known, from: deviceID)
         guard await operationIsCurrent() else { return nil }
         return value
     }

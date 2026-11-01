@@ -233,7 +233,14 @@ public actor PeerClient {
                 // `fetchHydrangeaHeadsReply` reassembles a paged heads reply, so a host may send
                 // a snapshot over the frame cap in pages instead of answering it with an empty
                 // reply, as it does a client that cannot page.
-                canPageHydrangeaHeads: true)
+                canPageHydrangeaHeads: true,
+                // `completingRetention` finishes a bounded head's retained roots from the
+                // `org.hydrangea.retention.roots` view, so a host may state the full count and
+                // digest beside the tail.
+                canPageHydrangeaRetentionRoots: true,
+                // `fetchHydrangeaHeadsReply` sends the digest of the heads it last received per
+                // project and keeps a project the host marks unchanged only once it re-verifies.
+                canDigestHydrangeaHeads: true)
         }
     }
 
@@ -1014,6 +1021,19 @@ public actor PeerClient {
     public func fetchHydrangeaHeadsReply(
         projectUUID: UUID?, from deviceID: String
     ) async -> HydrangeaHeadsReply? {
+        let reply = await awaitHydrangeaHeadsFetch(
+            projectUUID: projectUUID, from: deviceID, sendsDigests: true, joiningOtherThan: nil)
+        return reply.map { completingRetention($0, from: deviceID) }
+    }
+
+    /// Joins the in-flight fetch of `deviceID` and `projectUUID` (other than `excluded`), or sends
+    /// one. A sent fetch carries the digest of every project held in `hydrangeaHeadsReceived` for
+    /// its scope when `sendsDigests`; the reply it settles with is whole either way (unchanged
+    /// projects filled back in, `completeHydrangeaHeadFetch`), before retention completion.
+    private func awaitHydrangeaHeadsFetch(
+        projectUUID: UUID?, from deviceID: String, sendsDigests: Bool,
+        joiningOtherThan excluded: String?
+    ) async -> HydrangeaHeadsReply? {
         guard let client = liveClients[deviceID],
               peerCapabilities[deviceID]?.canServeHydrangea == true else { return nil }
         hydrangeaHeadWaiterSeq += 1
@@ -1021,7 +1041,7 @@ public actor PeerClient {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if let joined = hydrangeaHeadSinks.first(where: { requestID, sink in
-                    sink.deviceID == deviceID
+                    requestID != excluded && sink.deviceID == deviceID
                         && hydrangeaHeadPushesDuringFetch[requestID]?.projectUUID == projectUUID
                 })?.key {
                     hydrangeaHeadSinks[joined]?.waiters[waiterID] = continuation
@@ -1034,15 +1054,120 @@ public actor PeerClient {
                 hydrangeaHeadAssemblies[requestID] = HydrangeaHeadsAssembly()
                 hydrangeaHeadProgressAt[requestID] = hydrangeaHeadsClock.now()
                 hydrangeaHeadPushesDuringFetch[requestID] = (projectUUID, [])
+                let digests = sendsDigests
+                    ? receivedHeadsDigests(projectUUID: projectUUID, from: deviceID) : [:]
+                hydrangeaHeadDigestsSent[requestID] = digests
+                let projectDigests = digests.isEmpty
+                    ? nil
+                    : digests.map { HydrangeaProjectHeadsDigest(projectUUID: $0.key, digest: $0.value) }
+                        .sorted { $0.projectUUID.uuidString < $1.projectUUID.uuidString }
                 Task {
                     await client.send(.fetchHydrangeaHeads(
-                        HydrangeaHeadsFetch(requestID: requestID, projectUUID: projectUUID)))
+                        HydrangeaHeadsFetch(
+                            requestID: requestID, projectUUID: projectUUID,
+                            projectDigests: projectDigests)))
                 }
                 hydrangeaHeadWatchers[requestID] = watchHydrangeaHeadFetch(requestID)
             }
         } onCancel: {
             Task { await self.cancelHydrangeaHeadWaiter(waiterID) }
         }
+    }
+
+    /// The heads each peer last reported, per project, exactly as its host sent them (projected
+    /// and retention-bounded, before `completingRetention`): the last whole heads reply, with the
+    /// peer's pushes folded in since. The digests a fetch sends are computed from this, and a
+    /// project the host marks unchanged is filled back in from it. Kept across reconnects, which
+    /// is when it saves the most: a reconnect with nothing changed moves digests, not heads.
+    /// In the order the peer sent them, so a reply whose projects were all unchanged hands its
+    /// caller the snapshot in the same order as the full reply did.
+    var hydrangeaHeadsReceived: [String: [HydrangeaHead]] = [:] {
+        // Assigned in the observer itself, which does not re-enter it.
+        didSet {
+            if let pruned = prunedHydrangeaHeadsReceived(changedFrom: oldValue) {
+                hydrangeaHeadsReceived = pruned
+            }
+        }
+    }
+    /// The digests each heads fetch in flight sent, by requestID.
+    private var hydrangeaHeadDigestsSent: [String: [UUID: String]] = [:]
+
+    private func receivedHeadsDigests(projectUUID: UUID?, from deviceID: String) -> [UUID: String] {
+        HydrangeaHeadsDigest.digests(byProject: (hydrangeaHeadsReceived[deviceID] ?? []).filter {
+            projectUUID == nil || $0.key.projectUUID == projectUUID
+        })
+    }
+
+    /// A whole heads reply (every page in): unchanged projects are filled back in under the
+    /// re-verify rule (`HydrangeaHeadsDigest.resolvingUnchanged`), and any that fail it are fetched
+    /// again without a digest before anything is settled. The fetch stays in flight meanwhile, so
+    /// its deadline and cancellation still apply, and a re-fetch that fails settles it nil.
+    private func completeHydrangeaHeadFetch(_ requestID: String, _ whole: HydrangeaHeadsReply) {
+        guard let sink = hydrangeaHeadSinks[requestID] else { return }
+        let received = hydrangeaHeadsReceived[sink.deviceID] ?? []
+        var resolution = HydrangeaHeadsDigest.resolvingUnchanged(
+            whole.heads, unchanged: whole.unchangedProjects,
+            sent: hydrangeaHeadDigestsSent[requestID] ?? [:],
+            held: Dictionary(grouping: received, by: \.key.projectUUID))
+        // The kept projects' heads, verified just now, in the order they were received.
+        let kept = Set(whole.unchangedProjects).subtracting(resolution.refetch)
+        if !kept.isEmpty {
+            resolution.heads = received.filter { kept.contains($0.key.projectUUID) }
+                + resolution.heads.filter { !kept.contains($0.key.projectUUID) }
+        }
+        guard !resolution.refetch.isEmpty else {
+            finishHydrangeaHeadFetch(requestID, heads: resolution.heads, whole: whole)
+            return
+        }
+        hydrangeaHeadProgressAt[requestID] = hydrangeaHeadsClock.now()
+        hydrangeaHeadsRefetchedProjects += resolution.refetch.count
+        Task {
+            var heads = resolution.heads
+            for project in resolution.refetch {
+                guard let again = await self.awaitHydrangeaHeadsFetch(
+                    projectUUID: project, from: sink.deviceID, sendsDigests: false,
+                    joiningOtherThan: requestID)
+                else {
+                    self.cancelHydrangeaHeadFetch(requestID)
+                    return
+                }
+                heads += again.heads.filter { $0.key.projectUUID == project }
+            }
+            self.finishHydrangeaHeadFetch(requestID, heads: heads, whole: whole)
+        }
+    }
+
+    /// How many unchanged projects failed the re-verify and were fetched again. Read by tests.
+    private(set) var hydrangeaHeadsRefetchedProjects = 0
+
+    private func finishHydrangeaHeadFetch(
+        _ requestID: String, heads: [HydrangeaHead], whole: HydrangeaHeadsReply
+    ) {
+        guard let sink = hydrangeaHeadSinks[requestID] else { return }
+        let pending = hydrangeaHeadPushesDuringFetch[requestID]
+        let reply = HydrangeaHeadsAssembly.folding(
+            pending?.heads ?? [],
+            into: HydrangeaHeadsReply(
+                requestID: whole.requestID, heads: heads,
+                appliedProjectPins: whole.appliedProjectPins))
+        if let scope = pending?.projectUUID {
+            // The project's heads fill its old slots in order (any extra go last), so the order
+            // stays the peer's.
+            var incoming = reply.heads.filter { $0.key.projectUUID == scope }.makeIterator()
+            var received: [HydrangeaHead] = []
+            for head in hydrangeaHeadsReceived[sink.deviceID] ?? [] {
+                if head.key.projectUUID != scope {
+                    received.append(head)
+                } else if let next = incoming.next() {
+                    received.append(next)
+                }
+            }
+            while let next = incoming.next() { received.append(next) }
+            hydrangeaHeadsReceived[sink.deviceID] = received
+        } else {
+            hydrangeaHeadsReceived[sink.deviceID] = reply.heads
+        }
+        settleHydrangeaHeadFetch(requestID, returning: reply)
     }
 
     /// One caller stopped waiting: it gets nil, and the fetch is abandoned only when no other
@@ -1105,6 +1230,33 @@ public actor PeerClient {
     private(set) var hydrangeaHeadsWatchTicks = 0
     /// Peers already logged for a heads reply past the assembly bounds (logged once per peer).
     private var hydrangeaHeadsOverBoundLogged: Set<String> = []
+    /// The last full retained-root list completed per lane (bounded lanes only), so the next
+    /// bounded head of the lane completes locally from it plus its own tail
+    /// (`HydrangeaRetentionRoots.completed`) instead of paging the whole list again.
+    /// Least recently used lanes leave past `retainedRootsCacheLanes` lanes or
+    /// `retainedRootsCacheMaxRoots` roots (`rememberRetainedRoots`).
+    private(set) var retainedRootsCache: [HydrangeaStoredHeadKey: [HydrangeaRetainedRestoreRoot]] =
+        [:]
+    /// `retainedRootsCache`'s lanes, least recently used first.
+    private var retainedRootsCacheOrder: [HydrangeaStoredHeadKey] = []
+    static let retainedRootsCacheLanes = 8
+    /// About 64 MiB of roots at ~230 bytes each.
+    static let retainedRootsCacheMaxRoots = 64 * 1024 * 1024 / 230
+    /// The newest position seen per bounded lane, from pushes, replies and completed heads, so a
+    /// page-in of an older head that finishes late never reaches the observer after a newer one.
+    private var retainedRootsNewest: [HydrangeaStoredHeadKey: (UInt64, UInt64)] = [:]
+    /// When each peer's `hydrangeaHeadsReceived` last changed.
+    private var hydrangeaHeadsReceivedAt: [String: ContinuousClock.Instant] = [:]
+    /// When each peer last went from connected to disconnected.
+    private var hydrangeaDisconnectedAt: [String: ContinuousClock.Instant] = [:]
+    /// A disconnected peer's received heads are dropped this long after they last changed or the
+    /// peer disconnected, whichever is later; an unpaired peer's at once. Long enough that a
+    /// reconnect after a night asleep still sends digests rather than refetching every head.
+    static let hydrangeaHeadsReceivedRetention: Duration = .seconds(6 * 3600)
+    /// Roots page-ins in flight, one per lane and head, whoever asked.
+    private var retainedRootsPageIns: [String: Task<HydrangeaHead?, Never>] = [:]
+    /// How long a roots view may go without a frame before it is abandoned.
+    var retainedRootsIdleDeadline: Duration = .seconds(60)
 
     func setHydrangeaHeadsClock(_ clock: HydrangeaHeadsClock) { hydrangeaHeadsClock = clock }
 
@@ -1117,6 +1269,14 @@ public actor PeerClient {
         [String: (projectUUID: UUID?, heads: [HydrangeaHead])] = [:]
 
     private func noteHeadPushedDuringFetches(_ head: HydrangeaHead, from deviceID: String) {
+        // The received copy follows the peer's pushes too (monotonically, as a reply folds them),
+        // so the next fetch's digest is of what the peer last said. A push that lands while a
+        // fetch is out changes that copy, and the unchanged re-verify then refetches the project.
+        // (`folding` adds a head only to a project the copy already holds heads of.)
+        if let held = hydrangeaHeadsReceived[deviceID], !held.isEmpty {
+            hydrangeaHeadsReceived[deviceID] = HydrangeaHeadsAssembly.folding(
+                [head], into: HydrangeaHeadsReply(requestID: "", heads: held)).heads
+        }
         for (requestID, sink) in hydrangeaHeadSinks where sink.deviceID == deviceID {
             guard var pending = hydrangeaHeadPushesDuringFetch[requestID],
                 pending.projectUUID == nil || pending.projectUUID == head.key.projectUUID
@@ -1147,9 +1307,7 @@ public actor PeerClient {
             hydrangeaHeadAssemblies[reply.requestID] = assembly
             hydrangeaHeadProgressAt[reply.requestID] = hydrangeaHeadsClock.now()
         case .complete(let whole):
-            let pushed = hydrangeaHeadPushesDuringFetch[reply.requestID]?.heads ?? []
-            settleHydrangeaHeadFetch(
-                reply.requestID, returning: HydrangeaHeadsAssembly.folding(pushed, into: whole))
+            completeHydrangeaHeadFetch(reply.requestID, whole)
         case .invalid:
             cancelHydrangeaHeadFetch(reply.requestID)
         case .overBound:
@@ -1261,6 +1419,7 @@ public actor PeerClient {
         hydrangeaHeadAssemblies[requestID] = nil
         hydrangeaHeadProgressAt[requestID] = nil
         hydrangeaHeadPushesDuringFetch[requestID] = nil
+        hydrangeaHeadDigestsSent[requestID] = nil
         hydrangeaHeadWatchers.removeValue(forKey: requestID)?.cancel()
         guard let sink = hydrangeaHeadSinks.removeValue(forKey: requestID) else { return }
         for (waiterID, continuation) in sink.waiters {
@@ -2390,7 +2549,12 @@ public actor PeerClient {
             case .hydrangeaHeadAdvanced(let head):
                 noteHeadPushedDuringFetches(head, from: deviceID)
                 if let observer = hydrangeaHeadObserver {
-                    Task { await observer(head, deviceID) }
+                    // A bounded head goes on once complete (`completingPushedRetention`).
+                    if HydrangeaRetentionRoots.isPartial(head) {
+                        completingPushedRetention(head, from: deviceID)
+                    } else {
+                        Task { await observer(head, deviceID) }
+                    }
                 }
             case .hydrangeaStorageChanged(let storage):
                 setPresence(deviceID) { $0.hydrangeaStorage = storage }
@@ -2594,7 +2758,11 @@ public actor PeerClient {
         // fallback. The loop's presence is authoritative only while its entry exists.
         guard loops[deviceID] != nil else { return }
         var entry = presence[deviceID] ?? PeerPresence(deviceID: deviceID, label: deviceID)
+        let wasConnected = entry.connected
         mutate(&entry)
+        if wasConnected, !entry.connected {
+            hydrangeaDisconnectedAt[deviceID] = hydrangeaHeadsClock.now()
+        }
         presence[deviceID] = entry
         publish()
     }
@@ -2981,6 +3149,7 @@ struct HydrangeaHeadsAssembly {
 
     private var heads: [HydrangeaHead] = []
     private var appliedProjectPins: [HydrangeaAppliedProjectPin] = []
+    private var unchangedProjects: [UUID] = []
     private var pageCount: Int?
     private(set) var pagesReceived = 0
     private(set) var bytesReceived = 0
@@ -3003,9 +3172,11 @@ struct HydrangeaHeadsAssembly {
         pagesReceived += 1
         heads += page.heads
         appliedProjectPins += page.appliedProjectPins
+        unchangedProjects += page.unchangedProjects
         guard page.isLastPage else { return .incomplete }
         return .complete(HydrangeaHeadsReply(
-            requestID: page.requestID, heads: heads, appliedProjectPins: appliedProjectPins))
+            requestID: page.requestID, heads: heads, appliedProjectPins: appliedProjectPins,
+            unchangedProjects: unchangedProjects))
     }
 }
 
@@ -3034,5 +3205,306 @@ enum PeerRedialDamping {
     /// Whether this pass ended a session too short to count (the case worth one log line).
     static func isShortSession(_ sessionLived: Duration?) -> Bool {
         sessionLived.map { $0 < stableSessionThreshold } ?? false
+    }
+}
+
+// MARK: - Retention roots (org.hydrangea.retention.roots)
+
+/// When a roots view last delivered a frame, shared with its idle watchdog.
+private final class RetainedRootsViewProgress: @unchecked Sendable {
+    private let lock = NSLock()
+    private var last = ContinuousClock.now
+
+    func touch() { lock.withLock { last = .now } }
+
+    func idle(atLeast duration: Duration) -> Bool {
+        lock.withLock { last.duration(to: .now) >= duration }
+    }
+}
+
+extension PeerClient {
+    /// `reply` with each bounded head this client can complete from `retainedRootsCache` completed
+    /// in place. Any other bounded head stays partial in the reply (the coordinator never adopts
+    /// it, and it claims custody only of what its count and digest match) while a page-in runs,
+    /// and goes to the head observer once complete. Never waits on the network, so a
+    /// deadline-bound fetch (holder confirmation) is as quick as before.
+    func completingRetention(
+        _ reply: HydrangeaHeadsReply, from deviceID: String
+    ) -> HydrangeaHeadsReply {
+        guard reply.heads.contains(where: { HydrangeaRetentionRoots.isPartial($0) }) else {
+            return reply
+        }
+        let heads = reply.heads.map { head -> HydrangeaHead in
+            guard HydrangeaRetentionRoots.isPartial(head) else { return head }
+            noteRetainedRootsPosition(head)
+            if let completed = completedFromRetainedRootsCache(head) { return completed }
+            startRetainedRootsPageIn(head, from: deviceID, deliverPartialOnFailure: false)
+            return head
+        }
+        return HydrangeaHeadsReply(
+            requestID: reply.requestID, heads: heads, appliedProjectPins: reply.appliedProjectPins,
+            pageIndex: reply.pageIndex, pageCount: reply.pageCount)
+    }
+
+    /// A pushed bounded head reaches the head observer complete: from the cache when it can, else
+    /// after a page-in, and as it came (partial, so the coordinator records why it is behind) only
+    /// when the page-in failed.
+    func completingPushedRetention(_ head: HydrangeaHead, from deviceID: String) {
+        noteRetainedRootsPosition(head)
+        if let completed = completedFromRetainedRootsCache(head) {
+            if let observer = hydrangeaHeadObserver {
+                Task { await observer(completed, deviceID) }
+            }
+            return
+        }
+        startRetainedRootsPageIn(head, from: deviceID, deliverPartialOnFailure: true)
+    }
+
+    /// The lane's last full list plus `head`'s tail, when that reproduces the head's digest.
+    func completedFromRetainedRootsCache(_ head: HydrangeaHead) -> HydrangeaHead? {
+        let lane = HydrangeaStoredHeadKey(head: head)
+        guard let known = retainedRootsCache[lane],
+            let completed = HydrangeaRetentionRoots.completed(head, from: known)
+        else { return nil }
+        rememberRetainedRoots(completed.retention?.retainedRestoreRoots ?? [], lane: lane)
+        return completed
+    }
+
+    /// Caches `roots` as `lane`'s last full list, most recently used, evicting the least
+    /// recently used lanes past `retainedRootsCacheLanes` lanes or `retainedRootsCacheMaxRoots`
+    /// roots (the newest list always stays, whatever its size).
+    func rememberRetainedRoots(_ roots: [HydrangeaRetainedRestoreRoot], lane: HydrangeaStoredHeadKey) {
+        retainedRootsCache[lane] = roots
+        retainedRootsCacheOrder.removeAll { $0 == lane }
+        retainedRootsCacheOrder.append(lane)
+        var total = retainedRootsCache.values.reduce(0) { $0 + $1.count }
+        while retainedRootsCacheOrder.count > 1,
+            retainedRootsCacheOrder.count > Self.retainedRootsCacheLanes
+                || total > Self.retainedRootsCacheMaxRoots
+        {
+            let evicted = retainedRootsCacheOrder.removeFirst()
+            total -= retainedRootsCache.removeValue(forKey: evicted)?.count ?? 0
+            retainedRootsNewest[evicted] = nil
+        }
+    }
+
+    /// Sets one peer's received heads through the pruning observer. Read by tests.
+    func setHydrangeaHeadsReceived(_ heads: [HydrangeaHead], for deviceID: String) {
+        hydrangeaHeadsReceived[deviceID] = heads
+    }
+
+    /// Records `head`'s position as its lane's newest when it is.
+    private func noteRetainedRootsPosition(_ head: HydrangeaHead) {
+        let lane = HydrangeaStoredHeadKey(head: head)
+        let position = (head.ownerGeneration, head.snapshotSeq)
+        if let newest = retainedRootsNewest[lane], !(newest < position) { return }
+        retainedRootsNewest[lane] = position
+    }
+
+    /// `hydrangeaHeadsReceived` without the peers that are no longer paired (gone from
+    /// `presence`), or that are disconnected and whose heads last changed more than
+    /// `hydrangeaHeadsReceivedRetention` ago; nil when nothing is dropped. Stamps the peers whose
+    /// heads changed.
+    func prunedHydrangeaHeadsReceived(
+        changedFrom old: [String: [HydrangeaHead]]
+    ) -> [String: [HydrangeaHead]]? {
+        let now = hydrangeaHeadsClock.now()
+        for (peer, heads) in hydrangeaHeadsReceived where old[peer] != heads {
+            hydrangeaHeadsReceivedAt[peer] = now
+        }
+        let drop = hydrangeaHeadsReceived.keys.filter { peer in
+            guard let present = presence[peer] else { return true }
+            guard !present.connected else { return false }
+            // From the later of the last change and the disconnect: heads that were stable for
+            // the whole window while the peer was connected are not stale the moment it drops.
+            let since = [hydrangeaHeadsReceivedAt[peer], hydrangeaDisconnectedAt[peer]]
+                .compactMap { $0 }.max() ?? now
+            return since.duration(to: now) > Self.hydrangeaHeadsReceivedRetention
+        }
+        for peer in hydrangeaHeadsReceivedAt.keys where hydrangeaHeadsReceived[peer] == nil {
+            hydrangeaHeadsReceivedAt[peer] = nil
+        }
+        for peer in hydrangeaDisconnectedAt.keys where presence[peer] == nil {
+            hydrangeaDisconnectedAt[peer] = nil
+        }
+        guard !drop.isEmpty else { return nil }
+        var pruned = hydrangeaHeadsReceived
+        for peer in drop {
+            pruned[peer] = nil
+            hydrangeaHeadsReceivedAt[peer] = nil
+        }
+        return pruned
+    }
+
+    /// One page-in per lane and head, whoever asks; a completed head goes to the head observer.
+    @discardableResult
+    func startRetainedRootsPageIn(
+        _ head: HydrangeaHead, from deviceID: String, deliverPartialOnFailure: Bool,
+        known: [HydrangeaRetainedRestoreRoot] = []
+    ) -> Task<HydrangeaHead?, Never> {
+        let key = [
+            head.key.projectUUID.uuidString, head.key.stream.rawValue, head.key.sessionID ?? "",
+            head.ownerDeviceID ?? "", head.manifestID,
+        ].joined(separator: "|")
+        if let running = retainedRootsPageIns[key] { return running }
+        let task = Task { [weak self] () -> HydrangeaHead? in
+            guard let self else { return nil }
+            return await self.runRetainedRootsPageIn(
+                head, key: key, from: deviceID, deliverPartialOnFailure: deliverPartialOnFailure,
+                known: known)
+        }
+        retainedRootsPageIns[key] = task
+        return task
+    }
+
+    private func runRetainedRootsPageIn(
+        _ head: HydrangeaHead, key: String, from deviceID: String, deliverPartialOnFailure: Bool,
+        known: [HydrangeaRetainedRestoreRoot]
+    ) async -> HydrangeaHead? {
+        let lane = HydrangeaStoredHeadKey(head: head)
+        let roots = await pageInRetainedRoots(
+            for: head, known: known.isEmpty ? retainedRootsCache[lane] ?? [] : known,
+            from: deviceID)
+        retainedRootsPageIns[key] = nil
+        let completed = roots.flatMap { HydrangeaRetentionRoots.expanded(head, roots: $0) }
+        // A newer head of the lane arrived while this one paged: delivering this one now would
+        // hand the observer an older head after a newer one, and caching it would replace the
+        // newer list.
+        if let newest = retainedRootsNewest[lane], (head.ownerGeneration, head.snapshotSeq) < newest {
+            return nil
+        }
+        if let completed {
+            rememberRetainedRoots(completed.retention?.retainedRestoreRoots ?? [], lane: lane)
+        }
+        if let observer = hydrangeaHeadObserver {
+            if let completed {
+                Task { await observer(completed, deviceID) }
+            } else if deliverPartialOnFailure {
+                Task { await observer(head, deviceID) }
+            }
+        }
+        return completed
+    }
+
+    /// A bounded head's full retained-root list from `deviceID`'s `org.hydrangea.retention.roots`
+    /// view, validated against the head's count and digest; nil when the peer cannot serve it (not
+    /// connected, no live views, a head it no longer holds), the connection drops, the view goes
+    /// `retainedRootsIdleDeadline` without a frame, or the pages do not reproduce the digest.
+    /// `known` is the list the caller already holds for the lane: the host then skips whatever
+    /// prefix of it still matches. This is the coordinator's `PeerTransport.fetchRetainedRoots`.
+    ///
+    /// Answered from `retainedRootsCache` when the lane's last list completes the head, else
+    /// through the same one-per-lane-and-head page-in a reply or a push starts
+    /// (`startRetainedRootsPageIn`): a coordinator asking for what a heads reply already has in
+    /// flight shares that view instead of paging the same ~15 MB again, and the list it fetches
+    /// fills the cache for the next head.
+    public func fetchHydrangeaRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot] = [],
+        from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        guard HydrangeaRetentionRoots.isPartial(head) else { return nil }
+        noteRetainedRootsPosition(head)
+        if let completed = completedFromRetainedRootsCache(head) {
+            return completed.retention?.retainedRestoreRoots
+        }
+        let pageIn = startRetainedRootsPageIn(
+            head, from: deviceID, deliverPartialOnFailure: false, known: known)
+        return await pageIn.value?.retention?.retainedRestoreRoots
+    }
+
+    /// The view read behind every page-in: opens the lane's roots view on `deviceID` and
+    /// assembles the list from it, closing the view however the read ends.
+    private func pageInRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot], from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        guard HydrangeaRetentionRoots.isPartial(head), let retention = head.retention,
+            let count = retention.retainedRestoreRootCount
+        else { return nil }
+        let haveCount = min(known.count, count - retention.retainedRestoreRoots.count)
+        let params = HydrangeaRetentionRootsParams(
+            key: head.key, writerDeviceID: head.ownerDeviceID, manifestID: head.manifestID,
+            haveCount: haveCount > 0 ? haveCount : nil,
+            haveDigest: haveCount > 0 ? HydrangeaRetentionRoots.digest(known[..<haveCount]) : nil)
+        guard let paramsValue = try? JSONValue(parsing: ProtocolJSON.encode(params)),
+            let view = try? await openLiveView(
+                namespace: HydrangeaRetentionRootsChannel.namespace, sessionID: nil,
+                params: paramsValue, on: deviceID)
+        else { return nil }
+        let progress = RetainedRootsViewProgress()
+        let idle = retainedRootsIdleDeadline
+        let watchdog = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: idle)
+                guard !Task.isCancelled else { return }
+                if progress.idle(atLeast: idle) {
+                    await view.close()
+                    return
+                }
+            }
+        }
+        defer { watchdog.cancel() }
+        let roots = await readRetainedRootsView(
+            view, progress: progress, head: head, known: known, haveCount: haveCount)
+        // Closed whatever ended the read (a mismatch, a failure, a cancelled task, the idle
+        // watchdog): an open view keeps its producer paging for a reader that is gone. A view
+        // the host already completed has nothing left to close.
+        await view.close()
+        return roots
+    }
+
+    private func readRetainedRootsView(
+        _ view: LiveView, progress: RetainedRootsViewProgress, head: HydrangeaHead,
+        known: [HydrangeaRetainedRestoreRoot], haveCount: Int
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        var header: HydrangeaRetentionRootsHeader?
+        var middle: [HydrangeaRetainedRestoreRoot] = []
+        do {
+            for try await frame in view.frames {
+                progress.touch()
+                switch frame.mode {
+                case .replace:
+                    // A (re)start: everything held so far is superseded. The host's header must
+                    // describe this head and the prefix this client offered, else nothing the
+                    // view sends can complete it.
+                    guard let decoded = try? frame.body.decoded(
+                        as: HydrangeaRetentionRootsHeader.self),
+                        Self.retainedRootsHeader(decoded, agreesWith: head, haveCount: haveCount)
+                    else { return nil }
+                    header = decoded
+                    middle = []
+                case .append:
+                    guard let header,
+                        let page = try? frame.body.decoded(as: HydrangeaRetentionRootsPage.self),
+                        page.offset == header.start + middle.count, let blob = frame.blob,
+                        let roots = try? HydrangeaRetentionRoots.decodePage(blob),
+                        middle.count + roots.count <= header.end - header.start
+                    else { return nil }
+                    middle += roots
+                case .event:
+                    continue
+                }
+            }
+        } catch {
+            return nil
+        }
+        guard let header,
+            let completed = HydrangeaRetentionRoots.assembled(
+                head, header: header, known: known, middle: middle)
+        else { return nil }
+        return completed.retention?.retainedRestoreRoots
+    }
+
+    /// Whether a view's header describes `head`: its stated count and digest, its `end` where the
+    /// head's own tail begins, and a `start` of 0 or the prefix length this client offered.
+    static func retainedRootsHeader(
+        _ header: HydrangeaRetentionRootsHeader, agreesWith head: HydrangeaHead, haveCount: Int
+    ) -> Bool {
+        guard let retention = head.retention, let count = retention.retainedRestoreRootCount,
+            let digest = retention.retainedRestoreRootsDigest
+        else { return false }
+        return header.count == count && header.digest == digest
+            && header.end == count - retention.retainedRestoreRoots.count
+            && header.start >= 0 && header.start <= header.end
+            && (header.start == 0 || (haveCount > 0 && header.start == haveCount))
     }
 }

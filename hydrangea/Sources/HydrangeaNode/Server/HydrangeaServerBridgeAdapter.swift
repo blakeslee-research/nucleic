@@ -257,6 +257,18 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         else { return nil }
         return (batch.header, batch.revertEpoch, batch.events)
     }
+    /// The bounded form of `transcriptEvents`, in the same tier order: the host bridge's own
+    /// source first, then the mirrored copy (still an array) wrapped as a source.
+    func transcriptSource(_ id: SessionID, afterSeq: UInt64) async -> TranscriptServe? {
+        if let owned = await hostBridge.transcriptSource(id, afterSeq: afterSeq) {
+            return owned
+        }
+        guard let batch = await mirrorServing?.transcriptBatch(id, afterSeq: afterSeq)
+        else { return nil }
+        return TranscriptServe(
+            header: batch.header, revertEpoch: batch.revertEpoch,
+            events: TranscriptArrayEventSource(batch.events))
+    }
 
     func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
         await node?.durabilityHeads(projectUUID: projectUUID) ?? []

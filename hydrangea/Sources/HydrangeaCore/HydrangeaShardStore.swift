@@ -122,6 +122,10 @@ public actor HydrangeaShardStore {
     /// Projects whose heads have been durably retracted for a prepared whole-project eviction.
     /// The token ties a commit/cancel request to the journal record that authorized it.
     private var pendingEvictions: [UUID: UUID] = [:]
+    /// The compact manifest graph per project, the passes in flight, and the last pass's figures
+    /// (`HydrangeaShardStoreGC.swift`). The graph is an accelerator only: every GC pass and every
+    /// adoption re-synchronizes it with the listing, without suspending, before reading it.
+    var manifestGraphCache = HydrangeaManifestGraphCache()
     /// Bytes promised to admitted downloads but not yet reflected in a fresh disk measurement.
     private var budgetReservations: [UUID: UInt64] = [:]
     private let removeItem: @Sendable (URL) throws -> Void
@@ -293,6 +297,13 @@ public actor HydrangeaShardStore {
     /// only to a strictly higher `(ownerGeneration, snapshotSeq)`. A stale-generation manifest
     /// may be *stored* (as a chain ancestor) but can never become a head.
     public func advanceHead(_ head: HydrangeaHead) throws {
+        // Backstop: a head carrying only the tail of its retained roots names roots it does not
+        // list. Stored, its ledger fold would demote every root beyond the tail and it would
+        // re-advertise a count this member cannot serve. The coordinator completes such a head
+        // first (`HydrangeaRetentionRoots.completed`/`expanded`); anything else is refused here.
+        guard !HydrangeaRetentionRoots.isPartial(head) else {
+            throw HydrangeaStoreError.partialRetention(key: head.key, manifestID: head.manifestID)
+        }
         try publishOne(.advance(head))
     }
 
@@ -488,13 +499,31 @@ public actor HydrangeaShardStore {
         }
     }
 
+    /// Whether `candidate` is the head `current` already is, at the same position, with the full
+    /// list where `current` holds only its 64-root no-count tail (what a member adopted from an
+    /// older build that was sent the bounded form). The one same-position replacement the store
+    /// accepts: its retention is a strict superset, so nothing the stored head claims is lost.
+    private static func upgradesRetention(
+        _ candidate: HydrangeaHead, over current: HydrangeaHead?
+    ) -> Bool {
+        guard let current, candidate.ownerGeneration == current.ownerGeneration,
+            candidate.snapshotSeq == current.snapshotSeq, candidate.manifestID == current.manifestID,
+            (candidate.keyGeneration ?? 1) == (current.keyGeneration ?? 1),
+            let stored = current.retention, let offered = candidate.retention,
+            !HydrangeaRetentionRoots.isPartial(candidate)
+        else { return false }
+        return HydrangeaRetentionRoots.isTail(stored, of: offered)
+    }
+
     private func applyAdvance(
         _ head: HydrangeaHead, to transaction: inout HydrangeaShardMetadataTransaction
     ) throws {
         try Self.refuseUnprovableUnknownLane(head, in: transaction.heads)
         let storedKey = HydrangeaStoredHeadKey(head: head)
         let previous = transaction.heads[storedKey]
-        try Self.validateMonotonicAdvance(head, over: previous)
+        if !Self.upgradesRetention(head, over: previous) {
+            try Self.validateMonotonicAdvance(head, over: previous)
+        }
         transaction.setHead(head, for: storedKey)
         // Stage 2a: fold the advance into the retention shadow ledger in the same transaction,
         // so a retention-bearing head can never be durable while the roots it names are not. A
@@ -895,11 +924,14 @@ public actor HydrangeaShardStore {
         mode: HydrangeaGCMode = .reportOnly,
         now: Date = Date(),
         fullModePolicy: HydrangeaGCFullModePolicy? = nil
-    ) -> HydrangeaGCProjectReport {
+    ) async -> HydrangeaGCProjectReport {
         var report = HydrangeaGCProjectReport(
             projectUUID: project, mode: mode, outcome: mode == .reportOnly ? .reportOnly : .completed,
             startedAt: now, completedAt: now)
 
+        func projectIsBusy() -> Bool {
+            projectActivityCounts[project, default: 0] > 0 || pendingEvictions[project] != nil
+        }
         if projectActivityCounts[project, default: 0] > 0 {
             report.outcome = .skippedBusy
             return report
@@ -908,10 +940,53 @@ public actor HydrangeaShardStore {
             report.outcome = .skippedBusy
             return report
         }
+        // The warm phase below suspends, so a second pass over the same project could interleave
+        // with this one. It is the same pass a moment later; the producer simply retries it.
+        guard manifestGraphCache.collecting.insert(project).inserted else {
+            report.outcome = .skippedBusy
+            return report
+        }
+        // Memory attribution (footprint-peak line): name the pass as the active task while it
+        // runs, hand the freed heap back to the system after it, and log one `gc pass` line.
+        let gcLabel = "project=\(project.uuidString.prefix(8))"
+        let gcTask = HydrangeaActiveTasks.shared.begin("gc \(gcLabel)")
+        let passClock = ContinuousClock()
+        let passStart = passClock.now
+        let readFootprint = manifestGraphCache.footprint
+        let startFootprint = readFootprint()
+        var peakFootprint = startFootprint
+        func samplePeakFootprint() {
+            guard let sample = readFootprint() else { return }
+            peakFootprint = max(peakFootprint ?? sample, sample)
+        }
+        var stats = HydrangeaGCPassStats(projectUUID: project, outcome: report.outcome)
+        defer {
+            manifestGraphCache.collecting.remove(project)
+            samplePeakFootprint()
+            stats.outcome = report.outcome
+            stats.bytesFreed = report.manifestBytesRemoved + report.shardBytesRemoved
+                + report.quarantineBytesRemoved
+            if let start = startFootprint, let peak = peakFootprint {
+                stats.peakFootprintDeltaBytes = peak > start ? peak - start : 0
+            }
+            let elapsed = passStart.duration(to: passClock.now).components
+            stats.elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+            manifestGraphCache.lastPass[project] = stats
+            stats.emit()
+            HydrangeaActiveTasks.shared.end(gcTask)
+            // Only a pass that ran to its end left freed heap worth handing back; an aborted,
+            // refused or key-missing one allocated nothing. Off the store actor, so the relief
+            // never holds up the next call into the store.
+            if report.outcome == .completed || report.outcome == .reportOnly {
+                let relieve = manifestGraphCache.pressureRelief
+                Task.detached(priority: .utility) { relieve("gc \(gcLabel)") }
+            }
+        }
         // Full mode's admission gate, decided before a single byte of the store is read so that
         // every refusal below is provably zero-deletion. A nil policy keeps the pre-Stage-2b
         // outcome exactly: the capability is what authorizes planning, and its absence is not a
         // metadata defect but simply an unauthorized caller.
+        let passWallStart = manifestGraphCache.clock()
         var fullModeDetail: HydrangeaGCFullModeDetail?
         if mode == .full {
             guard let fullModePolicy else {
@@ -940,7 +1015,65 @@ public actor HydrangeaShardStore {
             return report
         }
 
-        let crypto = HydrangeaCrypto(projectKey: key)
+        // Warm phase: bring the project's compact graph up to date one manifest at a time, yielding
+        // the store actor between them, and stop — as `skippedBusy`, which the producer retries —
+        // the moment the project acquires an activity lease or a pending eviction. It is purely an
+        // accelerator: the synchronous phase below re-lists and re-synchronizes without suspending,
+        // so what this pass plans against is exactly the store as it stands at that point, the
+        // same atomic snapshot the dictionary pass read. A manifest that fails verification here
+        // just ends the warm phase; the synchronous phase reports it in listing order.
+        if let warmURLs = try? garbageCollectionBlobFiles(in: manifestsDir(project))
+            .sorted(by: { $0.path < $1.path })
+        {
+            let crypto = HydrangeaCrypto(projectKey: key)
+            manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
+                .adopt(key: key)
+            var sinceYield = 0
+            var yields = 0
+            for url in warmURLs {
+                let outcome = manifestGraphCache.graphs[
+                    project, default: HydrangeaManifestGraph(key: key)
+                ].refresh(url, project: project, crypto: crypto).outcome
+                if outcome == .unreadable { break }
+                if outcome == .decoded { stats.manifestsDecoded += 1 }
+                sinceYield += 1
+                guard outcome == .decoded || sinceYield >= manifestGraphCache.warmYieldEvery
+                else { continue }
+                sinceYield = 0
+                yields += 1
+                if yields % 64 == 0 { samplePeakFootprint() }
+                await Task.yield()
+                if let hook = manifestGraphCache.warmYieldHook {
+                    await hook(project, stats.manifestsDecoded)
+                }
+                if projectIsBusy() {
+                    stats.abortedBusy = true
+                    stats.manifests = warmURLs.count
+                    report.outcome = .skippedBusy
+                    return report
+                }
+                // Another adopter may have re-keyed the shared graph while this one yielded.
+                manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
+                    .adopt(key: key)
+            }
+        }
+        samplePeakFootprint()
+
+        // The warm phase yields, so the fleet snapshot the admission gate accepted can have aged
+        // out since. Full mode deletes on the strength of that snapshot, so it is judged again at
+        // the moment the pass stops suspending, against the time this pass has really run for.
+        if mode == .full, let fullModePolicy {
+            let elapsed = max(0, manifestGraphCache.clock().timeIntervalSince(passWallStart))
+            if let refusal = Self.fullModeRefusal(
+                fullModePolicy, retention: policy, now: now.addingTimeInterval(elapsed))
+            {
+                report.outcome = .blockedRetentionMetadata
+                report.blockedReason = .init(code: refusal.code)
+                report.fullMode = refusal.detail
+                return report
+            }
+        }
+
         let manifestURLs: [URL]
         let shardURLs: [URL]
         let quarantineURLs: [URL]
@@ -958,20 +1091,25 @@ public actor HydrangeaShardStore {
             report.blockedReason = .init(code: .storeUnreadable)
             return report
         }
-        var manifests: [String: (url: URL, manifest: HydrangeaManifest)] = [:]
-        for url in manifestURLs {
-            let id = url.lastPathComponent
-            guard let blob = try? Data(contentsOf: url),
-                  HydrangeaCrypto.blobID(blob) == id,
-                  let manifest = try? HydrangeaManifest.open(blob, with: crypto),
-                  manifest.project.uuid == project
-            else {
-                report.outcome = .blockedUnreadableManifest
-                report.blockedReason = .init(code: .unreadableManifest, manifestID: id)
-                return report
-            }
-            manifests[id] = (url, manifest)
+        // From here to the end of the pass nothing suspends. Every listed manifest is verified
+        // (or vouched for by an unchanged stamp of an entry verified earlier under this key), and
+        // the graph is made to hold exactly the listing — the dictionary pass's `manifests`.
+        let synchronized = manifestGraphCache.graphs[
+            project, default: HydrangeaManifestGraph(key: key)
+        ].synchronize(with: manifestURLs, project: project, key: key)
+        stats.manifestsDecoded += synchronized.decoded
+        stats.manifests = manifestURLs.count
+        if let unreadable = synchronized.unreadable {
+            report.outcome = .blockedUnreadableManifest
+            report.blockedReason = .init(code: .unreadableManifest, manifestID: unreadable)
+            return report
         }
+        // A copy that shares the cache's storage: nothing below mutates the cache.
+        let graph = manifestGraphCache.graphs[project] ?? HydrangeaManifestGraph(key: key)
+        stats.shards = graph.shardCount
+        stats.shardRefs = graph.liveRefCount
+        stats.graphBytes = graph.approximateBytes
+        samplePeakFootprint()
 
         guard let heads = garbageCollectionHeads(project) else {
             report.outcome = .blockedHeadsUnreadable
@@ -1006,8 +1144,18 @@ public actor HydrangeaShardStore {
         // still-pinned roots — only a `retired` root stops being a root — and walks every
         // parentManifest transitively from both. Session lifecycle never weakens this rule, and
         // a ledger can only ever *add* roots, so it can only ever shrink the candidate set.
-        var reachedManifestIDs = Set<String>()
-        var reachedShardIDs = Set<String>()
+        // Reachability as bitsets over the graph's node indices and shard ordinals: the
+        // dictionary pass's `reachedManifestIDs` / `reachedShardIDs` sets, by index.
+        var reachedManifests = [Bool](repeating: false, count: graph.nodes.count)
+        var reachedShards = [Bool](repeating: false, count: graph.shardCount)
+        /// A walk's pending entry: a node, or a root id the graph has never heard of.
+        enum Pending {
+            case node(Int32)
+            case unknown(String)
+        }
+        func pendingRoots(_ roots: [String]) -> [Pending] {
+            roots.sorted(by: >).map { id in graph.presentNode(id).map(Pending.node) ?? .unknown(id) }
+        }
         /// Marks one root set, returning the id whose closure this store cannot complete.
         ///
         /// A shard counts as present when it is a regular file of exactly the size its manifest
@@ -1020,21 +1168,31 @@ public actor HydrangeaShardStore {
         /// a size check cannot see is same-size bit rot nobody has read yet, and GC is the wrong
         /// place to scrub for it: refusing to reclaim *unreachable* blobs does not repair it.
         func mark(roots: [String]) -> String? {
-            var pending = roots.sorted(by: >)
-            while let id = pending.popLast() {
-                guard let entry = manifests[id] else { return id }
-                guard reachedManifestIDs.insert(id).inserted else { continue }
-                for shard in entry.manifest.shards where !reachedShardIDs.contains(shard.id) {
-                    let shardURL = blobURL(shard.id, in: objectsDir(project))
+            var pending = pendingRoots(roots)
+            let objects = objectsDir(project)
+            while let next = pending.popLast() {
+                let node: Int32
+                switch next {
+                case .unknown(let id): return id
+                case .node(let known): node = known
+                }
+                // A placeholder is a parent some manifest names but this store does not hold.
+                guard graph.nodes[Int(node)].present else { return graph.idString(node) }
+                guard !reachedManifests[Int(node)] else { continue }
+                reachedManifests[Int(node)] = true
+                for position in graph.refRange(node) {
+                    let shard = graph.shardRefs[Int(graph.refs[position])]
+                    guard !reachedShards[Int(shard.shard)] else { continue }
+                    let shardURL = blobURL(graph.shardIDString(shard.shard), in: objects)
                     guard let values = try? shardURL.resourceValues(
                               forKeys: [.isRegularFileKey, .fileSizeKey]),
                           values.isRegularFile == true,
                           let size = values.fileSize,
                           UInt64(size) == shard.byteCount
-                    else { return id }
-                    reachedShardIDs.insert(shard.id)
+                    else { return graph.idString(node) }
+                    reachedShards[Int(shard.shard)] = true
                 }
-                if let parent = entry.manifest.parentManifest { pending.append(parent) }
+                if let parent = graph.parentNode(node) { pending.append(.node(parent)) }
             }
             return nil
         }
@@ -1057,13 +1215,13 @@ public actor HydrangeaShardStore {
         // *any* mode. The only thing that lowers that floor is a root transitioning to `retired`,
         // and the transition below is derived structurally, committed durably, and only then
         // allowed to change what the mark phase reaches.
-        var preRetirementManifestIDs = Set<String>()
-        var preRetirementShardIDs = Set<String>()
+        var preRetirementManifests: [Bool] = []
+        var preRetirementShards: [Bool] = []
         if mode == .full, let fullModePolicy {
-            preRetirementManifestIDs = reachedManifestIDs
-            preRetirementShardIDs = reachedShardIDs
+            preRetirementManifests = reachedManifests
+            preRetirementShards = reachedShards
             let plan = Self.structuralRetirementPlan(
-                ledger: retentionLedger, heads: heads, manifests: manifests, policy: fullModePolicy)
+                ledger: retentionLedger, heads: heads, graph: graph, policy: fullModePolicy)
             var detail = fullModeDetail ?? HydrangeaGCFullModeDetail(status: .ready)
             detail.status = plan.status
             detail.currentHeadRoots = heads.count
@@ -1089,19 +1247,23 @@ public actor HydrangeaShardStore {
                     report.fullMode = detail
                     return report
                 }
-                reachedManifestIDs.removeAll()
-                reachedShardIDs.removeAll()
+                reachedManifests = [Bool](repeating: false, count: graph.nodes.count)
+                reachedShards = [Bool](repeating: false, count: graph.shardCount)
                 // The post-transaction roots are a strict subset of the head + ledger roots whose
                 // complete closures were verified above, so re-verification cannot discover a new
                 // gap. Rebuild only the reachability sets used to select candidates.
                 func remarkPreviouslyVerified(_ roots: [String]) {
-                    var pending = roots
-                    while let id = pending.popLast(),
-                          let entry = manifests[id]
+                    var pending: [Int32?] = roots.map { graph.presentNode($0) }
+                    // As before, a root or parent this store does not hold ends the walk.
+                    while let next = pending.popLast(), let node = next,
+                          graph.nodes[Int(node)].present
                     {
-                        guard reachedManifestIDs.insert(id).inserted else { continue }
-                        reachedShardIDs.formUnion(entry.manifest.shards.map(\.id))
-                        if let parent = entry.manifest.parentManifest { pending.append(parent) }
+                        guard !reachedManifests[Int(node)] else { continue }
+                        reachedManifests[Int(node)] = true
+                        for position in graph.refRange(node) {
+                            reachedShards[Int(graph.shardRefs[Int(graph.refs[position])].shard)] = true
+                        }
+                        if let parent = graph.parentNode(node) { pending.append(parent) }
                     }
                 }
                 remarkPreviouslyVerified(retiredHeads.values.map(\.manifestID))
@@ -1113,6 +1275,8 @@ public actor HydrangeaShardStore {
             let url: URL
             let id: String
             let bytes: UInt64
+            /// The graph node of a manifest candidate.
+            var node: Int32?
         }
         func agedCandidate(_ url: URL, cutoff: Date) -> Candidate? {
             guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -1124,17 +1288,37 @@ public actor HydrangeaShardStore {
         }
 
         let sweepCutoff = now.addingTimeInterval(-policy.sweepMinAge)
+        // Every listed manifest is a held node: the graph was synchronized with this listing.
         let manifestCandidates = manifestURLs.compactMap { url -> Candidate? in
-            guard !reachedManifestIDs.contains(url.lastPathComponent) else { return nil }
-            return agedCandidate(url, cutoff: sweepCutoff)
+            guard let node = graph.presentNode(url.lastPathComponent),
+                  !reachedManifests[Int(node)]
+            else { return nil }
+            var candidate = agedCandidate(url, cutoff: sweepCutoff)
+            candidate?.node = node
+            return candidate
         }
-        let manifestCandidateIDs = Set(manifestCandidates.map(\.id))
+        var candidateManifests = [Bool](repeating: false, count: graph.nodes.count)
+        for candidate in manifestCandidates {
+            if let node = candidate.node { candidateManifests[Int(node)] = true }
+        }
 
         // A manifest that remains after this pass must retain every shard it references. This
         // includes young orphans and, below, any eligible orphan whose deletion fails.
-        var protectedShardIDs = reachedShardIDs
-        for (id, entry) in manifests where !manifestCandidateIDs.contains(id) {
-            for shard in entry.manifest.shards { protectedShardIDs.insert(shard.id) }
+        var protectedShards = reachedShards
+        func protectShards(of node: Int32, in protected: inout [Bool]) {
+            for position in graph.refRange(node) {
+                protected[Int(graph.shardRefs[Int(graph.refs[position])].shard)] = true
+            }
+        }
+        for index in graph.nodes.indices
+        where graph.nodes[index].present && !candidateManifests[index] {
+            protectShards(of: Int32(index), in: &protectedShards)
+        }
+        func isProtectedShard(_ id: String, in protected: [Bool]) -> Bool {
+            if let ordinal = graph.shardOrdinal(id) {
+                return protected[Int(ordinal)]
+            }
+            return false
         }
 
         report.manifestFilesEligible = manifestCandidates.count
@@ -1144,13 +1328,15 @@ public actor HydrangeaShardStore {
         // before this pass retired their roots. The rest of the eligible set is the same
         // unreachable-past-the-age-floor content `orphanOnly` would have found.
         if fullModeDetail != nil {
-            let released = manifestCandidates.filter { preRetirementManifestIDs.contains($0.id) }
+            let released = manifestCandidates.filter { candidate in
+                candidate.node.map { preRetirementManifests[Int($0)] } ?? false
+            }
             fullModeDetail?.fullManifestFilesEligible = released.count
             fullModeDetail?.fullManifestBytesEligible = released.reduce(0) { $0 + $1.bytes }
         }
 
         let shardCandidates = shardURLs.compactMap { url -> Candidate? in
-            guard !protectedShardIDs.contains(url.lastPathComponent) else { return nil }
+            guard !isProtectedShard(url.lastPathComponent, in: protectedShards) else { return nil }
             return agedCandidate(url, cutoff: sweepCutoff)
         }
         let quarantineCutoff = now.addingTimeInterval(-policy.quarantineMinAge)
@@ -1183,19 +1369,19 @@ public actor HydrangeaShardStore {
                 report.manifestBytesRemoved += candidate.bytes
             } catch {
                 recordFailure(candidate, kind: .manifest, error)
-                if let manifest = manifests[candidate.id]?.manifest {
-                    for shard in manifest.shards { protectedShardIDs.insert(shard.id) }
-                }
+                if let node = candidate.node { protectShards(of: node, in: &protectedShards) }
             }
         }
 
         let actionableShardCandidates = shardCandidates.filter {
-            !protectedShardIDs.contains($0.id)
+            !isProtectedShard($0.id, in: protectedShards)
         }
         report.shardFilesEligible = actionableShardCandidates.count
         report.shardBytesEligible = actionableShardCandidates.reduce(0) { $0 + $1.bytes }
         if fullModeDetail != nil {
-            let released = actionableShardCandidates.filter { preRetirementShardIDs.contains($0.id) }
+            let released = actionableShardCandidates.filter { candidate in
+                graph.shardOrdinal(candidate.id).map { preRetirementShards[Int($0)] } ?? false
+            }
             fullModeDetail?.fullShardFilesEligible = released.count
             fullModeDetail?.fullShardBytesEligible = released.reduce(0) { $0 + $1.bytes }
         }
@@ -1311,7 +1497,7 @@ public actor HydrangeaShardStore {
     private static func structuralRetirementPlan(
         ledger: HydrangeaRetentionLedger?,
         heads: [HydrangeaStoredHeadKey: HydrangeaHead],
-        manifests: [String: (url: URL, manifest: HydrangeaManifest)],
+        graph: HydrangeaManifestGraph,
         policy: HydrangeaGCFullModePolicy
     ) -> RetirementPlan {
         // No ledger at all is the pre-Stage-2a store: no root can be retired because none was
@@ -1355,7 +1541,7 @@ public actor HydrangeaShardStore {
             }
             // Only the manifest author may shorten its assertion. Rewriting a peer-folded head at
             // the same tuple would create permanently divergent head bytes across the fleet.
-            let manifestOwner = manifests[head.manifestID]?.manifest.ownerDeviceID
+            let manifestOwner = graph.presentNode(head.manifestID).flatMap(graph.ownerDeviceID)
             let ownsLane: Bool
             if HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey) {
                 ownsLane = storedKey.writerDeviceID != nil
@@ -1405,7 +1591,7 @@ public actor HydrangeaShardStore {
             // taken newest-first until K is covered.
             var visitedManifestIDs = Set<String>()
             let covered = segmentManifestCount(
-                from: head.manifestID, manifests: manifests, cap: k,
+                from: head.manifestID, graph: graph, cap: k,
                 visitedManifestIDs: &visitedManifestIDs)
             var needed = max(0, k - covered)
             plan.kProtected += min(covered, k)
@@ -1432,7 +1618,7 @@ public actor HydrangeaShardStore {
                     plan.segments += 1
                     let coverage = segmentManifestCount(
                         from: stream.ledger[index].root.manifestID,
-                        manifests: manifests,
+                        graph: graph,
                         cap: needed,
                         visitedManifestIDs: &visitedManifestIDs)
                     needed -= coverage
@@ -1485,7 +1671,7 @@ public actor HydrangeaShardStore {
     /// keeps every walk bounded by K rather than by the age of the chain.
     private static func segmentManifestCount(
         from headID: String,
-        manifests: [String: (url: URL, manifest: HydrangeaManifest)],
+        graph: HydrangeaManifestGraph,
         cap: Int,
         visitedManifestIDs: inout Set<String>
     ) -> Int {
@@ -1493,10 +1679,10 @@ public actor HydrangeaShardStore {
         var count = 0
         var walkedManifestIDs = Set<String>()
         while let id = cursor, count < cap {
-            guard let entry = manifests[id] else { return count }
+            guard let node = graph.presentNode(id) else { return count }
             guard walkedManifestIDs.insert(id).inserted else { return count }
             if visitedManifestIDs.insert(id).inserted { count += 1 }
-            cursor = entry.manifest.parentManifest
+            cursor = graph.parentID(node)
         }
         return count
     }
@@ -1836,6 +2022,7 @@ public actor HydrangeaShardStore {
         }
         headsCache[prepared.projectUUID] = nil
         retentionLedgerCache[prepared.projectUUID] = nil
+        dropManifestGraph(project: prepared.projectUUID)
         forgetUsage(prepared.projectUUID)
 
         history.records[index].state = .completed
@@ -2111,6 +2298,7 @@ public actor HydrangeaShardStore {
         }
         headsCache[project] = nil
         retentionLedgerCache[project] = nil
+        dropManifestGraph(project: project)
         forgetUsage(project)
     }
 
@@ -3669,40 +3857,46 @@ public actor HydrangeaShardStore {
         guard let key = keyProvider(project) else {
             throw HydrangeaStoreError.keyMissing(project)
         }
-        let crypto = HydrangeaCrypto(projectKey: key)
         let urls = try garbageCollectionBlobFiles(in: manifestsDir(project))
             .sorted { $0.path < $1.path }
-        var manifests: [String: HydrangeaManifest] = [:]
-        for url in urls {
-            let id = url.lastPathComponent
-            guard let blob = try? Data(contentsOf: url),
-                  HydrangeaCrypto.blobID(blob) == id,
-                  let manifest = try? HydrangeaManifest.open(blob, with: crypto),
-                  manifest.project.uuid == project
-            else {
-                throw HydrangeaStoreError.io(
-                    "retention adoption cannot audit manifest \(id)")
-            }
-            manifests[id] = manifest
+        // The same compact graph GC reads, synchronized with this listing without suspending:
+        // after a GC pass it costs one stat per manifest instead of a second full decode.
+        let synchronized = manifestGraphCache.graphs[
+            project, default: HydrangeaManifestGraph(key: key)
+        ].synchronize(with: urls, project: project, key: key)
+        if let unreadable = synchronized.unreadable {
+            throw HydrangeaStoreError.io(
+                "retention adoption cannot audit manifest \(unreadable)")
         }
+        let graph = manifestGraphCache.graphs[project] ?? HydrangeaManifestGraph(key: key)
 
-        var reached = Set<String>()
-        var pending = heads.values.map(\.manifestID).sorted(by: >)
-        while let id = pending.popLast() {
-            guard let manifest = manifests[id] else {
+        var reached = [Bool](repeating: false, count: graph.nodes.count)
+        for id in heads.values.map(\.manifestID).sorted() {
+            // Each head walks its own chain; one missing anywhere fails the whole audit.
+            var cursor = graph.presentNode(id)
+            if cursor == nil {
                 throw HydrangeaStoreError.io(
                     "retention adoption cannot reach head manifest \(id)")
             }
-            guard reached.insert(id).inserted else { continue }
-            if let parent = manifest.parentManifest { pending.append(parent) }
+            while let node = cursor, !reached[Int(node)] {
+                reached[Int(node)] = true
+                guard let parent = graph.parentNode(node) else { break }
+                guard graph.nodes[Int(parent)].present else {
+                    throw HydrangeaStoreError.io(
+                        "retention adoption cannot reach head manifest \(graph.idString(parent))")
+                }
+                cursor = parent
+            }
         }
         // The extra roots are the advance's own before/after pair. A missing one is not a hole in
         // the audit — there is simply nothing of it here to preserve — so it is skipped, not
         // thrown on, unlike a head this store claims to hold.
-        pending = additionalClosureRoots.sorted(by: >)
-        while let id = pending.popLast() {
-            guard let manifest = manifests[id], reached.insert(id).inserted else { continue }
-            if let parent = manifest.parentManifest { pending.append(parent) }
+        for id in additionalClosureRoots.sorted() {
+            var cursor = graph.presentNode(id)
+            while let node = cursor, graph.nodes[Int(node)].present, !reached[Int(node)] {
+                reached[Int(node)] = true
+                cursor = graph.parentNode(node)
+            }
         }
 
         // Stage 2a is worktree-only: history, native-transcript, and lock severances keep their
@@ -3718,16 +3912,19 @@ public actor HydrangeaShardStore {
             }
             streams[storedKey] = stream
         }
-        let severed = manifests.filter {
-            !reached.contains($0.key) && $0.value.stream == .worktreeSnapshot
+        let severed = graph.nodes.indices.filter { index in
+            graph.nodes[index].present && !reached[index]
+                && graph.nodes[index].stream == .worktreeSnapshot
         }
-        let claimedParents = Set(severed.values.compactMap(\.parentManifest))
-        for (id, manifest) in severed.sorted(by: { $0.key < $1.key })
-        where !claimedParents.contains(id) {
+        let claimedParents = Set(severed.compactMap { graph.parentNode(Int32($0)) })
+        let tips = severed.filter { !claimedParents.contains(Int32($0)) }
+            .map { (id: graph.idString(Int32($0)), node: graph.nodes[$0], index: Int32($0)) }
+            .sorted { $0.id < $1.id }
+        for (id, manifest, index) in tips {
             let streamKey = HydrangeaStreamKey(
-                projectUUID: project, stream: manifest.stream, sessionID: manifest.sessionID)
+                projectUUID: project, stream: manifest.stream, sessionID: graph.sessionID(index))
             let storedKey = HydrangeaStoredHeadKey(
-                streamKey: streamKey, writerDeviceID: manifest.ownerDeviceID)
+                streamKey: streamKey, writerDeviceID: graph.ownerDeviceID(index))
             var stream = streams[storedKey]
                 ?? HydrangeaRetentionStreamLedger(
                     key: streamKey, writerDeviceID: storedKey.writerDeviceID)
@@ -4834,4 +5031,7 @@ public enum HydrangeaStoreError: Error {
     /// advertised by the head it displaces, nor that head itself: a retention claim with no
     /// provenance, which this member would have gone on to advertise as its own.
     case retentionRootUnknown(key: HydrangeaStreamKey, manifestID: String)
+    /// `advanceHead` was handed a head bounded to the tail of its retained roots (a stated count
+    /// above the roots it lists). Only a completed head may be stored.
+    case partialRetention(key: HydrangeaStreamKey, manifestID: String)
 }

@@ -329,6 +329,47 @@ public actor SessionController {
     /// view before attaching the live `subscribe()` stream (RUNTIME §6.2).
     public func transcriptSoFar() -> [AgentEvent] { history }
 
+    /// Where a mesh transcript fetch of this session stops: `history`'s length and tip at the
+    /// moment the fetch began, and the revert epoch they belong to. Read without keeping the
+    /// array, so the fetch never holds `history` (see ``lastTurnSoFar()``: a second reference makes
+    /// every `history.append` copy the whole transcript).
+    public struct TranscriptFetchPoint: Sendable, Equatable {
+        public let count: Int
+        public let tipSeq: UInt64?
+        public let revertEpoch: UInt64
+    }
+
+    public func transcriptFetchPoint() -> TranscriptFetchPoint {
+        TranscriptFetchPoint(
+            count: history.count, tipSeq: history.last?.seq, revertEpoch: session.revertEpoch)
+    }
+
+    /// Up to `limit` events of `history` inside `point`, copied out under the actor: the events
+    /// the fetch's file read has not reached (not yet written, or written after it stopped).
+    /// The first call locates the slice by seq (the first event after `afterSeq`, nil = from the
+    /// start), scanning back from the fetch point; later calls resume at the returned `next`.
+    /// `history` only grows between reverts, so an index stays valid until the epoch moves. Nil
+    /// once a revert replaced `history` since `point`: the fetch can no longer be served whole.
+    public func transcriptFetchTail(
+        resumingAt index: Int?, afterSeq: UInt64?, within point: TranscriptFetchPoint, limit: Int
+    ) -> (events: [AgentEvent], next: Int)? {
+        guard session.revertEpoch == point.revertEpoch, history.count >= point.count else {
+            return nil
+        }
+        var start: Int
+        if let index {
+            start = index
+        } else if let afterSeq {
+            start = point.count
+            while start > 0, history[start - 1].seq > afterSeq { start -= 1 }
+        } else {
+            start = 0
+        }
+        start = min(max(0, start), point.count)
+        let end = min(point.count, start + max(1, limit))
+        return (Array(history[start..<end]), end)
+    }
+
     /// The latest turn's grounded signal, derived **inside** the actor.
     ///
     /// Exists so a caller that only wants the turn never has to hold the transcript array. A

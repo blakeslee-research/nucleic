@@ -306,13 +306,110 @@ public struct HydrangeaHeadRetention: Sendable, Codable, Hashable {
     /// retaining the same set then gossip the same bytes, so a difference between two heads is a
     /// real difference and not an ordering artifact.
     public let retainedRestoreRoots: [HydrangeaRetainedRestoreRoot]
+    /// How many roots the full assertion holds when `retainedRestoreRoots` is only its newest
+    /// tail (owner decision 2026-10-31: the roots left the head for the
+    /// `org.hydrangea.retention.roots` live view, and every root is still kept). Nil means the list
+    /// above is the whole assertion, which is every head on disk and every head a host sends with
+    /// at most `HydrangeaRetentionRootsChannel.headTailCount` roots.
+    ///
+    /// A host states it only to a client that advertised `canPageHydrangeaRetentionRoots`, and a
+    /// host that states it also serves the view: there is no separate host capability bit, because
+    /// only a build that serves the view ever bounds a head this way. Omitted on the wire when
+    /// nil, so every head pinned in the ABI corpus is byte-identical.
+    public let retainedRestoreRootCount: Int?
+    /// The canonical digest of the full ordered assertion (`HydrangeaRetentionRoots.digest`),
+    /// beside `retainedRestoreRootCount`. A receiver validates an assembled list against it before
+    /// the head is used, and two members compare custody claims by it without paging. Omitted on
+    /// the wire when nil.
+    public let retainedRestoreRootsDigest: String?
 
     public init(
         v: Int = HydrangeaHeadRetention.version,
-        retainedRestoreRoots: [HydrangeaRetainedRestoreRoot]
+        retainedRestoreRoots: [HydrangeaRetainedRestoreRoot],
+        retainedRestoreRootCount: Int? = nil,
+        retainedRestoreRootsDigest: String? = nil
     ) {
         self.v = v
         self.retainedRestoreRoots = retainedRestoreRoots
+        self.retainedRestoreRootCount = retainedRestoreRootCount
+        self.retainedRestoreRootsDigest = retainedRestoreRootsDigest
+    }
+}
+
+// MARK: - Retention roots channel (org.hydrangea.retention.roots)
+
+/// The live view that serves a head's full retained-root list in pages, the precedent being the
+/// workspace-lease channel (hydrangea/docs/HYDRANGEA_LEASES_C5_PLAN.md §2.2): it rides
+/// `viewOpen`/`viewFrames` under an SDK namespace, so no `ClientMsg`/`HostMsg` kind is added and
+/// `protocol-abi` is untouched. Its own payloads are pinned in `fixtures/retention-roots/v1`.
+///
+/// One view answers one head. The first frame is a `replace` whose body is a
+/// `HydrangeaRetentionRootsHeader`; each later `append` carries a `HydrangeaRetentionRootsPage` body
+/// and the page's roots as a JSON array in the frame's `blob`. The host completes the view after
+/// the last page. A resync starts over with a fresh `replace`, so a client resets on every one.
+public enum HydrangeaRetentionRootsChannel {
+    public static let namespace = "org.hydrangea.retention.roots"
+    public static let currentVersion = 1
+    /// The newest roots every head keeps in `retainedRestoreRoots`. No reader decides anything
+    /// from more than the newest roots of a head: the producer appends one root per checkpoint,
+    /// so a receiver whose last full list is up to this many checkpoints old completes the new one
+    /// locally, and a peer that cannot page still holds its newest restore points. 64 roots of
+    /// about 215 bytes keep a head near 14 KB.
+    public static let headTailCount = 64
+}
+
+/// The `viewOpen.params`: which head's roots, and what the client already holds.
+public struct HydrangeaRetentionRootsParams: Sendable, Codable, Equatable {
+    public let channelVersion: Int
+    public let key: HydrangeaStreamKey
+    /// The writer lane, for a writer-discriminated stream. Absent for a client that reads only
+    /// legacy heads, which name no writer.
+    public let writerDeviceID: String?
+    /// The head the roots belong to. A host whose current head differs closes the view
+    /// `notFound`; the client asks again for the head it next sees.
+    public let manifestID: String
+    /// The client already holds the first `haveCount` roots of the full list, whose digest is
+    /// `haveDigest`. A host that agrees sends from `haveCount`; otherwise from the start.
+    public let haveCount: Int?
+    public let haveDigest: String?
+
+    public init(
+        channelVersion: Int = HydrangeaRetentionRootsChannel.currentVersion,
+        key: HydrangeaStreamKey, writerDeviceID: String?, manifestID: String,
+        haveCount: Int? = nil, haveDigest: String? = nil
+    ) {
+        self.channelVersion = channelVersion
+        self.key = key
+        self.writerDeviceID = writerDeviceID
+        self.manifestID = manifestID
+        self.haveCount = haveCount
+        self.haveDigest = haveDigest
+    }
+}
+
+/// The `replace` frame body that starts (or restarts) a view: the full list's size and digest,
+/// and the half-open range `[start, end)` of roots the pages carry. `end` stops short of the
+/// tail the head already carries.
+public struct HydrangeaRetentionRootsHeader: Sendable, Codable, Equatable {
+    public let count: Int
+    public let digest: String
+    public let start: Int
+    public let end: Int
+
+    public init(count: Int, digest: String, start: Int, end: Int) {
+        self.count = count
+        self.digest = digest
+        self.start = start
+        self.end = end
+    }
+}
+
+/// An `append` frame body: where the page's roots (in the frame's `blob`) start in the full list.
+public struct HydrangeaRetentionRootsPage: Sendable, Codable, Equatable {
+    public let offset: Int
+
+    public init(offset: Int) {
+        self.offset = offset
     }
 }
 
@@ -325,11 +422,33 @@ public struct HydrangeaHeadsFetch: Sendable, Codable, Equatable {
     public let requestID: String
     public let projectUUID: UUID?
     public let formatVersion: Int
+    /// For a requester that advertised `WireClientCapabilities.canDigestHydrangeaHeads`: the
+    /// canonical digest (`HydrangeaHeadsDigest`) of the heads it last received from this holder,
+    /// per project. A holder whose own projected heads for a project hash the same lists it in
+    /// `HydrangeaHeadsReply.unchangedProjects` instead of sending them. Nil (the default) is
+    /// omitted from the wire, so a fetch without digests is byte-identical to today's.
+    public let projectDigests: [HydrangeaProjectHeadsDigest]?
 
-    public init(requestID: String, projectUUID: UUID?, formatVersion: Int = HydrangeaFormat.version) {
+    public init(
+        requestID: String, projectUUID: UUID?, formatVersion: Int = HydrangeaFormat.version,
+        projectDigests: [HydrangeaProjectHeadsDigest]? = nil
+    ) {
         self.requestID = requestID
         self.projectUUID = projectUUID
         self.formatVersion = formatVersion
+        self.projectDigests = projectDigests
+    }
+}
+
+/// One project's heads digest in a `HydrangeaHeadsFetch`.
+public struct HydrangeaProjectHeadsDigest: Sendable, Codable, Hashable {
+    public let projectUUID: UUID
+    /// `HydrangeaHeadsDigest.digest(of:)` of the project's heads: 32 lowercase hex characters.
+    public let digest: String
+
+    public init(projectUUID: UUID, digest: String) {
+        self.projectUUID = projectUUID
+        self.digest = digest
     }
 }
 
@@ -347,24 +466,32 @@ public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
     /// unpaged reply an older host sends.
     public let pageIndex: Int
     public let pageCount: Int
+    /// Projects whose heads the requester already holds: their digest in the fetch's
+    /// `projectDigests` matched this holder's, so their heads are not in `heads`. A project in
+    /// neither `heads` nor here is gone, exactly as in a reply without this field, so a requester
+    /// or holder that ignores it keeps today's semantics. The requester keeps a listed project's
+    /// heads only if their digest, recomputed when it applies the reply, still matches the one it
+    /// sent; otherwise it fetches that project again. Rides the last page; omitted when empty.
+    public let unchangedProjects: [UUID]
 
     public init(
         requestID: String, heads: [HydrangeaHead],
         appliedProjectPins: [HydrangeaAppliedProjectPin] = [],
-        pageIndex: Int = 0, pageCount: Int = 1
+        pageIndex: Int = 0, pageCount: Int = 1, unchangedProjects: [UUID] = []
     ) {
         self.requestID = requestID
         self.heads = heads
         self.appliedProjectPins = appliedProjectPins
         self.pageIndex = pageIndex
         self.pageCount = pageCount
+        self.unchangedProjects = unchangedProjects
     }
 
     /// Whether this reply completes its request: an unpaged reply, or a paged one's last page.
     public var isLastPage: Bool { pageIndex >= pageCount - 1 }
 
     private enum CodingKeys: String, CodingKey {
-        case requestID, heads, appliedProjectPins, pageIndex, pageCount
+        case requestID, heads, appliedProjectPins, pageIndex, pageCount, unchangedProjects
     }
 
     public init(from decoder: Decoder) throws {
@@ -375,6 +502,7 @@ public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
             [HydrangeaAppliedProjectPin].self, forKey: .appliedProjectPins) ?? []
         pageIndex = try c.decodeIfPresent(Int.self, forKey: .pageIndex) ?? 0
         pageCount = max(1, try c.decodeIfPresent(Int.self, forKey: .pageCount) ?? 1)
+        unchangedProjects = try c.decodeIfPresent([UUID].self, forKey: .unchangedProjects) ?? []
     }
 
     /// Omits `appliedProjectPins` when empty, so a reply carrying no proof is byte-identical to the
@@ -389,6 +517,9 @@ public struct HydrangeaHeadsReply: Sendable, Codable, Equatable {
         if pageCount > 1 {
             try c.encode(pageIndex, forKey: .pageIndex)
             try c.encode(pageCount, forKey: .pageCount)
+        }
+        if !unchangedProjects.isEmpty {
+            try c.encode(unchangedProjects, forKey: .unchangedProjects)
         }
     }
 }

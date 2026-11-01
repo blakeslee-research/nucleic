@@ -273,6 +273,13 @@ protocol HydrangeaPeerClientRuntime: Sendable {
         projectUUID: UUID,
         from deviceID: String
     ) async -> [String: Data]
+    /// A bounded head's full retained-root list from the peer's `org.hydrangea.retention.roots`
+    /// view (`PeerClient.fetchHydrangeaRetainedRoots`). Defaulted to nil for runtime doubles.
+    func fetchHydrangeaRetainedRoots(
+        for head: HydrangeaHead,
+        known: [HydrangeaRetainedRestoreRoot],
+        from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]?
     func hydrangeaLockAcquire(
         projectUUID: UUID,
         domainRef: String,
@@ -329,6 +336,10 @@ extension HydrangeaPeerClientRuntime {
         else { return nil }
         return HydrangeaHeadsReply(requestID: "", heads: heads)
     }
+
+    func fetchHydrangeaRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot], from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? { nil }
 
     func openLiveView(
         namespace: String,
@@ -510,6 +521,11 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     ) async -> [String: Data] {
         await client.fetchHydrangeaShards(
             ids: ids, projectUUID: projectUUID, from: deviceID)
+    }
+    func fetchHydrangeaRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot], from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        await client.fetchHydrangeaRetainedRoots(for: head, known: known, from: deviceID)
     }
     func hydrangeaLockAcquire(
         projectUUID: UUID,

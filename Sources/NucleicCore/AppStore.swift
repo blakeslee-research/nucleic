@@ -4928,6 +4928,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         startupHydrationSessions = Dictionary(uniqueKeysWithValues: ordered.map { ($0.id, $0) })
         startupHydrationNormalized = Set(ordered.map(\.id)).intersection(normalized)
         startupSessionPreparation = preparation
+        // Memory attribution (footprint-peak line): the decode burst is the launch peak's suspect.
+        let hydrationTask = HydrangeaActiveTasks.shared.begin("hydration chats=\(ordered.count)")
 
         // `start` fills only the bounded background slots. The stream yields each finished decode
         // immediately; `openSessionID.didSet` may consume the same value through `value(for:)` and
@@ -4935,6 +4937,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let results = await preparation.start()
         for await prepared in results {
             await installStartupPreparedSession(prepared, from: preparation)
+        }
+        HydrangeaActiveTasks.shared.end(hydrationTask)
+        // Hand the burst's freed decode heap back to the system, off the main actor: the relief
+        // walks every malloc zone. Logged with the footprint before and after.
+        if !ordered.isEmpty {
+            Task.detached(priority: .utility) {
+                HydrangeaMallocPressureRelief.run(reason: "hydration chats=\(ordered.count)")
+            }
         }
         if startupHydrationGeneration == generation {
             startupSessionPreparation = nil
@@ -28473,6 +28483,54 @@ extension AppStore: SyncHostBridge {
         // the same borrowed store, one layer out in the bridge adapter, so the app must not answer
         // it twice — this nil is what lets the mirror tier through.
         return nil
+    }
+
+    /// `transcriptEvents` as a bounded source, so a mesh fetch never holds a chat's history: the
+    /// same tiers, header and epoch, and the same events.
+    ///   1. A live controller: its file through the fetch point, then the unwritten tail from
+    ///      the controller in bounded slices (`LiveTranscriptEventSource`). The fetch never holds
+    ///      `history`, so the controller's appends during it stay in place (no whole-array copy).
+    ///   2. An owned transcript at rest: a file cursor, seeked by the render index past
+    ///      `afterSeq`, opened while the id is pinned against storage maintenance.
+    ///   3. Anything else (an archived chat read from its staging extraction): `transcriptEvents`
+    ///      wrapped as a source, as before. Mirrors stay with the bridge adapter.
+    public func transcriptSource(_ id: SessionID, afterSeq: UInt64) async -> TranscriptServe? {
+        if !sessionIsTransferClaimed(id), let controller = controllers[id] {
+            let session = await controller.snapshot.session
+            let url = URL(fileURLWithPath: session.transcriptPath)
+            var header: SessionHeader?
+            if afterSeq == 0 {
+                header = try? TranscriptReader(url: url).readHeader()
+                header?.revertEpoch = session.revertEpoch
+            }
+            let source = await LiveTranscriptEventSource.make(
+                controller: controller, transcriptURL: url, afterSeq: afterSeq)
+            return TranscriptServe(header: header, revertEpoch: session.revertEpoch, events: source)
+        }
+
+        if let session = try? await database.loadSession(id: id) {
+            let url = URL(fileURLWithPath: session.transcriptPath)
+            storagePinnedSessions.insert(id)
+            defer { storagePinnedSessions.remove(id) }
+            if let maintenance = sessionStorageMaintenanceTasks[id] { await maintenance.value }
+            let sessionDir = url.deletingLastPathComponent()
+            if !SessionStorageArchiver.isArchived(sessionDir: sessionDir),
+               FileManager.default.fileExists(atPath: url.path),
+               let readHeader = try? TranscriptReader(url: url).readHeader(),
+               let cursor = await TranscriptFetchSeek.fileCursor(transcriptURL: url, afterSeq: afterSeq)
+            {
+                var header = readHeader
+                header.revertEpoch = session.revertEpoch
+                return TranscriptServe(
+                    header: afterSeq == 0 ? header : nil, revertEpoch: session.revertEpoch,
+                    events: cursor)
+            }
+        }
+
+        guard let served = await transcriptEvents(id, afterSeq: afterSeq) else { return nil }
+        return TranscriptServe(
+            header: served.header, revertEpoch: served.revertEpoch,
+            events: TranscriptArrayEventSource(served.events))
     }
 
     // MARK: Dashboard + control actions (control scope)

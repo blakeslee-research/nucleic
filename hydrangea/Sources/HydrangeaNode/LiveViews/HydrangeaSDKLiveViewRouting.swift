@@ -32,6 +32,13 @@ extension HydrangeaNode {
                 throw LiveViewTerminated(reason: .forbidden)
             }
             return try await openWorkspaceLeaseView(request, sink: sink)
+        case HydrangeaRetentionRootsChannel.namespace:
+            // Pages a head's retained roots from the same durability heads the heads reply is
+            // bounded from (`HydrangeaRetentionRootsProducer`).
+            return try await HydrangeaRetentionRootsProducer.open(request, sink: sink) {
+                [weak self] projectUUID in
+                await self?.durabilityHeads(projectUUID: projectUUID) ?? []
+            }
         default:
             throw LiveViewTerminated(reason: .unsupported)
         }

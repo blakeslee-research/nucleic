@@ -1,5 +1,10 @@
 import Foundation
 import HydrangeaProtocol
+#if canImport(CryptoKit)
+import CryptoKit
+#else
+@preconcurrency import Crypto
+#endif
 
 public struct HydrangeaDirectLinkRequirement: Sendable, Equatable {
     public let streams: Set<HydrangeaStreamKey>
@@ -66,6 +71,9 @@ public enum HydrangeaBackfillError: Error, Equatable {
     case manifestNotReachable(String)
     case noHolders
     case cancelled
+    /// A selected head carries only the tail of its retained roots, and neither this member's own
+    /// list nor any candidate's roots view could complete it.
+    case retainedRootsUnavailable(HydrangeaStreamKey)
 }
 
 public typealias HoldDecisionProvider = @Sendable (
@@ -145,17 +153,29 @@ public actor HydrangeaSyncCoordinator {
         public let fetchShards:
             @Sendable (_ peer: String, _ projectUUID: UUID, _ ids: [String]) async -> [String: Data]
         public let transportClass: @Sendable (_ peer: String) async -> TransportClass
+        /// The full retained-root list of a bounded head, from the peer's
+        /// `org.hydrangea.retention.roots` view (`PeerClient.fetchHydrangeaRetainedRoots`), given
+        /// the list this member already holds for the lane. The coordinator validates whatever
+        /// comes back against the head's digest. The default serves nothing, so a transport that
+        /// cannot page leaves a bounded head partial.
+        public let fetchRetainedRoots:
+            @Sendable (_ peer: String, _ head: HydrangeaHead, _ known: [HydrangeaRetainedRestoreRoot])
+                async -> [HydrangeaRetainedRestoreRoot]?
 
         public init(
             fetchHeads: @escaping @Sendable (String, UUID?) async -> [HydrangeaHead]?,
             fetchManifests: @escaping @Sendable (String, UUID, [String]) async -> [String: Data],
             fetchShards: @escaping @Sendable (String, UUID, [String]) async -> [String: Data],
-            transportClass: @escaping @Sendable (String) async -> TransportClass = { _ in .direct }
+            transportClass: @escaping @Sendable (String) async -> TransportClass = { _ in .direct },
+            fetchRetainedRoots: @escaping @Sendable (
+                String, HydrangeaHead, [HydrangeaRetainedRestoreRoot]
+            ) async -> [HydrangeaRetainedRestoreRoot]? = { _, _, _ in nil }
         ) {
             self.fetchHeads = fetchHeads
             self.fetchManifests = fetchManifests
             self.fetchShards = fetchShards
             self.transportClass = transportClass
+            self.fetchRetainedRoots = fetchRetainedRoots
         }
     }
 
@@ -653,6 +673,10 @@ public actor HydrangeaSyncCoordinator {
         /// The head declared a root we cannot even address — an empty id, or the same id twice.
         /// Unfetchable by construction, and treated as such rather than skipped.
         case malformedRoot(String)
+        /// The head carries only the newest `held` of its `count` roots, and neither this member's
+        /// own list nor any holder's roots view completed it. Never adopted partial: a stored head
+        /// would re-advertise a count this member cannot serve.
+        case rootsIncomplete(count: Int, held: Int)
     }
 
     private var retainedRootBlockReasons: [HydrangeaStoredHeadKey: RetainedRootBlock] = [:]
@@ -731,10 +755,15 @@ public actor HydrangeaSyncCoordinator {
 
     /// Exact custody identity deliberately ignores `keyMissing`: a keyless peer can still hold
     /// and serve the exact encrypted closure.
+    ///
+    /// Retention compares by claim (`HydrangeaRetentionRoots.equivalent`): a host sends its full
+    /// list bounded to the newest tail plus the full count and digest, so that head and the full
+    /// one are the same head. A tail with no count — what an older build that received a bounded
+    /// head stores and re-advertises — matches nothing longer, so such a peer holds only its tail.
     private static func sameHeadIdentity(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
         samePosition(lhs, rhs) && lhs.manifestID == rhs.manifestID
             && normalizedKeyGeneration(lhs.keyGeneration) == normalizedKeyGeneration(rhs.keyGeneration)
-            && lhs.retention == rhs.retention
+            && HydrangeaRetentionRoots.equivalent(lhs.retention, rhs.retention)
     }
 
     private static func headIsAtOrPast(_ candidate: HydrangeaHead, _ expected: HydrangeaHead) -> Bool {
@@ -758,6 +787,22 @@ public actor HydrangeaSyncCoordinator {
         await drainQueuedChains()
     }
 
+    /// Whether `target` is the head `local` already holds at the same position, in full where
+    /// `local` holds only the 64-root no-count tail of its list: a member that adopted an older
+    /// build's re-advertised tail at the owner's position. The position is not behind, but the
+    /// head is not complete, so the full list is worth fetching and the store accepts it as a
+    /// replacement (`HydrangeaShardStore.applyAdvance`). A partial `target` is never one: it is
+    /// completed before it is adopted.
+    private static func retentionUpgrades(_ local: HydrangeaHead, to target: HydrangeaHead) -> Bool {
+        guard samePosition(local, target), local.manifestID == target.manifestID,
+            normalizedKeyGeneration(local.keyGeneration)
+                == normalizedKeyGeneration(target.keyGeneration),
+            let localRetention = local.retention, let targetRetention = target.retention,
+            !HydrangeaRetentionRoots.isPartial(target)
+        else { return false }
+        return HydrangeaRetentionRoots.isTail(localRetention, of: targetRetention)
+    }
+
     /// Whether `target` is worth a chain sync right now. Records a missing project key rather
     /// than dropping the chain on the floor.
     private func chainNeedsSync(_ target: HydrangeaHead) async -> Bool {
@@ -766,7 +811,7 @@ public actor HydrangeaSyncCoordinator {
         // §10 fencing at the door: a target at or below our head is nothing to do; a
         // stale-generation target must never advance us.
         if let local = await store.writerHeads(projectUUID: streamKey.projectUUID)[storedKey],
-            !Self.headIsBehind(local, target)
+            !Self.headIsBehind(local, target), !Self.retentionUpgrades(local, to: target)
         {
             deferredKeyMissing.remove(storedKey)
             return false
@@ -837,6 +882,10 @@ public actor HydrangeaSyncCoordinator {
         let projectUUID = advertisedTarget.key.projectUUID
         guard let key = keyProvider(projectUUID) else { return }
         let crypto = HydrangeaCrypto(projectKey: key)
+        // Tail, then stream: a bounded head names roots it does not list, and everything below
+        // (the retained-root prefetch, then `advanceHead`'s ledger fold) reads the full list.
+        guard let advertisedTarget = await retentionCompleted(advertisedTarget, holders: holders)
+        else { return }
 
         guard let owner = await preflightOwner(
             target: advertisedTarget, crypto: crypto, holders: holders)
@@ -1331,6 +1380,61 @@ public actor HydrangeaSyncCoordinator {
         return false
     }
 
+    /// Partial heads already logged, by lane and manifest, so a head stuck behind its roots logs
+    /// once rather than on every reconcile.
+    private var partialHeadsLogged: [HydrangeaStoredHeadKey: String] = [:]
+
+    /// `head` with its full retained-root list, or nil (recording `.rootsIncomplete` and logging
+    /// once) when it stays partial. Tail, then stream: this member's own list for the lane plus the
+    /// head's tail; then any connected peer's observation of the same head in full; then each
+    /// holder's roots view. A head that was never bounded returns unchanged.
+    private func retentionCompleted(
+        _ head: HydrangeaHead, holders: [String], context: String = "chain sync"
+    ) async -> HydrangeaHead? {
+        guard HydrangeaRetentionRoots.isPartial(head) else { return head }
+        let storedKey = HydrangeaStoredHeadKey(head: head)
+        let known = await localRetainedRoots(storedKey)
+        if let completed = HydrangeaRetentionRoots.completed(head, from: known) {
+            return completed
+        }
+        for observation in peerObservations.values where observation.connected {
+            guard let observed = observation.projects[head.key.projectUUID]?.heads[storedKey],
+                observed.manifestID == head.manifestID, !HydrangeaRetentionRoots.isPartial(observed),
+                let roots = observed.retention?.retainedRestoreRoots,
+                let completed = HydrangeaRetentionRoots.expanded(head, roots: roots)
+            else { continue }
+            return completed
+        }
+        for holder in holders {
+            guard !Task.isCancelled else { return nil }
+            guard let roots = await transport.fetchRetainedRoots(holder, head, known),
+                let completed = HydrangeaRetentionRoots.expanded(head, roots: roots)
+            else { continue }
+            return completed
+        }
+        retainedRootBlockReasons[storedKey] = .rootsIncomplete(
+            count: head.retention?.retainedRestoreRootCount ?? 0,
+            held: head.retention?.retainedRestoreRoots.count ?? 0)
+        if partialHeadsLogged[storedKey] != head.manifestID {
+            partialHeadsLogged[storedKey] = head.manifestID
+            HydrangeaRetentionRoots.notePartialHead(head, context: context)
+        }
+        return nil
+    }
+
+    /// The full list this member holds for `storedKey`: its own head's, when that head is
+    /// recognised and complete (a stored head always is). Empty otherwise.
+    private func localRetainedRoots(
+        _ storedKey: HydrangeaStoredHeadKey
+    ) async -> [HydrangeaRetainedRestoreRoot] {
+        guard let local = await store.writerHeads(projectUUID: storedKey.streamKey.projectUUID)[
+            storedKey],
+            let retention = local.retention, retention.v == HydrangeaHeadRetention.version,
+            !HydrangeaRetentionRoots.isPartial(retention)
+        else { return [] }
+        return retention.retainedRestoreRoots
+    }
+
     /// Walk `parentManifest` links from `head` until we reach a manifest we hold (or the chain
     /// start), persisting each fetched manifest blob with a verified put and collecting the
     /// missing segment newest→oldest. Nil means no holder could complete the walk.
@@ -1725,11 +1829,32 @@ public actor HydrangeaSyncCoordinator {
             return nil
         }
         let peersAtPosition = contenders.filter { Self.samePosition($0, newest) }
-        guard peersAtPosition.allSatisfy({ Self.sameHeadIdentity($0, newest) }) else {
+        // The fullest claim at the position: an older build that was sent the 64-root tail
+        // re-advertises it at the owner's position, beside the bounded and full forms of the same
+        // head, and that is not a conflict (`compatibleAtPosition`).
+        let fullest = peersAtPosition.max { Self.claimRank($0) < Self.claimRank($1) } ?? newest
+        guard peersAtPosition.allSatisfy({ Self.compatibleAtPosition($0, fullest) }) else {
             throw HydrangeaBackfillError.conflictingHeads(key.streamKey)
         }
-        if let local = localHeads[key], Self.sameHeadIdentity(local, newest) { return local }
-        return newest
+        if let local = localHeads[key], Self.sameHeadIdentity(local, fullest) { return local }
+        return fullest
+    }
+
+    /// Two heads at one position that are one head: the same manifest and key generation, with
+    /// retentions that are the same claim or one a no-count tail of the other
+    /// (`HydrangeaRetentionRoots.compatible`). Conflict checks only: a tail-only peer is neither a
+    /// conflict nor a holder of the longer claim, which `sameHeadIdentity` still decides.
+    private static func compatibleAtPosition(_ lhs: HydrangeaHead, _ rhs: HydrangeaHead) -> Bool {
+        samePosition(lhs, rhs) && lhs.manifestID == rhs.manifestID
+            && normalizedKeyGeneration(lhs.keyGeneration) == normalizedKeyGeneration(rhs.keyGeneration)
+            && HydrangeaRetentionRoots.compatible(lhs.retention, rhs.retention)
+    }
+
+    /// Orders compatible heads at one position by how much of the head they carry: the larger
+    /// claimed root count first, and at an equal count the complete list over a bounded one.
+    private static func claimRank(_ head: HydrangeaHead) -> (Int, Int) {
+        (HydrangeaRetentionRoots.claimedCount(head.retention),
+         HydrangeaRetentionRoots.isPartial(head) ? 0 : 1)
     }
 
     private func executeBackfill(
@@ -1756,9 +1881,21 @@ public actor HydrangeaSyncCoordinator {
         // both `(streamKey, nil)` and `(streamKey, writer)` durable in the same pass.
         var resolvedHeads: [HydrangeaStoredHeadKey: HydrangeaHead] = [:]
 
-        for head in selectedHeads.values.sorted(by: Self.headLessThan) {
+        for selected in selectedHeads.values.sorted(by: Self.headLessThan) {
+            try Self.checkCancellation()
+            // Tail, then stream: a root beyond a bounded head's tail is fetched before it is
+            // walked, and a head that stays partial is never made durable.
+            guard let head = await retentionCompleted(
+                selected,
+                holders: orderedCandidates(candidates, claiming: selected, origin: originPeer)
+                    .map(\.peer),
+                context: "restore")
+            else { throw HydrangeaBackfillError.retainedRootsUnavailable(selected.key) }
             try Self.checkCancellation()
             let storedKey = HydrangeaStoredHeadKey(head: head)
+            // Ranked once per head, not per retained root: a 70k-root lane walked 70k sorts.
+            let claimingCandidates = orderedCandidates(
+                candidates, claiming: head, origin: originPeer)
             var roots = Set<String>()
             if let retention = head.retention,
                 retention.v == HydrangeaHeadRetention.version
@@ -1773,8 +1910,7 @@ public actor HydrangeaSyncCoordinator {
                         ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
                     let closure = try await walkBackfillChain(
                         from: rootHead, projectUUID: projectUUID, crypto: crypto,
-                        candidates: orderedCandidates(
-                            candidates, claiming: head, origin: originPeer),
+                        candidates: claimingCandidates,
                         honestLocalHead: nil,
                         discovered: discoveredCounts[storedKey, default: 0], progress: progress)
                     discoveredCounts[storedKey] = closure.discovered
@@ -1790,7 +1926,7 @@ public actor HydrangeaSyncCoordinator {
             let mustProveOlderLocator = storedKey == restoreKey && requestedManifestID != nil
             let closure = try await walkBackfillChain(
                 from: head, projectUUID: projectUUID, crypto: crypto,
-                candidates: orderedCandidates(candidates, claiming: head, origin: originPeer),
+                candidates: claimingCandidates,
                 honestLocalHead: mustProveOlderLocator ? nil : localHeads[storedKey],
                 discovered: discoveredCounts[storedKey, default: 0], progress: progress)
             discoveredCounts[storedKey] = closure.discovered
@@ -1798,8 +1934,12 @@ public actor HydrangeaSyncCoordinator {
             let resolvedKey = HydrangeaStoredHeadKey(head: closure.resolved)
             if let existing = resolvedHeads[resolvedKey] {
                 if Self.samePosition(existing, closure.resolved) {
-                    guard Self.sameHeadIdentity(existing, closure.resolved) else {
+                    guard Self.compatibleAtPosition(existing, closure.resolved) else {
                         throw HydrangeaBackfillError.conflictingHeads(resolvedKey.streamKey)
+                    }
+                    // Two views of one head: keep the one carrying more of it.
+                    if Self.claimRank(existing) < Self.claimRank(closure.resolved) {
+                        resolvedHeads[resolvedKey] = closure.resolved
                     }
                 } else if Self.headIsBehind(existing, closure.resolved) {
                     resolvedHeads[resolvedKey] = closure.resolved
@@ -1846,7 +1986,7 @@ public actor HydrangeaSyncCoordinator {
         let advances = resolvedHeads.values.filter { candidate in
             let storedKey = HydrangeaStoredHeadKey(head: candidate)
             guard let local = localHeads[storedKey] else { return true }
-            return Self.headIsBehind(local, candidate)
+            return Self.headIsBehind(local, candidate) || Self.retentionUpgrades(local, to: candidate)
         }.sorted { lhs, rhs in
             if HydrangeaStoredHeadKey(head: lhs) == restoreKey { return false }
             if HydrangeaStoredHeadKey(head: rhs) == restoreKey { return true }
@@ -1925,7 +2065,7 @@ public actor HydrangeaSyncCoordinator {
             do {
                 try await store.advanceHead(head)
             } catch HydrangeaStoreError.staleHead(let current, _) {
-                if Self.samePosition(current, head), !Self.sameHeadIdentity(current, head) {
+                if Self.samePosition(current, head), !Self.compatibleAtPosition(current, head) {
                     throw HydrangeaBackfillError.conflictingHeads(head.key)
                 }
                 // A concurrent monotonic winner is already at-or-past this target.
@@ -2131,11 +2271,22 @@ public actor HydrangeaSyncCoordinator {
     private func orderedCandidates(
         _ candidates: [BackfillCandidate], claiming head: HydrangeaHead, origin: String? = nil
     ) -> [BackfillCandidate] {
-        candidates.sorted { lhs, rhs in
-            let left = candidateRank(lhs, claiming: head, origin: origin)
-            let right = candidateRank(rhs, claiming: head, origin: origin)
-            return left == right ? lhs.peer < rhs.peer : left < right
+        // Each rank once, not twice per comparison: a rank compares retention claims.
+        let ranked: [(candidate: BackfillCandidate, rank: Int)] = candidates.map { candidate in
+            (candidate, candidateRank(candidate, claiming: head, origin: origin))
         }
+        let sorted: [(candidate: BackfillCandidate, rank: Int)] = ranked.sorted(
+            by: Self.rankedCandidateLessThan)
+        return sorted.map { $0.candidate }
+    }
+
+    /// Lower rank first; ties by peer, so the order is deterministic.
+    private static func rankedCandidateLessThan(
+        _ lhs: (candidate: BackfillCandidate, rank: Int),
+        _ rhs: (candidate: BackfillCandidate, rank: Int)
+    ) -> Bool {
+        if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+        return lhs.candidate.peer < rhs.candidate.peer
     }
 
     /// Lower sorts first.
@@ -2213,5 +2364,131 @@ public actor HydrangeaSyncCoordinator {
             let (sum, overflow) = total.addingReportingOverflow(shard.byteCount)
             return overflow ? UInt64.max : sum
         }
+    }
+}
+
+// MARK: - Per-project heads digest (HydrangeaHeadsFetch.projectDigests)
+
+/// The canonical digest of one project's heads, and the rule for applying a heads reply that marks
+/// projects `unchangedProjects` (build 1026: every reconnect re-sent ~18 MB of heads that had not
+/// moved). A requester sends, per project, the digest of the heads it last received from a holder;
+/// the holder hashes its own heads for that requester the same way and leaves out every project
+/// whose digest matches. Both sides call `digest(of:)`, over heads in the form the holder sends
+/// them (after its per-client projection and retention bound), so equal digests mean the requester
+/// already holds exactly what it would have been sent.
+public enum HydrangeaHeadsDigest {
+    /// Domain separator; the version moves only if the encoding below does.
+    static let domain = "hydrangea-heads-v1\n"
+    /// Bytes of SHA-256 kept: 128 bits, as 32 lowercase hex characters.
+    static let digestBytes = 16
+
+    /// SHA-256 over the domain line and every head's record, truncated to `digestBytes` and
+    /// written in lowercase hex. A record is the head's fields as netstrings
+    /// (`<utf8 length>:<value>,`, integers in decimal, an optional as a presence flag `0`/`1`
+    /// followed by its value when present): project UUID, stream, session, writer, owner
+    /// generation, snapshot seq, manifest id, `keyMissing`, key generation, then the retention (a
+    /// presence flag; when present its `v`, the stated count and digest as optionals, the length
+    /// and `HydrangeaRetentionRoots.digest` of the roots it lists). Records are sorted by their
+    /// bytes and each is hashed as a netstring of itself, so the digest ignores head order and no
+    /// two different head sets encode alike. Hand-encoded rather than CBOR or JSON, so neither wire
+    /// dialect nor key order can change it.
+    public static func digest<S: Sequence>(of heads: S) -> String
+    where S.Element == HydrangeaHead {
+        let records = heads.map(record).sorted { $0.lexicographicallyPrecedes($1) }
+        var hasher = SHA256()
+        hasher.update(data: Data(domain.utf8))
+        for record in records {
+            var framed = Data("\(record.count):".utf8)
+            framed.append(record)
+            framed.append(UInt8(ascii: ","))
+            hasher.update(data: framed)
+        }
+        return hasher.finalize().prefix(digestBytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// `heads` grouped by project, each group digested: what a requester sends for every project
+    /// it holds heads of. A project with no heads is not listed (it has nothing to keep).
+    public static func digests<S: Sequence>(byProject heads: S) -> [UUID: String]
+    where S.Element == HydrangeaHead {
+        Dictionary(grouping: heads, by: \.key.projectUUID).mapValues { digest(of: $0) }
+    }
+
+    private static func record(_ head: HydrangeaHead) -> Data {
+        var bytes = Data()
+        func field(_ value: String) {
+            bytes.append(contentsOf: "\(value.utf8.count):".utf8)
+            bytes.append(contentsOf: value.utf8)
+            bytes.append(UInt8(ascii: ","))
+        }
+        func optional(_ value: String?) {
+            field(value == nil ? "0" : "1")
+            if let value { field(value) }
+        }
+        field(head.key.projectUUID.uuidString)
+        field(head.key.stream.rawValue)
+        optional(head.key.sessionID)
+        optional(head.ownerDeviceID)
+        field(String(head.ownerGeneration))
+        field(String(head.snapshotSeq))
+        field(head.manifestID)
+        field(head.keyMissing ? "1" : "0")
+        optional(head.keyGeneration.map { String($0) })
+        if let retention = head.retention {
+            field("1")
+            field(String(retention.v))
+            optional(retention.retainedRestoreRootCount.map { String($0) })
+            optional(retention.retainedRestoreRootsDigest)
+            field(String(retention.retainedRestoreRoots.count))
+            field(HydrangeaRetentionRoots.memoizedDigest(retention.retainedRestoreRoots))
+        } else {
+            field("0")
+        }
+        return bytes
+    }
+
+    /// A heads reply with its unchanged projects filled back in, and the projects that must be
+    /// fetched again before the reply can be applied.
+    public struct Resolution: Sendable, Equatable {
+        /// The reply's own heads plus, for every unchanged project that still verifies, the heads
+        /// the requester holds for it.
+        public var heads: [HydrangeaHead]
+        /// Unchanged projects that did not verify, sorted: the requester fetches each again
+        /// (without a digest) and applies nothing of the reply until those answers are in.
+        public var refetch: [UUID]
+
+        public init(heads: [HydrangeaHead], refetch: [UUID]) {
+            self.heads = heads
+            self.refetch = refetch
+        }
+    }
+
+    /// The apply rule for a reply's `unchangedProjects`. Absence still means gone: a project that
+    /// is neither in the reply's heads nor marked unchanged is left out, exactly as a full reply
+    /// would leave it. A project marked unchanged keeps `held[project]` only if that set's digest,
+    /// recomputed now, equals the digest `sent` for it; `held` is the requester's copy at apply
+    /// time, so a push that moved it after the fetch went out fails the check and the project is
+    /// refetched. So is a project marked unchanged that the requester never sent a digest for, or
+    /// one the reply also carries heads for (a holder contradicting itself), whose reply heads are
+    /// dropped rather than applied in part.
+    public static func resolvingUnchanged(
+        _ replyHeads: [HydrangeaHead], unchanged: [UUID], sent: [UUID: String],
+        held: [UUID: [HydrangeaHead]]
+    ) -> Resolution {
+        guard !unchanged.isEmpty else { return Resolution(heads: replyHeads, refetch: []) }
+        let carried = Set(replyHeads.map(\.key.projectUUID))
+        var kept: [HydrangeaHead] = []
+        var refetch = Set<UUID>()
+        for project in Set(unchanged) {
+            guard !carried.contains(project), let expected = sent[project],
+                let current = held[project], !current.isEmpty,
+                digest(of: current) == expected
+            else {
+                refetch.insert(project)
+                continue
+            }
+            kept += current
+        }
+        let heads = replyHeads.filter { !refetch.contains($0.key.projectUUID) } + kept
+        return Resolution(heads: heads, refetch: refetch.sorted { $0.uuidString < $1.uuidString })
     }
 }
