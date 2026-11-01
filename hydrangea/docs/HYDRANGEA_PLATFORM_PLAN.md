@@ -33,6 +33,8 @@ they ride on changes already being made (Track E).
 | Cutover pacing | **Prepare the cutover and hold the flip until fleet evidence** (2026-10-08); F3 runs after the F2 flip merges | — |
 | Priority | **Continuity first**, then tracing, then the daemon, then leases; scale and outage last | — |
 | Bundle IDs (owner, 2026-10-21) | Hydrangea platform bundle identifiers use the **`xyz.blakeslee.hydrangea.*`** prefix, not `org.hydrangea.*`. Wire namespaces such as `org.hydrangea.workspace.lease` are not bundle IDs and stay. The macOS VM guest agent becomes `xyz.blakeslee.hydrangea.vmagent`, and its Endpoint Security extension `xyz.blakeslee.hydrangea.vmagent.<segment>` (suggested `.es`). The rename lands with C1's D4+M3 move, because every base image is rebuilt and TCC grants are re-keyed then; the UAMDM base build follows the rename ([C1 plan §2.3.3](HYDRANGEA_WORKSPACES_C1_PLAN.md)) | — |
+| Session worktrees on every Mac (owner, 2026-11-01) | Every Mac holding a project keeps a **live copy of every live session worktree at its real path**; B6's standby stays the one promotable copy. See [Track B, B9](#track-b-continuity-first-priority-built-on-a) | The "checked out on demand" clause of the 2026-10-03 LiveProjectConvergence decision |
+| Same on every device (owner, 2026-11-01) | The same-across-all set is `~/.gitconfig`, per-project `.git/config`, Nucleic per-project settings, the Managed Git bundle, the `~/.claude` seed files, MCP and agent configs, and app preferences. See [Track S](#track-s-shared-state-same-on-every-device-owner-decision-2026-11-01) | — |
 
 ## Starting point (verified 2026-10-08)
 
@@ -526,7 +528,8 @@ protocol-abi kind (the C5 precedent); observational, dropped with a count when t
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
-| B9 Drills for B2–B8 | M | todo (continuous) |
+| B9 Session worktree mirrors on every holder | L | planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
+| B10 Drills for B2–B9 | M | todo (continuous) |
 
 **B1 Evacuation E1–E2** ([AGENT_EVACUATION](../../docs/AGENT_EVACUATION.md)), now SDK-only code.
 A `HydrangeaHostCondition` source per platform (macOS IOPS/clamshell/power notifications; Linux
@@ -937,7 +940,33 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Drills** for B2–B8, continuous.
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01.*
+
+```
+B9 Session worktree mirrors | L | planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
+Owner decision 2026-11-01: every Mac holding a project keeps a live copy of every live session worktree at <project>/.nucleic/worktrees/<slug>.
+How: a `mirror` follow role on B5 session lanes; owners serve it to paired direct Macs holding the project and key; followers enumerate from the resuscitation ledger.
+Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors are never promoted or counted as coverage.
+A mirror is a locked, detached, registered worktree at the final path; tree ops only (no transcript, native file or checkpoints); local edits backed up, then overwritten.
+Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
+Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
+Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
+Waves: W0 miss visibility 1 d, W1 core 7 d, W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
+```
+
+The owner reported on 2026-10-31 that a file modified in atlas's ivy session was not reflected on octopus.
+Scouts found that session worktree content streams live only to the one elected standby (the
+`HydrangeaNodeLanes` serving rule; B5's "standby's live copy"), so every other Mac holding the project
+has nothing to show. B9 supersedes the "checked out on demand" clause of the 2026-10-03
+LiveProjectConvergence decision. B6's standby stays the one promotable copy; mirrors are never promoted
+and never count as coverage. W0 (standby and mirror miss visibility) is the recommended first slice:
+a session with no standby produces no log line today (`HydrangeaNodeConvergence.swift:591-597` logs
+only changes, election misses are diagnostic only, and `HydrangeaNodeLanes.open()` fails silently for
+a missing lane key at `:2596-2599`), so W0 also explains the ivy case. Design:
+`hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md`.
+
+**B10 Drills** for B2–B9, continuous.
 
 ---
 
@@ -1965,7 +1994,57 @@ Later:
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-10-30)
+## Track S: Shared state ("same on every device"; owner decision 2026-11-01)
+
+Goal: a Mac's configuration is the same on every Mac of the account. The owner reported on 2026-10-31
+that git configs and other "same across all devices" files do not sync. Scouts established that nothing
+syncs `~/.gitconfig`, `.git/config`, the `~/.claude` seed files, MCP configs or app preferences;
+`SyncedSettings` carries one boolean and a Mac's `PeerClient` drops `HostMsg.settings`, so even that
+never syncs Mac to Mac; and the Managed Git bundle syncs only when the auth mode is not none. Track S
+replicates the owner's set across Macs: `~/.gitconfig`, per-project `.git/config`, Nucleic per-project
+settings, the Managed Git bundle, the `~/.claude` seed files, MCP and agent configs, and app preferences.
+Credentials, SSH keys and structural secret locations are never replicated; executable entries are held
+for confirmation on the receiving Mac.
+
+Owner decision (2026-11-01): "the same-across-all set is ~/.gitconfig, per-project .git/config, Nucleic
+per-project settings, the Managed Git bundle, the ~/.claude seed files, MCP and agent configs, and app
+preferences."
+
+| Item | Size | Status |
+|---|---|---|
+| S1 Shared home files (~/.claude seed, ~/.codex, MCP files; ~/.gitconfig as keys) | L (17 d) | planned (2026-11-01) |
+| S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
+| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | planned (2026-11-01) |
+| S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
+| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | planned (2026-11-01) |
+
+Transport: `org.hydrangea.shared.files` + `org.hydrangea.shared.values` live views behind `canShareState`,
+own corpora, protocol-abi unchanged. Design: `hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md`.
+Needs (all on dev): credential mesh, B5 lane parts, SDK live views; A6 independent.
+Total 36 eng-days; 13 owner decisions with defaults (§13 of the design).
+
+**Acceptance (MS)** (a Track S line, not a row of the video-beat milestone table): an edit to a shared
+config, preference or project setting on one Mac reaches the other Mac and new sessions on both within
+10 s on LAN, except within 45 s for `.git/config`. Status todo; independent of M0–M6.
+
+**Open owner decisions (S §13; the defaults let work proceed).**
+1. Direction: the managed copy, with source and apply per file group; first captures reviewed.
+2. Apply defaults: off for the first canary, then on for the `~/.claude` groups; `~/.gitconfig` stays off.
+3. Seeding Mac: octopus.
+4. Caps: 1 MiB per file and 32 MiB per set; the `skills` group is the likely overflow.
+5. A Mac missing a plugin payload: hold the plugin config and offer an Install action.
+6. `hostExecEnabled`: per Mac, as a security setting; `hostExecAutoApprove` syncs, but a widening change is held on each receiving Mac.
+7. "Branch flow": `autoShipBranch` plus the nvrsion settings.
+8. Resuscitation opt-out: per host; syncing it would make "not rescuable" apply to the whole account.
+9. S4 on runners: Macs only.
+10. MCP secret values: a sealed `mcp-secret-bundle` kind, Macs only (alternative: sync refs only).
+11. S5 fix: an inactive Mac adopts an active bundle, with a local "Keep Managed Git off" override.
+12. The `repoConfig` kill switch: off for one canary.
+13. Host-git injection (`GIT_CONFIG_GLOBAL`): off on every Mac; offered per Mac, for atlas's `services`.
+
+---
+
+## Hardening and incidents (2026-10-21 to 2026-11-01)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -2045,6 +2124,20 @@ full SDK serial run.
 the owner's Mac shows a session wherever it runs. It is a plan only; A6 stays planned (see its row and
 `HYDRANGEA_HOOK_FORWARDING_A6_PLAN.md`).
 
+**2026-10-31 cross-device sync report.** The owner found that a file modified in atlas's ivy session was
+not reflected on octopus, and that git configs and other "same across all devices" files do not sync.
+Scouts established that session worktree content streams live only to the one elected standby (the
+`HydrangeaNodeLanes` serving rule), that nothing syncs `~/.gitconfig`, `.git/config`, the `~/.claude`
+seed files, MCP configs or app preferences (`SyncedSettings` carries one boolean and a Mac's `PeerClient`
+drops `HostMsg.settings`), and that the Managed Git bundle syncs only when the auth mode is not none. A
+separate diagnosis found that a session with no standby produces no log line at all
+(`HydrangeaNodeConvergence.swift:591-597` logs only changes, election misses are diagnostic only, and
+`HydrangeaNodeLanes.open()` fails silently for a missing lane key at `:2596-2599`). The owner decided on
+2026-11-01 that every Mac holding a project keeps a live copy of every live session worktree at its real
+path, and fixed the same-across-all set. The work is planned: **B9** (session worktree mirrors, whose W0
+adds the missing standby and mirror miss visibility) and **Track S** (shared state). Neither changes an
+existing item's status.
+
 Deferred from these waves:
 
 - The memory brief (`.build/scout/soak-memory.md`): `streamTranscript` holds the whole decoded
@@ -2062,7 +2155,7 @@ Deferred from these waves:
 ## Order and milestones
 
 ```
-F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ── B6/B7 ── B9
+F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ── B6/B7 ── B10
     ├─ F3, F4, F5     │   B1 ── B3          │   B4 ──┘
     └─ C2 (in app)    │   B5 ───────────────┘
                       ├─ C1 → C3 → C4 → C5;  C6 research in parallel
@@ -2082,6 +2175,20 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ─
 
 *2026-10-30, M0:* its conditions are met except F4's owner-run two-Mac measurements (F2 and F3 are
 done). *2026-10-30, M1:* B2 is code-complete behind its flags, pending a real-CLI two-Mac end-to-end.
+
+**Completion estimate (2026-10-30 baseline, revised 2026-11-01).** The 2026-10-30 estimate put the remaining
+engineering at about 104 eng-days excluding M6 (89 for items plus 15 for post-acceptance fix-ups; sizes
+S=2, M=5, L=10, XL=20 scaled by open sub-items, A6 at its own 6 d), plus about 30 for M6. It assumed 6
+eng-days per calendar day with a 30% incident allowance, which put engineering for every milestone done
+by about 2026-11-15; owner steps set the dates, with the conversion (excluding M6) expected 2026-11-25
+(best 2026-11-18). B9 (21 eng-days) and Track S (36) add 57, so the remaining total is 104 + 21 + 36 =
+**161 eng-days excluding M6** (191 with M6). At the same 6 eng-days per day, engineering is done
+about 2026-11-26 (161 / 6 = 26.8 days, against 104 / 6 = 17.3 days for 2026-11-15), and the expected
+conversion moves by the added 57 / 6 = 9.5 days: **2026-11-25 + 9.5 days = about 2026-12-05** (best
+2026-11-18 + 9.5 days = about 2026-11-27). The estimate is measured from the 2026-10-30 baseline, and it
+has not been re-sampled against the throughput since. B9 and S add no owner-side hardware steps beyond the
+existing list, except the Metal toolchain on octopus (already a critical-path owner step), which B9 W4
+needs for Darwin acceptance.
 
 ## Validation (applies to every item)
 

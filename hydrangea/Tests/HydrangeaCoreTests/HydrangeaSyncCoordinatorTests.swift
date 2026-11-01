@@ -2172,3 +2172,138 @@ struct HydrangeaSyncCoordinatorTests {
         #expect(script.manifestFetchCount == fetchesAfterFirst)
     }
 }
+
+// MARK: - Per-project heads digest and the unchanged apply rule
+
+/// Build 1026 re-sent ~18 MB of heads on every reconnect, nearly all of them unmoved. A requester
+/// now sends each project's `HydrangeaHeadsDigest` and the holder marks matching projects
+/// unchanged; these pin the digest both sides compute and the rule that applies such a reply.
+extension HydrangeaSyncCoordinatorTests {
+    private func digestHead(
+        session: String? = "s1", writer: String? = nil, seq: UInt64 = 2, manifest: String = "m",
+        keyMissing: Bool = false, keyGeneration: UInt64? = nil,
+        retention: HydrangeaHeadRetention? = HydrangeaHeadRetention(retainedRestoreRoots: [
+            HydrangeaRetainedRestoreRoot(
+                manifestID: "r", ownerGeneration: 1, snapshotSeq: 1,
+                successorCheckpointManifestID: "c")
+        ]),
+        project: UUID? = nil
+    ) -> HydrangeaHead {
+        HydrangeaHead(
+            key: HydrangeaStreamKey(
+                projectUUID: project ?? projectUUID, stream: .history, sessionID: session),
+            manifestID: manifest, ownerGeneration: 1, snapshotSeq: seq, keyMissing: keyMissing,
+            retention: retention, ownerDeviceID: writer, keyGeneration: keyGeneration)
+    }
+
+    /// The golden value was computed independently (Python, from the encoding documented on
+    /// `HydrangeaHeadsDigest.digest(of:)`), so a change to the encoding fails here.
+    @Test func theHeadsDigestIsPinnedAndIgnoresHeadOrder() {
+        let first = digestHead()
+        let second = HydrangeaHead(
+            key: HydrangeaStreamKey(projectUUID: projectUUID, stream: .worktreeSnapshot),
+            manifestID: "n", ownerGeneration: 3, snapshotSeq: 4, keyMissing: true,
+            ownerDeviceID: "writer-a", keyGeneration: 2)
+        #expect(HydrangeaHeadsDigest.digest(of: [first, second])
+            == "2774fab5a4a3084a92222e4544d25e4d")
+        #expect(HydrangeaHeadsDigest.digest(of: [second, first])
+            == HydrangeaHeadsDigest.digest(of: [first, second]))
+        #expect(HydrangeaHeadsDigest.digest(of: [HydrangeaHead]())
+            == "a5dd0cc6b4892c72204a4a435220ec2a")
+        let other = UUID()
+        let grouped = HydrangeaHeadsDigest.digests(
+            byProject: [first, digestHead(project: other), second])
+        #expect(grouped[projectUUID] == HydrangeaHeadsDigest.digest(of: [first, second]))
+        #expect(grouped.keys.sorted { $0.uuidString < $1.uuidString }
+            == [projectUUID, other].sorted { $0.uuidString < $1.uuidString })
+    }
+
+    /// Every field the receiver keeps moves the digest, including the parts of retention the
+    /// restore-roots stream added (stated count and digest) and the presence of an optional.
+    @Test func everyHeadFieldMovesTheDigest() {
+        let base = HydrangeaHeadsDigest.digest(of: [digestHead()])
+        let root = HydrangeaRetainedRestoreRoot(
+            manifestID: "r", ownerGeneration: 1, snapshotSeq: 1, successorCheckpointManifestID: "c")
+        let variants: [HydrangeaHead] = [
+            digestHead(session: "s2"), digestHead(session: nil), digestHead(session: ""),
+            digestHead(writer: "w"), digestHead(seq: 3), digestHead(manifest: "m2"),
+            digestHead(keyMissing: true), digestHead(keyGeneration: 1),
+            digestHead(retention: nil),
+            digestHead(retention: HydrangeaHeadRetention(retainedRestoreRoots: [])),
+            digestHead(retention: HydrangeaHeadRetention(v: 2, retainedRestoreRoots: [root])),
+            digestHead(retention: HydrangeaHeadRetention(
+                retainedRestoreRoots: [root], retainedRestoreRootCount: 70,
+                retainedRestoreRootsDigest: "d")),
+            digestHead(retention: HydrangeaHeadRetention(
+                retainedRestoreRoots: [root], retainedRestoreRootCount: 70,
+                retainedRestoreRootsDigest: "e")),
+            digestHead(project: UUID()),
+        ]
+        let digests = variants.map { HydrangeaHeadsDigest.digest(of: [$0]) }
+        #expect(!digests.contains(base))
+        #expect(Set(digests).count == digests.count)
+        // A duplicate head is a different set, not the same one.
+        #expect(HydrangeaHeadsDigest.digest(of: [digestHead(), digestHead()]) != base)
+    }
+
+    /// The apply rule: a project marked unchanged keeps the held heads only while their digest,
+    /// recomputed at apply time, matches the one sent; every other unchanged mark is refetched;
+    /// a project neither sent nor marked is gone.
+    @Test func anUnchangedProjectIsKeptOnlyWhileItsDigestStillMatches() {
+        let kept = UUID(uuidString: "0A000000-0000-4000-8000-000000000001")!
+        let moved = UUID(uuidString: "0B000000-0000-4000-8000-000000000002")!
+        let unsent = UUID(uuidString: "0C000000-0000-4000-8000-000000000003")!
+        let contradicted = UUID(uuidString: "0D000000-0000-4000-8000-000000000004")!
+        let changed = UUID(uuidString: "0E000000-0000-4000-8000-000000000005")!
+        let keptHeads = [digestHead(project: kept)]
+        let movedBefore = [digestHead(project: moved)]
+        let movedNow = [digestHead(seq: 9, project: moved)]  // a push landed after the fetch
+        let sent = [
+            kept: HydrangeaHeadsDigest.digest(of: keptHeads),
+            moved: HydrangeaHeadsDigest.digest(of: movedBefore),
+            contradicted: HydrangeaHeadsDigest.digest(of: [digestHead(project: contradicted)]),
+            changed: HydrangeaHeadsDigest.digest(of: [digestHead(project: changed)]),
+        ]
+        let held = [
+            kept: keptHeads, moved: movedNow, unsent: [digestHead(project: unsent)],
+            contradicted: [digestHead(project: contradicted)],
+        ]
+        let replyHeads = [
+            digestHead(seq: 5, project: changed), digestHead(seq: 7, project: contradicted),
+        ]
+        let resolution = HydrangeaHeadsDigest.resolvingUnchanged(
+            replyHeads, unchanged: [kept, moved, unsent, contradicted, kept], sent: sent,
+            held: held)
+        #expect(resolution.heads == [digestHead(seq: 5, project: changed)] + keptHeads)
+        #expect(resolution.refetch == [moved, unsent, contradicted])
+
+        // No marker at all: a full reply, applied as it is.
+        let full = HydrangeaHeadsDigest.resolvingUnchanged(
+            replyHeads, unchanged: [], sent: sent, held: held)
+        #expect(full == .init(heads: replyHeads, refetch: []))
+    }
+
+    /// Through the coordinator: the whole reply rebuilt by the rule replaces the peer's report as
+    /// any full reply does, so the unchanged project keeps its heads and a project the holder
+    /// neither sent nor marked unchanged is removed (absence still means gone).
+    @Test func aResolvedReplyKeepsUnchangedProjectsAndDropsGoneOnes() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gone = UUID(uuidString: "0F000000-0000-4000-8000-000000000006")!
+        let stays = [digestHead(retention: nil)]
+        let first = stays + [digestHead(retention: nil, project: gone)]
+        let received = Dictionary(grouping: first, by: \.key.projectUUID)
+        let resolved = HydrangeaHeadsDigest.resolvingUnchanged(
+            [], unchanged: [projectUUID],
+            sent: HydrangeaHeadsDigest.digests(byProject: first), held: received)
+        #expect(resolved.refetch.isEmpty)
+        let script = ScriptedHeads([first, resolved.heads])
+        let coordinator = scriptedCoordinator(script, root: root)
+
+        await coordinator.reconcile(projectUUID: nil, peers: ["octopus"])
+        #expect(await coordinator.peerWriterHeadState()["octopus"]?.count == 2)
+        await coordinator.reconcile(projectUUID: nil, peers: ["octopus"])
+        let after = await coordinator.peerWriterHeadState()["octopus"]
+        #expect(after.map { Array($0.values) } == stays)
+    }
+}

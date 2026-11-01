@@ -117,7 +117,8 @@ public actor HydrangeaNodeTraceReplication {
             },
             fetchManifests: raw.fetchManifests,
             fetchShards: raw.fetchShards,
-            transportClass: raw.transportClass)
+            transportClass: raw.transportClass,
+            fetchRetainedRoots: raw.fetchRetainedRoots)
     }
 
     /// The transport this coordinator gets: heads replies keep only trace heads.
@@ -136,7 +137,8 @@ public actor HydrangeaNodeTraceReplication {
             },
             fetchManifests: raw.fetchManifests,
             fetchShards: raw.fetchShards,
-            transportClass: raw.transportClass)
+            transportClass: raw.transportClass,
+            fetchRetainedRoots: raw.fetchRetainedRoots)
     }
 
     func noteReported(_ heads: [HydrangeaHead], projectUUID: UUID?, from peer: String) {

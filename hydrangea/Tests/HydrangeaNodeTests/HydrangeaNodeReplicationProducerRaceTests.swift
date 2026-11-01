@@ -1300,3 +1300,51 @@ private final class ProjectKeyMigrationPreparationProbe: @unchecked Sendable {
         return events
     }
 }
+
+// MARK: - Retained roots through the producer's transport
+
+extension HydrangeaNodeReplicationProducerRaceTests {
+    /// The coordinator completes a bounded head through `PeerTransport.fetchRetainedRoots`; the
+    /// producer must wire it to the client (and through the trace split's main transport), or a
+    /// fresh device's first restore of a large lane fails until a background page-in lands.
+    @Test func theProducersTransportFetchesRetainedRootsThroughThePeerClient() async throws {
+        let projectUUID = UUID()
+        let head = nodeTestHead(projectUUID: projectUUID, snapshotSeq: 1)
+        let clock = NodeTestClockProbe()
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        let durability = await MainActor.run {
+            NodeTestDurabilityRuntime(ownerDeviceID: provider, emittedHead: head)
+        }
+        let factory = NodeTestDurabilityFactoryProbe(runtime: durability)
+        let runtime = NodeTestRuntime(
+            durabilityRuntimeFactory: factory.factory,
+            ownerDeviceIDProvider: provider,
+            timeoutClock: clock)
+        let node = runtime.makeNode(enabled: [.lan])
+
+        await node.start()
+        await runtime.clientCommitSignal.waitUntilCount()
+        var transport: HydrangeaSyncCoordinator.PeerTransport?
+        for _ in 0..<500 {
+            transport = await MainActor.run { durability.activeReplicationTransport() }
+            if transport != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let active = try #require(transport)
+
+        let known = [
+            HydrangeaRetainedRestoreRoot(
+                manifestID: "known-root", ownerGeneration: 1, snapshotSeq: 1,
+                successorCheckpointManifestID: head.manifestID),
+        ]
+        let fetched = await active.fetchRetainedRoots("holder-mac", head, known)
+
+        #expect(fetched?.map(\.manifestID) == ["known-root", "runtime-root"])
+        let calls = runtime.client(generation: 1).retainedRootsFetches
+        #expect(calls.count == 1)
+        #expect(calls.first?.peer == "holder-mac")
+        #expect(calls.first?.manifestID == head.manifestID)
+        #expect(calls.first?.known == 1)
+        await node.stop()
+    }
+}

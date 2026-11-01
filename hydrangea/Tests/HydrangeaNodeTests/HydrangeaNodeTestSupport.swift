@@ -1130,6 +1130,22 @@ final class NodeTestPeerClientRuntime: HydrangeaPeerClientRuntime, @unchecked Se
         _ = deviceID
         return [:]
     }
+    /// Every retained-roots fetch the producer's transport made, as (peer, manifest, known count);
+    /// answers with `known` plus one root, so a caller can see the reply came from here.
+    var retainedRootsFetches: [(peer: String, manifestID: String, known: Int)] {
+        lock.nodeTestWithLock { retainedRootsFetchLog }
+    }
+    private var retainedRootsFetchLog: [(peer: String, manifestID: String, known: Int)] = []
+    func fetchHydrangeaRetainedRoots(
+        for head: HydrangeaHead, known: [HydrangeaRetainedRestoreRoot], from deviceID: String
+    ) async -> [HydrangeaRetainedRestoreRoot]? {
+        lock.nodeTestWithLock {
+            retainedRootsFetchLog.append((deviceID, head.manifestID, known.count))
+        }
+        return known + [HydrangeaRetainedRestoreRoot(
+            manifestID: "runtime-root", ownerGeneration: 1, snapshotSeq: 1,
+            successorCheckpointManifestID: head.manifestID)]
+    }
     func hydrangeaLockAcquire(
         projectUUID: UUID,
         domainRef: String,
@@ -2492,6 +2508,10 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         await restoreEntered.record()
         if let restoreGate { await restoreGate.wait() }
         return .nothingToRestore
+    }
+
+    func activeReplicationTransport() -> HydrangeaSyncCoordinator.PeerTransport? {
+        replicationTransport
     }
 
     func activateReplication(transport: HydrangeaSyncCoordinator.PeerTransport) {

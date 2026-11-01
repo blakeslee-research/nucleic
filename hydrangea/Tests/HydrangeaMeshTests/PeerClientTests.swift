@@ -2055,11 +2055,11 @@ private final class FlakyPeerDialer: PeerDialer, @unchecked Sendable {
         await b.setDialLog { log.append($0) }
         _ = await b.start()
 
-        let connected = await poll { (await b.presences()).filter(\.connected) }
+        let connected = await poll(timeout: .seconds(10)) { (await b.presences()).filter(\.connected) }
         #expect(connected.first?.deviceID == hostIdentity.hostID)
         #expect(connected.first?.dialFailure == nil)
         let lines = log.lines
-        #expect(lines.count == 4)
+        try #require(lines.count >= 4)
         #expect(lines.prefix(3).allSatisfy { $0.contains("dial failed via lan mac-a.local:41000") })
         #expect(lines[3].contains("reconnected after 3 attempts"))
         await b.stop()

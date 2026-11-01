@@ -204,6 +204,12 @@ public protocol SyncHostBridge: Sendable {
     /// serve transcripts keep compiling — they just shouldn't advertise `canSyncTranscripts`.
     func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])?
+    /// The same serve as `transcriptEvents`, with the events as a bounded source the fetch stream
+    /// reads one batch at a time, so serving a long transcript never holds its whole history (a
+    /// file cursor, or a live session read from its file plus a short in-memory tail). Defaulted
+    /// to `transcriptEvents` wrapped in a `TranscriptArrayEventSource`, so a bridge that only
+    /// answers with an array serves exactly what it did.
+    func transcriptSource(_ id: SessionID, afterSeq: UInt64) async -> TranscriptServe?
 
     // Hydrangea shard replication serving (docs/HYDRANGEA_SHARDING.md §8.1) — this device's
     // `HydrangeaShardStore`, read-only. Blobs are ciphertext, verified by the store before being
@@ -596,6 +602,12 @@ extension SyncHostBridge {
     public func sessionDiff(_ id: SessionID) async -> WireSessionDiff? { nil }
     public func transcriptEvents(_ id: SessionID, afterSeq: UInt64) async
         -> (header: SessionHeader?, revertEpoch: UInt64?, events: [AgentEvent])? { nil }
+    public func transcriptSource(_ id: SessionID, afterSeq: UInt64) async -> TranscriptServe? {
+        guard let served = await transcriptEvents(id, afterSeq: afterSeq) else { return nil }
+        return TranscriptServe(
+            header: served.header, revertEpoch: served.revertEpoch,
+            events: TranscriptArrayEventSource(served.events))
+    }
     public func peerSummaries() async -> [PeerSummary] { [] }
     /// Default: no declared channel, so the channel gate is a no-op (test/minimal hosts).
     public var releaseChannel: ReleaseChannel? { get async { nil } }

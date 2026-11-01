@@ -1323,3 +1323,459 @@ private actor PagingBridge: SyncHostBridge {
         AsyncStream { continuation in broadcastContinuation = continuation }
     }
 }
+
+// MARK: - Per-project digest, budgeted head flush, connect push cap (scout 1026 P1, P2)
+
+/// Build 1026: every reconnect re-sent ~18 MB of heads that had not moved, a head-advance flush
+/// queued up to 11.7 MB at once, and the first 40 s of one connection queued about 40 MB. A
+/// digesting client now gets only the projects whose digest moved; the head flush stops at a byte
+/// budget per tick; and what a connection sends unsolicited at connect is capped.
+extension HydrangeaHeadsPagingTests {
+    private static let digestProjects = (0..<4).map {
+        UUID(uuidString: "D1000000-0000-4000-8000-00000000000\($0)")!
+    }
+
+    private static let digestCaps = WireClientCapabilities(
+        canMirrorHydrangea: true, canReadHydrangeaWriterHeads: true, canPageHydrangeaHeads: true,
+        canDigestHydrangeaHeads: true)
+
+    private static func digestHeads(
+        projects: Int, perProject: Int, idBytes: Int
+    ) -> [HydrangeaHead] {
+        let padding = String(repeating: "h", count: idBytes)
+        return (0..<projects).flatMap { project in
+            (0..<perProject).map { index in
+                HydrangeaHead(
+                    key: HydrangeaStreamKey(
+                        projectUUID: digestProjects[project], stream: .history,
+                        sessionID: "p\(project)-s\(index)"),
+                    manifestID: "p\(project)-\(index)-\(padding)", ownerGeneration: 1,
+                    snapshotSeq: UInt64(index + 1))
+            }
+        }
+    }
+
+    private static func moved(_ head: HydrangeaHead, by seqs: UInt64) -> HydrangeaHead {
+        HydrangeaHead(
+            key: head.key, manifestID: "\(head.manifestID)-moved\(seqs)",
+            ownerGeneration: head.ownerGeneration, snapshotSeq: head.snapshotSeq + seqs)
+    }
+
+    private static func fetchWire(
+        _ raw: Raw, _ requestID: String, digests: [UUID: String]
+    ) async throws -> HydrangeaHeadsReply {
+        await raw.client.send(.fetchHydrangeaHeads(HydrangeaHeadsFetch(
+            requestID: requestID, projectUUID: nil,
+            projectDigests: digests.map {
+                HydrangeaProjectHeadsDigest(projectUUID: $0.key, digest: $0.value)
+            })))
+        return try #require(await poll(timeout: .seconds(10)) {
+            await raw.log.events.compactMap(Self.headsReply(of: requestID))
+        }.first)
+    }
+
+    @Test func theDigestFieldsAreEncodedOnlyWhenSet() throws {
+        let plain = HydrangeaHeadsFetch(requestID: "r", projectUUID: nil)
+        let json = String(decoding: try ProtocolJSON.encode(plain), as: UTF8.self)
+        #expect(!json.contains("projectDigests"))
+        let reply = HydrangeaHeadsReply(requestID: "r", heads: [])
+        #expect(!String(decoding: try ProtocolJSON.encode(reply), as: UTF8.self)
+            .contains("unchangedProjects"))
+        let caps = String(decoding: try ProtocolJSON.encode(Self.pagingCaps), as: UTF8.self)
+        #expect(!caps.contains("canDigestHydrangeaHeads"))
+
+        let withDigests = HydrangeaHeadsFetch(
+            requestID: "r", projectUUID: nil,
+            projectDigests: [HydrangeaProjectHeadsDigest(projectUUID: Self.projects[0], digest: "d")])
+        let decoded = try CBORDecoder().decode(
+            HydrangeaHeadsFetch.self, from: CBOREncoder().encode(withDigests))
+        #expect(decoded == withDigests)
+        let marked = HydrangeaHeadsReply(
+            requestID: "r", heads: [], unchangedProjects: [Self.projects[1]])
+        #expect(try CBORDecoder().decode(
+            HydrangeaHeadsReply.self, from: CBOREncoder().encode(marked)) == marked)
+        let decodedCaps = try CBORDecoder().decode(
+            WireClientCapabilities.self, from: CBOREncoder().encode(Self.digestCaps))
+        #expect(decodedCaps.canDigestHydrangeaHeads)
+    }
+
+    /// The host's answer on the wire: the moved project is re-sent whole, the others are marked
+    /// unchanged, a project gone from the holder is in neither list, and a client that did not
+    /// advertise the capability gets every head whatever digests it sends.
+    @Test func aChangedProjectIsResentAndTheOthersMarkedUnchanged() async throws {
+        let heads = Self.digestHeads(projects: 3, perProject: 4, idBytes: 16)
+        let bridge = DigestBridge(heads: heads)
+        let raw = try await Self.pairRaw(bridge: bridge, caps: Self.digestCaps)
+        let digests = HydrangeaHeadsDigest.digests(byProject: heads)
+        let (p0, p1, p2) = (Self.digestProjects[0], Self.digestProjects[1], Self.digestProjects[2])
+
+        let same = try await Self.fetchWire(raw, "same", digests: digests)
+        #expect(same.heads.isEmpty)
+        #expect(Set(same.unchangedProjects) == [p0, p1, p2])
+
+        var next = heads
+        next[4] = Self.moved(heads[4], by: 1)  // project 1's first head advances
+        await bridge.setHeads(next)
+        let one = try await Self.fetchWire(raw, "one", digests: digests)
+        #expect(one.heads == next.filter { $0.key.projectUUID == p1 })
+        #expect(one.unchangedProjects == [p0, p2].sorted { $0.uuidString < $1.uuidString })
+
+        await bridge.setHeads(next.filter { $0.key.projectUUID != p2 })
+        let gone = try await Self.fetchWire(raw, "gone", digests: digests)
+        #expect(gone.heads == next.filter { $0.key.projectUUID == p1 })
+        #expect(gone.unchangedProjects == [p0])
+        await raw.stop()
+
+        let legacy = try await Self.pairRaw(bridge: bridge, caps: Self.pagingCaps)
+        let full = try await Self.fetchWire(legacy, "legacy", digests: digests)
+        #expect(full.heads == next.filter { $0.key.projectUUID != p2 })
+        #expect(full.unchangedProjects.isEmpty)
+        await legacy.stop()
+    }
+
+    /// The headline: a `PeerClient` that reconnects to a host whose heads have not moved
+    /// exchanges digests, not heads, and still hands its caller the whole snapshot.
+    @Test func aReconnectWithNothingChangedMovesUnderTwoKilobytesOfHeads() async throws {
+        let heads = Self.digestHeads(projects: 4, perProject: 50, idBytes: 64)
+        let bridge = DigestBridge(heads: heads)
+        let mesh = try await Self.connectDigestPeer(bridge: bridge)
+        let first = try #require(mesh.listener.channels.last)
+        let beforeFull = first.sentBytes
+        let full = try #require(await mesh.client.fetchHydrangeaHeadsReply(
+            projectUUID: nil, from: mesh.authorityID))
+        let fullBytes = first.sentBytes - beforeFull
+        #expect(Set(full.heads) == Set(heads))
+
+        first.close()
+        let second = try #require(await poll(timeout: .seconds(10)) { () -> [StallableChannel] in
+            let channels = mesh.listener.channels
+            guard channels.count >= 2,
+                !(await mesh.client.presences().filter(\.connected)).isEmpty
+            else { return [] }
+            return [channels[channels.count - 1]]
+        }.first)
+        let beforeDelta = second.sentBytes
+        let again = try #require(await mesh.client.fetchHydrangeaHeadsReply(
+            projectUUID: nil, from: mesh.authorityID))
+        let replyBytes = second.sentBytes - beforeDelta
+        #expect(Set(again.heads) == Set(heads))
+
+        // What the client sent: the fetch with one digest per project, sealed (16-byte tag).
+        let request = HydrangeaHeadsFetch(
+            requestID: UUID().uuidString, projectUUID: nil,
+            projectDigests: HydrangeaHeadsDigest.digests(byProject: heads).map {
+                HydrangeaProjectHeadsDigest(projectUUID: $0.key, digest: $0.value)
+            })
+        let requestBytes = try CBOREncoder().encode(ClientMsg.fetchHydrangeaHeads(request)).count
+            + 16
+        print("reconnect heads bytes: request=\(requestBytes) reply=\(replyBytes) "
+            + "(first fetch: reply=\(fullBytes))")
+        #expect(requestBytes + replyBytes < 2 * 1024)
+        #expect(fullBytes > 10 * (requestBytes + replyBytes))
+        #expect(await bridge.headsRequests == 2)
+        await mesh.stop()
+    }
+
+    /// A project marked unchanged whose held heads moved after the fetch went out (a push landed
+    /// meanwhile) fails the re-verify: it is fetched again, and the push still wins the fold.
+    @Test func anUnchangedMarkWhoseDigestNoLongerMatchesIsRefetched() async throws {
+        let heads = Self.digestHeads(projects: 2, perProject: 3, idBytes: 16)
+        let bridge = DigestBridge(heads: heads)
+        let mesh = try await Self.connectDigestPeer(bridge: bridge)
+        _ = try #require(await mesh.client.fetchHydrangeaHeadsReply(
+            projectUUID: nil, from: mesh.authorityID))
+
+        await bridge.setGated(true)
+        let fetch = Task {
+            await mesh.client.fetchHydrangeaHeadsReply(projectUUID: nil, from: mesh.authorityID)
+        }
+        _ = try #require(await poll { await mesh.client.hydrangeaHeadFetchRequestIDs }.first)
+        let pushed = Self.moved(heads[0], by: 10)
+        await bridge.push(.hydrangeaHeadAdvanced(pushed))
+        let landed = await poll {
+            let held = await mesh.client.hydrangeaHeadsReceived[mesh.authorityID] ?? []
+            return held.contains(pushed) ? [true] : []
+        }
+        #expect(landed == [true])
+        await bridge.release()
+
+        let reply = try #require(await fetch.value)
+        #expect(Set(reply.heads) == Set([pushed] + heads.dropFirst()))
+        #expect(await mesh.client.hydrangeaHeadsRefetchedProjects == 1)
+        #expect(await bridge.headsRequests == 3)  // the first, the digest fetch, the refetch
+        await mesh.stop()
+    }
+
+    /// Every advance goes through the coalescer, so with an empty backlog a burst still leaves
+    /// at most the budget per tick, in held order, and no frame is over 1 MiB.
+    @Test func theHeadFlushSendsAtMostItsBudgetPerTickAndNoFrameOverOneMiB() async throws {
+        let bridge = PagingBridge(heads: [])
+        let raw = try await Self.pairRaw(
+            bridge: bridge,
+            caps: WireClientCapabilities(
+                canMirrorHydrangea: true, canReadHydrangeaWriterHeads: true))
+        let budget = 64 * 1024
+        await raw.handler.setHeadAdvanceFlushBudget(budget)
+        let padding = String(repeating: "x", count: 10_000)
+        let heads = (0..<40).map { Self.advance("s\($0)", 1, manifest: "s\($0)-\(padding)") }
+        for head in heads { await bridge.push(.hydrangeaHeadAdvanced(head)) }
+
+        let received = await poll(timeout: .seconds(20)) {
+            let all = await raw.log.events.compactMap(Self.headAdvance)
+            return all.count >= heads.count ? all : []
+        }
+        #expect(received.map(\.manifestID) == heads.map(\.manifestID))
+        let ticks = await raw.handler.headAdvanceTickBytes
+        #expect(ticks.allSatisfy { $0 <= budget })
+        #expect(ticks.filter { $0 > 0 }.count >= heads.count * 10_000 / budget)
+        #expect(raw.channel.largestFrame <= Self.mebibyte)
+        #expect(ConnectionHandler.headAdvanceFlushBudgetBytes == Self.mebibyte)
+        await raw.stop()
+    }
+
+    /// Past the connect budget, unsolicited sends wait for the window to close: head advances
+    /// stay held, a fan-out snapshot is owed, a register push is kept. What the client asks for
+    /// still goes at once, and one line says what was deferred.
+    @Test func theConnectCapDefersUnsolicitedPushesAndLogsOnce() async throws {
+        let bridge = PagingBridge(heads: [])
+        let raw = try await Self.pairRaw(
+            bridge: bridge,
+            caps: WireClientCapabilities(
+                canMirrorHydrangea: true, canReadHydrangeaWriterHeads: true))
+        let cap = 8 * 1024
+        await raw.handler.setConnectPushCap(bytes: cap, window: .seconds(5))
+        let padding = String(repeating: "y", count: 2_000)
+        let heads = (0..<8).map { Self.advance("c\($0)", 1, manifest: "c\($0)-\(padding)") }
+        for head in heads { await raw.handler.deliver(.hydrangeaHeadAdvanced(head)) }
+        let held = await raw.handler.heldHeadAdvanceManifestIDs
+        #expect(!held.isEmpty)
+        #expect(held.count < heads.count)
+        #expect(held == heads.suffix(held.count).map(\.manifestID))
+
+        await raw.handler.deliver(.sessionList([]))
+        // Over `connectSmallPushBytes`: a small one would go out through the hold.
+        await raw.handler.deliverAgentAuthStatus(Self.authStatus("held", padding: 20_000))
+        // The client asking for its chat list is answered at once, cap or not.
+        await raw.client.send(.listSessions)
+        let isList: @Sendable (SyncClient.Event) -> Bool = {
+            if case .sessionList = $0 { true } else { false }
+        }
+        let isAuth: @Sendable (SyncClient.Event) -> Bool = {
+            if case .agentAuthStatus = $0 { true } else { false }
+        }
+        let answered = await poll { await raw.log.events.filter(isList) }
+        #expect(answered.count == 1)
+        // Sent before the answer, it would have arrived before it.
+        #expect(await raw.log.events.filter(isAuth).isEmpty)
+        #expect(await raw.handler.lastConnectDeferralLine == nil)
+
+        let all = await poll(timeout: .seconds(15)) {
+            let got = await raw.log.events.compactMap(Self.headAdvance)
+            return got.count >= heads.count ? got : []
+        }
+        #expect(all.map(\.manifestID) == heads.map(\.manifestID))
+        let auth = await poll(timeout: .seconds(5)) { await raw.log.events.filter(isAuth) }
+        #expect(auth.count == 1)
+        let line = try #require(await poll(timeout: .seconds(5)) {
+            await raw.handler.lastConnectDeferralLine.map { [$0] } ?? []
+        }.first)
+        #expect(line.contains("of \(cap) unsolicited bytes"))
+        #expect(line.contains("hydrangeaHeadAdvanced=1"))
+        #expect(line.contains("sessionList=1"))
+        #expect(line.contains("agentAuthStatus=1"))
+        #expect(await raw.handler.connectDeferralLogCount == 1)
+        // The owed fan-out copy was settled by the client's own request.
+        #expect(await raw.log.events.filter(isList).count == 1)
+        await raw.stop()
+    }
+
+    private static func authStatus(_ label: String, padding: Int) -> [WireProviderAuthStatus] {
+        [WireProviderAuthStatus(
+            provider: .claude, name: "Claude", installed: true, authenticated: true,
+            accountLabel: label + String(repeating: "a", count: padding))]
+    }
+
+    /// The account labels of the `agentAuthStatus` pushes `log` holds, in arrival order.
+    private static func authLabels(_ log: EventLog) async -> [String] {
+        await log.events.compactMap { event -> String? in
+            guard case .agentAuthStatus(let statuses) = event else { return nil }
+            return statuses.first?.accountLabel.map { String($0.prefix(3)) }
+        }
+    }
+
+    /// A deferred auth status followed by a newer one: the newer is queued behind it, not sent
+    /// past it, so the older copy never lands after the newer and overwrites it.
+    @Test func aNewerPushWaitsBehindAnOlderDeferredCopyOfItsKind() async throws {
+        let bridge = PagingBridge(heads: [])
+        let raw = try await Self.pairRaw(
+            bridge: bridge,
+            caps: WireClientCapabilities(
+                canMirrorHydrangea: true, canReadHydrangeaWriterHeads: true))
+        await raw.handler.setConnectPushCap(bytes: 8 * 1024, window: .milliseconds(800))
+        await raw.handler.deliverAgentAuthStatus(Self.authStatus("old", padding: 20_000))
+        // Small: admitted on its own, but an older copy of its kind is still deferred.
+        await raw.handler.deliverAgentAuthStatus(Self.authStatus("new", padding: 0))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await Self.authLabels(raw.log).isEmpty)
+
+        let labels = await poll(timeout: .seconds(10)) { () -> [String] in
+            let labels = await Self.authLabels(raw.log)
+            return labels.count >= 2 ? labels : []
+        }
+        #expect(labels == ["old", "new"])
+        await raw.stop()
+    }
+
+    /// While the cap holds, a revocation and a small push of another kind go out at once; the
+    /// oversize snapshot that was deferred stays deferred.
+    @Test func aRevocationAndSmallPushesBypassTheConnectHoldWhileTheSessionListStaysDeferred()
+        async throws
+    {
+        let bridge = PagingBridge(heads: [])
+        let raw = try await Self.pairRaw(
+            bridge: bridge,
+            caps: WireClientCapabilities(
+                canMirrorHydrangea: true, canReadHydrangeaWriterHeads: true))
+        await raw.handler.setConnectPushCap(bytes: 8 * 1024, window: .seconds(30))
+        let summary = WireSessionSummary(
+            sessionID: SessionID(rawValue: "held-list"), projectID: "p1", projectName: "ProjA",
+            backend: .claudeCode, status: .running,
+            title: String(repeating: "t", count: 12 * 1024), branch: "nucleic/held-list",
+            lastSeq: 1, diffStat: DiffStat(filesChanged: 0, added: 0, removed: 0),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        await raw.handler.deliver(.sessionList([summary]))  // over the 8 KiB budget: deferred
+        await raw.handler.deliverAgentAuthStatus(Self.authStatus("sml", padding: 0))
+        let tombstone = CredentialTombstone(
+            kind: .claudeOAuth, deletedAt: Date(), originDeviceID: "revoker")
+        await raw.handler.deliverCredentialRevocation([tombstone])
+
+        let isRevoked: @Sendable (SyncClient.Event) -> Bool = {
+            if case .credentialRevoked = $0 { true } else { false }
+        }
+        let revoked = await poll(timeout: .seconds(5)) { await raw.log.events.filter(isRevoked) }
+        #expect(revoked.count == 1)
+        #expect(await Self.authLabels(raw.log) == ["sml"])
+        let isList: @Sendable (SyncClient.Event) -> Bool = {
+            if case .sessionList = $0 { true } else { false }
+        }
+        #expect(await raw.log.events.filter(isList).isEmpty)
+        await raw.stop()
+    }
+
+    /// `connectPeerClient` for a `DigestBridge` holder.
+    private static func connectDigestPeer(bridge: DigestBridge) async throws -> ConnectedPeer {
+        let authorityIdentity = DeviceIdentity()
+        let authorityStore = InMemoryPairedDeviceStore()
+        let listener = StallingListener(countsSends: false)
+        let host = SyncHost(
+            identity: authorityIdentity, bridge: bridge, store: authorityStore,
+            dedupGrace: .milliseconds(50))
+        try await host.start(listener: listener)
+
+        let landingIdentity = DeviceIdentity()
+        await authorityStore.upsert(PairedDevice(
+            deviceID: landingIdentity.hostID, label: "Landing Mac",
+            staticPublicKey: landingIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents))
+        let landingStore = InMemoryPairedDeviceStore()
+        await landingStore.upsert(PairedDevice(
+            deviceID: authorityIdentity.hostID, label: "Authority Mac",
+            staticPublicKey: authorityIdentity.staticPublicKey,
+            scope: .control, pairedAt: Date(), kind: .mac, capabilities: .hostAndAgents,
+            relayMembershipToken: "digest-token"))
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "digest-token", to: listener.inner)
+        let client = PeerClient(
+            identity: landingIdentity, store: landingStore, dialer: dialer,
+            config: PeerClient.Config(
+                deviceID: landingIdentity.hostID, deviceLabel: "Landing Mac",
+                maxReconnectDelay: .milliseconds(50), idleRecheckDelay: .milliseconds(50),
+                directEnabled: false))
+        _ = await client.start()
+        let connected = await poll { (await client.presences()).filter(\.connected) }
+        #expect(connected.first?.deviceID == authorityIdentity.hostID)
+        return ConnectedPeer(
+            client: client, authorityID: authorityIdentity.hostID, host: host, listener: listener)
+    }
+}
+
+/// A Hydrangea holder whose heads a test moves, gated on demand.
+private actor DigestBridge: SyncHostBridge {
+    let hostInfo = HostInfo(hostID: "digest-holder", hostName: "Digest Holder")
+    let capabilities = WireCapabilities(
+        canModifyToolInput: true, allowAlwaysScopes: [], canServeHydrangea: true)
+    let modelCatalog = WireModelCatalog.empty
+
+    private var heads: [HydrangeaHead]
+    private var broadcastContinuation: AsyncStream<HostBroadcast>.Continuation?
+    private var gated = false
+    private var gateWaiters: [CheckedContinuation<Void, Never>] = []
+    /// How many heads requests reached the host.
+    private(set) var headsRequests = 0
+
+    init(heads: [HydrangeaHead]) { self.heads = heads }
+
+    func setHeads(_ heads: [HydrangeaHead]) { self.heads = heads }
+    func setGated(_ gated: Bool) { self.gated = gated }
+
+    func release() {
+        gated = false
+        let waiters = gateWaiters
+        gateWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] {
+        headsRequests += 1
+        if gated { await withCheckedContinuation { gateWaiters.append($0) } }
+        guard let projectUUID else { return heads }
+        return heads.filter { $0.key.projectUUID == projectUUID }
+    }
+
+    func hydrangeaAppliedProjectPins(
+        projectUUID: UUID?
+    ) async -> [HydrangeaAppliedProjectPin] { [] }
+
+    func push(_ broadcast: HostBroadcast) {
+        broadcastContinuation?.yield(broadcast)
+    }
+
+    func sessionSummaries() async -> [WireSessionSummary] { [] }
+    func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
+    func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+    func sendInput(_ id: SessionID, _ input: AgentInput) async throws {}
+    func interrupt(_ id: SessionID) async throws {}
+    func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}
+    func dashboardSnapshot() async -> DashboardSnapshot { .empty }
+    func startChat(_ request: StartChatRequest) async throws {}
+    func captureTodo(_ request: CaptureTodoRequest) async throws {}
+    func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {}
+    func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {}
+    func remoteDeleteTodo(_ id: TodoID) async throws {}
+    func renameSession(_ id: SessionID, to title: String) async throws {}
+    func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {}
+    func setArchived(_ id: SessionID, _ archived: Bool) async throws {}
+    func deleteSessionRemote(_ id: SessionID) async throws {}
+    func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {}
+    func discard(_ id: SessionID) async throws {}
+    func setSessionModel(_ id: SessionID, _ model: String?) async throws {}
+    func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {}
+    func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {}
+    func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {}
+    func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {}
+    func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+    func credentialTombstones() async -> [CredentialTombstone]? { [] }
+    func hydrangeaLockWouldBlock(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool { false }
+    func hydrangeaLockAcquire(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+    func hydrangeaLockRelease(
+        _ request: HydrangeaLockRequest, from deviceID: String
+    ) async -> Bool { false }
+    func broadcasts() -> AsyncStream<HostBroadcast> {
+        AsyncStream { continuation in broadcastContinuation = continuation }
+    }
+}
