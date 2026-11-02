@@ -14,6 +14,8 @@ import NucleicCore
 struct StandbyMacPickerSection: View {
     @Environment(AppStore.self) private var store
     @State private var model: StandbyPickerModel?
+    /// Chats the election left with no standby, and why (B9 W0).
+    @State private var noStandby: [StandbyNoneRow] = []
 
     var body: some View {
         Section("Standby Mac") {
@@ -35,6 +37,11 @@ struct StandbyMacPickerSection: View {
                         }
                     }
                 }
+                if !noStandby.isEmpty {
+                    DisclosureGroup("Chats with no standby") {
+                        StandbyNoneRows(rows: noStandby)
+                    }
+                }
                 if let optedOut = model.optedOutCaption {
                     Label(optedOut, systemImage: "nosign")
                         .font(.caption).foregroundStyle(.secondary)
@@ -53,6 +60,7 @@ struct StandbyMacPickerSection: View {
         .task {
             while !Task.isCancelled {
                 model = await store.standbyPickerModel()
+                noStandby = store.standbyNoneRows()
                 try? await Task.sleep(for: .seconds(3))
             }
         }

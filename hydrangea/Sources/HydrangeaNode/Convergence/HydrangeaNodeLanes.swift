@@ -92,6 +92,11 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// The op ring's byte bound (every payload byte it holds); the outbox tests shrink it so a
     /// parked follower falls behind it.
     var ringBytes: Int = LaneOpLog.defaultMaxChunkBytes
+    /// The most lanes one peer may have in their first reset (the listing and the chunk fill
+    /// that follows it) at once; further cold attaches wait for a slot, session and lease lanes
+    /// ahead of root lanes, each in attach order. A cursor-replayable attach is not counted.
+    /// Canary 1027: ~25 lanes reset at once.
+    var maxConcurrentFirstResets: Int = 3
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -199,6 +204,10 @@ actor HydrangeaNodeLanes {
         var outboxFramesCancelled = 0
         /// Pumps that left the native file unread because a parked follower's outbox was full.
         var nativePollsDeferred = 0
+        /// Cold attaches that had to wait for one of the peer's first-reset slots, and the
+        /// waiting ones later given a slot.
+        var firstResetsDeferred = 0
+        var firstResetsPromoted = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -483,6 +492,9 @@ actor HydrangeaNodeLanes {
         installedGeneration = nil
         source = nil
         sourceResolved = false
+        // A restart logs each condition afresh.
+        notServedLogged.removeAll()
+        cannotFollowLogged.removeAll()
         if lastStreamed?.isEmpty == false { await environment.setStreamedSessions([]) }
         lastStreamed = nil
     }
@@ -514,6 +526,26 @@ actor HydrangeaNodeLanes {
         case serve(path: String, ownerGeneration: UInt64?, key: HydrangeaLaneKey)
     }
 
+    /// B9 W0: why each owned session was last found not served, so each reason logs once and
+    /// again only when it changes. The host's reason (`noteSessionNotServed`) owns the slot; a
+    /// refused follower's generic reason fills it only while the host has none, and only the
+    /// host clears it (`noteSessionServable`), so the two never flip each other's line.
+    private var notServedLogged: [SessionID: String] = [:]
+
+    /// Logs `lanes: session <id> not served: <reason>` once per change of `reason`. The host
+    /// calls it (through `HydrangeaNode.noteSessionNotServed`) for the capturable predicate it
+    /// owns.
+    func noteSessionNotServed(_ sessionID: SessionID, reason: String) async {
+        guard notServedLogged[sessionID] != reason else { return }
+        notServedLogged[sessionID] = reason
+        await logAfterQueued("lanes: session \(sessionID.rawValue) not served: \(reason)")
+    }
+
+    /// The session is capturable again: a later loss logs again.
+    func noteSessionServable(_ sessionID: SessionID) {
+        notServedLogged[sessionID] = nil
+    }
+
     /// A `laneFollow` from `peer` (B5 §4.1). Returns once the follower is attached and its first
     /// frames are queued; they leave through `sink` in order.
     func serve(
@@ -531,6 +563,15 @@ actor HydrangeaNodeLanes {
         let key: HydrangeaLaneKey
         switch await resolve(request, peer: peer) {
         case .refused(let reason):
+            // The host's own reason (terminal, archived, transferring) already names it.
+            if case .session(let sessionID) = subject, notServedLogged[sessionID] == nil {
+                if reason == .sessionGone {
+                    await noteSessionNotServed(
+                        sessionID, reason: "not capturable (no controller, terminal, or transferring)")
+                } else if reason == .stopped {
+                    await noteSessionNotServed(sessionID, reason: "no lane key")
+                }
+            }
             _ = await sink(LaneFrame(subject: subject, epoch: 0, frameSeq: 0, end: LaneEnd(reason: reason)))
             return
         case .serve(let resolvedPath, let generation, let resolvedKey):
@@ -560,12 +601,18 @@ actor HydrangeaNodeLanes {
         // bytes released, and the replay runs through the catch-up under admission instead.
         openOutbox(subject, peer: peer.deviceID, sink: sink)
         let peerID = peer.deviceID
+        // A cold attach (listing and chunk fill) takes one of the peer's first-reset slots, or
+        // waits for one; a replayable cursor does not count.
+        let admittedResets = noteAttach(
+            subject, peer: peerID, reason: served[subject]?.publisher.attachResetReason(for: request))
         if let made = produce(subject, { publisher, admit, now in
             publisher.attach(peer: peerID, request: request, now: now, admit: admit)
         }) {
             enqueue(subject, peer: peerID, made.frames, made.gate)
             settleAdmissions(subject, made.gate)
         }
+        // Lanes the attach's own bookkeeping gave a slot start now, in slot order.
+        startFirstResets(admittedResets.filter { $0 != subject }, peer: peerID)
         if case .session(let sessionID) = subject {
             noteResets(subject)
             await pumpSession(sessionID)
@@ -594,6 +641,8 @@ actor HydrangeaNodeLanes {
                     "lanes: \(Self.describe(subject)) keeps \(retaining.count) parked edit(s) out of its seed")
             }
         }
+        let seedTask = HydrangeaActiveTasks.shared.begin("lane-seed \(Self.outboxLaneLabel(subject))")
+        defer { HydrangeaActiveTasks.shared.end(seedTask) }
         let listing = await LaneCapturer.list(root: path)
         if served[subject] == nil, !stopped {
             guard let local = environment.localDeviceID() else { return }
@@ -1199,6 +1248,11 @@ actor HydrangeaNodeLanes {
         }) else { return }
         enqueue(ack.subject, peer: peerID, made.frames, made.gate)
         settleAdmissions(ack.subject, made.gate)
+        if !ack.missingChunks.isEmpty {
+            logMissingChunks(ack.subject, peer: peerID, ids: ack.missingChunks)
+        }
+        // The ack may be the one that finishes this lane's first reset and frees a slot.
+        settleFirstResets(peer: peerID)
     }
 
     /// A durable step on a session this host owns (B5 §3.5): every pending change goes out
@@ -1266,6 +1320,8 @@ actor HydrangeaNodeLanes {
             // The native ops go to every follower alike (one tail, restarted on any reset), so
             // they are read only while no parked follower's outbox is full: a follower that
             // cannot take them would otherwise fall behind the ring and reset everyone's tail.
+            // One whose first reset waits for a slot counts as full: its reset lists the tip
+            // when it starts, and the tail starts over then (`startFirstResets`).
             let parked = served[subject]?.publisher.parkedPeers ?? []
             if !parked.isEmpty, parked.contains(where: { outboxSaturated(subject, peer: $0) }) {
                 paced = true
@@ -1361,7 +1417,8 @@ actor HydrangeaNodeLanes {
     private func pumpTraceTail(_ sessionID: SessionID) async {
         let subject = LaneSubject.session(sessionID: sessionID)
         // Not admitted, so not produced into a full outbox either: a standby whose outbox is full
-        // takes the tail (from its last position) on the pump its drain brings.
+        // takes the tail (from its last position) on the pump its drain brings, and one whose
+        // first reset waits for a slot takes it once that reset has started.
         guard served[subject]?.publisher.wantsTraceTail == true,
             served[subject]?.publisher.followers.contains(where: {
                 $0.value.role == .standby && outboxSaturated(subject, peer: $0.key)
@@ -1501,8 +1558,9 @@ actor HydrangeaNodeLanes {
             }
             if case .session(let sessionID) = subject { await pumpSession(sessionID) }
             await tickImplicitLocks(subject)
-            // A parked follower whose outbox has room and no budget wait out: catch it up now
-            // (its drain or grant normally does; this is the backstop).
+            // A parked follower whose outbox has room, with no budget wait out and no first reset
+            // waiting for a slot: catch it up now (its drain or grant normally does; this is the
+            // backstop).
             for peer in served[subject]?.publisher.parkedPeers ?? []
             where !outboxSaturated(subject, peer: peer) {
                 catchUp(OutboxKey(subject: subject, peer: peer))
@@ -1516,6 +1574,9 @@ actor HydrangeaNodeLanes {
                 }) ?? [:]
             deliver(subject, frames, nil)
         }
+        // Finished or vanished first resets give their slots to the lanes waiting for them.
+        settleFirstResets()
+        flushResetLogs(now: now)
     }
 
     private func startWatch(_ subject: LaneSubject, path: String) {
@@ -1809,6 +1870,279 @@ actor HydrangeaNodeLanes {
         return data
     }
 
+    // MARK: - First-reset pacing (canary 1027's reset storm)
+
+    // After a relaunch every lane a peer follows attaches with no cursor: ~25 listings and their
+    // chunk requests (each follower's dedup is per lane, while the follower's cache is shared)
+    // went out at once, 0.75-1.2 GB a reconnect. A cold attach now takes one of the peer's
+    // `maxConcurrentFirstResets` slots, and the lanes beyond them wait, held back in the publisher
+    // (their admission refuses everything): session and lease lanes ahead of root lanes, each in
+    // attach order. A slot is freed when the publisher's reset is complete (`resetOpSeq` cleared:
+    // the follower acked the listing and then the chunks it named missing, so the first fill is
+    // over), or the follower or its lane is gone, or `firstResetHoldLimit` passed since it was
+    // granted. A follower that waits is sent nothing (no keepalive or trace tail before a reset's
+    // first part, and its pumps read nothing for it: `outboxSaturated`), so it re-attaches on its
+    // stall timer, keeping its place. A session lane given a slot starts its native tail over:
+    // its reset lists the tree at the tip, and the native file goes out again after it.
+
+    /// The longest a lane holds a first-reset slot, from when it was granted (a re-attach does
+    /// not renew it): a follower that never finishes frees it.
+    static let firstResetHoldLimit: TimeInterval = 120
+
+    /// Per peer: the lanes in their first reset, and since when.
+    private var firstResets: [String: [LaneSubject: Date]] = [:]
+    /// Per peer: the lanes waiting for a slot, in the order they get one.
+    private var firstResetQueue: [String: [LaneSubject]] = [:]
+
+    private var firstResetCap: Int { max(1, environment.maxConcurrentFirstResets) }
+
+    private func isFirstResetWaiting(_ subject: LaneSubject, peer: String) -> Bool {
+        firstResetQueue[peer]?.contains(subject) == true
+    }
+
+    /// The lanes of `peer` in their first reset and those waiting for a slot. Read by tests.
+    func firstResetState(peer: String) -> (active: Set<LaneSubject>, waiting: [LaneSubject]) {
+        (Set(firstResets[peer].map { Array($0.keys) } ?? []), firstResetQueue[peer] ?? [])
+    }
+
+    /// A follower attached: with a reset (`reason`) it holds a slot or joins the line; without,
+    /// it is not counted and gives up whatever it held. Returns the lanes that got a slot.
+    private func noteAttach(
+        _ subject: LaneSubject, peer: String, reason: LaneResetReason?
+    ) -> [LaneSubject] {
+        guard reason != nil else {
+            dropFirstReset(subject, peer: peer)
+            return promoteFirstResets(peer)
+        }
+        // Attached again within its reset: it keeps the slot, held since it was granted.
+        if firstResets[peer]?[subject] != nil { return [] }
+        if !isFirstResetWaiting(subject, peer: peer) {
+            var line = firstResetQueue[peer] ?? []
+            // A session or lease lane (a standby's, a borrowed workspace's) goes ahead of every
+            // root lane, behind those of its kind already waiting.
+            var place = line.endIndex
+            if Self.waitsAhead(subject), let root = line.firstIndex(where: { !Self.waitsAhead($0) }) {
+                place = root
+            }
+            line.insert(subject, at: place)
+            firstResetQueue[peer] = line
+        }
+        let promoted = promoteFirstResets(peer)
+        if isFirstResetWaiting(subject, peer: peer),
+            deferredFirstResets.insert(OutboxKey(subject: subject, peer: peer)).inserted
+        {
+            stats.firstResetsDeferred += 1
+            updateResetSummary(peer, now: environment.clock.now()) { $0.deferred += 1 }
+        }
+        return promoted
+    }
+
+    /// Whether `subject` waits for a first-reset slot ahead of root lanes: a session or lease
+    /// lane is what a takeover or a borrowed workspace needs, and a peer follows few of them.
+    private static func waitsAhead(_ subject: LaneSubject) -> Bool {
+        if case .projectRoot = subject { return false }
+        return true
+    }
+
+    /// Whether `subject` is a session lane: a follower attaches those first (`followTick`), so an
+    /// owner's slots go to them before its roots.
+    private static func isSession(_ subject: LaneSubject) -> Bool {
+        if case .session = subject { return true }
+        return false
+    }
+
+    /// The lanes and peers already counted in `stats.firstResetsDeferred` for this wait, so a
+    /// re-attach while waiting does not count twice.
+    private var deferredFirstResets: Set<OutboxKey> = []
+
+    /// Moves lanes from the front of `peer`'s line into free slots.
+    private func promoteFirstResets(_ peer: String) -> [LaneSubject] {
+        var promoted: [LaneSubject] = []
+        let now = environment.clock.now()
+        while (firstResets[peer]?.count ?? 0) < firstResetCap, let next = firstResetQueue[peer]?.first {
+            firstResetQueue[peer]?.removeFirst()
+            if firstResetQueue[peer]?.isEmpty == true { firstResetQueue[peer] = nil }
+            firstResets[peer, default: [:]][next] = now
+            if deferredFirstResets.remove(OutboxKey(subject: next, peer: peer)) != nil {
+                stats.firstResetsPromoted += 1
+                updateResetSummary(peer, now: now) { $0.promoted += 1 }
+            }
+            promoted.append(next)
+        }
+        return promoted
+    }
+
+    private func dropFirstReset(_ subject: LaneSubject, peer: String) {
+        firstResets[peer]?[subject] = nil
+        if firstResets[peer]?.isEmpty == true { firstResets[peer] = nil }
+        firstResetQueue[peer]?.removeAll { $0 == subject }
+        if firstResetQueue[peer]?.isEmpty == true { firstResetQueue[peer] = nil }
+        deferredFirstResets.remove(OutboxKey(subject: subject, peer: peer))
+    }
+
+    /// Starts the first resets of lanes just given a slot, in slot order: a session lane's native
+    /// tail starts over (the reset lists the tree at the tip, and the native file goes out again
+    /// after it, from its first byte), then the follower is caught up.
+    private func startFirstResets(_ subjects: [LaneSubject], peer: String) {
+        for subject in subjects {
+            if case .session = subject { served[subject]?.native = LaneNativeTail() }
+            catchUp(OutboxKey(subject: subject, peer: peer))
+        }
+    }
+
+    /// Gives free slots of `peer` to the lanes waiting, and starts their resets now.
+    private func advanceFirstResets(_ peer: String) {
+        startFirstResets(promoteFirstResets(peer), peer: peer)
+    }
+
+    /// Frees the slots of first resets that finished, vanished or outlived the hold limit, and
+    /// forgets waiting lanes whose follower is gone; then starts the next waiting lanes. All
+    /// peers, or one.
+    private func settleFirstResets(peer only: String? = nil) {
+        let now = environment.clock.now()
+        let peers = only.map { [$0] } ?? Array(Set(firstResets.keys).union(firstResetQueue.keys))
+        for peer in peers {
+            for (subject, since) in firstResets[peer] ?? [:] {
+                let finished: Bool
+                if let follower = served[subject]?.publisher.followers[peer] {
+                    // `resetOpSeq` clears when the follower's ack of the listing, and then of
+                    // every chunk it named missing, names none.
+                    finished = follower.resetOpSeq == nil
+                        || now.timeIntervalSince(since) > Self.firstResetHoldLimit
+                } else {
+                    finished = true
+                }
+                if finished { dropFirstReset(subject, peer: peer) }
+            }
+            for subject in firstResetQueue[peer] ?? []
+            where served[subject]?.publisher.followers[peer] == nil {
+                dropFirstReset(subject, peer: peer)
+            }
+            advanceFirstResets(peer)
+        }
+    }
+
+    // MARK: - Reset log lines (capped)
+
+    /// Least time between two reset (or missing-chunk) lines of one lane for one peer.
+    static let resetLogInterval: TimeInterval = 10
+    /// The window of a peer's reset summary line.
+    static let resetSummaryInterval: TimeInterval = 60
+
+    /// When each lane-and-peer line kind was last logged.
+    private var laneLogLast: [String: Date] = [:]
+
+    private struct ResetSummary {
+        var start: Date
+        var lanes: Set<LaneSubject> = []
+        var resets = 0
+        var bytes = 0
+        var reasons: [LaneResetReason: Int] = [:]
+        /// Cold attaches that began waiting for a first-reset slot, and waiting ones given one.
+        var deferred = 0
+        var promoted = 0
+    }
+
+    private var resetSummaries: [String: ResetSummary] = [:]
+
+    /// Applies `change` to `peer`'s summary of the window open at `now`, logging and starting
+    /// over a window that has elapsed.
+    private func updateResetSummary(
+        _ peer: String, now: Date, _ change: (inout ResetSummary) -> Void
+    ) {
+        var summary = resetSummaries[peer] ?? ResetSummary(start: now)
+        if now.timeIntervalSince(summary.start) >= Self.resetSummaryInterval {
+            emitResetSummary(peer: peer, summary, now: now)
+            summary = ResetSummary(start: now)
+        }
+        change(&summary)
+        resetSummaries[peer] = summary
+    }
+
+    /// The last queued lane line: each new one waits for it, so the lines keep their order, and
+    /// `logAfterQueued` puts an awaited line behind them.
+    private var laneLogTail: Task<Void, Never>?
+
+    private func logLaneLine(_ line: String) {
+        let log = environment.log
+        let previous = laneLogTail
+        laneLogTail = Task {
+            await previous?.value
+            await log(line)
+        }
+    }
+
+    private func logAfterQueued(_ line: String) async {
+        await laneLogTail?.value
+        await environment.log(line)
+    }
+
+    private func allowLaneLog(_ key: String, now: Date) -> Bool {
+        if let last = laneLogLast[key], now.timeIntervalSince(last) < Self.resetLogInterval {
+            return false
+        }
+        laneLogLast[key] = now
+        return true
+    }
+
+    private static func peerLabel(_ peer: String) -> String { String(peer.prefix(16)) }
+
+    /// Logs the resets `subject`'s publisher started (first part out) since the last look: one
+    /// line per lane and peer per `resetLogInterval`, and a per-peer summary per
+    /// `resetSummaryInterval`. A reset waiting for a first-reset slot logs once it starts.
+    private func logResets(_ subject: LaneSubject) {
+        guard let events = served[subject]?.publisher.drainResetEvents(), !events.isEmpty else {
+            return
+        }
+        let now = environment.clock.now()
+        for event in events {
+            let peer = Self.peerLabel(event.peer)
+            updateResetSummary(event.peer, now: now) { summary in
+                summary.lanes.insert(subject)
+                summary.resets += 1
+                summary.bytes += event.bytes
+                summary.reasons[event.reason, default: 0] += 1
+            }
+            if allowLaneLog("reset|\(Self.describe(subject))|\(event.peer)", now: now) {
+                logLaneLine(
+                    "lanes: reset \(Self.describe(subject)) for \(peer): "
+                        + "reason=\(event.reason.rawValue) parts=\(event.parts) bytes=\(event.bytes)")
+            }
+        }
+    }
+
+    private func emitResetSummary(peer: String, _ summary: ResetSummary, now: Date) {
+        let seconds = Int(now.timeIntervalSince(summary.start).rounded())
+        let reasons = [LaneResetReason.firstAttach, .staleCursor, .missingChunks, .budget]
+            .map { "\($0.rawValue)=\(summary.reasons[$0] ?? 0)" }.joined(separator: " ")
+        logLaneLine(
+            "lanes: resets for \(Self.peerLabel(peer)) in \(seconds)s: resets=\(summary.resets) "
+                + "lanes=\(summary.lanes.count) bytes=\(summary.bytes) \(reasons) "
+                + "deferred=\(summary.deferred) promoted=\(summary.promoted)")
+    }
+
+    /// Ends summary windows that elapsed, and forgets limiter entries older than they need be.
+    private func flushResetLogs(now: Date) {
+        for (peer, summary) in resetSummaries
+        where now.timeIntervalSince(summary.start) >= Self.resetSummaryInterval {
+            emitResetSummary(peer: peer, summary, now: now)
+            resetSummaries[peer] = nil
+        }
+        laneLogLast = laneLogLast.filter {
+            now.timeIntervalSince($0.value) < Self.resetSummaryInterval
+        }
+    }
+
+    /// An ack named chunks missing: one line per lane and peer per `resetLogInterval`.
+    private func logMissingChunks(_ subject: LaneSubject, peer: String, ids: [String]) {
+        let now = environment.clock.now()
+        guard allowLaneLog("missing|\(Self.describe(subject))|\(peer)", now: now) else { return }
+        let bytes = served[subject]?.publisher.missingChunkBytes(ids) ?? 0
+        logLaneLine(
+            "lanes: \(Self.describe(subject)) for \(Self.peerLabel(peer)) "
+                + "missing chunks=\(ids.count) bytes=\(bytes)")
+    }
+
     // MARK: - Outboxes (memory brief F)
 
     /// What a sealed frame's reservation settles to on top of its ciphertext: the envelope and
@@ -1827,6 +2161,9 @@ actor HydrangeaNodeLanes {
             case budget(bytes: Int)
             /// The follower has no outbox to queue into.
             case noOutbox
+            /// The follower's first reset waits for one of its peer's slots
+            /// (`HydrangeaNodeLanesEnvironment.maxConcurrentFirstResets`): nothing is produced.
+            case firstResetCap
         }
 
         struct Peer {
@@ -1837,6 +2174,8 @@ actor HydrangeaNodeLanes {
             var granted: ByteReservation?
             /// A budget wait is out: the budget would refuse (this account's requests queue).
             var waiting: Bool
+            /// The follower's first reset has no slot yet: everything is refused.
+            var gated = false
             var admitted = 0
         }
 
@@ -1854,6 +2193,7 @@ actor HydrangeaNodeLanes {
         /// `LanePublisher.Admission`: reserves `bytes` for `peer`'s next frame, or refuses.
         func admit(_ peer: String, _ bytes: Int) -> Bool {
             guard var state = peers[peer] else { return refuse(peer, .noOutbox) }
+            guard !state.gated else { return refuse(peer, .firstResetCap) }
             guard state.room > 0 else { return refuse(peer, .window) }
             let wanted = max(0, bytes)
             guard !state.waiting else { return refuse(peer, .budget(bytes: wanted)) }
@@ -1927,7 +2267,8 @@ actor HydrangeaNodeLanes {
         for (key, outbox) in outboxes where key.subject == subject && !outbox.closing {
             peers[key.peer] = LaneAdmissions.Peer(
                 account: outbox.account, room: max(0, Self.outboxWindow - outbox.pending),
-                granted: outbox.granted, waiting: outbox.waitingForBudget)
+                granted: outbox.granted, waiting: outbox.waitingForBudget,
+                gated: isFirstResetWaiting(subject, peer: key.peer))
             outboxes[key]?.granted = nil
         }
         let gate = LaneAdmissions(peers: peers, bulkCap: bulkAdmissionCap)
@@ -1951,6 +2292,12 @@ actor HydrangeaNodeLanes {
         for (peer, state) in gate.peers {
             let key = OutboxKey(subject: subject, peer: peer)
             guard var outbox = outboxes[key] else { continue }
+            if gate.refused[peer] == .firstResetCap {
+                // Waiting for a first-reset slot: neither a refusal nor a park; the slot's
+                // release catches the follower up.
+                releaseIdleGrant(key)
+                continue
+            }
             if let refusal = gate.refused[peer] {
                 stats.outboxRefusals += 1
                 outbox.refusals += 1
@@ -1973,6 +2320,7 @@ actor HydrangeaNodeLanes {
         }
         // A reset (a budget reset among them) restarts the session's native tail.
         noteResets(subject)
+        logResets(subject)
     }
 
     /// Waits on the follower's account for the bytes it was refused; the grant is spent on the
@@ -2140,9 +2488,11 @@ actor HydrangeaNodeLanes {
         outboxes[OutboxKey(subject: subject, peer: peer)]?.pending ?? 0
     }
 
-    /// Whether `peer`'s outbox on `subject` would refuse its next frame: its window is full, or it
-    /// waits for budget.
+    /// Whether `peer`'s outbox on `subject` would refuse its next frame: its window is full, it
+    /// waits for budget, or its first reset waits for a slot (its admission refuses everything,
+    /// so a pump reads nothing for it: native bytes, transcript events or the trace tail).
     private func outboxSaturated(_ subject: LaneSubject, peer: String) -> Bool {
+        if isFirstResetWaiting(subject, peer: peer) { return true }
         guard let outbox = outboxes[OutboxKey(subject: subject, peer: peer)] else { return false }
         return outbox.pending >= Self.outboxWindow || outbox.waitingForBudget
     }
@@ -2355,6 +2705,9 @@ actor HydrangeaNodeLanes {
             served[subject]?.idleSince = environment.clock.now()
         }
         refreshTapWatch()
+        // Its first-reset slot (or place in the line) goes, and the next waiting lane starts.
+        dropFirstReset(subject, peer: peer)
+        advanceFirstResets(peer)
     }
 
     /// Tells every follower the stream is over, then drops it. What a follower's outbox still
@@ -2549,7 +2902,12 @@ actor HydrangeaNodeLanes {
         }
         await collectSetDownStaged()
         let connected = desired.isEmpty ? [] : await environment.connectedPeerIDs()
-        for subject in desired.keys.sorted(by: { Self.describe($0) < Self.describe($1) }) {
+        // Session lanes attach first: an owner gives a peer's cold attaches their first-reset
+        // slots in the order they come, and a standby's lane should not queue behind every root.
+        for subject in desired.keys.sorted(by: {
+            let (one, other) = (Self.isSession($0), Self.isSession($1))
+            return one != other ? one : Self.describe($0) < Self.describe($1)
+        }) {
             let wanted = desired[subject]!
             if followed[subject] == nil {
                 guard await open(subject, wanted) else { continue }
@@ -2593,10 +2951,27 @@ actor HydrangeaNodeLanes {
         }
     }
 
+    /// B9 W0: why `open` last returned false per subject, so each condition logs once and again
+    /// only when it changes (the follow tick runs every second).
+    private var cannotFollowLogged: [LaneSubject: String] = [:]
+
+    private func noteCannotFollow(_ subject: LaneSubject, _ why: String) async {
+        guard cannotFollowLogged[subject] != why else { return }
+        cannotFollowLogged[subject] = why
+        await logAfterQueued("lanes: cannot follow \(Self.describe(subject)): \(why)")
+    }
+
     private func open(_ subject: LaneSubject, _ wanted: Desired) async -> Bool {
-        guard let key = await environment.laneKey(wanted.projectUUID, nil),
-            followed[subject] == nil
-        else { return false }
+        guard let key = await environment.laneKey(wanted.projectUUID, nil) else {
+            guard followed[subject] == nil else { return false }
+            let generation = wanted.ownerGeneration.map { String($0) } ?? "unknown"
+            await noteCannotFollow(subject, "no lane key (generation \(generation))")
+            return false
+        }
+        guard followed[subject] == nil else { return false }
+        let openTask = HydrangeaActiveTasks.shared.begin(
+            "lane-replica-open \(Self.outboxLaneLabel(subject))")
+        defer { HydrangeaActiveTasks.shared.end(openTask) }
         let replica: LaneReplica
         var staged: (staging: HydrangeaStandbyStaging, generation: UInt64)?
         switch subject {
@@ -2613,7 +2988,10 @@ actor HydrangeaNodeLanes {
                 subject: subject, treeRoot: treeRoot, stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(journal: true))
         case .projectRoot(let uuid, let writer):
-            guard let tree = wanted.tree else { return false }
+            guard let tree = wanted.tree else {
+                await noteCannotFollow(subject, "no local project")
+                return false
+            }
             let stateRoot = environment.root.appendingPathComponent("roots")
                 .appendingPathComponent(Self.directoryName("\(uuid.uuidString)-\(writer)"))
             replica = LaneReplica(
@@ -2627,7 +3005,10 @@ actor HydrangeaNodeLanes {
             // guest write to a path the owner also changed is parked, never written over the
             // owner's version. Parked versions sit beside the lane's state, not in it: the state
             // goes with the lease, they stay.
-            guard let tree = wanted.tree else { return false }
+            guard let tree = wanted.tree else {
+                await noteCannotFollow(subject, "no local project")
+                return false
+            }
             let stateRoot = environment.root.appendingPathComponent("leases")
                 .appendingPathComponent(leaseID.uuidString)
             replica = LaneReplica(
@@ -2647,6 +3028,7 @@ actor HydrangeaNodeLanes {
         }
         replica.setOwnerGeneration(wanted.ownerGeneration)
         guard followed[subject] == nil else { return false }
+        cannotFollowLogged[subject] = nil
         followed[subject] = Followed(
             owner: wanted.owner, replica: replica, sealer: LaneSealer(key: key),
             projectUUID: wanted.projectUUID, ownerGeneration: wanted.ownerGeneration,
@@ -2758,10 +3140,13 @@ actor HydrangeaNodeLanes {
             }
             writeBackStampHeldSince[frame.subject] = nil
         }
+        let applyTask = HydrangeaActiveTasks.shared.begin(
+            "lane-apply \(Self.outboxLaneLabel(frame.subject))")
         let receipt = follow.replica.receive(frame, sealer: sealer) { accepted in
             guard streaming, let wanted = accepted.transcriptSeq else { return true }
             return heldNow >= wanted
         }
+        HydrangeaActiveTasks.shared.end(applyTask)
         if case .session = frame.subject, !leaseProvisional.isEmpty {
             settleGuestWritePreservation(follow.replica.treeRoot, touched: receipt.touched)
         }

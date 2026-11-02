@@ -22,6 +22,7 @@ struct HydrangeaNodeClientCapabilityTests {
         #expect(caps.canRestoreHydrangeaRetainedRootsV1, sourceLocation: sourceLocation)
         #expect(caps.canReceiveStepEvents, sourceLocation: sourceLocation)
         #expect(caps.canReceiveLiveViews, sourceLocation: sourceLocation)
+        #expect(caps.canReceiveByteStrings, sourceLocation: sourceLocation)
         #expect(caps.canHost, sourceLocation: sourceLocation)
         #expect(caps.canRunAgents, sourceLocation: sourceLocation)
         #expect(caps.canSyncRoster, sourceLocation: sourceLocation)
@@ -67,6 +68,7 @@ struct HydrangeaNodeClientCapabilityTests {
         let phone = WireClientCapabilities(mesh: 1)
         #expect(!phone.canOpenSealedV2)
         #expect(!phone.canRestoreHydrangeaRetainedRootsV1)
+        #expect(!phone.canReceiveByteStrings)
     }
 
     /// Enumerates every place a `SyncClient` (the only thing that sends a `Hello`) is constructed

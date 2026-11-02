@@ -152,6 +152,44 @@ struct OrchestraWorkerModelReservationTests {
         }
     }
 
+    // MARK: - The Settings provider pin
+
+    /// Settings › Agents › Providers ("Claude only" / "OpenAI only") holds for routed workers as it
+    /// does for new chats. Worker routing used to leave the pin out, so a Claude-only account with
+    /// Codex also signed in had workers land on GPT wherever a cell ranks it first (Quick fix from
+    /// Light up, Review at Light through Deep).
+    @Test func routedWorkersHonorTheProviderPinAcrossTheGrid() async throws {
+        let repo = try await GitTestRepo(controlled: true)
+        defer { repo.cleanup() }
+        let store = makeStore(repo: repo)
+        let project = try await addProject(store, repo)
+        let conductor = try await supervisor(store, project)
+        store.defaultOrchestraWorkerModel = OrchestrationMode.intelligentWorkerModel
+        store.setConnectedProvidersForTesting([.claudeCode, .codex])
+
+        func backends(pinned: BackendID?) throws -> Set<BackendID> {
+            store.intelligencePinnedProvider = pinned
+            var seen = Set<BackendID>()
+            for purpose in PromptPurpose.allCases {
+                for level in IntelligenceLevel.allCases {
+                    let selection = store.orchestraWorkerSelection(
+                        task: "subtask", prompt: "Do the work.", parent: conductor,
+                        fallbackEffort: OrchestrationMode.resolvedOrchestraEffort,
+                        intent: OrchestraTaskIntent(purpose: purpose, level: level))
+                    let model = try #require(selection.model)
+                    let backend = try #require(BackendID.forModel(model), "\(model) has no backend")
+                    seen.insert(backend == .codexExec ? .codex : backend)
+                }
+            }
+            return seen
+        }
+
+        // Unpinned, the grid genuinely spans both providers — otherwise the pinned checks prove nothing.
+        #expect(try backends(pinned: nil) == [.claudeCode, .codex])
+        #expect(try backends(pinned: .claudeCode) == [.claudeCode])
+        #expect(try backends(pinned: .codex) == [.codex])
+    }
+
     // MARK: - Scoped to Orchestra
 
     /// `runBlockingWorker` shares this selection, so the same code decides an ordinary chat's

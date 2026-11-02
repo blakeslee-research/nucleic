@@ -2576,6 +2576,11 @@ public final class HydrangeaService {
         try? await lockLedger.fold(projectUUID: projectUUID)
     }
 
+    /// The one refusal ledger every fence `makeLockFence` builds logs through. A fence is built
+    /// per check (`lockFenceSatisfied`), so a ledger per fence logged a release that stays refused
+    /// on every lock snapshot.
+    private let lockFenceRefusals = HydrangeaFenceRefusalLedger()
+
     /// Build the §17.4 observation fence for `HydrangeaLockManager.setFenceCheck`. `repoPath`
     /// resolves a project's local clone root (nil ⇒ store-level check only).
     public func makeLockFence(
@@ -2583,7 +2588,7 @@ public final class HydrangeaService {
     ) -> HydrangeaLockFence {
         HydrangeaLockFence(
             git: git, store: store, keyProvider: { [custody] in custody.key(for: $0) },
-            repoPath: repoPath)
+            repoPath: repoPath, refusals: lockFenceRefusals)
     }
 
     /// §6.6 `originSafeSHA` for a session chain: the fork base when origin provably has it,

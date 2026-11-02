@@ -390,19 +390,31 @@ extension HydrangeaNode {
 
     func stopDurabilityProducer() async {
         // Everything this shutdown stops is taken in its first turn, before anything awaits: the
-        // epoch, the ingress, the producer and the announcement pump. A start that lands during
-        // the awaits below (a restart overlapping a parked shutdown) gets a producer and pump of
-        // its own, and this shutdown never touches them.
+        // epoch, the ingress, the producer, the announcement pump and the detached GC run. A start
+        // that lands during the awaits below (a restart overlapping a parked shutdown) gets a
+        // producer and pump of its own, and this shutdown never touches them.
         activeDurabilityProducerGenerationID = nil
         durabilityAnnouncementIngress.invalidate()
         let producer = durabilityProducerTask
         durabilityProducerTask = nil
         let pump = durabilityAnnouncementPumpTask
         durabilityAnnouncementPumpTask = nil
+        // Read but left in place: the run clears its own handle as it ends, which is what stops a
+        // start overlapping this shutdown from launching a second run beside it. A turn the newer
+        // producer asks for meanwhile is recorded with its epoch, and the run hands it over to a
+        // run of that producer's own as it ends.
+        let garbageCollection = garbageCollectionState.task
         await durabilityRuntimeBox.beginStoppingProduction()
 
         producer?.cancel()
         await producer?.value
+        // Waited for as the producer pass used to wait for it inline. The run never waits on this
+        // shutdown — it awaits the store, the runtime and the trace root, and re-checks the epoch
+        // cleared above between its steps — so this ends with the step in flight, which the
+        // cancel cuts short: a store pass stops at its next warm-phase yield, keeping what it
+        // read. Not left to the drain below: the trace root's pass is no producing operation.
+        garbageCollection?.cancel()
+        await garbageCollection?.value
         await durabilityRuntimeBox.drainProducingOperations()
 
         pump?.cancel()
@@ -423,6 +435,9 @@ extension HydrangeaNode {
         guard activeDurabilityProducerGenerationID == epoch,
               serverDependencies.ownerDeviceIDProvider.isResolved()
         else { return }
+        // Memory attribution: a footprint peak during the pass names it (`HydrangeaActiveTasks`).
+        let passTask = HydrangeaActiveTasks.shared.begin("durability-pass")
+        defer { HydrangeaActiveTasks.shared.end(passTask) }
         // An active transfer whose project this device cannot name closes the whole pass. The
         // fence can only protect a project it can name, so an unattributable move means every
         // project is potentially the one being mutated — unknown is not permission to capture.
@@ -518,7 +533,50 @@ extension HydrangeaNode {
             replicationGenerationID: currentReplicationGeneration?.generationID,
             lastTickAt: now,
             lastError: nil)
-        await runGarbageCollectionIfDue(epoch: epoch)
+        scheduleGarbageCollection(epoch: epoch)
+    }
+
+    /// Hands this pass's GC turn to the detached run instead of awaiting it here. A pass over a
+    /// large project is tens of seconds of store work, and awaited at the end of the producer pass
+    /// it held the next capture back to ~30 s on 1027. The run is node-wide and single: a pass that
+    /// ends while it is still going asks it for one more turn rather than starting a second, so the
+    /// producer never has two GC passes in flight. It is not the only way into the collector: a
+    /// manual "Clean Up" (`collectGarbageNow`) runs outside it and can overlap one of its turns.
+    /// The store turns a second pass over the same project away as `skippedBusy`, but two
+    /// projects' passes, and their graphs, can then be in flight together.
+    private func scheduleGarbageCollection(epoch: UInt64) {
+        guard activeDurabilityProducerGenerationID == epoch else { return }
+        guard garbageCollectionState.task == nil else {
+            // With the asking epoch: a run still finishing for a stopped producer must not take
+            // this as its own turn, nor drop it.
+            garbageCollectionState.rerunEpoch = epoch
+            return
+        }
+        garbageCollectionState.task = Task { [weak self] in
+            await self?.runGarbageCollectionTurns(epoch: epoch)
+        }
+    }
+
+    /// The detached run: one GC turn, then one more for each producer pass that ended meanwhile,
+    /// while its producer generation is current. The last rerun check and the cleared handle share
+    /// one turn of this actor, so a pass either finds the run still taking requests or finds none
+    /// and starts one. A request from a newer producer — one started while a stop waited on this
+    /// run — is handed to a run of that producer's own as this one ends, rather than dropped with
+    /// the turn it asked for left to that producer's next pass.
+    private func runGarbageCollectionTurns(epoch: UInt64) async {
+        // Memory attribution, as inside the producer pass it ran in before: a footprint peak
+        // during the eviction pass, the inventory or the trace root's pass names the run.
+        let runTask = HydrangeaActiveTasks.shared.begin("durability-gc")
+        defer { HydrangeaActiveTasks.shared.end(runTask) }
+        repeat {
+            garbageCollectionState.rerunEpoch = nil
+            await runGarbageCollectionIfDue(epoch: epoch)
+        } while garbageCollectionState.rerunEpoch == epoch && !Task.isCancelled
+            && activeDurabilityProducerGenerationID == epoch
+        let handOff = garbageCollectionState.rerunEpoch
+        garbageCollectionState.rerunEpoch = nil
+        garbageCollectionState.task = nil
+        if let handOff, handOff != epoch { scheduleGarbageCollection(epoch: handOff) }
     }
 
     private func runGarbageCollectionIfDue(epoch: UInt64) async {
@@ -564,7 +622,8 @@ extension HydrangeaNode {
         }.filter { row in
                 guard let lastAttempt = garbageCollectionState.lastAttemptByProject[row.projectUUID]
                 else { return true }
-                return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionInterval
+                return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionRetryDelay(
+                    busySkips: garbageCollectionState.busySkipsByProject[row.projectUUID, default: 0])
             }
         let due: HydrangeaRetentionProjectInventory?
         if let cursor = garbageCollectionState.lastConsideredProjectUUID {
@@ -589,18 +648,31 @@ extension HydrangeaNode {
         guard let run else { return }
         let report = run.report
         let authorization = run.authorization
-        // The trace root collects over its own heads (C3 §3.2), on the same cadence.
-        if let trace = durabilityRuntimeBox.traceReplication.current {
+        // The trace root collects over its own heads (C3 §3.2), on the same cadence: after every
+        // main pass that had the project's key, busy or not — the trace root's store is not the
+        // one the main pass found busy, and following only passes that ran starved a project whose
+        // main store is never idle, its trace orphans growing — and only over a project the trace
+        // root holds anything of. On 1027 a no-op trace pass (`completed manifests=0`) followed
+        // every main one. Not begun for a run a stopping producer has cancelled.
+        if report.outcome != .skippedKeyMissing, !Task.isCancelled,
+           let trace = durabilityRuntimeBox.traceReplication.current,
+           await !trace.store.shards.usage(project: due.projectUUID).isEmpty
+        {
             _ = await trace.collectGarbage(
                 projectUUID: due.projectUUID, mode: serverDependencies.garbageCollectionMode,
                 now: now)
         }
-        // Advance even for `skippedBusy`: the project remains due and will be retried after the
-        // cursor gives every other due project one turn, rather than starving higher UUIDs.
+        // The cursor advances whatever the outcome, so a project skipped busy again and again
+        // cannot starve the higher UUIDs. A busy skip is an attempt too: it backs the project off
+        // for 1, 2, 4 and 8 minutes, then 15 (`garbageCollectionRetryDelay(busySkips:)`), and any
+        // other outcome returns it to the hourly interval.
         garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
         garbageCollectionState.reportsByProject[due.projectUUID] = report
-        if report.outcome != .skippedBusy {
-            garbageCollectionState.lastAttemptByProject[due.projectUUID] = now
+        garbageCollectionState.lastAttemptByProject[due.projectUUID] = now
+        if report.outcome == .skippedBusy {
+            garbageCollectionState.busySkipsByProject[due.projectUUID, default: 0] += 1
+        } else {
+            garbageCollectionState.busySkipsByProject[due.projectUUID] = nil
         }
         if report.outcome == .completed || report.outcome == .reportOnly {
             garbageCollectionState.diagnosticLastCompletedAt = report.completedAt
@@ -612,12 +684,15 @@ extension HydrangeaNode {
             + report.quarantineFilesEligible
         let removedCount = report.manifestFilesRemoved + report.shardFilesRemoved
             + report.quarantineFilesRemoved
+        let retry = garbageCollectionState.busySkipsByProject[due.projectUUID].map {
+            "; retryInSeconds=\(Int(Self.garbageCollectionRetryDelay(busySkips: $0)))"
+        } ?? ""
         diagnosticsLog.append(
             subsystem: .garbageCollection,
             message: "garbage collection \(report.outcome.rawValue); "
                 + "project=\(report.projectUUID.uuidString); "
                 + "eligible=\(eligibleCount); removed=\(removedCount); "
-                + "failures=\(report.deletionFailures)",
+                + "failures=\(report.deletionFailures)" + retry,
             at: report.completedAt)
     }
 
@@ -760,6 +835,19 @@ extension HydrangeaNode {
             hash &*= 1_099_511_628_211
         }
         return TimeInterval(hash % garbageCollectionJitterWindow)
+    }
+
+    /// The longest a project skipped busy waits before it is tried again.
+    static let garbageCollectionBusyBackoffCap: TimeInterval = 15 * 60
+
+    /// How long after its last attempt a project is due again. A pass that was not turned away
+    /// busy waits out the hourly interval. After `busySkips` consecutive busy skips the wait is 1,
+    /// 2, 4 and 8 minutes, then 15: a project busy for a moment is collected soon after it, and one
+    /// that is never idle costs a warm phase every 15 minutes instead of one per 10 s producer
+    /// pass — on 1027, 514 s of passes in 1,199 s for a single project.
+    static func garbageCollectionRetryDelay(busySkips: Int) -> TimeInterval {
+        guard busySkips > 0 else { return garbageCollectionInterval }
+        return min(garbageCollectionBusyBackoffCap, 60 * TimeInterval(1 << min(busySkips - 1, 4)))
     }
 
     func receiveDurabilityAnnouncement(_ announcement: HydrangeaDurabilityAnnouncement) async {

@@ -76,6 +76,11 @@ actor ConnectionHandler {
     /// Whether the client applies `unchangedProjects` (`canDigestHydrangeaHeads`). False ⇒ its
     /// `projectDigests` are ignored and every project's heads are sent.
     private var clientDigestsHydrangeaHeads = false
+    /// Whether the client decodes a byte string where it expects `Data` (`canReceiveByteStrings`).
+    /// True ⇒ every frame to it is sealed with `CBOREncoder.Options.dataAsByteString`, about half
+    /// the bytes for lane ops and shard blobs; false ⇒ `Data`'s integer array, which an older
+    /// decoder requires.
+    private var clientReceivesByteStrings = false
     private var appEventTask: Task<Void, Never>?
     /// This connection's live-view scheduler (docs/REMOTE_LIVE_VIEWS.md §4). Created at hello only
     /// when we advertise `canServeLiveViews` and the client advertised `canReceiveLiveViews`; nil
@@ -482,6 +487,7 @@ actor ConnectionHandler {
         self.clientPagesHydrangeaRetentionRoots =
             hello.clientCaps?.canPageHydrangeaRetentionRoots ?? false
         self.clientDigestsHydrangeaHeads = hello.clientCaps?.canDigestHydrangeaHeads ?? false
+        self.clientReceivesByteStrings = hello.clientCaps?.canReceiveByteStrings ?? false
         // Offered AFM execution (HYDRANGEA_RUNNER §5): remember the worker profile so
         // `SyncHost.register` can enroll this device in the mesh intelligence queue.
         if hello.clientCaps?.canProvideIntelligence == true {
@@ -2456,6 +2462,7 @@ actor ConnectionHandler {
         do {
             frame = try session.seal(
                 outboundMessage(msg), wireDialect: wireDialect,
+                encoderOptions: clientReceivesByteStrings ? .dataAsByteString : [],
                 maxFrameSize: WireFraming.maxFrameSize)
         } catch let refused as WireFraming.OutboundFrameTooLarge {
             let named = WireFraming.OutboundFrameTooLarge(
@@ -2522,7 +2529,10 @@ actor ConnectionHandler {
     nonisolated var outboundBacklogBytes: Int? { connection.outboundBacklogBytes }
 
     /// The bulk streams' gate (lane frames, transcript fetches): returns at once while the
-    /// backlog is under the high-water mark, else parks until it is back at the low-water mark.
+    /// backlog is under the high-water mark, else parks until it is back at the low-water mark,
+    /// then resumes one stream per release and one more after each backlog sample that finds it
+    /// still under the high-water mark (`resumeNextCapacityWaiter`), or on the backlog watch's
+    /// next tick when nothing else woke one since its last.
     /// False once the connection is closing, and the caller stops streaming. The shard fetch's
     /// ack window plays this part for shards, so they do not come through here.
     func waitForOutboundCapacity() async -> Bool {
@@ -2543,8 +2553,12 @@ actor ConnectionHandler {
     /// One backlog sample, after a send or on the watch's tick: tracks progress, engages or
     /// releases the bulk streams' pause, and closes a connection that is past the limit and
     /// stuck, past the hard ceiling, or paused with nothing written for `bulkNoProgressDeadline`.
-    private func noteBacklog(_ backlog: Int) {
+    /// `wakesNext`: a sample taken after a send (or by a stream asking for capacity) may wake the
+    /// next parked stream; the watch's own sample wakes one only on the release itself (its tick
+    /// wakes one more when nothing did since the last tick: `backlogWatchTick`).
+    private func noteBacklog(_ backlog: Int, wakesNext: Bool = true) {
         guard !closed, !shedForBacklog else { return }
+        var wakeOne = wakesNext
         let written = lastBacklogSample + bytesSentSinceSample - backlog
         lastBacklogSample = backlog
         bytesSentSinceSample = 0
@@ -2583,7 +2597,7 @@ actor ConnectionHandler {
             let line = "back-pressure released for \(logPeer): backlog \(backlog) bytes, "
                 + "held \(held)"
             backlogLog.info("\(line, privacy: .public)")
-            resumeCapacityWaiters(true)
+            wakeOne = true
         } else if bulkPaused {
             // Below the limit the stall rule above never fires, so a pause the transport stopped
             // draining (the peer went, its socket did not say so) held its streams, its backlog
@@ -2596,6 +2610,11 @@ actor ConnectionHandler {
                 return
             }
         }
+        // A release wakes one parked stream, and each later sample, taken after the woken stream
+        // sent, wakes the next while the backlog stays under the high-water mark: the streams
+        // resume as the backlog allows, not all at once (canary 1027: ~27 lanes of 5 MB bundles
+        // at once passed the soft limit by their sum).
+        if wakeOne, !bulkPaused, !capacityWaiters.isEmpty { resumeNextCapacityWaiter() }
         if backlog <= backlogWatchFloor {
             queuedBytesByKind.removeAll()
         } else {
@@ -2603,8 +2622,9 @@ actor ConnectionHandler {
         }
     }
 
-    /// Samples the channel while the backlog is up: nothing else wakes a paused stream when the
-    /// transport drains, or notices a stuck link once nothing more is sent.
+    /// Samples the channel while the backlog is up, and while a bulk stream is parked: nothing
+    /// else wakes a paused stream when the transport drains, notices a stuck link once nothing
+    /// more is sent, or wakes the next stream after a woken one that never sends.
     private func startBacklogWatch() {
         guard backlogWatchTask == nil else { return }
         backlogWatchTask = Task { [weak self] in
@@ -2621,8 +2641,17 @@ actor ConnectionHandler {
             backlogWatchTask = nil
             return false
         }
-        noteBacklog(backlog)
-        guard !closed, !shedForBacklog, backlog > backlogWatchFloor || bulkPaused else {
+        noteBacklog(backlog, wakesNext: false)
+        guard !closed, !shedForBacklog else {
+            backlogWatchTask = nil
+            return false
+        }
+        // A woken stream that never sends (its heads page was cancelled, its frame refused for
+        // size) takes no sample to wake the next: while the backlog is under the high-water mark,
+        // a tick with nothing woken since the last one wakes it.
+        if !bulkPaused, !capacityWokeSinceTick { resumeNextCapacityWaiter() }
+        capacityWokeSinceTick = false
+        guard backlog > backlogWatchFloor || bulkPaused || !capacityWaiters.isEmpty else {
             backlogWatchTask = nil
             return false
         }
@@ -2633,6 +2662,18 @@ actor ConnectionHandler {
         let waiters = capacityWaiters
         capacityWaiters.removeAll()
         for waiter in waiters { waiter.resume(returning: value) }
+    }
+
+    /// A parked bulk stream was woken since the backlog watch's last tick, which then wakes none.
+    private var capacityWokeSinceTick = false
+
+    /// Wakes the longest-parked bulk stream. The next one wakes on a later backlog sample (the
+    /// woken stream's own send takes one) or the watch's next tick, so the backlog is read again
+    /// before each wake.
+    private func resumeNextCapacityWaiter() {
+        guard !capacityWaiters.isEmpty else { return }
+        capacityWokeSinceTick = true
+        capacityWaiters.removeFirst().resume(returning: true)
     }
 
     /// The last resort: nothing after this is sealed or queued, and the close drops what is

@@ -125,14 +125,21 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// except in a project that opts out of resuscitation (decision 5's per-project opt-out).
     public func standbySessions() async -> [HydrangeaStandbySession] {
         let local = localProjectIDsByUUID()
-        return await hydrangeaCapturableSessionInputs().compactMap { input in
-            guard let projectID = local[input.project.uuid],
-                !projectOptsOutOfResuscitation(projectID)
-            else { return nil }
+        var optedOut: [SessionID] = []
+        let sessions = await hydrangeaCapturableSessionInputs().compactMap {
+            input -> HydrangeaStandbySession? in
+            guard let projectID = local[input.project.uuid] else { return nil }
+            guard !projectOptsOutOfResuscitation(projectID) else {
+                optedOut.append(SessionID(rawValue: input.sessionID))
+                return nil
+            }
             return HydrangeaStandbySession(
                 sessionID: SessionID(rawValue: input.sessionID), projectID: projectID.rawValue,
                 projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration)
         }
+        // B9 W0: the node logs each reason once per change.
+        for id in optedOut { await hydrangeaNode?.noteSessionNotServed(id, reason: "project opted out") }
+        return sessions
     }
 
     /// The node's election moved these chats' standbys: republish their rows, so the new standby
@@ -212,7 +219,7 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// sessions durability captures, so a moving, archived or finished chat streams nothing. The
     /// standby is the one this Mac stamps on the session's summary.
     public func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
-        guard let input = await hydrangeaCapturableSessionInputs()
+        guard let input = await hydrangeaCapturableSessionInputs(noteServing: false)
             .first(where: { $0.sessionID == id.rawValue })
         else { return nil }
         let optedOut = localProjectIDsByUUID()[input.project.uuid]

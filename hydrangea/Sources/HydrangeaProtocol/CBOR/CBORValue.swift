@@ -239,10 +239,14 @@ extension CBORValue {
     }
 }
 
-/// Bytes that `CBOREncoder` writes as a CBOR byte string (major 2) rather than `Data`'s default
-/// `Codable` form, an array of integers that costs up to two bytes per byte. Opt-in per field,
-/// because the default form is wire contract for every existing `Data` field. Other coders see
-/// plain `Data` — base64 under `JSONEncoder`. Decoding also accepts the integer-array form.
+/// Bytes that `CBOREncoder` always writes as a CBOR byte string (major 2) rather than `Data`'s
+/// default `Codable` form, an array of integers that costs up to two bytes per byte. Opt-in per
+/// field, because the default form is wire contract for every existing `Data` field. The other
+/// opt-in is per encoder: `CBOREncoder.Options.dataAsByteString` writes a `Data` passed through a
+/// generic `encode` this way (one forwarded with `data.encode(to:)` or `superEncoder` stays an
+/// integer array), toward a peer that advertised `WireClientCapabilities.canReceiveByteStrings`.
+/// Other coders see
+/// plain `Data` — base64 under `JSONEncoder`. `CBORDecoder` reads both forms into either type.
 public struct CBORByteString: Sendable, Codable, Equatable {
     public let data: Data
 

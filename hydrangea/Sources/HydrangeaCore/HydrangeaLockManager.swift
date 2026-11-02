@@ -353,7 +353,7 @@ public actor HydrangeaLockManager {
             }
             emitLockEvent(session, .released(keys.map(\.path).sorted()))
         } else {
-            lockLog.notice("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) held-nothing")
+            lockLog.debug("LOCKTRACE releaseAll session=\(session.rawValue, privacy: .public) held-nothing")
         }
         for (d, q) in queues {
             guard q.contains(where: { $0.session == session }) else { continue }

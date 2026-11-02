@@ -506,6 +506,19 @@ public actor ClaudeCredentialBroker {
         return Self.generation(of: material.refreshToken)
     }
 
+    /// The generation (``generation(of:)``) of the stored subscription login, read as it stands:
+    /// no refresh, no network call, no wait on the operation gate, and no latch released. nil when
+    /// there is no valid login with refresh metadata. A different value means the credential was
+    /// replaced — rotated, mirrored in from another member, or signed in again — which is all a
+    /// caller holding off a rejected credential needs to know.
+    public func storedCredentialGeneration() -> String? {
+        guard let credential = store.read(),
+              ClaudeLoginKeychain.isValidLogin(credential),
+              let material = Self.refreshMaterial(from: credential)
+        else { return nil }
+        return Self.generation(of: material.refreshToken)
+    }
+
     /// Drop a login-required report made for a different generation than the stored one: the
     /// credential it described has been replaced, so its "sign in" no longer applies. A report that
     /// named no generation is superseded by any credential that has one.

@@ -91,6 +91,10 @@ public actor ContainerWorkspaceManager {
     nonisolated static let emergencyEvidenceWindow: TimeInterval = 30
     nonisolated static let emergencyStopRequestDeadline: Duration = .seconds(15)
     nonisolated static let emergencyStopCompletionDeadline: Duration = .seconds(5)
+    /// How long a removal may run through the engine's graceful stop before the hard stop takes over
+    /// (see ``removeBounded(_:)``). A healthy stop returns in well under a second; this only has to
+    /// outlast a busy guest flushing, not a wedged one.
+    nonisolated static let removalDeadlineSeconds: TimeInterval = 20
     nonisolated static let automaticReplacementLimit = 2
     nonisolated static let automaticReplacementWindow: TimeInterval = 10 * 60
 
@@ -163,6 +167,9 @@ public actor ContainerWorkspaceManager {
 
     /// Where the health lines (activity leases, the emergency-replacement quorum) go.
     private let log: WorkspaceLog
+
+    /// ``removalDeadlineSeconds``, per instance so a test can shorten it.
+    private let removalDeadline: TimeInterval
 
     /// Where the engine keeps its clones, caches and image store — nil for an engine with no local
     /// store. Exposed so the manual reclamation pass can report the bytes it actually freed.
@@ -272,7 +279,8 @@ public actor ContainerWorkspaceManager {
         provisioner: (any WorkspaceProvisioner)? = nil,
         gate: (any ContainerGateAttachment)? = nil,
         spawnTimeouts: (any ContainerSpawnTimeoutSource)? = nil,
-        log: WorkspaceLog = .silent
+        log: WorkspaceLog = .silent,
+        removalDeadline: TimeInterval? = nil
     ) {
         self.engine = engine
         self.naming = naming
@@ -282,6 +290,7 @@ public actor ContainerWorkspaceManager {
         self.gate = gate
         self.spawnTimeouts = spawnTimeouts
         self.log = log
+        self.removalDeadline = removalDeadline ?? Self.removalDeadlineSeconds
     }
 
     // MARK: - Randomized physical names
@@ -740,7 +749,7 @@ public actor ContainerWorkspaceManager {
         active[name] = nil
         idleTimeouts[name] = nil
         lastActivity[name] = nil
-        let removed = await engine.remove(name: physical(name))
+        let removed = await removeBounded(name)
         physicalNames[name] = nil
         agentContainerSpecs[name] = nil
         readySteps[name] = nil
@@ -752,6 +761,75 @@ public actor ContainerWorkspaceManager {
         active[name] = remaining
         lastActivity[name] = Date()
         if remaining == 0 { armIdleTimer(name) }
+    }
+
+    /// ``ContainerWorkspaceEngine/remove(name:)`` that cannot outwait a wedged guest. The engine's
+    /// graceful stop speaks to the guest and queues behind the container's own state gate, so a VM
+    /// that stopped answering (a runaway build, memory pressure) can hold it forever, and every
+    /// caller here — archive, delete, sandbox-off, shared-box teardown — then hangs with it. Past
+    /// ``removalDeadline`` the hard-stop lane the recovery quorum uses takes over: request the VM
+    /// stop, give it a moment, then retire the generation by force and remove again, which by then
+    /// has nothing live to stop. An engine with no lane cannot be forced, so the wait is abandoned
+    /// and the container reported as not removed — the callers already surface that as a warning.
+    @discardableResult
+    private func removeBounded(_ logicalName: String) async -> Bool {
+        let physicalName = physical(logicalName)
+        let engine = self.engine
+        if let removed = await Self.value(
+            within: removalDeadline, { await engine.remove(name: physicalName) })
+        {
+            return removed
+        }
+        guard let lane = emergencyLane,
+            let generation = lane.emergencyGeneration(name: physicalName)
+        else {
+            log.fault(
+                "remove deadline container=\(physicalName, privacy: .public) seconds=\(removalDeadline, privacy: .public) action=abandon_no_emergency_lane")
+            return false
+        }
+        log.fault(
+            "remove deadline container=\(physicalName, privacy: .public) generation=\(generation.generation, privacy: .public) seconds=\(removalDeadline, privacy: .public) action=emergency_stop")
+        let requested = lane.requestEmergencyStop(name: physicalName, generation: generation)
+        let stopped: Bool
+        if requested {
+            stopped = await lane.waitForEmergencyStop(
+                name: physicalName, generation: generation,
+                deadline: ContinuousClock.now.advanced(by: Self.emergencyStopCompletionDeadline))
+        } else {
+            stopped = false
+        }
+        let retired = await Self.value(within: removalDeadline, {
+            await lane.retireEmergencyGeneration(
+                name: physicalName, generation: generation, force: !stopped)
+        })
+        log.notice(
+            "remove emergency_stop container=\(physicalName, privacy: .public) requested=\(requested, privacy: .public) stopped=\(stopped, privacy: .public) retired=\(retired == true, privacy: .public)")
+        // The abandoned graceful remove may still finish on its own; this one finds the generation
+        // gone, so it only has the clone left to delete.
+        return await Self.value(
+            within: removalDeadline, { await engine.remove(name: physicalName) }) ?? false
+    }
+
+    /// `operation`'s value, or nil once `seconds` pass. Unlike a task group, which waits for its
+    /// children, this releases the caller at the deadline even if the operation never returns (the
+    /// wedged guest call is not cancellable); the operation is left to finish or leak on its own.
+    private static func value<T: Sendable>(
+        within seconds: TimeInterval, _ operation: @escaping @Sendable () async -> T
+    ) async -> T? {
+        let gate = DeadlineGate()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+            let timer = Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                if gate.claim() { continuation.resume(returning: nil) }
+            }
+            Task {
+                let value = await operation()
+                if gate.claim() {
+                    timer.cancel()
+                    continuation.resume(returning: value)
+                }
+            }
+        }
     }
 
     /// Stop and remove the session's container **and every throwaway box it created**. When
@@ -773,7 +851,7 @@ public actor ContainerWorkspaceManager {
         active[name] = nil
         idleTimeouts[name] = nil
         lastActivity[name] = nil
-        let removed = await engine.remove(name: physical(name))
+        let removed = await removeBounded(name)
         physicalNames[name] = nil
         readySteps[name] = nil
         // Snapshot before removing: `removeAgentContainer` mutates `physicalNames`.
@@ -797,7 +875,7 @@ public actor ContainerWorkspaceManager {
             cancelIdleTimer(name)
             active[name] = nil
             idleTimeouts[name] = nil
-            await engine.remove(name: physical(name))
+            await removeBounded(name)
             physicalNames[name] = nil  // next creation re-randomizes
             readySteps[name] = nil
             await delegate?.sharedWorkspaceRemoved(name)  // the app releases the container-scoped approval server + socket
@@ -1543,5 +1621,18 @@ public actor ContainerWorkspaceManager {
         await runExclusiveLifecycle(name) {
             await engine.stop(name: phys)  // keep the mapping — idle-restart reuses the clone
         }
+    }
+}
+
+/// One-shot guard for ``ContainerWorkspaceManager/value(within:_:)``: whichever of the operation and
+/// the timer claims first resumes the continuation; the other is dropped.
+private final class DeadlineGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }

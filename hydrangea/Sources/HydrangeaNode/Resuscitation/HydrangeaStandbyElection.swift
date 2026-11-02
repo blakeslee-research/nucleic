@@ -163,6 +163,25 @@ public enum HydrangeaStandbyElection {
         return ranked.first.map { Choice(deviceID: $0.deviceID, reason: .ranked) }
     }
 
+    /// Every peer's misses for `session` (B9 W0), keyed by device ID, under the same filters
+    /// `elect` applies. Empty when `peers` is empty. Diagnostic only: it never changes who is
+    /// elected.
+    public static func peerMisses(
+        session: HydrangeaStandbySession, ownerDeviceID: String, ownerPresence: RunnerPresence?,
+        peers: [Peer], setAside: Set<String> = []
+    ) -> [String: [Miss]] {
+        let ownerProject = ownerPresence?.projects.first {
+            $0.projectID.rawValue == session.projectID
+        }
+        var result: [String: [Miss]] = [:]
+        for peer in peers {
+            result[peer.deviceID] = misses(
+                peer, session: session, ownerDeviceID: ownerDeviceID,
+                ownerProject: ownerProject, setAside: setAside)
+        }
+        return result
+    }
+
     /// Every hard filter `peer` fails for `session`, in a fixed order.
     public static func misses(
         _ peer: Peer, session: HydrangeaStandbySession, ownerDeviceID: String,

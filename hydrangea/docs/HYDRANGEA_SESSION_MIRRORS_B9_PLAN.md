@@ -1,6 +1,6 @@
 # B9: Session worktree mirrors on every holding Mac
 
-Status: PLANNED, 2026-11-01 (revised after review). Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `4255302d2`; nothing
+Status: PLANNED, 2026-11-01 (revised after review); W0 LANDED 2026-11-02 (`748c70cbb`). Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `4255302d2`; nothing
 built. Tracker note: the tracker's B9 row is currently "Drills for B2–B8" (`PLAN:529`, `:940`, `:2065`); see decision 10.
 
 Every Mac holding a project keeps a live, read-only mirror of every live session worktree of that project at the session's real
@@ -281,6 +281,10 @@ checkouts are untouched, and there is no write-back, no new wire kind and no new
 - **Chunk cache.** Only a project's first mirror on a Mac moves ~92 MiB: a reset fetches only chunks the cache lacks. Each later
   session of that project moves the listing plus its own edits (~2 MiB) while the 1 GiB cache holds the project. A cold start of
   30 sessions over AWDL is ~150 MiB (~1 min) unseeded, ~60 MiB (~25 s) seeded.
+  The 1027 soak measured the real cost of 25 cold session lanes at ~0.75-1.2 GB per reconnect, because chunk dedupe is per
+  follower per lane (each lane names the same chunks before any arrive) and bulk Data rode as integer arrays (1.9x; fixed in
+  `46bbf8fb5`). The ~150 MiB figure holds only after W2's cross-lane dedupe and seeded first reset, which are therefore
+  prerequisites for default-on.
 - **Caps** (proposed defaults; node configuration, omitted while default, like `HydrangeaStandbyElection.swift:8-50`). Follower: ≤
   32 mirror lanes, most recently updated first; none new below max(10 GiB, 5 %) free on the volume holding the worktree base
   (`HostDiskProbe` checks the data volume against max(2 GiB, 1 %), `HostDiskProbe.swift:3-22`); under strain (Low Power Mode,

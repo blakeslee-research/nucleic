@@ -50,6 +50,27 @@ struct LaneChunkLedger: Sendable {
     }
 }
 
+/// Why a publisher began a reset of a follower (diagnostics; nothing on the wire).
+public enum LaneResetReason: String, Sendable, Equatable {
+    /// The attach carried no cursor.
+    case firstAttach = "first-attach"
+    /// The attach's cursor is another epoch's, or fell out of what the ring replays.
+    case staleCursor = "stale-cursor"
+    /// A chunk a follower named missing exists nowhere any more.
+    case missingChunks = "missing-chunks"
+    /// A parked follower fell behind what the ring can replay.
+    case budget
+}
+
+/// A reset whose first part went out to one follower: its listing's part count and estimated
+/// plaintext bytes.
+public struct LaneResetEvent: Sendable, Equatable {
+    public var peer: String
+    public var reason: LaneResetReason
+    public var parts: Int
+    public var bytes: Int
+}
+
 /// The owner side of one lane (B5 §3.2, §3.5): the capturer's shadow, the op ring, and every
 /// attached follower's position. Pure over what it is handed: the node supplies listings, acks
 /// and the clock, and sends the frames this returns, in order, on each follower's connection.
@@ -127,6 +148,8 @@ public struct LanePublisher: Sendable {
         var parts: [[String: LaneEntry]]
         /// Each part's estimated plaintext size, for its admission.
         var sizes: [Int]
+        /// Why it began, for the event its first part records.
+        var reason: LaneResetReason
         var next = 0
     }
 
@@ -223,6 +246,11 @@ public struct LanePublisher: Sendable {
     public private(set) var log: LaneOpLog
     public private(set) var followers: [String: Follower] = [:]
     public private(set) var stats = LanePublisherStats()
+    /// Resets whose first part went out since `drainResetEvents`, oldest first; bounded, the
+    /// oldest dropped. One whose follower is held back (admission refuses its first part) is
+    /// recorded once it starts, not each time it begins again.
+    public private(set) var resetEvents: [LaneResetEvent] = []
+    static let maxResetEvents = 256
 
     public init(
         subject: LaneSubject, writerDeviceID: String, ownerGeneration: UInt64?,
@@ -317,7 +345,40 @@ public struct LanePublisher: Sendable {
             return frames.isEmpty ? [header(for: peer, now: now)] : frames
         }
         followers[peer] = follower
-        return reset(peer: peer, now: now, admit: admit)
+        return reset(
+            peer: peer, now: now, admit: admit,
+            reason: request.cursor == nil ? .firstAttach : .staleCursor)
+    }
+
+    /// Why `attach(request)` would reset the follower, or nil when it resumes from the cursor.
+    /// Mirrors `attach`'s decision; the node asks it before attaching to pace first resets.
+    public func attachResetReason(for request: LaneFollowRequest) -> LaneResetReason? {
+        guard let cursor = request.cursor else { return .firstAttach }
+        if log.canReplay(from: cursor), log.records(after: cursor.opSeq) != nil { return nil }
+        return .staleCursor
+    }
+
+    /// The bytes of the chunks `ids` name, for a log line: exact for what the ring holds, else
+    /// an even share of the owning entry's size. Reads no file.
+    public func missingChunkBytes(_ ids: [String]) -> Int {
+        var bytes = 0
+        var unknown = Set<String>()
+        for id in ids {
+            if let data = log.chunk(id) { bytes += data.count } else { unknown.insert(id) }
+        }
+        guard !unknown.isEmpty else { return bytes }
+        for entry in capturer.entries.values {
+            guard let chunks = entry.chunks, !chunks.isEmpty else { continue }
+            let share = Int(entry.size) / chunks.count
+            for id in chunks where unknown.contains(id) { bytes += share }
+        }
+        return bytes
+    }
+
+    /// The resets started (first part out) since the last call, oldest first.
+    public mutating func drainResetEvents() -> [LaneResetEvent] {
+        defer { resetEvents.removeAll() }
+        return resetEvents
     }
 
     public mutating func detach(peer: String) {
@@ -330,24 +391,35 @@ public struct LanePublisher: Sendable {
     /// An uncertain path goes without its chunk list (digest only), so the follower keeps the
     /// bytes it has rather than ask for ones the owner may not be able to read.
     public mutating func reset(
-        peer: String, now: Date, admit: Admission = { _, _ in true }
+        peer: String, now: Date, admit: Admission = { _, _ in true },
+        reason: LaneResetReason = .firstAttach
     ) -> [LaneFrame] {
         guard followers[peer] != nil else { return [] }
-        beginReset(peer)
+        beginReset(peer, reason: reason)
         return catchUp(peer: peer, now: now, admit: admit)
     }
 
-    private mutating func beginReset(_ peer: String) {
+    private mutating func beginReset(_ peer: String, reason: LaneResetReason) {
         stats.resets += 1
         followers[peer]?.sent.removeAll()
         followers[peer]?.missing.removeAll()
-        let pending = resetSnapshot()
+        let pending = resetSnapshot(reason: reason)
         followers[peer]?.resetOpSeq = pending.reset.opSeq
         followers[peer]?.pendingReset = pending
     }
 
+    /// A reset's first part went out: the event the node logs (`drainResetEvents`).
+    private mutating func noteResetStarted(_ peer: String, _ pending: PendingReset) {
+        resetEvents.append(LaneResetEvent(
+            peer: peer, reason: pending.reason, parts: pending.parts.count,
+            bytes: pending.sizes.reduce(0, +)))
+        if resetEvents.count > Self.maxResetEvents {
+            resetEvents.removeFirst(resetEvents.count - Self.maxResetEvents)
+        }
+    }
+
     /// The shadow's listing at the ring's tip, in parts.
-    private func resetSnapshot() -> PendingReset {
+    private func resetSnapshot(reason: LaneResetReason) -> PendingReset {
         var entries = capturer.entries
         for path in capturer.uncertain { entries[path]?.chunks = nil }
         let treeID = LaneEntry.treeID(entries)
@@ -369,7 +441,8 @@ public struct LanePublisher: Sendable {
             sizes[sizes.count - 1] += cost
         }
         return PendingReset(
-            reset: reset, treeID: treeID, base: capturer.base, parts: parts, sizes: sizes)
+            reset: reset, treeID: treeID, base: capturer.base, parts: parts, sizes: sizes,
+            reason: reason)
     }
 
     // MARK: - Publish
@@ -463,12 +536,15 @@ public struct LanePublisher: Sendable {
 
     /// One trace tail frame per standby that has something new, or whose vouch is due
     /// (`LaneTraceTail.delta`): `tail` is the producer's whole unsealed tail. A follower re-attached
-    /// starts from the tail's base again, since it may have missed frames.
+    /// starts from the tail's base again, since it may have missed frames. None for one whose
+    /// reset has not sent its first part, as with `keepalives`: a frame in an epoch it does not
+    /// hold would only make it attach again.
     public mutating func traceTailFrames(
         _ tail: HydrangeaTraceTail, now: Date
     ) -> [String: [LaneFrame]] {
         var out: [String: [LaneFrame]] = [:]
-        for peer in followers.keys.sorted() where followers[peer]?.role == .standby {
+        for peer in followers.keys.sorted()
+        where followers[peer]?.role == .standby && followers[peer]?.pendingReset?.next != 0 {
             guard let delta = LaneTraceTail.delta(
                 of: tail, after: followers[peer]?.traceTail, now: now),
                 let sealed = try? sealer.seal(delta),
@@ -618,23 +694,28 @@ public struct LanePublisher: Sendable {
     }
 
     /// The next part of `peer`'s pending reset. A reset none of whose parts went out yet starts
-    /// over from the tip, so the ops captured since need no replay.
+    /// over from the tip, so the ops captured since need no replay; admission is asked first, at
+    /// the size of the listing it holds, so a follower held back (a first reset waiting for its
+    /// slot) is not listed again on every capture. The first part out records the reset's event.
     private mutating func resetPart(_ peer: String, now: Date, admit: Admission) -> Step {
         guard var pending = followers[peer]?.pendingReset else { return .progressed }
-        if pending.next == 0, pending.reset.opSeq != log.lastOpSeq {
-            pending = resetSnapshot()
+        let index = pending.next
+        guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit) else {
+            return .stopped([])
+        }
+        if index == 0, pending.reset.opSeq != log.lastOpSeq {
+            pending = resetSnapshot(reason: pending.reason)
             followers[peer]?.resetOpSeq = pending.reset.opSeq
             followers[peer]?.pendingReset = pending
         }
-        let index = pending.next
         let last = index == pending.parts.count - 1
         let batch = LaneBatch(snapshot: LaneSnapshotPart(
             entries: pending.parts[index], base: pending.base, part: index, last: last,
             treeID: pending.treeID))
-        guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit),
-            let frame = frame(
-                for: peer, batch: batch, reset: index == 0 ? pending.reset : nil, now: now)
+        guard let frame = frame(
+            for: peer, batch: batch, reset: index == 0 ? pending.reset : nil, now: now)
         else { return .stopped([]) }
+        if index == 0 { noteResetStarted(peer, pending) }
         if last {
             followers[peer]?.pendingReset = nil
             followers[peer]?.producedOpSeq = pending.reset.opSeq
@@ -663,7 +744,7 @@ public struct LanePublisher: Sendable {
                     consumed += 1
                     continue
                 }
-                beginReset(peer)
+                beginReset(peer, reason: .missingChunks)
                 return .progressed
             }
             let cost = Self.chunkCost(id, data)
@@ -727,7 +808,7 @@ public struct LanePublisher: Sendable {
             guard let replay = log.records(after: produced) else {
                 // Fell behind what the ring replays: a reset, explicitly, not a hole.
                 stats.budgetResets += 1
-                beginReset(peer)
+                beginReset(peer, reason: .budget)
                 return .progressed
             }
             window = replay

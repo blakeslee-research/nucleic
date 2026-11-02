@@ -440,6 +440,14 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// heads, as today. Encoded only when `true`, so every existing `Hello` stays byte-identical.
     /// Omitted ⇒ `false`.
     public let canDigestHydrangeaHeads: Bool
+    /// Whether this client's `CBORDecoder` takes a CBOR byte string wherever it expects `Data`.
+    /// It gates the wire form, not a verb: a host seals every frame to a client that set it with
+    /// `CBOREncoder.Options.dataAsByteString`, so lane ops and shard blobs cost one byte per byte
+    /// instead of `Data`'s integer array (1.9× for sealed bytes). An older decoder fails the whole
+    /// frame on a byte string, hence truthful-or-false on the `canReceiveStepEvents` model: the
+    /// node/app overlay (`PeerClient.Config.clientCaps`) sets it. Encoded only when `true`, so
+    /// every existing `Hello` stays byte-identical. Omitted ⇒ `false`.
+    public let canReceiveByteStrings: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -462,7 +470,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canServeHydrangeaTrace: Bool = false,
         canPageHydrangeaHeads: Bool = false,
         canPageHydrangeaRetentionRoots: Bool = false,
-        canDigestHydrangeaHeads: Bool = false
+        canDigestHydrangeaHeads: Bool = false,
+        canReceiveByteStrings: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -488,6 +497,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canPageHydrangeaHeads = canPageHydrangeaHeads
         self.canPageHydrangeaRetentionRoots = canPageHydrangeaRetentionRoots
         self.canDigestHydrangeaHeads = canDigestHydrangeaHeads
+        self.canReceiveByteStrings = canReceiveByteStrings
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -511,6 +521,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canPageHydrangeaHeads
         case canPageHydrangeaRetentionRoots
         case canDigestHydrangeaHeads
+        case canReceiveByteStrings
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -557,6 +568,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canPageHydrangeaRetentionRoots) ?? false
         self.canDigestHydrangeaHeads =
             try c.decodeIfPresent(Bool.self, forKey: .canDigestHydrangeaHeads) ?? false
+        self.canReceiveByteStrings =
+            try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -602,6 +615,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canDigestHydrangeaHeads {
             try c.encode(true, forKey: .canDigestHydrangeaHeads)
+        }
+        if canReceiveByteStrings {
+            try c.encode(true, forKey: .canReceiveByteStrings)
         }
     }
 }

@@ -940,7 +940,7 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01.*
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1–W4 planned.*
 
 ```
 B9 Session worktree mirrors | L | planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
@@ -951,7 +951,7 @@ A mirror is a locked, detached, registered worktree at the final path; tree ops 
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
 Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
-Waves: W0 miss visibility 1 d, W1 core 7 d, W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d, W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
 Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
 ```
 
@@ -2044,7 +2044,7 @@ config, preference or project setting on one Mac reaches the other Mac and new s
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-01)
+## Hardening and incidents (2026-10-21 to 2026-11-02)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -2138,7 +2138,49 @@ path, and fixed the same-across-all set. The work is planned: **B9** (session wo
 adds the missing standby and mirror miss visibility) and **Track S** (shared state). Neither changes an
 existing item's status.
 
-Deferred from these waves:
+**2026-11-02 Canary 1027 soak, 1028 wave (`46bbf8fb5`, `bad8d7386`, `748c70cbb`).** What 1027 showed:
+the heads frames are gone after the 1026 wave. The nucleic project's durability GC (246,725 manifests)
+ended `skippedBusy` every ~30 s after 14-20 s of warming, because the app's lock-fold diagnostic takes the
+project activity lease (43% of wall time) and a `skippedBusy` never recorded an attempt. After every
+reconnect 155 lane frames over 1 MiB arrived in 64 s, ~0.75-1.2 GB per reconnect: ~25 lanes each replayed a
+listing plus the same ~11 MB chunk bundle, and the bulk-gate release woke every paused lane at once. Data
+went out as CBOR integer arrays at 1.906x. Atlas logged 17,922 fence-refusal lines in 8 h. Hang samples
+ran out after 3 per process. A Claude usage hold stayed stuck 30 min after a credential change. RSS above
+the footprint was reusable pages, not a defect. What landed:
+
+- `46bbf8fb5`: bulk Data rides the mesh as CBOR byte strings (major type 2) for peers that advertise
+  `canReceiveByteStrings`; the decoder accepts both forms, off is byte-identical (protocol-abi 541/541).
+- `bad8d7386`: the GC warm phase ignores activity leases, `skippedBusy` backs off 1, 2, 4, 8, 15 min, the GC
+  is one detached node-wide-serialized task off the producer turn; one fence-refusal ledger logs once per
+  change; hang samples are budgeted three per rolling hour; a Claude 401 hold lifts on a credential change.
+- `748c70cbb`: at most three concurrent first resets per peer with session lanes ahead of root lanes, the
+  bulk gate wakes one stream per release, and a session with no standby logs and shows why (B9 W0).
+
+Deferred from this wave:
+
+- Client-to-host byte strings (a host bit in `WireCapabilities`, `SyncClient.send`, `TransferChunk.data`,
+  `LiveViewInput.blob`). S.
+- Cross-lane in-flight chunk dedupe per peer and the seeded first reset (fold into B9 W2). M.
+- `sessionList` deltas behind a capability. M.
+- Dial strategy: do not count a session replaced by a better path as a failed dial, try the last working
+  path first, back off while the peer is absent. S-M.
+- Transcript tail sealing during long turns. M.
+- The stuck release seq 837 on octopus. M, investigate.
+- A tree-watch delivery check during the 1028 soak.
+- CBOR decoder hardening against out-of-range integers and huge lengths (`UInt8(exactly:)`, bounded counts). S.
+- A fence verdict cache keyed by local head version, once `HydrangeaNodeDiagnostics` exposes it. S.
+- A `.cancelled` GC reason distinct from `skippedBusy`. S.
+- The standby "no controller" reason from the app predicate. S.
+
+What to watch in the 1028 soak:
+
+- The nucleic GC lines end in `completed` or back off to at least 60 s apart.
+- Fewer than ~30 large lane frames per reconnect, with listings ~1.5 MB.
+- Atlas footprint rises by less than ~300 MB during a reconnect.
+- Launch footprint peaks name a task.
+- Fence refusal lines appear once per change.
+
+Deferred from the earlier waves:
 
 - The memory brief (`.build/scout/soak-memory.md`): `streamTranscript` holds the whole decoded
   history for a fetch and the durability GC decodes every manifest.

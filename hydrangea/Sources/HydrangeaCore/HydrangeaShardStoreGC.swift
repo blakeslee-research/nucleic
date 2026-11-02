@@ -541,12 +541,26 @@ struct HydrangeaManifestGraph: Sendable {
 
 // MARK: - Per-pass figures
 
+/// Why a pass found its project busy: the `busy=` field of the `gc pass` line, and `atEntry=` on
+/// the line of a pass turned away before it began.
+enum HydrangeaGCBusyReason: String, Sendable, Equatable {
+    /// The project's heads are retracted for an eviction: refused at the door, or the warm
+    /// phase stopped.
+    case evictionPending
+    /// A multi-call operation held the project when the synchronous phase was due to begin.
+    case activityLease
+    /// Another pass over the same project was already running.
+    case passInFlight
+}
+
 /// What one GC pass did, for the `gc pass` line and tests. Held per project until the next pass.
 struct HydrangeaGCPassStats: Sendable, Equatable {
     var projectUUID: UUID
     var outcome: HydrangeaGCOutcome
-    /// The pass stopped mid-warm because the project went busy; the producer retries it.
+    /// The pass stopped mid-warm because an eviction became pending; the producer retries it.
     var abortedBusy = false
+    /// Why the pass was `skippedBusy`, when it was.
+    var busy: HydrangeaGCBusyReason?
     var manifests = 0
     /// Manifests read and verified this pass (the rest the cache vouched for).
     var manifestsDecoded = 0
@@ -560,10 +574,12 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     var elapsedSeconds: Double = 0
 
     /// `gc pass: project=39E59D6F outcome=completed manifests=… decoded=… shards=… refs=…
-    /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`
+    /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`; a busy pass adds
+    /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped).
     var line: String {
         "gc pass: project=\(projectUUID.uuidString.prefix(8)) outcome=\(outcome.rawValue)"
             + (abortedBusy ? " abortedBusy=true" : "")
+            + (busy.map { " busy=\($0.rawValue)" } ?? "")
             + " manifests=\(manifests) decoded=\(manifestsDecoded) shards=\(shards)"
             + " refs=\(shardRefs) graphBytes=\(graphBytes) bytesFreed=\(bytesFreed)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
@@ -576,13 +592,18 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
 }
 
 /// The store's GC-side state: the per-project graph cache, the projects with a pass in flight,
-/// the last pass's figures, and the test seam for the warm phase.
+/// the last pass's figures, the reason a pass was last turned away at the door, and the test seam
+/// for the warm phase.
 struct HydrangeaManifestGraphCache {
     var graphs: [UUID: HydrangeaManifestGraph] = [:]
     var collecting: Set<UUID> = []
     var lastPass: [UUID: HydrangeaGCPassStats] = [:]
+    /// Per project, why its last pass was turned away before it began, until a pass gets through.
+    var entrySkips: [UUID: HydrangeaGCBusyReason] = [:]
+    /// Lines `noteEntrySkip` has logged. Test observability; never consulted by production logic.
+    private(set) var entrySkipLinesLogged = 0
     /// Called after each warm-phase yield with the project and the manifests decoded so far, before
-    /// the busy check. Tests use it to make a project busy mid-pass.
+    /// the pending-eviction check. Tests use it to make a project busy mid-pass.
     var warmYieldHook: (@Sendable (UUID, Int) async -> Void)?
     /// Cache hits between yields; a decoded manifest always yields.
     var warmYieldEvery = 256
@@ -594,12 +615,32 @@ struct HydrangeaManifestGraphCache {
     var pressureRelief: @Sendable (String) -> Void = { reason in
         _ = HydrangeaMallocPressureRelief.run(reason: reason)
     }
+
+    /// Logs a pass turned away before it began — `gc pass: project=39E59D6F outcome=skippedBusy
+    /// atEntry=evictionPending` — once per change of reason rather than once per attempt: a
+    /// project whose eviction is pending is asked about every time it comes due, and such a pass
+    /// used to leave no line at all.
+    mutating func noteEntrySkip(_ project: UUID, reason: HydrangeaGCBusyReason) {
+        guard entrySkips.updateValue(reason, forKey: project) != reason else { return }
+        entrySkipLinesLogged += 1
+        let line = "gc pass: project=\(project.uuidString.prefix(8)) outcome=skippedBusy"
+            + " atEntry=\(reason.rawValue)"
+        garbageCollectionLog.notice("\(line, privacy: .public)")
+    }
 }
 
 extension HydrangeaShardStore {
     /// The last GC pass's figures for `project`. Test and diagnostic observability.
     func garbageCollectionPassStats(project: UUID) -> HydrangeaGCPassStats? {
         manifestGraphCache.lastPass[project]
+    }
+
+    /// Why `project`'s last pass was turned away at the door (nil once one got through), and how
+    /// many such lines this store has logged. Test observability.
+    func garbageCollectionEntrySkip(
+        project: UUID
+    ) -> (reason: HydrangeaGCBusyReason?, linesLogged: Int) {
+        (manifestGraphCache.entrySkips[project], manifestGraphCache.entrySkipLinesLogged)
     }
 
     /// The cached graph for `project`, if any. Test observability.

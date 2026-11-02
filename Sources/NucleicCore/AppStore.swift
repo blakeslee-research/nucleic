@@ -18,6 +18,9 @@ import os
 /// App-local rather than exported from HydrangeaCore.
 private let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
 
+/// Session archive/teardown tracing, in its own Console.app category.
+private let archiveLog = Logger(subsystem: "com.nucleic", category: "archive")
+
 /// Mesh-cast tracing (publish drops, catch-up failures): Console.app category "cast" on Darwin,
 /// stderr elsewhere — the app's side of the SDK's single cast-log choke point.
 private func logCastError(_ message: @autoclosure () -> String) {
@@ -2023,6 +2026,63 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// `loginClaude()` clears the hold the moment they do, so this interval is only ever the
     /// backstop for a re-login we somehow didn't observe.
     nonisolated static let quotaUnauthorizedHold: TimeInterval = 1800
+    /// While an unauthorized hold stands, how often the poll loop looks at whether the credential
+    /// was replaced: a read of the stored credential's generation, never a refresh or any other
+    /// network call (see `releaseQuotaHoldIfCredentialChanged`).
+    nonisolated static let quotaHoldCredentialRecheck: TimeInterval = 60
+    /// The credential generation that was rejected (a fingerprint of its refresh token; "" when
+    /// there was none), and the `usageBackoffUntil` the rejection set. A hold is released on a
+    /// credential change only while `usageBackoffUntil` is still that date, so a later rate-limit
+    /// hold is never mistaken for it.
+    private var usageUnauthorizedGeneration: String?
+    private var usageUnauthorizedHoldUntil: Date?
+    /// When the poll loop last ran a full pass, every provider refreshed. A wake that is only the
+    /// unauthorized hold's credential recheck, with no hourly boundary since, refreshes nothing
+    /// else (`pollQuotaOnce`).
+    private var lastFullQuotaPollAt: Date?
+
+    /// Lifts the unauthorized quota hold when the stored Claude credential is no longer the one
+    /// that was rejected — a mirrored seal or sign-in landed by `AppStore+ProviderCredentialSync`,
+    /// or a rotation, not only an interactive `loginClaude()`. It compares credential generations
+    /// read straight from the broker's store (`storedCredentialGeneration()`), so it never
+    /// refreshes: asking for a fresh token refreshed an expired one, and with a refresh failing
+    /// transiently the hold called the OAuth token endpoint every recheck for its whole half hour
+    /// — the traffic that draws 429s. Otherwise re-arms the recheck tick; the hold is untouched.
+    private func releaseQuotaHoldIfCredentialChanged() async {
+        guard let rejected = usageUnauthorizedGeneration,
+            let heldUntil = usageUnauthorizedHoldUntil,
+            usageBackoffUntil == heldUntil, Date() < heldUntil,
+            let broker = claudeCredentialBroker
+        else { return }
+        let current = await broker.storedCredentialGeneration()
+        guard usageBackoffUntil == heldUntil else { return }
+        if let current, current != rejected {
+            usageBackoffUntil = nil
+            usageUnauthorizedGeneration = nil
+            usageUnauthorizedHoldUntil = nil
+            lastUsageFetchAt = nil
+            usageRetryAt = nil
+            usageRetryDelay = nil
+            quotaLog.notice("claude credential changed; releasing usage hold")
+        } else {
+            usageRetryAt = Date().addingTimeInterval(Self.quotaHoldCredentialRecheck)
+        }
+    }
+
+    /// A fence verdict's key: a release's required manifest IDs and its project's local clone
+    /// root. The fence's git layers check that clone, so a moved, added or removed one re-proves.
+    private struct FenceVerdictKey: Hashable {
+        let manifestIDs: [String]
+        let root: String?
+    }
+    /// Fence verdicts kept across lock snapshots.
+    @ObservationIgnored
+    private var fenceVerdictCache: [FenceVerdictKey: (satisfied: Bool, checkedAt: Date)] = [:]
+    /// How long a refused fence verdict stands before it is re-proved.
+    nonisolated static let fenceRefusalRecheckInterval: TimeInterval = 60
+    /// How long a satisfied one stands. Heads only advance, but a local eviction, a store or lane
+    /// reset, or a rewound branch can still undo what the fence proved.
+    nonisolated static let fenceSatisfiedRecheckInterval: TimeInterval = 600
     /// And the Claude-profile counterparts, likewise independent: a rate-limited usage endpoint
     /// shouldn't stop us learning the plan tier, or vice versa.
     private var lastProfileFetchAt: Date?
@@ -2973,6 +3033,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// peer dialer's presence stream (`startSyncServer`), which tests don't stand up.
     func setMeshPeersForTesting(_ peers: [PeerClient.PeerPresence]) {
         meshPeers = peers
+    }
+
+    /// Test hook: inject the provider probe's result. The live path fills `connectedProviders` from
+    /// `ProviderAvailability.probeAll()`, which reads the host's CLIs and credentials.
+    func setConnectedProvidersForTesting(_ providers: Set<BackendID>) {
+        connectedProviders = providers
     }
 
     /// Test hook: treat the in-memory mirror as already loaded, so `refreshHydrangeaMirrors()` runs
@@ -12673,9 +12739,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if commandInterceptorEvents.count > maxCommandEvents {
             commandInterceptorEvents.removeLast(commandInterceptorEvents.count - maxCommandEvents)
         }
-        commandLog.notice(
-            "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(CommandLabelRedaction.redact(op.command), privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
+        // A 0 ms shell builtin (`cd`, `echo`, `export`, …) is 14k lines per 8 h of noise: `.debug`.
+        // Anything that actually ran, or took measurable time, keeps `.notice`.
+        let quietBuiltin = call.durationMs == 0 && Self.shellBuiltins.contains(op.command)
+        if quietBuiltin {
+            commandLog.debug(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(CommandLabelRedaction.redact(op.command), privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
+        } else {
+            commandLog.notice(
+                "CMDTRACE session=\(sessionID.rawValue, privacy: .public) src=\(call.source.rawValue, privacy: .public) cmd=\(CommandLabelRedaction.redact(op.command), privacy: .public) exit=\(call.exitCode, privacy: .public) dur=\(call.durationMs ?? -1, privacy: .public)ms label=\(CommandLabelRedaction.redact(op.label), privacy: .public)")
+        }
     }
+
+    /// The shell builtins whose 0 ms `CMDTRACE` lines `observeCommand` logs at `.debug`. Built
+    /// once, not on every observed command.
+    private nonisolated static let shellBuiltins: Set<String> = [
+        "cd", "echo", "export", "pwd", "true", "false", "test", "[", "printf", "type", "set",
+        "unset", "alias", "unalias", "read", "exit", "return", "source", ".", ":", "shift",
+        "umask", "ulimit", "wait", "eval", "builtin", "command", "hash", "local", "declare",
+        "readonly", "let", "trap", "getopts", "jobs", "popd", "pushd", "dirs",
+    ]
 
     /// `ConflictArbiter`: an event the hydrashell agent shell observed for `sessionID` (docs/HYDRASHELL.md §9).
     /// hydrashell is the agent's own shell, so its exec gate is the ground truth for every simple command
@@ -13669,10 +13752,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // this Mac's own lock table (folded in below from `allReleasingLocations`), which clears
         // a fence the moment it is satisfied; re-proving each historical one here cost a fence
         // check — git spawns and a "fence refused" log line — per row per snapshot, forever.
-        // Only releases authored elsewhere need the fold's answer, and each distinct head set is
-        // evaluated once per snapshot.
+        // Only releases authored elsewhere need the fold's answer. Verdicts are kept across
+        // snapshots, keyed by the required heads and the project's clone root: a refused one is
+        // re-proved at most every `fenceRefusalRecheckInterval` rather than on every ~20 s
+        // snapshot — which re-read the head store and logged a refusal per row per snapshot, tens
+        // of thousands of lines a day on a long-held foreign release — and a satisfied one every
+        // `fenceSatisfiedRecheckInterval`, since a local eviction, a store or lane reset, or a
+        // rewound branch can undo it. Verdicts for releases no longer in any fold are dropped.
         let localDeviceID = hydrangeaOwnerDeviceIDProvider.value()
-        var fenceVerdicts: [[String]: Bool] = [:]
+        let fenceCheckedAt = Date()
+        var seenFenceKeys = Set<FenceVerdictKey>()
         for project in sidebarProjects where project.isNucleicControlled {
             let projectUUID = UUID(uuidString: project.id.rawValue)
                 ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
@@ -13713,14 +13802,22 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
                 for (path, fence) in domain.releasing {
                     if let localDeviceID, fence.deviceID == localDeviceID { continue }
-                    let key = fence.requiredHeads.map(\.manifestID).sorted()
+                    let key = FenceVerdictKey(
+                        manifestIDs: fence.requiredHeads.map(\.manifestID).sorted(),
+                        root: roots[projectUUID])
+                    seenFenceKeys.insert(key)
                     let satisfied: Bool
-                    if let known = fenceVerdicts[key] {
-                        satisfied = known
+                    if let known = fenceVerdictCache[key],
+                        fenceCheckedAt.timeIntervalSince(known.checkedAt)
+                            < (known.satisfied
+                                ? Self.fenceSatisfiedRecheckInterval
+                                : Self.fenceRefusalRecheckInterval)
+                    {
+                        satisfied = known.satisfied
                     } else {
                         satisfied = await hydrangeaNode?.diagnostics.lockFenceSatisfied(
                             fence.requiredHeads, projectRoots: roots) ?? false
-                        fenceVerdicts[key] = satisfied
+                        fenceVerdictCache[key] = (satisfied, fenceCheckedAt)
                     }
                     if !satisfied {
                         releasing.insert(LockLocation(
@@ -13730,6 +13827,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 }
             }
         }
+        fenceVerdictCache = fenceVerdictCache.filter { seenFenceKeys.contains($0.key) }
 
         // Local fences can precede their ledger fold. Preserve them with the best domain→project
         // mapping available from persisted sessions. If the same branch/domain exists in more
@@ -15323,7 +15421,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// What the supervisor cannot state is a model. That stays entirely with the router, the only
     /// place that can weigh the user's connected providers, pin, and live quota — see
-    /// ``OrchestraTaskIntent``. One model is off the table before the router even looks: an
+    /// ``OrchestraTaskIntent``. The Settings provider pin ("Claude only" / "OpenAI only") is passed
+    /// exactly as the new-chat composer passes it, so a worker can't land on a provider the user
+    /// excluded. One model is off the table before the router even looks: an
     /// Orchestra supervisor's own SKU is reserved for it (``orchestraReservedWorkerModel``), and a
     /// pin that lands on it is routed around rather than honored.
     ///
@@ -15354,6 +15454,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             purpose: purpose,
             level: intent.level ?? defaultIntelligenceLevel,
             connected: connectedProviders,
+            pinned: intelligencePinnedProvider,
+            degraded: degradedRoutingProviders,
             limits: intelligenceRoutingLimits,
             excluding: reserved.map {
                 IntelligenceRouter.Exclusion(model: $0, reason: "reserved for the supervisor")
@@ -16130,9 +16232,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return .denied(
                 message: "Worker \(workerID.rawValue) is still active; supervise it before archiving.")
         }
-        await setSessionArchived(workerID, true)
+        // The supervisor's tool call is held open until this returns, and the CLI runs one MCP call
+        // at a time, so a teardown that never finishes (a sandbox whose guest stopped answering)
+        // used to park this and every archive queued behind it until the user interrupted. The
+        // archived flag is the first thing `setSessionArchived` sets, so past the deadline the worker
+        // is retired; what is left is cleanup the unarchive/launch sweeps already own. The abandoned
+        // teardown keeps running on its own.
+        let finished = await withTimeout(orchestraArchiveDeadline) { [self] () async -> Bool? in
+            await setSessionArchived(workerID, true)
+            return true
+        }
+        if finished == nil {
+            guard summaries.first(where: { $0.id == workerID })?.archived == true else {
+                archiveLog.error("archive timeout worker=\(workerID.rawValue, privacy: .public) archived=false")
+                return .denied(
+                    message: "Worker \(workerID.rawValue) could not be archived in time; try again.")
+            }
+            archiveLog.error("archive teardown still running worker=\(workerID.rawValue, privacy: .public) seconds=\(self.orchestraArchiveDeadline, privacy: .public)")
+        }
         return .archived(workerID: workerID)
     }
+
+    /// How long ``archiveOrchestraSubsession(supervisor:worker:)`` waits for the worker's teardown
+    /// before reporting it archived. Generous: the container layer force-stops a wedged guest after
+    /// 20s and a healthy teardown takes about a second, so this only fires on a hang that layer
+    /// cannot see. A variable so tests can shorten it.
+    @ObservationIgnored var orchestraArchiveDeadline: TimeInterval = 60
 
     /// Worker side (`nucleic_ask_supervisor`): route a worker's question to its supervisor's
     /// coordinator and block until the supervisor replies (or its run ends).
@@ -17909,7 +18034,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let now = Date()
         let usageRetryDue = usageRetryAt.map { $0 <= now } ?? false
         let grokRetryDue = grokUsageRetryAt.map { $0 <= now } ?? false
+        // A wake that is only the unauthorized hold's credential recheck — no Grok retry due, no
+        // hourly boundary since the last full pass — looks at the Claude credential and nothing
+        // else. Each 60 s recheck otherwise re-ran Grok's 90 s-throttled fetch, polling its usage
+        // endpoint every other minute for as long as the Claude hold stood.
+        let recheckOnly = usageRetryDue && !grokRetryDue
+            && usageUnauthorizedHoldUntil.map { usageBackoffUntil == $0 && now < $0 } == true
+            && lastFullQuotaPollAt.map { Self.nextQuotaPollDate(after: $0) > now } == true
         await refreshSubscriptionUsage(minInterval: usageRetryDue ? 0 : 90)
+        guard !recheckOnly else { return }
+        lastFullQuotaPollAt = now
         await refreshClaudeProfile()
         await refreshGrokUsage(minInterval: grokRetryDue ? 0 : 90)
     }
@@ -19205,6 +19339,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// fetch, so usage self-heals across token expiry without waiting on a session turn or the
     /// external CLI.
     public func refreshSubscriptionUsage(minInterval: TimeInterval = 90) async {
+        await releaseQuotaHoldIfCredentialChanged()
         let now = Date()
         if let backoff = usageBackoffUntil, now < backoff { return }
         if let last = lastUsageFetchAt, now.timeIntervalSince(last) < minInterval { return }
@@ -19267,12 +19402,27 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // becomes the visible error and hides the expired sign-in that actually caused it.
                 // Hold the endpoint off — which gates the per-turn telemetry refresh too, not just
                 // the poll loop — and let `loginClaude()` clear the hold when the user signs in.
-                usageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
-                usageRetryAt = nil
+                let heldUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
+                usageBackoffUntil = heldUntil
+                usageUnauthorizedHoldUntil = heldUntil
+                // The rejected credential's generation, read without refreshing (a refresh here
+                // would re-fire at the OAuth endpoint). "" stands for "no usable credential": any
+                // that appears later is a change.
+                if let broker = claudeCredentialBroker {
+                    usageUnauthorizedGeneration = await broker.storedCredentialGeneration() ?? ""
+                } else {
+                    usageUnauthorizedGeneration = nil
+                }
+                // A credential change (not only `loginClaude()`) releases the hold; the loop wakes
+                // every `quotaHoldCredentialRecheck` to look, but only when there is a broker to
+                // ask.
+                usageRetryAt = usageUnauthorizedGeneration == nil
+                    ? nil : now.addingTimeInterval(Self.quotaHoldCredentialRecheck)
                 usageRetryDelay = nil
                 quotaLog.notice("""
                     claude usage unauthorized: \(summary, privacy: .public); \
-                    not retrying until re-login (gauge and routing hold last value)
+                    holding \(Int(Self.quotaUnauthorizedHold), privacy: .public)s or until the \
+                    credential changes (gauge and routing hold last value)
                     """)
             case SubscriptionUsageError.noToken:
                 // A configuration state, not a transient fault: no subscription credential exists
@@ -19378,7 +19528,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 grokUsageBackoffUntil = now.addingTimeInterval(Self.quotaUnauthorizedHold)
                 grokUsageRetryAt = nil
                 grokUsageRetryDelay = nil
-                quotaLog.notice("grok usage unauthorized; not retrying until re-login")
+                quotaLog.notice("""
+                    grok usage unauthorized; holding \(Int(Self.quotaUnauthorizedHold), privacy: .public)s \
+                    or until re-login
+                    """)
             case GrokUsageError.noToken:
                 grokUsageRetryAt = nil
                 grokUsageRetryDelay = nil
@@ -25503,9 +25656,41 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         await hydrangeaNode?.captureDurabilitySession(sessionID.rawValue)
     }
 
+    /// B9 W0: what the node was last told about each owned session's serving, so a pass calls the
+    /// node (two actor hops) only when the answer moved; the predicate runs every few seconds.
+    private enum HydrangeaServeNote: Equatable {
+        case servable
+        case notServed(String)
+    }
+    @ObservationIgnored private var hydrangeaServeNotes: [SessionID: HydrangeaServeNote] = [:]
+
+    private func noteHydrangeaServe(
+        _ id: SessionID, _ note: HydrangeaServeNote, node: HydrangeaNode
+    ) async {
+        guard hydrangeaServeNotes[id] != note else { return }
+        hydrangeaServeNotes[id] = note
+        switch note {
+        case .servable: await node.noteSessionServable(id)
+        case .notServed(let reason): await node.noteSessionNotServed(id, reason: reason)
+        }
+    }
+
+    /// The chats this Mac owns that are live (non-terminal, non-archived, in an active project)
+    /// but have no controller, so the capturable predicate never sees them (B9 W0).
+    func hydrangeaOwnedSessionsWithoutController() -> [SessionSummary] {
+        summaries.filter { summary in
+            controllers[summary.id] == nil && !summary.archived && !summary.status.isTerminal
+                && projectsByID[summary.projectID]?.archivedAt == nil
+        }
+    }
+
     /// The live sessions the producer may capture this pass: worktree-backed, non-terminal,
     /// non-archived, and quiesced — never mid-transfer (§6: the transfer owns the worktree).
-    func hydrangeaCapturableSessionInputs() async -> [HydrangeaService.SessionInput] {
+    /// `noteServing` is false for a pass that only looks one session up (`sessionWorktree`), which
+    /// would otherwise repeat the node's per-session reasons on every lane tick.
+    func hydrangeaCapturableSessionInputs(
+        noteServing: Bool = true
+    ) async -> [HydrangeaService.SessionInput] {
         let canonicalProjects: [ProjectID: HydrangeaService.ProjectInput] =
             Dictionary(uniqueKeysWithValues: projects.compactMap { project in
             guard project.archivedAt == nil,
@@ -25514,9 +25699,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return (project.id, input)
         })
         var inputs: [HydrangeaService.SessionInput] = []
+        // B9 W0: why each session is or is not served, handed to the node after the batch is built
+        // and only where it moved since the last pass; the node logs each reason once per change.
+        var notes: [(SessionID, HydrangeaServeNote)] = []
         for id in controllers.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
             guard let controller = controllers[id] else { continue }
-            guard !sessionIsTransferClaimed(id) else { continue }
+            guard !sessionIsTransferClaimed(id) else {
+                notes.append((id, .notServed("transferring")))
+                continue
+            }
             let session = await controller.session
             guard controllers[id] === controller,
                 !sessionIsTransferClaimed(id),
@@ -25525,12 +25716,20 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !session.status.isTerminal, !session.archived,
                 session.worktreePath?.isEmpty == false,
                 session.branch != nil
-            else { continue }
+            else {
+                if session.status.isTerminal {
+                    notes.append((id, .notServed("terminal")))
+                } else if session.archived {
+                    notes.append((id, .notServed("archived")))
+                }
+                continue
+            }
             let nativeTranscriptURL = await controller.nativeTranscriptURL()
             let finalSession = await controller.session
-            // `controller.session` is the last suspension. Revalidate every liveness and transfer
-            // fact now, then append without another await so a move cannot enter the batch in the
-            // reentrant window the durability owner is about to consume.
+            // `controller.session` is the last suspension of the iteration. Revalidate every
+            // liveness and transfer fact now, then append with no await before the next iteration
+            // (the node notes are applied only after the loop), so a move cannot enter the batch
+            // in the reentrant window the durability owner is about to consume.
             guard controllers[id] === controller,
                 !sessionIsTransferClaimed(id),
                 !finalSession.status.isTerminal,
@@ -25544,6 +25743,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 !finalWorktreePath.isEmpty,
                 let finalBranch = finalSession.branch
             else { continue }
+            // A session in an opted-out project is still capturable but not served a standby
+            // (`standbySessions` says so with the same words), so it is not servable.
+            notes.append((id, projectOptsOutOfResuscitation(finalSession.projectID)
+                ? .notServed("project opted out") : .servable))
             inputs.append(HydrangeaService.SessionInput(
                 sessionID: id.rawValue,
                 worktreePath: finalWorktreePath,
@@ -25556,6 +25759,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // owner's (AGENT_RESUSCITATION §4.3).
                 ownerGeneration: sessionOwnerGenerations[id]
                     ?? SessionOwnership.baselineGeneration))
+        }
+        guard noteServing else { return inputs }
+        guard let node = hydrangeaNode else {
+            // A node that starts later has been told nothing.
+            hydrangeaServeNotes.removeAll()
+            return inputs
+        }
+        for (id, note) in notes { await noteHydrangeaServe(id, note, node: node) }
+        // A session whose controller is gone is no longer judged here: let its reason go.
+        for (id, note) in hydrangeaServeNotes where controllers[id] == nil {
+            hydrangeaServeNotes[id] = nil
+            if case .notServed = note { await node.noteSessionServable(id) }
         }
         return inputs
     }

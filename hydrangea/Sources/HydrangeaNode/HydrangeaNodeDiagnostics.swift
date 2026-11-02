@@ -63,6 +63,27 @@ public extension HydrangeaNode {
     }
 }
 
+/// B9 W0: standby and lane miss visibility, read by the app's Mesh Viewer and standby picker.
+public extension HydrangeaNode {
+    /// Per session this host owns and the election left with no standby: every peer's misses
+    /// (an empty map: no peers). A session with a standby is absent. Never awaits.
+    nonisolated var standbyMisses: [SessionID: [String: [HydrangeaStandbyElection.Miss]]] {
+        standbyAssignments.standbyMisses
+    }
+
+    /// Logs `lanes: session <id> not served: <reason>` once per change of `reason`. The host
+    /// calls it where its capturable-session predicate excludes an owned session (no controller,
+    /// terminal, transferring).
+    func noteSessionNotServed(_ sessionID: SessionID, reason: String) async {
+        await laneService?.noteSessionNotServed(sessionID, reason: reason)
+    }
+
+    /// The session is capturable again; a later exclusion logs again.
+    func noteSessionServable(_ sessionID: SessionID) async {
+        await laneService?.noteSessionServable(sessionID)
+    }
+}
+
 public enum HydrangeaServerState: String, Codable, Sendable, Equatable, CaseIterable {
     case off
     case starting
@@ -1061,14 +1082,25 @@ public struct HydrangeaGarbageCollectionDiagnostics: Codable, Sendable, Equatabl
     }
 }
 
-struct HydrangeaGarbageCollectionScheduleState {
+struct HydrangeaGarbageCollectionScheduleState: Sendable {
     var startedAt: Date?
     var firstEligibleAt: Date?
     var lastAttemptByProject: [UUID: Date] = [:]
+    /// Consecutive `skippedBusy` passes per project, which pick its retry backoff
+    /// (`HydrangeaNode.garbageCollectionRetryDelay(busySkips:)`); any other outcome clears it.
+    var busySkipsByProject: [UUID: Int] = [:]
     var lastConsideredProjectUUID: UUID?
     var reportsByProject: [UUID: HydrangeaGCProjectReport] = [:]
     var diagnosticLastAttemptAt: Date?
     var diagnosticLastCompletedAt: Date?
+    /// The GC run detached from the producer pass. At most one at a time, and it clears this
+    /// itself as it ends, so the handle always names the run in flight.
+    var task: Task<Void, Never>?
+    /// The producer generation whose pass ended while `task` was running, so the run takes one
+    /// more turn — or, when that generation is newer than the run's own (a start overlapping a
+    /// stop), hands the turn to a run of that generation as it ends.
+    var rerunEpoch: UInt64?
+    var rerunRequested: Bool { rerunEpoch != nil }
 }
 
 private struct HydrangeaLiveMeshDiagnostics: Sendable {
