@@ -18,6 +18,9 @@ import os
 /// App-local rather than exported from HydrangeaCore.
 private let lockLog = Logger(subsystem: "com.nucleic", category: "locks")
 
+/// Session archive/teardown tracing, in its own Console.app category.
+private let archiveLog = Logger(subsystem: "com.nucleic", category: "archive")
+
 /// Mesh-cast tracing (publish drops, catch-up failures): Console.app category "cast" on Darwin,
 /// stderr elsewhere — the app's side of the SDK's single cast-log choke point.
 private func logCastError(_ message: @autoclosure () -> String) {
@@ -16229,9 +16232,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return .denied(
                 message: "Worker \(workerID.rawValue) is still active; supervise it before archiving.")
         }
-        await setSessionArchived(workerID, true)
+        // The supervisor's tool call is held open until this returns, and the CLI runs one MCP call
+        // at a time, so a teardown that never finishes (a sandbox whose guest stopped answering)
+        // used to park this and every archive queued behind it until the user interrupted. The
+        // archived flag is the first thing `setSessionArchived` sets, so past the deadline the worker
+        // is retired; what is left is cleanup the unarchive/launch sweeps already own. The abandoned
+        // teardown keeps running on its own.
+        let finished = await withTimeout(orchestraArchiveDeadline) { [self] () async -> Bool? in
+            await setSessionArchived(workerID, true)
+            return true
+        }
+        if finished == nil {
+            guard summaries.first(where: { $0.id == workerID })?.archived == true else {
+                archiveLog.error("archive timeout worker=\(workerID.rawValue, privacy: .public) archived=false")
+                return .denied(
+                    message: "Worker \(workerID.rawValue) could not be archived in time; try again.")
+            }
+            archiveLog.error("archive teardown still running worker=\(workerID.rawValue, privacy: .public) seconds=\(self.orchestraArchiveDeadline, privacy: .public)")
+        }
         return .archived(workerID: workerID)
     }
+
+    /// How long ``archiveOrchestraSubsession(supervisor:worker:)`` waits for the worker's teardown
+    /// before reporting it archived. Generous: the container layer force-stops a wedged guest after
+    /// 20s and a healthy teardown takes about a second, so this only fires on a hang that layer
+    /// cannot see. A variable so tests can shorten it.
+    @ObservationIgnored var orchestraArchiveDeadline: TimeInterval = 60
 
     /// Worker side (`nucleic_ask_supervisor`): route a worker's question to its supervisor's
     /// coordinator and block until the supervisor replies (or its run ends).
