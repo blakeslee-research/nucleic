@@ -98,10 +98,14 @@ public final class SecureSession {
     }
 
     /// Encrypt an application message → the opaque frame payload (caller length-prefixes it).
+    /// `encoderOptions` is what this peer negotiated (`CBOREncoder.Options`); empty is the form
+    /// every peer decodes.
     public func seal<T: Encodable>(
-        _ message: T, wireDialect: HydrangeaWireDialect = .v1
+        _ message: T, wireDialect: HydrangeaWireDialect = .v1,
+        encoderOptions: CBOREncoder.Options = []
     ) throws -> Data {
-        let plaintext = try CBOREncoder(wireDialect: wireDialect).encode(message)
+        let plaintext = try CBOREncoder(wireDialect: wireDialect, options: encoderOptions)
+            .encode(message)
         return try send.encrypt(ad: Data(), plaintext: plaintext)
     }
 
@@ -110,9 +114,11 @@ public final class SecureSession {
     /// before encryption on purpose: encrypting advances the send nonce, so a frame sealed and
     /// then dropped would leave every later frame undecryptable on the peer.
     public func seal<T: Encodable>(
-        _ message: T, wireDialect: HydrangeaWireDialect = .v1, maxFrameSize: Int
+        _ message: T, wireDialect: HydrangeaWireDialect = .v1,
+        encoderOptions: CBOREncoder.Options = [], maxFrameSize: Int
     ) throws -> Data {
-        let plaintext = try CBOREncoder(wireDialect: wireDialect).encode(message)
+        let plaintext = try CBOREncoder(wireDialect: wireDialect, options: encoderOptions)
+            .encode(message)
         let size = plaintext.count + Self.aeadTagBytes
         guard size <= maxFrameSize else {
             throw WireFraming.OutboundFrameTooLarge(kind: "", size: size, limit: maxFrameSize)

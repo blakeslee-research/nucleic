@@ -12,6 +12,75 @@ import os
 /// three layers refused, which is what made the 2026-08-20 stall undiagnosable from the outside.
 private let fenceLog = Logger(subsystem: "com.nucleic", category: "locks")
 
+/// Remembers which layer last refused each required head, and when that was logged, so a fence
+/// that keeps refusing the same head logs it once and again only when the state changes (a new
+/// head, a different layer, or a refusal after the head was satisfied) — or an hour after its last
+/// line while the refusal stands, so a diagnostics bundle captured long after the first line still
+/// names the layer holding a release up. It has to outlive the fences that log through it:
+/// production builds a fence per check (`HydrangeaService.makeLockFence`), and a ledger per fence
+/// never saw a repeat. Bounded: past `capacity` entries it forgets everything, which at worst
+/// repeats one line per head.
+final class HydrangeaFenceRefusalLedger: @unchecked Sendable {
+    private struct Key: Hashable {
+        let project: UUID
+        let generation: UInt64
+        let seq: UInt64
+        let manifest: String
+    }
+    private struct Line {
+        let layer: String
+        let loggedAt: ContinuousClock.Instant
+    }
+    private static let capacity = 1024
+    /// How long a refusal that stands goes unlogged before it is logged again.
+    static let relogInterval: Duration = .seconds(3600)
+    private let lock = NSLock()
+    private var lines: [Key: Line] = [:]
+    private var logged = 0
+
+    init() {}
+
+    private static func key(_ head: HydrangeaHead) -> Key {
+        Key(
+            project: head.key.projectUUID, generation: head.ownerGeneration,
+            seq: head.snapshotSeq, manifest: head.manifestID)
+    }
+
+    /// Lines `shouldLog` has let through. Test observability; never consulted by production logic.
+    var linesLogged: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return logged
+    }
+
+    /// True when `layer` differs from what was last logged for `head`, nothing was, or that line
+    /// is `relogInterval` old. `now` is monotonic, so a wall-clock change neither silences a
+    /// standing refusal nor repeats it early.
+    func shouldLog(
+        _ head: HydrangeaHead, layer: String, now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = Self.key(head)
+        if let last = lines[key], last.layer == layer,
+            last.loggedAt.duration(to: now) < Self.relogInterval
+        {
+            return false
+        }
+        if lines.count >= Self.capacity { lines.removeAll() }
+        lines[key] = Line(layer: layer, loggedAt: now)
+        logged += 1
+        return true
+    }
+
+    /// The head is satisfied; a later refusal is a change of state and logs again.
+    func clear(_ head: HydrangeaHead) {
+        lock.lock()
+        defer { lock.unlock() }
+        lines[Self.key(head)] = nil
+    }
+}
+
 /// The observation half of the release fence (docs/HYDRANGEA_SHARDING.md §17.4 stage 2): does
 /// *this device* hold a release's `requiredHeads`?
 ///
@@ -37,16 +106,33 @@ public struct HydrangeaLockFence: Sendable {
     /// Resolve a project's local clone root. nil ⇒ no clone on this device — the store-level
     /// check (layer 1) is the whole fence.
     private let repoPath: @Sendable (UUID) -> String?
+    /// Last refusing layer logged per required head; see `refused`.
+    let refusals: HydrangeaFenceRefusalLedger
 
+    /// A fence with a ledger of its own: it dedupes only its own repeated checks.
     public init(
         git: GitRunner = GitRunner(), store: HydrangeaShardStore,
         keyProvider: @escaping HydrangeaShardStore.KeyProvider,
         repoPath: @escaping @Sendable (UUID) -> String?
     ) {
+        self.init(
+            git: git, store: store, keyProvider: keyProvider, repoPath: repoPath,
+            refusals: HydrangeaFenceRefusalLedger())
+    }
+
+    /// A fence that logs through `refusals`. A caller that builds a fence per check must pass a
+    /// ledger it keeps, or every check is a first refusal and logs again.
+    init(
+        git: GitRunner = GitRunner(), store: HydrangeaShardStore,
+        keyProvider: @escaping HydrangeaShardStore.KeyProvider,
+        repoPath: @escaping @Sendable (UUID) -> String?,
+        refusals: HydrangeaFenceRefusalLedger
+    ) {
         self.git = git
         self.store = store
         self.keyProvider = keyProvider
         self.repoPath = repoPath
+        self.refusals = refusals
     }
 
     /// Whether this device satisfies the fence for `heads` — the `HydrangeaLockManager`
@@ -61,6 +147,7 @@ public struct HydrangeaLockFence: Sendable {
             if let path = repoPath(head.key.projectUUID) {
                 guard await appliedAndFastForwarded(head, repoPath: path) else { return false }
             }
+            refusals.clear(head)
         }
         return true
     }
@@ -68,7 +155,12 @@ public struct HydrangeaLockFence: Sendable {
     /// Name the layer that refused, at `.notice` so it reaches the archive. Every refusal parks the
     /// path in `releasing` and blocks acquires on it, so "which layer said no" is the first thing
     /// anyone debugging a stalled release needs — and the one thing the fence never said.
+    /// Logged once per change of state (a new head, or a different refusing layer), and once an
+    /// hour while the refusal stands: a release that stays refused is re-checked on every lock
+    /// snapshot and must not repeat the line each time, yet a bundle captured hours later must
+    /// still name the layer.
     private func refused(_ head: HydrangeaHead, _ layer: String) {
+        guard refusals.shouldLog(head, layer: layer) else { return }
         fenceLog.notice(
             "LOCKTRACE fence refused layer=\(layer, privacy: .public) project=\(head.key.projectUUID.uuidString, privacy: .public) gen=\(head.ownerGeneration) seq=\(head.snapshotSeq) manifest=\(head.manifestID, privacy: .public)"
         )

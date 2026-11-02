@@ -216,6 +216,61 @@ extension AppStore {
                 pairedDevices.map { ($0.deviceID, $0.label) }, uniquingKeysWith: { first, _ in first }))
     }
 
+    /// The chats this Mac owns with no standby, with every peer's reasons from the node's
+    /// election, plus live chats with no controller (B9 W0). Chats whose reasons are identical
+    /// share one row. Empty while every chat has a standby, so the Mesh Viewer shows nothing.
+    public func standbyNoneRows() -> [StandbyNoneRow] {
+        guard let node = hydrangeaNode else { return [] }
+        let misses = node.standbyMisses
+        let unattended = hydrangeaOwnedSessionsWithoutController()
+        guard !misses.isEmpty || !unattended.isEmpty else { return [] }
+        let titles = Dictionary(
+            summaries.map { ($0.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+        func chat(_ id: SessionID) -> StandbyNoneRow.Chat {
+            let title = titles[id] ?? ""
+            return .init(sessionID: id.rawValue, title: title.isEmpty ? "Untitled chat" : title)
+        }
+        var groups: [String: StandbyNoneRow] = [:]
+        for (sessionID, peerMisses) in misses {
+            let peers = peerMisses.compactMap { device, reasons -> StandbyNoneRow.Peer? in
+                let texts = reasons.map(Self.standbyMissText)
+                guard !texts.isEmpty else { return nil }
+                return StandbyNoneRow.Peer(
+                    deviceID: device, label: meshHostLabel(device), reasons: texts)
+            }.sorted {
+                let order = $0.label.localizedCaseInsensitiveCompare($1.label)
+                return order == .orderedSame ? $0.deviceID < $1.deviceID : order == .orderedAscending
+            }
+            let row = StandbyNoneRow(chats: [chat(sessionID)], peers: peers)
+            groups[row.why, default: StandbyNoneRow(chats: [], peers: peers)].chats += row.chats
+        }
+        // A chat with no controller is never offered to the election, so it has no peer reasons.
+        for summary in unattended where misses[summary.id] == nil {
+            groups["no controller", default: StandbyNoneRow(
+                chats: [], peers: [], note: "no controller")].chats.append(chat(summary.id))
+        }
+        return groups.values.map { row in
+            var row = row
+            row.chats.sort { ($0.title, $0.sessionID) < ($1.title, $1.sessionID) }
+            return row
+        }.sorted { ($0.chats[0].title, $0.chats[0].sessionID) < ($1.chats[0].title, $1.chats[0].sessionID) }
+    }
+
+    /// One election miss as a sentence about the peer, in the picker's wording where it has one.
+    private static func standbyMissText(_ miss: HydrangeaStandbyElection.Miss) -> String {
+        switch miss {
+        case .owner: "is this Mac"
+        case .noDirectPath: "has no direct connection"
+        case .cannotOwnSessions: StandbyPickerMiss.cannotOwnSessions.text
+        case .departing: StandbyPickerMiss.departing.text
+        case .notOnSteadyPower: StandbyPickerMiss.notOnSteadyPower.text
+        case .strained: StandbyPickerMiss.strained.text
+        case .projectNotHeld: "doesn't hold this project"
+        case .projectKeyNotHeld: "doesn't hold this project's key"
+        case .setAside: "was set aside after not covering in time"
+        }
+    }
+
     /// The question a takeover is waiting on in `sessionID`'s chat, if any (B7). The chat's
     /// transcript card and Settings ▸ Remote ▸ Interrupted steps read the same prompt.
     public func resuscitationRedoPrompt(for sessionID: SessionID) -> ResuscitationRedoPrompt? {

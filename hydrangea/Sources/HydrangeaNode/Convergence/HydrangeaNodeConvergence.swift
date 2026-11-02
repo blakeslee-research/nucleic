@@ -160,6 +160,9 @@ actor HydrangeaNodeConvergence {
         debounces.removeAll()
         source = nil
         sourceResolved = false
+        // Stopped: no election vouches for the misses, and a restart logs them afresh.
+        environment.assignments?.setMisses([:])
+        loggedNoStandby = []
     }
 
     /// One pass of every loop. The 2 s timer calls it; a virtual-time test may call it directly.
@@ -579,16 +582,31 @@ actor HydrangeaNodeConvergence {
         await environment.coverageChanged()
     }
 
+    /// The no-standby lines last logged, one per group of sessions with the same misses (B9 W0):
+    /// a line logs once per change, and a group that gains a standby (or goes away) forgets it,
+    /// so a later loss logs.
+    private var loggedNoStandby: Set<String> = []
+
     /// The owner's half (B6): elect every live session's standby and hand the host the sessions
     /// whose answer moved.
     private func elect(now: Date) async {
-        guard let box = environment.assignments,
-            let inputs = await environment.electionInputs()
-        else { return }
+        guard let box = environment.assignments else { return }
+        guard let inputs = await environment.electionInputs() else {
+            // No election ran: the last misses are stale, and so is what was logged.
+            box.setMisses([:])
+            loggedNoStandby = []
+            return
+        }
         box.setPin(inputs.pin)
         let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []
         let next = elector.run(sessions: sessions, inputs: inputs, now: now)
         let changed = box.replace(next, elected: Set(sessions.map(\.sessionID)))
+        let misses = elector.noStandbyMisses
+        box.setMisses(misses)
+        let lines = HydrangeaStandbyElector.noStandbyLines(misses)
+        let previous = loggedNoStandby
+        loggedNoStandby = Set(lines)
+        for line in lines where !previous.contains(line) { await environment.log(line) }
         guard !changed.isEmpty else { return }
         for id in changed {
             let named = box.standby(for: id)

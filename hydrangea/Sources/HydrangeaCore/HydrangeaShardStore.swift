@@ -899,9 +899,11 @@ public actor HydrangeaShardStore {
     // MARK: - GC (spec §7.3 — mirror-autonomous, pure local rules, no delete verbs anywhere)
 
     /// Hold a counted activity lease across a complete operation that may make several store calls.
-    /// GC observes the count synchronously on this actor and skips rather than racing a partial write.
-    /// A lease acquired while eviction is pending sees the project as empty through the serving
-    /// APIs; eviction commit rechecks this count and will not remove a directory under a live lease.
+    /// GC observes the count synchronously on this actor, once, where its pass stops suspending,
+    /// and skips rather than racing a partial write; its warm phase only reads manifests into the
+    /// graph cache, so it runs under a lease. A lease acquired while eviction is pending sees the
+    /// project as empty through the serving APIs; eviction commit rechecks this count and will not
+    /// remove a directory under a live lease.
     public func withProjectActivity<Result: Sendable>(
         project: UUID,
         operation: @escaping @Sendable () async throws -> Result
@@ -929,23 +931,32 @@ public actor HydrangeaShardStore {
             projectUUID: project, mode: mode, outcome: mode == .reportOnly ? .reportOnly : .completed,
             startedAt: now, completedAt: now)
 
-        func projectIsBusy() -> Bool {
-            projectActivityCounts[project, default: 0] > 0 || pendingEvictions[project] != nil
-        }
-        if projectActivityCounts[project, default: 0] > 0 {
-            report.outcome = .skippedBusy
-            return report
+        /// What makes the project busy right now, if anything. The two are not alike. A pending
+        /// eviction has retracted the project's heads and is about to remove its directory, so
+        /// nothing in it is worth warming: it turns a pass away at the door and stops a warm phase
+        /// under way. An activity lease is a complete multi-call operation, often a read — the
+        /// lock fold behind the app's ~20 s lock snapshot holds one — and is checked once, where
+        /// the pass stops suspending. On 1027 that lease aborted every warm phase of a
+        /// 246,725-manifest project, which then re-listed and re-sorted itself on every producer
+        /// pass, 14-20 s each.
+        func busyReason() -> HydrangeaGCBusyReason? {
+            if pendingEvictions[project] != nil { return .evictionPending }
+            if projectActivityCounts[project, default: 0] > 0 { return .activityLease }
+            return nil
         }
         if pendingEvictions[project] != nil {
             report.outcome = .skippedBusy
+            manifestGraphCache.noteEntrySkip(project, reason: .evictionPending)
             return report
         }
         // The warm phase below suspends, so a second pass over the same project could interleave
         // with this one. It is the same pass a moment later; the producer simply retries it.
         guard manifestGraphCache.collecting.insert(project).inserted else {
             report.outcome = .skippedBusy
+            manifestGraphCache.noteEntrySkip(project, reason: .passInFlight)
             return report
         }
+        manifestGraphCache.entrySkips[project] = nil
         // Memory attribution (footprint-peak line): name the pass as the active task while it
         // runs, hand the freed heap back to the system after it, and log one `gc pass` line.
         let gcLabel = "project=\(project.uuidString.prefix(8))"
@@ -974,10 +985,16 @@ public actor HydrangeaShardStore {
             manifestGraphCache.lastPass[project] = stats
             stats.emit()
             HydrangeaActiveTasks.shared.end(gcTask)
-            // Only a pass that ran to its end left freed heap worth handing back; an aborted,
-            // refused or key-missing one allocated nothing. Off the store actor, so the relief
-            // never holds up the next call into the store.
-            if report.outcome == .completed || report.outcome == .reportOnly {
+            // A pass that listed or decoded manifests leaves freed heap worth handing back,
+            // whatever its outcome. The pass that frees the most is the first after launch: it
+            // warms every manifest and is then skipped busy at the lease check where it stops
+            // suspending. One that read the cache alone still built a URL and a sort key per
+            // listed manifest, 246,725 of them on 1027's largest project. One that listed and
+            // decoded nothing — refused at the gate, key missing, a project the store holds
+            // nothing of — allocated nothing: on 1027 the trace root's pass over a project it
+            // holds nothing of was followed by a relief that reclaimed 0 bytes, every time. Off
+            // the store actor, so the relief never holds up the next call into the store.
+            if stats.manifestsDecoded > 0 || stats.manifests > 0 {
                 let relieve = manifestGraphCache.pressureRelief
                 Task.detached(priority: .utility) { relieve("gc \(gcLabel)") }
             }
@@ -1015,16 +1032,32 @@ public actor HydrangeaShardStore {
             return report
         }
 
+        /// A fan-out listing in the `$0.path < $1.path` order the dictionary pass read it in,
+        /// without rendering two paths per comparison: every entry is `<dir>/<fan-out>/<name>`
+        /// under the one `dir`, so `<fan-out>/<name>` — for a blob `put` wrote, the id behind its
+        /// own two-character prefix — orders them identically. Rendering the paths was most of a
+        /// pass's start on the store actor: ~18 comparisons per entry, 246,725 manifests (1027).
+        func listingOrder(_ urls: [URL]) -> [URL] {
+            var keyed = urls.map { url in
+                (key: url.deletingLastPathComponent().lastPathComponent + "/"
+                    + url.lastPathComponent, url: url)
+            }
+            keyed.sort { $0.key < $1.key }
+            return keyed.map(\.url)
+        }
+
         // Warm phase: bring the project's compact graph up to date one manifest at a time, yielding
-        // the store actor between them, and stop — as `skippedBusy`, which the producer retries —
-        // the moment the project acquires an activity lease or a pending eviction. It is purely an
-        // accelerator: the synchronous phase below re-lists and re-synchronizes without suspending,
-        // so what this pass plans against is exactly the store as it stands at that point, the
-        // same atomic snapshot the dictionary pass read. A manifest that fails verification here
-        // just ends the warm phase; the synchronous phase reports it in listing order.
-        if let warmURLs = try? garbageCollectionBlobFiles(in: manifestsDir(project))
-            .sorted(by: { $0.path < $1.path })
-        {
+        // the store actor between them. It runs under activity leases and stops — as `skippedBusy`,
+        // which the producer retries — only for a pending eviction (see `busyReason()`) or a
+        // cancelled caller. It is purely an accelerator: the synchronous phase below re-lists and
+        // re-synchronizes without suspending, so what this pass plans against is exactly the store
+        // as it stands at that point, the same atomic snapshot the dictionary pass read. A
+        // manifest that fails verification here just ends the warm phase; the synchronous phase
+        // reports it in listing order. Whatever it recorded stays cached, whatever the pass's
+        // outcome.
+        var warmListed = 0
+        if let warmURLs = try? listingOrder(garbageCollectionBlobFiles(in: manifestsDir(project))) {
+            warmListed = warmURLs.count
             let crypto = HydrangeaCrypto(projectKey: key)
             manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
                 .adopt(key: key)
@@ -1046,8 +1079,17 @@ public actor HydrangeaShardStore {
                 if let hook = manifestGraphCache.warmYieldHook {
                     await hook(project, stats.manifestsDecoded)
                 }
-                if projectIsBusy() {
+                if pendingEvictions[project] != nil {
                     stats.abortedBusy = true
+                    stats.busy = .evictionPending
+                    stats.manifests = warmURLs.count
+                    report.outcome = .skippedBusy
+                    return report
+                }
+                // Cancelled: the producer is stopping and waits for this pass, so stop here, as
+                // `skippedBusy`, which a later pass retries. Safe at any yield — the warm phase
+                // only fills the cache, and what it recorded stays.
+                if Task.isCancelled {
                     stats.manifests = warmURLs.count
                     report.outcome = .skippedBusy
                     return report
@@ -1058,6 +1100,16 @@ public actor HydrangeaShardStore {
             }
         }
         samplePeakFootprint()
+
+        // The pass's one activity-lease check, made where it stops suspending: from here to its
+        // end nothing suspends, so no lease can open before it returns. A project busy now is
+        // retried by the producer, and the retry finds what this warm phase recorded still cached.
+        if let busy = busyReason() {
+            stats.busy = busy
+            stats.manifests = warmListed
+            report.outcome = .skippedBusy
+            return report
+        }
 
         // The warm phase yields, so the fleet snapshot the admission gate accepted can have aged
         // out since. Full mode deletes on the strength of that snapshot, so it is judged again at
@@ -1078,10 +1130,9 @@ public actor HydrangeaShardStore {
         let shardURLs: [URL]
         let quarantineURLs: [URL]
         do {
-            manifestURLs = try garbageCollectionBlobFiles(in: manifestsDir(project))
-                .sorted { $0.path < $1.path }
-            shardURLs = try garbageCollectionBlobFiles(in: objectsDir(project))
-                .sorted { $0.path < $1.path }
+            manifestURLs = try listingOrder(garbageCollectionBlobFiles(in: manifestsDir(project)))
+            shardURLs = try listingOrder(garbageCollectionBlobFiles(in: objectsDir(project)))
+            // Two roots, so the names alone do not order them; and a quarantine is small.
             quarantineURLs = try (
                 garbageCollectionQuarantineFiles(in: manifestsDir(project))
                     + garbageCollectionQuarantineFiles(in: objectsDir(project))

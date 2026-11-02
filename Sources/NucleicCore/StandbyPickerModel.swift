@@ -113,6 +113,68 @@ public enum StandbyPickerMiss: String, Sendable, Equatable, CaseIterable {
     }
 }
 
+/// The chats this Mac owns that the election left with no standby for the same reasons, and why
+/// each peer is not one (B9 W0): the Mesh Viewer's "Standby: none" row and the picker's list.
+/// Chats whose reasons are identical share one row, so it does not grow with the chat count.
+public struct StandbyNoneRow: Sendable, Equatable, Identifiable {
+    public struct Chat: Sendable, Equatable, Identifiable {
+        public var id: String { sessionID }
+        public var sessionID: String
+        public var title: String
+
+        public init(sessionID: String, title: String) {
+            self.sessionID = sessionID
+            self.title = title
+        }
+    }
+
+    public struct Peer: Sendable, Equatable, Identifiable {
+        public var id: String { deviceID }
+        public var deviceID: String
+        public var label: String
+        public var reasons: [String]
+
+        public init(deviceID: String, label: String, reasons: [String]) {
+            self.deviceID = deviceID
+            self.label = label
+            self.reasons = reasons
+        }
+    }
+
+    /// The most chat titles a row names before "+k more".
+    public static let titleLimit = 3
+
+    public var id: String { chats.first?.sessionID ?? "none" }
+    /// Sorted by title, then ID; never empty.
+    public var chats: [Chat]
+    public var peers: [Peer]
+    /// A reason that holds for the chats themselves, not for any peer ("no controller"); it
+    /// replaces the per-peer reasons.
+    public var note: String?
+
+    public init(chats: [Chat], peers: [Peer], note: String? = nil) {
+        self.chats = chats
+        self.peers = peers
+        self.note = note
+    }
+
+    /// The chat's title, or "3 chats: Fix login, Add search, Refactor, +2 more".
+    public var heading: String {
+        guard chats.count > 1 else { return chats.first?.title ?? "" }
+        var named = chats.prefix(Self.titleLimit).map(\.title)
+        if chats.count > Self.titleLimit { named.append("+\(chats.count - Self.titleLimit) more") }
+        return "\(chats.count) chats: " + named.joined(separator: ", ")
+    }
+
+    /// "atlas: doesn't hold this project's key; iPhone: can't run chats", the note, or the
+    /// reason there is nothing to list.
+    public var why: String {
+        if let note { return note }
+        guard !peers.isEmpty else { return "no other Mac is connected" }
+        return peers.map { "\($0.label): " + $0.reasons.joined(separator: ", ") }.joined(separator: "; ")
+    }
+}
+
 public struct StandbyPickerModel: Sendable, Equatable {
     public struct Row: Sendable, Equatable, Identifiable {
         public var id: String { deviceID }

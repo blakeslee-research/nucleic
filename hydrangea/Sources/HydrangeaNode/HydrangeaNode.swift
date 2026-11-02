@@ -425,6 +425,9 @@ public actor HydrangeaNode {
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.
     public func start() async {
+        // Memory attribution: a footprint peak while the node comes up names it.
+        let startTask = HydrangeaActiveTasks.shared.begin("node-start")
+        defer { HydrangeaActiveTasks.shared.end(startTask) }
         if !desiredRunning {
             desiredRunning = true
             desiredRevision &+= 1

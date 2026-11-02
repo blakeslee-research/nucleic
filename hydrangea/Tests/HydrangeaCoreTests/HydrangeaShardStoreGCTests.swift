@@ -610,7 +610,7 @@ struct HydrangeaShardStoreGCTests {
         func record(_ reason: String) { lock.withLock { reasons.append(reason) } }
     }
 
-    @Test func thePressureReliefRunsOffTheActorAndOnlyAfterACompletedPass() async throws {
+    @Test func thePressureReliefRunsOffTheActorAfterAnyPassThatListedOrDecoded() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         try await putManifest(
@@ -703,7 +703,7 @@ struct HydrangeaShardStoreGCTests {
         func claim() -> Bool { lock.withLock { defer { value = true }; return !value } }
     }
 
-    @Test func aProjectThatGoesBusyMidPassAbortsAsSkippedBusyAndTheRetryFinishes() async throws {
+    @Test func aLeaseTakenMidWarmLetsTheWarmPhaseFinishAndTheRetryDecodesNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = makeStore(root: root)
@@ -736,23 +736,30 @@ struct HydrangeaShardStoreGCTests {
             }
             await leaseHeld.wait()
         }
-        let aborted = await store.collectGarbage(
+        // The lease opens a third of the way through the warm phase, which reads on to the end and
+        // only then, where the pass stops suspending, finds the project busy.
+        let skipped = await store.collectGarbage(
             project: projectUUID, policy: policy, mode: .orphanOnly)
-        #expect(aborted.outcome == .skippedBusy)
-        #expect(aborted.manifestFilesRemoved == 0 && aborted.shardFilesRemoved == 0)
+        #expect(skipped.outcome == .skippedBusy)
+        #expect(skipped.manifestFilesRemoved == 0 && skipped.shardFilesRemoved == 0)
         #expect(try projectFiles(root) == before)
-        let abortedStats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
-        #expect(abortedStats.abortedBusy)
-        #expect(abortedStats.manifestsDecoded == 4)
+        let skippedStats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(!skippedStats.abortedBusy)
+        #expect(skippedStats.busy == .activityLease)
+        #expect(skippedStats.manifests == 12)
+        #expect(skippedStats.manifestsDecoded == 12)
+        // The skip keeps everything the warm phase recorded.
+        #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 12)
 
-        // Still leased: the producer's retry is skipped at the door, exactly as before.
+        // Still leased: the producer's retry warms from the cache alone and is skipped again.
         #expect(await store.collectGarbage(project: projectUUID, policy: policy, mode: .orphanOnly)
             .outcome == .skippedBusy)
+        #expect(await store.garbageCollectionPassStats(project: projectUUID)?.manifestsDecoded == 0)
 
         await release.open()
         await store.setGarbageCollectionWarmHook(nil)
-        // Wait for the lease to drain, then retry: the pass finishes, decoding only what the
-        // aborted one did not, and deletes what the dictionary pass would.
+        // Wait for the lease to drain, then retry: the pass finishes without decoding anything,
+        // and deletes what the dictionary pass would.
         var retried: HydrangeaGCProjectReport?
         for _ in 0..<200 {
             let now = Date()
@@ -772,7 +779,8 @@ struct HydrangeaShardStoreGCTests {
         #expect(report.shardFilesRemoved == 12)
         let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
         #expect(!stats.abortedBusy)
-        #expect(stats.manifestsDecoded == 8)
+        #expect(stats.busy == nil)
+        #expect(stats.manifestsDecoded == 0)
         #expect(stats.bytesFreed == report.manifestBytesRemoved + report.shardBytesRemoved)
     }
 
@@ -1097,5 +1105,317 @@ struct HydrangeaShardStoreGCTests {
         #expect(oldPeak == nil)
         #expect(retained == nil)
         #endif
+    }
+
+    // MARK: - Busy skips (canary 1027)
+
+    private final class Count: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var value: Int { lock.withLock { count } }
+        func increment() { lock.withLock { count += 1 } }
+    }
+
+    /// atlas on 1027: the lock fold's lease was open whenever the pass came due, so it returned at
+    /// the door without a line. Now it warms under the lease and is skipped only where it stops
+    /// suspending, its pass line saying why.
+    @Test func aPassStartedUnderAnOpenLeaseWarmsAndIsSkippedOnlyWhereItStopsSuspending() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        await settleStamps(store)
+        for index in 0..<5 {
+            try await putManifest(
+                store, stream: .history, sessionID: "leased-\(index)", seq: 1, shards: [])
+        }
+        let leaseHeld = Latch()
+        let release = Latch()
+        let project = projectUUID
+        let lease = Task {
+            await store.withProjectActivity(project: project) {
+                await leaseHeld.open()
+                await release.wait()
+            }
+        }
+        await leaseHeld.wait()
+        let warmed = Count()
+        await store.setGarbageCollectionWarmHook(every: 1) { _, _ in warmed.increment() }
+
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(skipped.outcome == .skippedBusy)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.outcome == .skippedBusy)
+        #expect(stats.busy == .activityLease)
+        #expect(!stats.abortedBusy)
+        #expect(stats.manifests == 5)
+        #expect(stats.manifestsDecoded == 5)
+        #expect(warmed.value == 5)
+        #expect(await store.garbageCollectionEntrySkip(project: projectUUID).reason == nil)
+        #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 5)
+
+        await release.open()
+        await lease.value
+        await store.setGarbageCollectionWarmHook(nil)
+        let finished = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(finished.outcome == .reportOnly)
+        let finishedStats = try #require(
+            await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(finishedStats.busy == nil)
+        #expect(finishedStats.manifestsDecoded == 0)
+    }
+
+    @Test func aPendingEvictionStopsTheWarmPhaseAndTurnsPassesAwayAtTheDoorWithOneLine() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        await settleStamps(store)
+        let shard = try await putShard(store, payload: "evicting")
+        let history = try await putManifest(
+            store, stream: .history, sessionID: "h", seq: 1, shards: [shard])
+        try await store.advanceHead(history.manifest.head(manifestID: history.id))
+        for index in 0..<5 {
+            try await putManifest(
+                store, stream: .history, sessionID: "evicting-\(index)", seq: 1, shards: [])
+        }
+        final class Prepared: @unchecked Sendable {
+            let lock = NSLock()
+            var eviction: HydrangeaPreparedProjectEviction?
+        }
+        let prepared = Prepared()
+        func prepare() async throws -> HydrangeaPreparedProjectEviction {
+            let digest = try await store.headsDigest(project: projectUUID)
+            guard case .prepared(let eviction) = await store.prepareEviction(
+                project: projectUUID, expectedHeadsDigest: digest)
+            else {
+                Issue.record("eviction was not prepared")
+                throw CancellationError()
+            }
+            return eviction
+        }
+        let digest = try await store.headsDigest(project: projectUUID)
+        let started = Flag()
+        let project = projectUUID
+        await store.setGarbageCollectionWarmHook(every: 1) { _, decoded in
+            guard decoded == 2, started.claim() else { return }
+            if case .prepared(let eviction) = await store.prepareEviction(
+                project: project, expectedHeadsDigest: digest)
+            {
+                prepared.lock.withLock { prepared.eviction = eviction }
+            }
+        }
+        let aborted = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(aborted.outcome == .skippedBusy)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.abortedBusy)
+        #expect(stats.busy == .evictionPending)
+        #expect(stats.manifestsDecoded == 2)
+        let eviction = try #require(prepared.lock.withLock { prepared.eviction })
+
+        // While it stays pending every pass is turned away at the door: no pass line, and one
+        // entry line for the change of state however many passes come.
+        let linesBefore = await store.garbageCollectionEntrySkip(project: projectUUID).linesLogged
+        for _ in 0..<3 {
+            #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+                == .skippedBusy)
+        }
+        let skip = await store.garbageCollectionEntrySkip(project: projectUUID)
+        #expect(skip.reason == .evictionPending)
+        #expect(skip.linesLogged == linesBefore + 1)
+        #expect(await store.garbageCollectionPassStats(project: projectUUID) == stats)
+
+        // Cancelled, the project is collected again, and a later skip is a new state, logged anew.
+        try await store.cancelEviction(eviction)
+        await store.setGarbageCollectionWarmHook(nil)
+        #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .reportOnly)
+        #expect(await store.garbageCollectionEntrySkip(project: projectUUID).reason == nil)
+        let again = try await prepare()
+        #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .skippedBusy)
+        #expect(await store.garbageCollectionEntrySkip(project: projectUUID).linesLogged
+            == linesBefore + 2)
+        try await store.cancelEviction(again)
+    }
+
+    @Test func thePressureReliefSkipsOnlyAPassThatListedAndDecodedNothing() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        await settleStamps(store)
+        let reliefs = Reliefs()
+        await store.setGarbageCollectionPressureRelief { reliefs.record($0) }
+
+        // A project the store holds nothing of: the trace root's pass on 1027. Nothing listed,
+        // nothing decoded, nothing to hand back.
+        #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .reportOnly)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(reliefs.seen.isEmpty)
+
+        try await putManifest(store, stream: .history, sessionID: "o", seq: 1, shards: [])
+        #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .reportOnly)
+        for _ in 0..<200 where reliefs.seen.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(reliefs.seen.count == 1)
+
+        // Everything cached: nothing decoded, but the pass built its listing, which is handed
+        // back too.
+        #expect(await store.collectGarbage(project: projectUUID, mode: .reportOnly).outcome
+            == .reportOnly)
+        let cached = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(cached.manifestsDecoded == 0)
+        #expect(cached.manifests == 1)
+        for _ in 0..<200 where reliefs.seen.count < 2 {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(reliefs.seen.count == 2)
+    }
+
+    /// The listing is sorted on `<fan-out>/<name>` rather than rendered paths. For a blob `put`
+    /// wrote that is the id order; a file in a fan-out other than its own must still come where
+    /// the dictionary pass's path order puts it.
+    @Test func theListingKeepsTheDictionaryPassesPathOrderForAMisplacedFile() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        let manifests = projectDir(root).appendingPathComponent("manifests", isDirectory: true)
+        // Two unreadable files: a canonical id in its own fan-out, and a stray name in a fan-out
+        // that sorts first. By name alone the canonical id would be the first one reported.
+        let canonical = String(repeating: "1", count: 64)
+        for (fanOut, name) in [("11", canonical), ("00", "zz-stray")] {
+            let dir = manifests.appendingPathComponent(fanOut, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try Data("not a manifest".utf8).write(to: dir.appendingPathComponent(name))
+        }
+        let now = Date()
+        let expected = try await runOracle(store, root: root, policy: HydrangeaRetention(), now: now)
+        #expect(expected.outcome == .blockedUnreadableManifest)
+        #expect(expected.blockedManifestID == "zz-stray")
+        let report = await store.collectGarbage(project: projectUUID, mode: .reportOnly, now: now)
+        #expect(report.outcome == .blockedUnreadableManifest)
+        #expect(report.blockedReason?.manifestID == expected.blockedManifestID)
+    }
+
+    @Test func aBusyPassLineNamesWhatMadeItBusy() {
+        var stats = HydrangeaGCPassStats(projectUUID: projectUUID, outcome: .skippedBusy)
+        stats.busy = .activityLease
+        #expect(stats.line.hasPrefix(
+            "gc pass: project=6A1C2D3E outcome=skippedBusy busy=activityLease manifests="))
+        stats.abortedBusy = true
+        stats.busy = .evictionPending
+        #expect(stats.line.hasPrefix(
+            "gc pass: project=6A1C2D3E outcome=skippedBusy abortedBusy=true busy=evictionPending "))
+    }
+
+    /// The `.orphanOnly` counterpart of the eviction abort: aged orphans the pass would delete,
+    /// and an eviction prepared two manifests into its warm phase. It stops there, removing
+    /// nothing, and the same pass once the eviction is cancelled shows they were garbage.
+    @Test func aPendingEvictionMidWarmLeavesAnOrphanPassDeletingNothing() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        await settleStamps(store)
+        let policy = HydrangeaRetention(sweepMinAge: 3600)
+        let shard = try await putShard(store, payload: "orphan-evicting-headed")
+        let history = try await putManifest(
+            store, stream: .history, sessionID: "h", seq: 1, shards: [shard])
+        try await store.advanceHead(history.manifest.head(manifestID: history.id))
+        for index in 0..<6 {
+            let orphanShard = try await putShard(store, payload: "orphan-evicting-\(index)")
+            try await putManifest(
+                store, stream: .history, sessionID: "orphan-evicting-\(index)", seq: 1,
+                shards: [orphanShard])
+        }
+        let old = Date().addingTimeInterval(-7200)
+        for path in try projectFiles(root) where !path.hasSuffix(".json") {
+            try setAge(projectDir(root).appendingPathComponent(path), old)
+        }
+        // The blobs alone: preparing and cancelling the eviction rewrite the heads files, which
+        // are not the pass's to touch either way.
+        func blobs() throws -> Set<String> {
+            try projectFiles(root).filter { !$0.hasSuffix(".json") }
+        }
+        let before = try blobs()
+
+        final class Prepared: @unchecked Sendable {
+            let lock = NSLock()
+            var eviction: HydrangeaPreparedProjectEviction?
+        }
+        let prepared = Prepared()
+        let digest = try await store.headsDigest(project: projectUUID)
+        let started = Flag()
+        let project = projectUUID
+        await store.setGarbageCollectionWarmHook(every: 1) { _, decoded in
+            guard decoded == 2, started.claim() else { return }
+            if case .prepared(let eviction) = await store.prepareEviction(
+                project: project, expectedHeadsDigest: digest)
+            {
+                prepared.lock.withLock { prepared.eviction = eviction }
+            }
+        }
+        let aborted = await store.collectGarbage(
+            project: projectUUID, policy: policy, mode: .orphanOnly)
+        #expect(aborted.outcome == .skippedBusy)
+        #expect(aborted.manifestFilesRemoved == 0 && aborted.shardFilesRemoved == 0
+            && aborted.quarantineFilesRemoved == 0)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.abortedBusy)
+        #expect(stats.busy == .evictionPending)
+        #expect(stats.manifestsDecoded == 2)
+        #expect(stats.bytesFreed == 0)
+        #expect(try blobs() == before)
+        let eviction = try #require(prepared.lock.withLock { prepared.eviction })
+
+        try await store.cancelEviction(eviction)
+        await store.setGarbageCollectionWarmHook(nil)
+        let collected = await store.collectGarbage(
+            project: projectUUID, policy: policy, mode: .orphanOnly)
+        #expect(collected.outcome == .completed)
+        #expect(collected.manifestFilesRemoved == 6)
+        #expect(collected.shardFilesRemoved == 6)
+        let removed = before.subtracting(try blobs())
+        #expect(removed.count == 12)
+    }
+
+    /// The first pass after launch on 1027's largest project: a full warm phase, then the lock
+    /// fold's lease where the pass stops suspending. It allocated the most of any pass, so it is
+    /// the one most in need of the relief, `skippedBusy` or not.
+    @Test func thePressureReliefFollowsAPassSkippedBusyAfterAFullWarm() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        await settleStamps(store)
+        for index in 0..<5 {
+            try await putManifest(
+                store, stream: .history, sessionID: "relief-\(index)", seq: 1, shards: [])
+        }
+        let reliefs = Reliefs()
+        await store.setGarbageCollectionPressureRelief { reliefs.record($0) }
+        let leaseHeld = Latch()
+        let release = Latch()
+        let project = projectUUID
+        let lease = Task {
+            await store.withProjectActivity(project: project) {
+                await leaseHeld.open()
+                await release.wait()
+            }
+        }
+        await leaseHeld.wait()
+
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(skipped.outcome == .skippedBusy)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.busy == .activityLease)
+        #expect(stats.manifests == 5)
+        #expect(stats.manifestsDecoded == 5)
+        for _ in 0..<200 where reliefs.seen.isEmpty {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(reliefs.seen == ["gc project=\(projectUUID.uuidString.prefix(8))"])
+
+        await release.open()
+        await lease.value
     }
 }

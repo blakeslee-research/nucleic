@@ -2,14 +2,16 @@ import Foundation
 
 /// Decodes deterministic CBOR bytes (from `CBOREncoder`) back into `Decodable` values.
 /// Numeric decoding is type-flexible: a CBOR integer satisfies a requested `Double`
-/// (so `JSONValue`'s number probing works) and vice-versa where lossless.
+/// (so `JSONValue`'s number probing works) and vice-versa where lossless. Bytes are flexible the
+/// same way: a byte string (`CBOREncoder.Options.dataAsByteString`, `CBORByteString`) decodes
+/// wherever its integer-array form would, so `Data` reads either form at any depth.
 public struct CBORDecoder: Sendable {
     public init() {}
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         let root = try CBORValue.parse(Array(data))
         let decoder = _CBORDecoder(value: root, codingPath: [])
-        return try T(from: decoder)
+        return try decoder.decode(T.self)
     }
 }
 
@@ -28,14 +30,30 @@ private struct _CBORDecoder: Decoder {
     }
 
     func unkeyedContainer() throws -> UnkeyedDecodingContainer {
-        guard case .array(let items) = value else {
+        switch value {
+        case .array(let items):
+            return CBORUnkeyedDecoding(codingPath: codingPath, items: items)
+        case .bytes(let bytes):
+            // A byte string read as its integer array, for whoever gets here without `decode`
+            // below (`Data(from:)` called directly, or `JSONValue` probing for an array).
+            return CBORUnkeyedDecoding(
+                codingPath: codingPath, items: bytes.map { .unsigned(UInt64($0)) })
+        default:
             throw typeMismatch([Any].self, "unkeyed container")
         }
-        return CBORUnkeyedDecoding(codingPath: codingPath, items: items)
     }
 
     func singleValueContainer() throws -> SingleValueDecodingContainer {
         CBORSingleValueDecoding(codingPath: codingPath, value: value)
+    }
+
+    /// `T` from this item; every container's generic `decode` comes through here. A byte string
+    /// becomes `Data` in one copy, where `Data(from:)` would take it one `UInt8` node at a time.
+    func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        if type == Data.self, case .bytes(let bytes) = value, let data = Data(bytes) as? T {
+            return data
+        }
+        return try T(from: self)
     }
 
     private func typeMismatch(_ type: Any.Type, _ desc: String) -> DecodingError {
@@ -120,11 +138,7 @@ private struct CBORSingleValueDecoding: SingleValueDecodingContainer {
     func decode(_ type: UInt32.Type) throws -> UInt32 { UInt32(try CBORNumber.uint64(value, codingPath)) }
     func decode(_ type: UInt64.Type) throws -> UInt64 { try CBORNumber.uint64(value, codingPath) }
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        // A byte string only ever comes from `CBORByteString`, whose decoder asks for `Data`.
-        if type == Data.self, case .bytes(let bytes) = value, let data = Data(bytes) as? T {
-            return data
-        }
-        return try T(from: _CBORDecoder(value: value, codingPath: codingPath))
+        try _CBORDecoder(value: value, codingPath: codingPath).decode(T.self)
     }
 }
 
@@ -165,7 +179,7 @@ private struct CBORKeyedDecoding<Key: CodingKey>: KeyedDecodingContainerProtocol
     func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { try sub(key).singleValueContainer().decode(UInt16.self) }
     func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { try sub(key).singleValueContainer().decode(UInt32.self) }
     func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { try sub(key).singleValueContainer().decode(UInt64.self) }
-    func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T { try T(from: sub(key)) }
+    func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T { try sub(key).decode(T.self) }
 
     func nestedContainer<NestedKey: CodingKey>(
         keyedBy type: NestedKey.Type, forKey key: Key
@@ -216,7 +230,7 @@ private struct CBORUnkeyedDecoding: UnkeyedDecodingContainer {
     mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try next().singleValueContainer().decode(UInt16.self) }
     mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try next().singleValueContainer().decode(UInt32.self) }
     mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try next().singleValueContainer().decode(UInt64.self) }
-    mutating func decode<T: Decodable>(_ type: T.Type) throws -> T { try T(from: next()) }
+    mutating func decode<T: Decodable>(_ type: T.Type) throws -> T { try next().decode(T.self) }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
         keyedBy type: NestedKey.Type

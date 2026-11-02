@@ -30,9 +30,11 @@ final class MainThreadHangReporter: @unchecked Sendable {
     /// Seconds `/usr/bin/sample` profiles once a hang is detected — long enough to prove a
     /// steady-state block, short enough to still capture a hang the user force-quits early.
     private static let sampleSeconds = 1
-    /// At most this many reports per app run — a machine that keeps hanging shouldn't keep
-    /// forking `sample`.
-    private static let maxReportsPerRun = 3
+    /// At most this many reports per rolling hour — a machine that keeps hanging shouldn't keep
+    /// forking `sample`, but a hang hours into the run (past the first three) still deserves a
+    /// stack. The first hour behaves exactly as the old per-run budget did.
+    private static let maxReportsPerHour = 3
+    private static let reportBudgetWindow: Duration = .seconds(3600)
     /// Newest reports kept on disk; older ones are pruned after each capture.
     private static let maxReportsOnDisk = 10
 
@@ -54,7 +56,9 @@ final class MainThreadHangReporter: @unchecked Sendable {
     private var pingInFlight = false
     /// When the current hang was first detected; nil while responsive.
     private var hangStart: Date?
-    private var reportsThisRun = 0
+    private var budget = HangSampleBudget(
+        limit: MainThreadHangReporter.maxReportsPerHour,
+        window: MainThreadHangReporter.reportBudgetWindow)
 
     /// Starts the watchdog; safe to call once at launch. (Idempotent — a second call is a no-op.)
     func start() {
@@ -106,8 +110,7 @@ final class MainThreadHangReporter: @unchecked Sendable {
     /// Samples our own process into a timestamped report file. Runs on `queue`; the `sample`
     /// child does the profiling, so the watchdog stays free to notice recovery.
     private func captureHang(silentFor: TimeInterval) {
-        guard reportsThisRun < Self.maxReportsPerRun else { return }
-        reportsThisRun += 1
+        guard budget.admit(now: ContinuousClock.now) else { return }
         let dir = Self.reportsDirectory()
         let stamp = ISO8601DateFormatter().string(from: Date())
             .replacingOccurrences(of: ":", with: "-")
@@ -169,6 +172,30 @@ final class MainThreadHangReporter: @unchecked Sendable {
         for stale in sorted.dropFirst(maxReportsOnDisk) {
             try? FileManager.default.removeItem(at: stale)
         }
+    }
+}
+
+/// Rolling-window sample budget: at most `limit` admissions inside any `window`-long span. An
+/// admission ages out `window` after it was taken, so a process that hangs again hours later gets
+/// a stack instead of staying silent for the rest of the run. Time is `ContinuousClock`'s:
+/// monotonic, sleep included, so a wall-clock change can neither pin the budget shut nor refill
+/// it early.
+struct HangSampleBudget: Sendable {
+    let limit: Int
+    let window: Duration
+    private var taken: [ContinuousClock.Instant] = []
+
+    init(limit: Int, window: Duration) {
+        self.limit = limit
+        self.window = window
+    }
+
+    /// Takes one slot if any is free at `now`; false means the budget is spent.
+    mutating func admit(now: ContinuousClock.Instant) -> Bool {
+        taken.removeAll { $0.duration(to: now) >= window }
+        guard taken.count < limit else { return false }
+        taken.append(now)
+        return true
     }
 }
 

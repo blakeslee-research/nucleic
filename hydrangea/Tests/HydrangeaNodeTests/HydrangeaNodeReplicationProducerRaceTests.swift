@@ -442,6 +442,10 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         date.set(firstDue.addingTimeInterval(-1))
         await releaseProducerTurn(clock)
         await durability.tickEntered.waitUntilCount(1)
+        // The GC run is detached from the pass and reads the clock itself: both finish before the
+        // clock moves on.
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await node.garbageCollectionState.task?.value
         #expect(await durability.garbageCollectionCalls().isEmpty)
 
         date.set(firstDue)
@@ -458,10 +462,14 @@ struct HydrangeaNodeReplicationProducerRaceTests {
             await Task.yield()
         }
         #expect(await durability.garbageCollectionCalls().map(\.projectUUID) == [first, second])
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await node.garbageCollectionState.task?.value
 
         date.set(firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionInterval - 1))
         await releaseProducerTurn(clock)
         await durability.tickEntered.waitUntilCount(4)
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await node.garbageCollectionState.task?.value
         #expect(await durability.garbageCollectionCalls().count == 2)
 
         date.set(firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionInterval))
@@ -479,7 +487,7 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.stop()
     }
 
-    @Test("GC cadence: busy projects retry on the next producer turn")
+    @Test("GC cadence: a busy project is retried once its backoff runs out, not on the next turn")
     func garbageCollectionBusySkipRetriesLater() async throws {
         let projectUUID = UUID()
         let date = NodeTestDateProbe(Date(timeIntervalSince1970: 1_800_000_000))
@@ -503,12 +511,26 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.start()
         await clock.waitUntilSleeping(duration: .seconds(10))
         let deviceID = try #require(provider.value())
-        date.set(Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+        let firstDue = Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
             HydrangeaNode.garbageCollectionInitialDelay
-                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID)))
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID))
+        date.set(firstDue)
 
         await releaseProducerTurn(clock)
         await durability.garbageCollectionOutcomeRecorded.waitUntilCount(1)
+        // The skip was an attempt: neither the very next turn nor one a second short of the first
+        // backoff finds the project due.
+        let backoff = HydrangeaNode.garbageCollectionRetryDelay(busySkips: 1)
+        for offset in [0, backoff - 1] {
+            await clock.waitUntilSleeping(duration: .seconds(10))
+            await node.garbageCollectionState.task?.value
+            date.set(firstDue.addingTimeInterval(offset))
+            await releaseProducerTurn(clock)
+            await clock.waitUntilSleeping(duration: .seconds(10))
+            await node.garbageCollectionState.task?.value
+            #expect(await durability.garbageCollectionCalls().count == 1)
+        }
+        date.set(firstDue.addingTimeInterval(backoff))
         await releaseProducerTurn(clock)
         await durability.garbageCollectionOutcomeRecorded.waitUntilCount(2)
         while await node.diagnostics.garbageCollectionSnapshot().projects.first?.outcome
@@ -517,7 +539,8 @@ struct HydrangeaNodeReplicationProducerRaceTests {
             await Task.yield()
         }
 
-        #expect(await durability.garbageCollectionCalls().count == 2)
+        #expect(await durability.garbageCollectionCalls().map(\.now)
+            == [firstDue, firstDue.addingTimeInterval(backoff)])
         #expect(await node.diagnostics.garbageCollectionSnapshot().projects.first?.outcome
             == .reportOnly)
         await node.stop()
@@ -549,15 +572,24 @@ struct HydrangeaNodeReplicationProducerRaceTests {
         await node.start()
         await clock.waitUntilSleeping(duration: .seconds(10))
         let deviceID = try #require(provider.value())
-        date.set(Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
+        let firstDue = Date(timeIntervalSince1970: 1_800_000_000).addingTimeInterval(
             HydrangeaNode.garbageCollectionInitialDelay
-                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID)))
+                + HydrangeaNode.garbageCollectionJitter(deviceID: deviceID))
+        date.set(firstDue)
 
-        for count in 1...3 {
+        // The busy skip backs `first` off, so the next turn goes to `second`; `first` is retried
+        // once its backoff has run out, and skipped busy again.
+        for count in 1...2 {
             await releaseProducerTurn(clock)
             await durability.garbageCollectionOutcomeRecorded.waitUntilCount(count)
         }
         await clock.waitUntilSleeping(duration: .seconds(10))
+        await node.garbageCollectionState.task?.value
+        date.set(firstDue.addingTimeInterval(HydrangeaNode.garbageCollectionRetryDelay(busySkips: 1)))
+        await releaseProducerTurn(clock)
+        await durability.garbageCollectionOutcomeRecorded.waitUntilCount(3)
+        await clock.waitUntilSleeping(duration: .seconds(10))
+        await node.garbageCollectionState.task?.value
 
         #expect(await durability.garbageCollectionCalls().map(\.projectUUID)
             == [first, second, first])

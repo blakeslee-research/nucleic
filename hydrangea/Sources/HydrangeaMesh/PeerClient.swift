@@ -240,7 +240,10 @@ public actor PeerClient {
                 canPageHydrangeaRetentionRoots: true,
                 // `fetchHydrangeaHeadsReply` sends the digest of the heads it last received per
                 // project and keeps a project the host marks unchanged only once it re-verifies.
-                canDigestHydrangeaHeads: true)
+                canDigestHydrangeaHeads: true,
+                // This build's `CBORDecoder` reads a byte string into any `Data`, so a host may
+                // send our lane ops and shard blobs at one byte per byte instead of ~1.9.
+                canReceiveByteStrings: true)
         }
     }
 
