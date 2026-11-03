@@ -97,6 +97,9 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// ahead of root lanes, each in attach order. A cursor-replayable attach is not counted.
     /// Canary 1027: ~25 lanes reset at once.
     var maxConcurrentFirstResets: Int = 3
+    /// The most session lanes this host follows from one owner (one per worktree, so far more
+    /// sessions): a safety net, past which the oldest idle lanes are left out.
+    var maxSessionLanesPerPeer: Int = 64
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -139,6 +142,13 @@ public struct HydrangeaLanePromotion: Sendable {
 /// host's `standbyStaging`): it adopts into what is there, parking a local version against what it
 /// last applied, keeps the native file where the backend resumes it, and is set down, not removed,
 /// when this host stops standing by.
+///
+/// **One lane per worktree.** Sessions of one owner and project in one worktree (an Orchestra
+/// supervisor and its workers) share one session lane, followed under the group's lane owner
+/// (`HydrangeaSessionLaneGroups`); the others are covered by it, and their own lanes, this run's or
+/// an earlier one's, go. When the lane owner goes, both sides move the lane to the next member
+/// with its ring and cursor (`adoptWorktreeLane`, `rekeyFollowed`), so no reset follows. A
+/// session in a project root or an nvrsion trunk has no session lane.
 ///
 /// **Following roots** (when the host opts in, `followsRootLanes`). A materialized checkout follows
 /// the root lane of the writer its root comes from (phase 1's `rootSource`), over a direct path:
@@ -372,6 +382,11 @@ actor HydrangeaNodeLanes {
         /// Something was parked since the last accepted checkpoint. The undo journal does not see
         /// a parked path, so a promotion keeps the tip rather than roll back across it.
         var parkedSinceCheckpoint = false
+        /// One lane per worktree: the worktree this session lane carries for its group, and
+        /// whether the lane owner's summary named this host (rather than this host's own
+        /// "Standby Mac" standing in). Nil group: a lane of the session's own.
+        var laneGroup: SessionLaneGroup?
+        var elected = false
     }
 
     /// A staged lane's native resume file at its placement (B6 slice 2): which lane copy, where,
@@ -495,6 +510,7 @@ actor HydrangeaNodeLanes {
         // A restart logs each condition afresh.
         notServedLogged.removeAll()
         cannotFollowLogged.removeAll()
+        forgetWorktreeLanes()
         if lastStreamed?.isEmpty == false { await environment.setStreamedSessions([]) }
         lastStreamed = nil
     }
@@ -578,6 +594,13 @@ actor HydrangeaNodeLanes {
             path = resolvedPath
             ownerGeneration = generation
             key = resolvedKey
+        }
+        if case .session(let sessionID) = subject, served[subject] == nil,
+            request.role.effective == .standby
+        {
+            // One lane per worktree: the lane of the session this one takes the worktree over
+            // from carries on under it, ring and all, so the standby resumes from its cursor.
+            await adoptWorktreeLane(sessionID, path: path, ownerGeneration: ownerGeneration, key: key)
         }
         if let existing = served[subject],
             existing.path != path || existing.publisher.ownerGeneration != ownerGeneration
@@ -682,6 +705,15 @@ actor HydrangeaNodeLanes {
             }
             let role = request.role.effective
             var authorized = false
+            if role == .standby, let why = Self.sharedLaneRefusal(sessionID, worktree) {
+                // One lane per worktree: a session sharing another's worktree is followed through
+                // that session's lane, and one in a project root or the trunk has none. The
+                // host's own reason (opted out, archived) keeps its slot.
+                if notServedLogged[sessionID].map(Self.isSharedLaneNote) ?? true {
+                    await noteSessionNotServed(sessionID, reason: why)
+                }
+                return .refused(.notDesignated)
+            }
             if role == .standby {
                 let designated: String?
                 if let named = worktree.standbyDeviceID {
@@ -1507,6 +1539,7 @@ actor HydrangeaNodeLanes {
 
     private func serveTick() async {
         let now = environment.clock.now()
+        retiredLanes = retiredLanes.filter { now.timeIntervalSince($0.value.at) < Self.retiredLaneGrace }
         for subject in Array(served.keys) {
             // Before any capture: a session that went away (archived, moving, its worktree gone)
             // must end its stream, not stream the removal of every file.
@@ -1515,14 +1548,34 @@ actor HydrangeaNodeLanes {
             {
                 served[subject]?.lastValidated = now
                 let worktree = await environment.delegate.sessionWorktree(sessionID)
+                if worktree == nil {
+                    // One lane per worktree: the group's next lane owner may take it over, while
+                    // another session lives in the worktree; with none left, the lane just ends.
+                    if let path = served[subject]?.path,
+                        await liveSessionShares(path, besides: sessionID)
+                    {
+                        retireSessionLane(subject, reason: .sessionGone)
+                    } else {
+                        end(subject, reason: .sessionGone)
+                    }
+                    continue
+                }
                 var reason: LaneEndReason?
-                if worktree == nil || worktree?.path != served[subject]?.path {
+                if worktree?.path != served[subject]?.path {
                     reason = .sessionGone
                 } else if worktree?.ownerGeneration != served[subject]?.publisher.ownerGeneration {
                     reason = .ownerChanged
                 }
                 if let reason {
                     end(subject, reason: reason)
+                    continue
+                }
+                if let worktree, Self.sharedLaneRefusal(sessionID, worktree) != nil,
+                    releaseSharedLane(subject, laneless: worktree.laneless)
+                {
+                    // It shares another session's worktree lane now, or has none: its standby
+                    // moves to the lane owner's. While a lease follows its own lane, that lane
+                    // keeps serving (`releaseSharedLane`).
                     continue
                 }
             }
@@ -2823,6 +2876,8 @@ actor HydrangeaNodeLanes {
         /// The owner's summary names this host its standby (B6's election), rather than naming
         /// nobody while this host's "Standby Mac" is itself: only then is the lane staged.
         var elected = false
+        /// The worktree the session lane carries for its group (one lane per worktree).
+        var laneGroup: SessionLaneGroup?
     }
 
     private func desiredFollows() async -> [LaneSubject: Desired] {
@@ -2832,17 +2887,19 @@ actor HydrangeaNodeLanes {
         let projects = await environment.delegate.convergenceProjects()
         if local != nil {
             // B6: the owner's summary names the session's elected standby; a summary naming none
-            // falls back to this host's "Standby Mac" (B5).
+            // falls back to this host's "Standby Mac" (B5). One lane per worktree: the sessions
+            // in one worktree are followed under their lane owner (`planSessionLanes`).
             let candidates = await environment.delegate.standbyCandidates()
             standbyCandidateSessions = Set(candidates.map(\.sessionID))
-            for candidate in candidates where candidate.designates(local, pin: pin) {
+            for (candidate, group) in await planSessionLanes(candidates, local: local, pin: pin) {
                 guard let projectUUID = candidate.projectUUID else { continue }
                 let repo = projects.first { $0.namespaces.contains(projectUUID) }?.rootPath
                 desired[.session(sessionID: candidate.sessionID)] = Desired(
                     owner: candidate.ownerDeviceID, projectUUID: projectUUID,
                     ownerGeneration: candidate.ownerGeneration, repo: repo,
                     branch: candidate.branch, role: .standby,
-                    elected: candidate.standbyDeviceID != nil && candidate.standbyDeviceID == local)
+                    elected: candidate.standbyDeviceID != nil && candidate.standbyDeviceID == local,
+                    laneGroup: group)
             }
         }
         await addLeaseFollows(to: &desired, projects: projects)
@@ -2864,18 +2921,26 @@ actor HydrangeaNodeLanes {
     private func followTick() async {
         let now = environment.clock.now()
         let desired = await desiredFollows()
+        // One lane per worktree: a lane whose session shares another member's lane now moves to
+        // that member, tree and cursor and all; the lanes an earlier run kept for such sessions go.
+        let (moving, moveTargets) = await rekeySharedLanes(desired)
+        await collectEarlierLanes(desired)
         for (subject, follow) in followed {
             if follow.promoted, case .session(let id) = subject,
-                let adopted = promotions[id]?.adopted,
+                let promoted = promotedSession(onLane: id),
+                let adopted = promotions[promoted]?.adopted,
                 !FileManager.default.fileExists(atPath: adopted.worktree.path)
             {
                 // The activation failed and its cleanup removed the adopted worktree: start over
                 // from a fresh lane (a reset) at the next pass.
-                promotions[id] = nil
+                promotions[promoted] = nil
+                promotionLanes[promoted] = nil
                 forget(subject)
                 continue
             }
             if follow.frozen && !follow.promoted { continue }
+            // Moving to its worktree's lane owner on the next pass: not discarded meanwhile.
+            if moving.contains(subject) { continue }
             let wanted = desired[subject]
             // A staged lane whose owner no longer names this host is set down (B6 slice 2).
             let demoted = follow.staging != nil && wanted?.elected != true
@@ -2884,7 +2949,10 @@ actor HydrangeaNodeLanes {
             else { continue }
             if follow.promoted {
                 // Adopted and activated here: the lane is the session's worktree now.
-                if case .session(let id) = subject { promotions[id] = nil }
+                if case .session(let id) = subject, let promoted = promotedSession(onLane: id) {
+                    promotions[promoted] = nil
+                    promotionLanes[promoted] = nil
+                }
                 forget(subject)
                 continue
             }
@@ -2910,9 +2978,14 @@ actor HydrangeaNodeLanes {
         }) {
             let wanted = desired[subject]!
             if followed[subject] == nil {
-                guard await open(subject, wanted) else { continue }
+                // A lane moving here on the next pass (`rekeySharedLanes`) is not opened afresh.
+                guard !moveTargets.contains(subject), await open(subject, wanted) else { continue }
             }
             guard var follow = followed[subject], !follow.frozen, !follow.promoted else { continue }
+            if follow.laneGroup != wanted.laneGroup || follow.elected != wanted.elected {
+                followed[subject]?.laneGroup = wanted.laneGroup
+                followed[subject]?.elected = wanted.elected
+            }
             if follow.role != wanted.role {
                 // The same lane for another reason (the grantor was named standby, or a lease
                 // ended under a standby): attach again in the new role, from the cursor.
@@ -3034,6 +3107,8 @@ actor HydrangeaNodeLanes {
             projectUUID: wanted.projectUUID, ownerGeneration: wanted.ownerGeneration,
             repo: wanted.repo, branch: wanted.branch, role: wanted.role,
             writeBackSession: wanted.writeBackSession)
+        followed[subject]?.laneGroup = wanted.laneGroup
+        followed[subject]?.elected = wanted.elected
         if let staged {
             followed[subject]?.staging = staged.staging
             followed[subject]?.workspaceGeneration = staged.generation
@@ -3078,6 +3153,13 @@ actor HydrangeaNodeLanes {
             generation != expected
         {
             return
+        }
+        // One lane per worktree: the lane does not move to another session of its worktree while
+        // a frame of it is being received (`rekeyFollowed` waits).
+        receiving[frame.subject, default: 0] += 1
+        defer {
+            let left = (receiving[frame.subject] ?? 1) - 1
+            receiving[frame.subject] = left > 0 ? left : nil
         }
         followed[frame.subject]?.lastFrameAt = environment.clock.now()
         followed[frame.subject]?.stallStrikes = 0
@@ -3140,6 +3222,13 @@ actor HydrangeaNodeLanes {
             }
             writeBackStampHeldSince[frame.subject] = nil
         }
+        // The awaits above let the actor run other work: the lane may have been discarded,
+        // reopened, moved to another session of its worktree, or frozen for a promotion. A frame
+        // applied to a replica that is no longer the subject's would recreate its directories and
+        // persist its whole state there; it is dropped, and the cursor replays it.
+        guard let current = followed[frame.subject], current.replica === follow.replica,
+            !current.frozen
+        else { return }
         let applyTask = HydrangeaActiveTasks.shared.begin(
             "lane-apply \(Self.outboxLaneLabel(frame.subject))")
         let receipt = follow.replica.receive(frame, sealer: sealer) { accepted in
@@ -3157,8 +3246,11 @@ actor HydrangeaNodeLanes {
             stats.ends.append(reason)
             await environment.log(
                 "lanes: \(Self.describe(frame.subject)) ended by \(peer): \(reason.rawValue)")
+            await noteLaneRefused(frame.subject, reason: reason, by: peer)
             return
         }
+        // The owner serves this worktree's lane: a later refusal starts a new round.
+        if let group = followed[frame.subject]?.laneGroup { laneRefusalRound[group] = nil }
         if receipt.accepted != nil { stats.checkpointsAccepted += 1 }
         if !receipt.backedUp.isEmpty {
             stats.localBackups += receipt.backedUp.count
@@ -3412,22 +3504,30 @@ actor HydrangeaNodeLanes {
     }
 
     /// Makes a session lane a worktree of this host's checkout once its base is here, and moves
-    /// its HEAD with the base afterwards.
+    /// its HEAD with the base afterwards. Git runs only when the base moved since the lane last
+    /// stood at it (`laneHeads`), not on every pass.
     private func attachWorktreeIfDue(_ subject: LaneSubject) async {
         guard case .session(let id) = subject, let follow = followed[subject], !follow.frozen,
             let repo = follow.repo, let base = follow.replica.state.base, !follow.replica.isResetting,
             follow.replica.cursor != nil
         else { return }
         let lane = follow.replica.treeRoot
+        let attached = LaneWorktree.isAttached(lane)
+        if attached, let head = laneHeads[subject], head.replica === follow.replica, head.base == base {
+            return
+        }
         // The attach awaits git, and the actor runs other work meanwhile: the frame that completed
         // the reset and the next tick must not both attach the same lane.
         guard attachingWorktrees.insert(subject).inserted else { return }
         defer { attachingWorktrees.remove(subject) }
-        if LaneWorktree.isAttached(lane) {
-            if await worktrees.head(lane) != base { _ = await worktrees.moveHead(lane, to: base) }
+        if attached {
+            var standing = await worktrees.head(lane) == base
+            if !standing { standing = await worktrees.moveHead(lane, to: base) }
+            if standing { laneHeads[subject] = LaneHead(replica: follow.replica, base: base) }
             return
         }
         if await worktrees.attach(lane, repo: repo, base: base, name: Self.directoryName(id.rawValue)) {
+            laneHeads[subject] = LaneHead(replica: follow.replica, base: base)
             stats.worktreesAttached += 1
             await environment.log("lanes: \(Self.describe(subject)) is a worktree of \(repo)")
         }
@@ -3449,6 +3549,16 @@ actor HydrangeaNodeLanes {
             result.append(HydrangeaStandbyCoverage(
                 sessionID: id, ownerDeviceID: follow.owner, ownerGeneration: generation))
         }
+        // One lane per worktree: a session sharing its lane owner's lane is covered by it, at its
+        // own generation.
+        for (id, shared) in sharedLanes
+        where followed[.session(sessionID: id)].map({ $0.role == .lease }) ?? true {
+            guard let follow = sharedLaneFollow(shared), follow.ownerGeneration != nil,
+                follow.replica.cursor != nil || follow.frozen
+            else { continue }
+            result.append(HydrangeaStandbyCoverage(
+                sessionID: id, ownerDeviceID: follow.owner, ownerGeneration: shared.ownerGeneration))
+        }
         return HydrangeaStandbyCoverage.normalized(result)
     }
 
@@ -3466,6 +3576,7 @@ actor HydrangeaNodeLanes {
         for (subject, follow) in followed where follow.role != .lease {
             if case .session(let id) = subject { held.insert(id) }
         }
+        for (id, shared) in sharedLanes where sharedLaneFollow(shared) != nil { held.insert(id) }
         return HydrangeaLaneCoverageState(covered: laneCoverage, held: held)
     }
 
@@ -3511,6 +3622,741 @@ actor HydrangeaNodeLanes {
         guard let follow = followed.removeValue(forKey: subject) else { return }
         try? FileManager.default.removeItem(at: follow.replica.stateRoot)
     }
+
+    // MARK: - One lane per worktree
+
+    /// The worktree a session lane carries for its group: the owner device, and the project and
+    /// path its sessions share (`HydrangeaSessionLaneGroups.Key`).
+    struct SessionLaneGroup: Sendable, Hashable {
+        var ownerDeviceID: String
+        var key: HydrangeaSessionLaneGroups.Key
+    }
+
+    /// A session whose worktree's lane is another member's: covered by that lane.
+    private struct SharedLane {
+        var laneOwner: SessionID
+        var group: SessionLaneGroup
+        /// The sharing session's own owner generation, which its coverage names.
+        var ownerGeneration: UInt64
+    }
+
+    /// A lane the last pass would follow: its session and the ones it carries, its own first.
+    private struct PlannedLane {
+        var candidate: HydrangeaStandbyCandidate
+        var group: SessionLaneGroup?
+        var sessions: [HydrangeaStandbyCandidate]
+        var active: Bool { sessions.contains { $0.status?.hasTurnInFlight == true } }
+        var lastActivity: Date { sessions.compactMap(\.updatedAt).max() ?? .distantPast }
+    }
+
+    /// Follower: what the last pass made of the ledger. Sessions sharing a member's lane; each
+    /// group's lane owner and members, lane owner first; and the sessions with no lane at all
+    /// (finished, in an nvrsion trunk, or in a worktree its owner serves none for), by project.
+    private var sharedLanes: [SessionID: SharedLane] = [:]
+    private var laneGroupOwners: [SessionLaneGroup: SessionID] = [:]
+    private var laneGroupMembers: [SessionLaneGroup: [SessionID]] = [:]
+    private var lanelessSessions: [SessionID: UUID] = [:]
+    /// Lane owners of groups whose lane this host does not stand by for (another host does, or
+    /// none), by project: their lanes from an earlier run go (`collectEarlierLanes`).
+    private var unfollowedLaneOwners: [SessionID: UUID] = [:]
+    /// A lane owner the owner turned away: since when, and why.
+    private struct LaneRefusal {
+        var at: Date
+        var reason: LaneEndReason
+    }
+    /// Lane owners the owner turned away (`sessionGone`, `notDesignated`), per group: while a
+    /// refusal holds, the group's next member is asked for instead.
+    private var laneRefusals: [SessionLaneGroup: [SessionID: LaneRefusal]] = [:]
+    /// The members turned away since the group's lane last brought anything, and when a refusal
+    /// last moved the group's lane.
+    private var laneRefusalRound: [SessionLaneGroup: Set<SessionID>] = [:]
+    private var lastRefusalMove: [SessionLaneGroup: Date] = [:]
+    /// A group whose every member the owner turned away while this host followed it only for its
+    /// own "Standby Mac": until when it is left alone, and the members it had then.
+    private struct LanelessHold {
+        var since: Date
+        var until: Date
+        var members: Set<SessionID>
+    }
+    /// Groups the owner serves no lane for (a project root's chats, which have no lane), left
+    /// alone until their hold ends.
+    private var lanelessGroups: [SessionLaneGroup: LanelessHold] = [:]
+    /// What the share and per-owner lines last said, so each logs once per change.
+    private var loggedShares: [SessionID: String] = [:]
+    private var loggedPeerLanes: [String: String] = [:]
+    /// Sessions whose lanes from an earlier run this run has looked for (`collectEarlierLanes`).
+    private var sweptEarlierLanes: Set<SessionID> = []
+    /// The lane each promoted session was promoted from: its own, or its lane owner's.
+    private var promotionLanes: [SessionID: SessionID] = [:]
+    /// Frames being received, per lane: a lane does not move while one is (`rekeyFollowed`).
+    private var receiving: [LaneSubject: Int] = [:]
+
+    /// The base an attached lane's HEAD last stood at, for the replica it was moved for: while
+    /// both hold, `attachWorktreeIfDue` runs no git.
+    private struct LaneHead {
+        weak var replica: LaneReplica?
+        var base: String
+    }
+
+    private var laneHeads: [LaneSubject: LaneHead] = [:]
+
+    /// Owner: a lane whose session stopped carrying its worktree, kept by path for the group's
+    /// next lane owner to carry on (`adoptWorktreeLane`), with the native file it streamed.
+    private struct RetiredLane {
+        var publisher: LanePublisher
+        var from: SessionID
+        var native: HydrangeaNativeTranscriptLocation?
+        var at: Date
+    }
+
+    private var retiredLanes: [String: RetiredLane] = [:]
+
+    /// How long the owner's refusal of a lane owner steers its group to the next member.
+    static let laneRefusalHold: TimeInterval = 600
+    /// How long a group whose owner serves it no lane is left before it is asked again; one
+    /// refusal round (`endedRetry`) once its members changed, since the member the owner carries
+    /// its lane under may only now be in the ledger.
+    static let lanelessHold: TimeInterval = 600
+    /// How long a retired lane waits for the next lane owner of its worktree, and how many wait
+    /// at once (each holds its ring, up to `ringBytes`): past that the oldest goes.
+    static let retiredLaneGrace: TimeInterval = 60
+    static let maxRetiredLanes = 4
+    private static let lanelessNote = "no session lane (project root or trunk checkout)"
+
+    /// A stopped service keeps no lane waiting to be carried on, no refusal or hold, and logs
+    /// and sweeps afresh.
+    private func forgetWorktreeLanes() {
+        retiredLanes.removeAll()
+        loggedShares.removeAll()
+        loggedPeerLanes.removeAll()
+        sweptEarlierLanes.removeAll()
+        sharedLanes.removeAll()
+        laneGroupOwners.removeAll()
+        laneGroupMembers.removeAll()
+        lanelessSessions.removeAll()
+        unfollowedLaneOwners.removeAll()
+        laneRefusals.removeAll()
+        laneRefusalRound.removeAll()
+        lastRefusalMove.removeAll()
+        lanelessGroups.removeAll()
+        promotionLanes.removeAll()
+        laneHeads.removeAll()
+    }
+
+    /// Why a standby is turned away from `sessionID`'s own lane, or nil when the lane is its own.
+    private static func sharedLaneRefusal(
+        _ sessionID: SessionID, _ worktree: HydrangeaSessionWorktree
+    ) -> String? {
+        if worktree.laneless { return lanelessNote }
+        guard let owner = worktree.laneOwnerSessionID, owner != sessionID else { return nil }
+        return "shares \(owner.rawValue)'s lane for \(HydrangeaSessionLaneGroups.basename(worktree.path))"
+    }
+
+    private static func isSharedLaneNote(_ note: String) -> Bool {
+        note.hasPrefix("shares ") || note == lanelessNote
+    }
+
+    /// Owner: before `sessionID`'s lane starts for its standby, a lane served here of the same
+    /// worktree under a session that no longer carries it (gone, or sharing) is retired, and a
+    /// retired lane of the worktree carries on under `sessionID`: the same ring, shadow and epoch,
+    /// so a standby's cursor from the old lane resumes. The old session's native file is reset on
+    /// the lane first, so no replay leaves it in the standby's copy.
+    private func adoptWorktreeLane(
+        _ sessionID: SessionID, path: String, ownerGeneration: UInt64?, key: HydrangeaLaneKey
+    ) async {
+        for (other, stream) in served where stream.path == path {
+            guard case .session(let otherID) = other, otherID != sessionID else { continue }
+            let worktree = await environment.delegate.sessionWorktree(otherID)
+            guard served[other] != nil else { continue }
+            if let worktree {
+                guard worktree.path == path, Self.sharedLaneRefusal(otherID, worktree) != nil
+                else { continue }
+                _ = releaseSharedLane(other, laneless: worktree.laneless)
+            } else {
+                retireSessionLane(other, reason: .sessionGone)
+            }
+        }
+        await resolveSource()
+        let subject = LaneSubject.session(sessionID: sessionID)
+        guard served[subject] == nil, let retired = retiredLanes[path],
+            retired.publisher.sealer.keyGeneration == key.generation,
+            let local = environment.localDeviceID()
+        else { return }
+        retiredLanes[path] = nil
+        let old = retired.publisher
+        let now = environment.clock.now()
+        served[subject] = Served(
+            publisher: LanePublisher(
+                subject: subject, writerDeviceID: local, ownerGeneration: ownerGeneration,
+                sealer: old.sealer, capturer: old.capturer, log: old.log),
+            path: path, pending: nil, lastScan: now, lastValidated: now)
+        startWatch(subject, path: path)
+        if let native = retired.native, retired.from != sessionID,
+            let made = produce(subject, { publisher, admit, now in
+                publisher.publish(
+                    ops: [.nativeReset(
+                        backendSessionID: native.backendSessionID, relativePath: native.relativePath)],
+                    now: now, admit: admit)
+            })
+        {
+            deliver(subject, made.frames, made.gate)
+            settleAdmissions(subject, made.gate)
+        }
+        await environment.log(
+            "lanes: session \(sessionID.rawValue) now carries \(retired.from.rawValue)'s lane for "
+                + "\(HydrangeaSessionLaneGroups.basename(path)); cursor kept")
+    }
+
+    /// Owner: `subject`'s session no longer carries its worktree's lane (it went, or it shares
+    /// another session's now), and another session lives in the worktree. Its followers are
+    /// ended with `reason`, and its publisher (ring, shadow, epoch) waits under the path for
+    /// `retiredLaneGrace`, for the group's next lane owner to carry it on; at most
+    /// `maxRetiredLanes` wait, the oldest going first. While the session lives, a lane a lease
+    /// follows (C5) keeps serving.
+    @discardableResult
+    private func retireSessionLane(_ subject: LaneSubject, reason: LaneEndReason) -> Bool {
+        guard case .session(let sessionID) = subject, let stream = served[subject] else {
+            return false
+        }
+        if reason != .sessionGone,
+            stream.publisher.followers.values.contains(where: { $0.role == .lease })
+        {
+            return false
+        }
+        end(subject, reason: reason)
+        retiredLanes[stream.path] = RetiredLane(
+            publisher: stream.publisher, from: sessionID, native: stream.native.location,
+            at: environment.clock.now())
+        while retiredLanes.count > Self.maxRetiredLanes,
+            let oldest = retiredLanes.min(by: { $0.value.at < $1.value.at })?.key
+        {
+            retiredLanes[oldest] = nil
+        }
+        return true
+    }
+
+    /// Whether a live session of this host other than `sessionID` runs in `path` (one lane per
+    /// worktree): only then is a lane its session left kept for a next lane owner.
+    private func liveSessionShares(_ path: String, besides sessionID: SessionID) async -> Bool {
+        let wanted = URL(fileURLWithPath: path).standardizedFileURL.path
+        return await environment.delegate.standbySessions().contains {
+            $0.sessionID != sessionID && !$0.laneless
+                && $0.worktreePath.map { URL(fileURLWithPath: $0).standardizedFileURL.path } == wanted
+        }
+    }
+
+    /// Owner: a served lane whose session shares another's worktree lane now, or has none. With
+    /// no lease following it, its followers are ended (`notDesignated`), and a shared one is
+    /// retired for the lane owner to carry on. While a lease follows it (C5) nothing changes and
+    /// it returns false: the lane keeps serving every follower, a standby still attached
+    /// included, until the lease ends. A standby asking anew is refused (`resolve`), and one
+    /// attached moves to the lane owner's lane from its own side (`rekeySharedLanes`).
+    private func releaseSharedLane(_ subject: LaneSubject, laneless: Bool) -> Bool {
+        guard let stream = served[subject],
+            !stream.publisher.followers.values.contains(where: { $0.role == .lease })
+        else { return false }
+        guard !laneless else {
+            end(subject, reason: .notDesignated)
+            return true
+        }
+        return retireSessionLane(subject, reason: .notDesignated)
+    }
+
+    /// One lane per worktree, follower side. The ledger's candidates are grouped by owner,
+    /// project and worktree path (`HydrangeaSessionLaneGroups`): each group's lane is its lane
+    /// owner's, followed when that session designates this host, and it covers every member. A
+    /// finished session, one in an nvrsion trunk, and one in a worktree its owner serves no lane
+    /// for get none; a summary naming no worktree keeps a lane of its own. A lane owner the owner
+    /// turned away is passed over for the next member while the refusal holds: where the two
+    /// views of a group differ, the owner's wins. Past `maxSessionLanesPerPeer` lanes from one
+    /// owner, the oldest idle ones are left out. Returns the lanes to follow.
+    private func planSessionLanes(
+        _ candidates: [HydrangeaStandbyCandidate], local: String?, pin: String?
+    ) async -> [(candidate: HydrangeaStandbyCandidate, group: SessionLaneGroup?)] {
+        let now = environment.clock.now()
+        laneRefusals = laneRefusals.compactMapValues { refused in
+            let holding = refused.filter { now.timeIntervalSince($0.value.at) < Self.laneRefusalHold }
+            return holding.isEmpty ? nil : holding
+        }
+        lanelessGroups = lanelessGroups.filter { now < $0.value.until }
+        var lanes: [PlannedLane] = []
+        var grouped: [SessionLaneGroup: [HydrangeaStandbyCandidate]] = [:]
+        var laneless: [SessionID: UUID] = [:]
+        for candidate in candidates where candidate.ownerDeviceID != local {
+            guard let projectUUID = candidate.projectUUID else { continue }
+            guard candidate.status?.isTerminal != true else {
+                laneless[candidate.sessionID] = projectUUID
+                continue
+            }
+            guard let path = candidate.worktreePath, !path.isEmpty else {
+                if candidate.designates(local, pin: pin) {
+                    lanes.append(PlannedLane(candidate: candidate, group: nil, sessions: [candidate]))
+                }
+                continue
+            }
+            guard !HydrangeaSessionLaneGroups.isTrunkPath(path) else {
+                laneless[candidate.sessionID] = projectUUID
+                continue
+            }
+            let group = SessionLaneGroup(
+                ownerDeviceID: candidate.ownerDeviceID,
+                key: HydrangeaSessionLaneGroups.Key(projectUUID: projectUUID, worktreePath: path))
+            grouped[group, default: []].append(candidate)
+        }
+        var shared: [SessionID: SharedLane] = [:]
+        var owners: [SessionLaneGroup: SessionID] = [:]
+        var members: [SessionLaneGroup: [SessionID]] = [:]
+        var unfollowed: [SessionID: UUID] = [:]
+        for (group, list) in grouped {
+            let ordered = list.sorted {
+                HydrangeaSessionLaneGroups.precedes(Self.laneMember($0, group), Self.laneMember($1, group))
+            }
+            if var hold = lanelessGroups[group] {
+                // Members came or went since the hold began: the member the owner carries the
+                // lane under may only now be in the ledger, so the group is asked again after one
+                // refusal round rather than the whole hold.
+                if Set(ordered.map(\.sessionID)) != hold.members {
+                    hold.until = min(hold.until, hold.since.addingTimeInterval(Self.endedRetry))
+                    lanelessGroups[group] = hold
+                }
+                if now < hold.until {
+                    for member in ordered { laneless[member.sessionID] = group.key.projectUUID }
+                    continue
+                }
+                lanelessGroups[group] = nil
+            }
+            let refused = laneRefusals[group] ?? [:]
+            var owner = ordered.first { refused[$0.sessionID] == nil } ?? ordered[0]
+            // A lane moved because the owner turned it away moves again only after `endedRetry`:
+            // the two views of a worktree may take that long to agree, and each move is a round
+            // trip. Until then it stays with the member it follows now.
+            if let moved = lastRefusalMove[group], now.timeIntervalSince(moved) < Self.endedRetry,
+                let current = ordered.first(where: {
+                    let follow = followed[.session(sessionID: $0.sessionID)]
+                    return follow?.laneGroup == group && follow?.role == .standby
+                })
+            {
+                owner = current
+            }
+            owners[group] = owner.sessionID
+            members[group] = ordered.map(\.sessionID)
+            let others = ordered.filter { $0.sessionID != owner.sessionID }
+            for member in others {
+                shared[member.sessionID] = SharedLane(
+                    laneOwner: owner.sessionID, group: group, ownerGeneration: member.ownerGeneration)
+            }
+            if owner.designates(local, pin: pin) {
+                lanes.append(PlannedLane(candidate: owner, group: group, sessions: [owner] + others))
+            } else {
+                unfollowed[owner.sessionID] = group.key.projectUUID
+            }
+        }
+        // The safety net: at most `maxSessionLanesPerPeer` lanes from one owner; those with a
+        // turn in flight first, then the most recently active, so the oldest idle ones go.
+        let cap = max(1, environment.maxSessionLanesPerPeer)
+        var kept: [PlannedLane] = []
+        var leftOut: [String: [PlannedLane]] = [:]
+        for (peer, list) in Dictionary(grouping: lanes, by: { $0.candidate.ownerDeviceID }) {
+            let ranked = list.sorted { a, b in
+                if a.active != b.active { return a.active }
+                if a.lastActivity != b.lastActivity { return a.lastActivity > b.lastActivity }
+                return a.candidate.sessionID.rawValue < b.candidate.sessionID.rawValue
+            }
+            kept += ranked.prefix(cap)
+            if ranked.count > cap { leftOut[peer] = Array(ranked.dropFirst(cap)) }
+        }
+        sharedLanes = shared
+        laneGroupOwners = owners
+        laneGroupMembers = members
+        lanelessSessions = laneless
+        unfollowedLaneOwners = unfollowed
+        laneRefusalRound = laneRefusalRound.filter { members[$0.key] != nil }
+        lastRefusalMove = lastRefusalMove.filter { now.timeIntervalSince($0.value) < Self.endedRetry }
+        await logSessionLanes(kept, leftOut: leftOut, cap: cap)
+        return kept.map { ($0.candidate, $0.group) }
+    }
+
+    private static func laneMember(
+        _ candidate: HydrangeaStandbyCandidate, _ group: SessionLaneGroup
+    ) -> HydrangeaSessionLaneGroups.Member {
+        HydrangeaSessionLaneGroups.Member(
+            sessionID: candidate.sessionID, projectUUID: group.key.projectUUID,
+            worktreePath: group.key.worktreePath,
+            workerParentSessionID: candidate.workerParentSessionID, createdAt: candidate.createdAt)
+    }
+
+    /// The lane lines, each once per change: every session sharing a lane this host follows
+    /// (`lanes: session <id> shares <owner>'s lane for <worktree>`), and per owner the lanes it
+    /// follows and the sessions they carry, with what the bound left out, oldest first.
+    private func logSessionLanes(
+        _ lanes: [PlannedLane], leftOut: [String: [PlannedLane]], cap: Int
+    ) async {
+        var lines: [String] = []
+        var shares: [SessionID: String] = [:]
+        for lane in lanes.sorted(by: { $0.candidate.sessionID.rawValue < $1.candidate.sessionID.rawValue }) {
+            guard let group = lane.group else { continue }
+            for member in lane.sessions.dropFirst() {
+                let line = "lanes: session \(member.sessionID.rawValue) shares "
+                    + "\(lane.candidate.sessionID.rawValue)'s lane for "
+                    + HydrangeaSessionLaneGroups.basename(group.key.worktreePath)
+                shares[member.sessionID] = line
+                if loggedShares[member.sessionID] != line { lines.append(line) }
+            }
+        }
+        loggedShares = shares
+        var peers: [String: String] = [:]
+        let byPeer = Dictionary(grouping: lanes, by: { $0.candidate.ownerDeviceID })
+        for peer in Set(byPeer.keys).union(leftOut.keys).union(loggedPeerLanes.keys).sorted() {
+            let followed = byPeer[peer] ?? []
+            var line = "lanes: session lanes for \(peer): \(followed.count) lanes, "
+                + "\(followed.reduce(0) { $0 + $1.sessions.count }) sessions"
+            if let out = leftOut[peer] {
+                let oldest = out.reversed().map(\.candidate.sessionID.rawValue)
+                var named = Array(oldest.prefix(HydrangeaStandbyElector.noStandbyLineIDLimit))
+                if oldest.count > named.count { named.append("+\(oldest.count - named.count) more") }
+                line += "; over the bound of \(cap), \(out.count) idle lanes not followed ("
+                    + named.joined(separator: ", ") + ")"
+            }
+            if followed.isEmpty, leftOut[peer] == nil {
+                // Nothing from this owner any more: said once, then forgotten.
+                if loggedPeerLanes[peer] != nil { lines.append(line) }
+                continue
+            }
+            peers[peer] = line
+            if loggedPeerLanes[peer] != line { lines.append(line) }
+        }
+        loggedPeerLanes = peers
+        for line in lines { await logAfterQueued(line) }
+    }
+
+    /// The lane covering a sharing session: its lane owner's, followed here as a standby lane
+    /// from the same owner.
+    private func sharedLaneFollow(_ shared: SharedLane) -> Followed? {
+        guard let follow = followed[.session(sessionID: shared.laneOwner)],
+            follow.role == .standby, follow.owner == shared.group.ownerDeviceID
+        else { return nil }
+        return follow
+    }
+
+    private func isFollowedTree(_ tree: URL) -> Bool {
+        let path = tree.standardizedFileURL.path
+        return followed.values.contains { $0.replica.treeRoot.standardizedFileURL.path == path }
+    }
+
+    /// The session promoted from `lane`'s lane, if one is.
+    private func promotedSession(onLane lane: SessionID) -> SessionID? {
+        promotionLanes.first { $0.value == lane }?.key
+    }
+
+    /// The owner ended a group's lane this host follows. When its session went or carries no lane
+    /// there (`sessionGone`, `notDesignated`), another member is asked for while the refusal
+    /// holds, the lane moving to it with its cursor (`rekeySharedLanes`): the owner's view of the
+    /// group breaks the tie. A session that went gives way to the next member; one the owner
+    /// says shares another's lane lets the members before it that went be asked again (one may be
+    /// back), but not those it also turned away as sharing, so a walk through the group asks each
+    /// member once. A group whose every member was turned away in a row while this host followed
+    /// it only for its own "Standby Mac" (a project root's chats) has no lane for `lanelessHold`,
+    /// and its lane goes.
+    private func noteLaneRefused(
+        _ subject: LaneSubject, reason: LaneEndReason, by peer: String
+    ) async {
+        guard reason == .sessionGone || reason == .notDesignated, case .session(let id) = subject,
+            let follow = followed[subject], follow.role == .standby, let group = follow.laneGroup,
+            let members = laneGroupMembers[group]
+        else { return }
+        let now = environment.clock.now()
+        var refused = laneRefusals[group] ?? [:]
+        if reason == .notDesignated, let index = members.firstIndex(of: id) {
+            for earlier in members[..<index] where refused[earlier]?.reason == .sessionGone {
+                refused[earlier] = nil
+            }
+        }
+        refused[id] = LaneRefusal(at: now, reason: reason)
+        laneRefusals[group] = refused
+        laneRefusalRound[group, default: []].insert(id)
+        guard reason == .notDesignated, !follow.elected,
+            members.allSatisfy({ laneRefusalRound[group]?.contains($0) == true })
+        else { return }
+        lanelessGroups[group] = LanelessHold(
+            since: now, until: now.addingTimeInterval(Self.lanelessHold), members: Set(members))
+        laneRefusals[group] = nil
+        laneRefusalRound[group] = nil
+        await environment.log(
+            "lanes: session \(id.rawValue) has no session lane: \(peer) serves none for "
+                + "\(HydrangeaSessionLaneGroups.basename(group.key.worktreePath)); asking again in "
+                + "\(Int(Self.lanelessHold / 60)) min")
+    }
+
+    /// A standby lane not wanted any more because another member of its worktree's group carries
+    /// the lane now (the lane owner went, or the owner turned it away) moves to that member,
+    /// rather than being discarded and fetched afresh (`rekeyFollowed`). Returns the lanes whose
+    /// move waits (a worktree attach or a frame of the lane in flight), which stay this pass and
+    /// move on the next, and the members they move to, which are not opened meanwhile: a target
+    /// opened afresh would turn the move into a reset of the whole tree.
+    private func rekeySharedLanes(
+        _ desired: [LaneSubject: Desired]
+    ) async -> (moving: Set<LaneSubject>, targets: Set<LaneSubject>) {
+        var claimed = Set<SessionID>()
+        var moving = Set<LaneSubject>()
+        var targets = Set<LaneSubject>()
+        for (subject, follow) in followed {
+            guard case .session(let id) = subject, desired[subject] == nil,
+                follow.role == .standby, !follow.frozen, !follow.promoted,
+                let group = follow.laneGroup, let owner = laneGroupOwners[group], owner != id,
+                !claimed.contains(owner), followed[.session(sessionID: owner)] == nil,
+                setDownStaged[owner] == nil,
+                let wanted = desired[.session(sessionID: owner)], wanted.role == .standby,
+                wanted.laneGroup == group
+            else { continue }
+            claimed.insert(owner)
+            if follow.endedAt != nil { lastRefusalMove[group] = environment.clock.now() }
+            if await rekeyFollowed(id, to: owner, wanted) == .later {
+                moving.insert(subject)
+                targets.insert(.session(sessionID: owner))
+            }
+        }
+        return (moving, targets)
+    }
+
+    /// What `rekeyFollowed` did.
+    private enum Rekey: Equatable {
+        case moved
+        /// Not now (a worktree attach or a frame of the lane in flight): the lane is as it was.
+        case later
+        /// It cannot move: the lane is as it was, for the caller to drop.
+        case refused
+    }
+
+    /// Moves the lane this host follows under `from` to `to`, its worktree's lane owner now: its
+    /// directories move with it (`lanes/`, the host's lane path, `staged/`; a staged tree stays at
+    /// the group's final path), `lane.json` names `to`, and what was `from`'s alone (its accepted
+    /// checkpoint, undo journal and native files) goes. The next attach offers the same cursor,
+    /// which the owner resumes once its lane carries on under `to` (`adoptWorktreeLane`); an owner
+    /// that started over resets the lane over the same files. Once the move began, a failure
+    /// drops the lane.
+    private func rekeyFollowed(_ from: SessionID, to: SessionID, _ wanted: Desired) async -> Rekey {
+        let source = LaneSubject.session(sessionID: from)
+        let target = LaneSubject.session(sessionID: to)
+        guard let before = followed[source], followed[target] == nil,
+            before.owner == wanted.owner, before.projectUUID == wanted.projectUUID
+        else { return .refused }
+        // A frame being received applies to the lane's replica as it is: the move waits for it.
+        guard !attachingWorktrees.contains(source), receiving[source] == nil else { return .later }
+        let oldTree = before.replica.treeRoot
+        let oldState = before.replica.stateRoot
+        // Staged at the group's final path, which is every member's: only its state moves.
+        var (tree, state) = (oldTree, stagedStateRoot(to))
+        if before.staging == nil {
+            (tree, state) = await laneDirectories(
+                project: wanted.projectUUID, session: to, repo: before.repo)
+        }
+        let fm = FileManager.default
+        if tree.standardizedFileURL != oldTree.standardizedFileURL, fm.fileExists(atPath: tree.path) {
+            // Something an earlier run left under `to`'s name: it describes nothing now.
+            await worktrees.remove(tree, repo: before.repo)
+        }
+        guard let follow = followed[source], !follow.frozen, !follow.promoted,
+            followed[target] == nil
+        else { return .refused }
+        guard !attachingWorktrees.contains(source), receiving[source] == nil else { return .later }
+        // Nothing applies to the old lane from here on, and nothing awaits until it is `to`'s.
+        followed[source] = nil
+        laneHeads[source] = nil
+        do {
+            try? fm.removeItem(at: state)
+            if tree.standardizedFileURL != oldTree.standardizedFileURL {
+                try worktrees.move(oldTree, to: tree)
+            }
+            try fm.createDirectory(at: state, withIntermediateDirectories: true)
+            for item in try fm.contentsOfDirectory(at: oldState, includingPropertiesForKeys: nil) {
+                try fm.moveItem(at: item, to: state.appendingPathComponent(item.lastPathComponent))
+            }
+            try? fm.removeItem(at: oldState)
+        } catch {
+            await worktrees.remove(oldTree, repo: follow.repo)
+            await worktrees.remove(tree, repo: follow.repo)
+            try? fm.removeItem(at: oldState)
+            try? fm.removeItem(at: state)
+            _ = await environment.sendFollow(
+                LaneFollowRequest(subject: source, role: follow.role, stop: true), follow.owner)
+            await environment.log(
+                "lanes: session \(from.rawValue)'s lane could not move to session \(to.rawValue): "
+                    + "\(error); dropped")
+            return .moved
+        }
+        Self.rekeyLaneState(at: state, to: target)
+        var moved = follow
+        if follow.staging != nil {
+            moved.workspaceGeneration = follow.workspaceGeneration + 1
+            StagingRecord(
+                treePath: tree.standardizedFileURL.path, workspaceGeneration: moved.workspaceGeneration
+            ).write(state)
+        }
+        moved.replica = LaneReplica(
+            subject: target, treeRoot: tree, stateRoot: state, cache: chunkCache(),
+            options: follow.staging == nil
+                ? LaneReplicaOptions(journal: true)
+                : LaneReplicaOptions(journal: true, parkRoot: stagedParkRoot(to)))
+        moved.replica.setOwnerGeneration(wanted.ownerGeneration)
+        moved.ownerGeneration = wanted.ownerGeneration
+        moved.branch = wanted.branch ?? follow.branch
+        moved.laneGroup = wanted.laneGroup
+        moved.elected = wanted.elected
+        moved.attached = false
+        moved.endedAt = nil
+        moved.transcriptStreaming = false
+        moved.stallStrikes = 0
+        moved.lastFrameAt = environment.clock.now()
+        moved.lastResetAttach = nil
+        moved.stagedNative = nil
+        moved.parkedSinceCheckpoint = false
+        followed[target] = moved
+        if let parked = stagedParked.removeValue(forKey: from) { stagedParked[to] = parked }
+        cannotFollowLogged[source] = nil
+        forwardHeldSince[source] = nil
+        _ = await environment.sendFollow(
+            LaneFollowRequest(subject: source, role: follow.role, stop: true), follow.owner)
+        await environment.log(
+            "lanes: session \(from.rawValue)'s lane moved to session \(to.rawValue) for "
+                + HydrangeaSessionLaneGroups.basename(wanted.laneGroup?.key.worktreePath ?? tree.path)
+                + (moved.replica.cursor == nil ? "" : "; cursor kept"))
+        return .moved
+    }
+
+    /// Rewrites a lane's saved state for another session of its worktree: `lane.json` names
+    /// `subject` and holds no accepted checkpoint; the undo journal and the native files, which
+    /// were the old session's, go. A marker says so, relaunches included: until a checkpoint
+    /// accepted since covers it, the lane's native file is not the session's whole one (`promote`).
+    private static func rekeyLaneState(at state: URL, to subject: LaneSubject) {
+        let fm = FileManager.default
+        let laneFile = state.appendingPathComponent("lane.json")
+        if let data = try? Data(contentsOf: laneFile),
+            var saved = try? JSONDecoder().decode(LaneReplicaState.self, from: data)
+        {
+            saved.subject = subject
+            saved.checkpoint = nil
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            if let rewritten = try? encoder.encode(saved) {
+                try? rewritten.write(to: laneFile, options: .atomic)
+            }
+        }
+        try? fm.removeItem(at: state.appendingPathComponent("undo"))
+        try? fm.removeItem(at: state.appendingPathComponent("native"))
+        _ = fm.createFile(atPath: state.appendingPathComponent(rekeyedMarker).path, contents: Data())
+    }
+
+    /// Beside `lane.json` in a lane moved from another session of its worktree.
+    static let rekeyedMarker = "rekeyed"
+
+    /// Upgrade: an earlier run kept a lane per session. The first pass that sees a session with
+    /// no lane of its own now (sharing its group's, finished, in the trunk), or the lane owner of
+    /// a group this host does not follow, removes what an earlier run left for it, state and,
+    /// when it is still a lane no lane followed here holds (`isLaneTree`), tree. A staged one
+    /// becomes its group's lane instead when that lane will be staged and has no state of its own
+    /// yet, and its tree is still a lane: the tree is at the final path every member shares.
+    private func collectEarlierLanes(_ desired: [LaneSubject: Desired]) async {
+        let fm = FileManager.default
+        var projects: [HydrangeaConvergenceProject]?
+        let sessions = Set(sharedLanes.keys).union(lanelessSessions.keys)
+            .union(unfollowedLaneOwners.keys).sorted { $0.rawValue < $1.rawValue }
+        for id in sessions
+        where !sweptEarlierLanes.contains(id) && followed[.session(sessionID: id)] == nil
+            && setDownStaged[id] == nil && promotions[id] == nil
+        {
+            sweptEarlierLanes.insert(id)
+            guard let project = sharedLanes[id]?.group.key.projectUUID ?? lanelessSessions[id]
+                ?? unfollowedLaneOwners[id]
+            else { continue }
+            let unstaged = environment.root.appendingPathComponent("lanes")
+                .appendingPathComponent(Self.directoryName(id.rawValue))
+            let staged = stagedStateRoot(id)
+            guard fm.fileExists(atPath: unstaged.path) || fm.fileExists(atPath: staged.path)
+            else { continue }
+            if projects == nil { projects = await environment.delegate.convergenceProjects() }
+            let repo = projects?.first { $0.namespaces.contains(project) }?.rootPath
+            if await removeUnstagedLane(id, project: project, repo: repo) {
+                await environment.log("lanes: removed session \(id.rawValue)'s lane from an earlier run")
+            }
+            guard fm.fileExists(atPath: staged.path) else { continue }
+            let tree = StagingRecord.read(staged).map { URL(fileURLWithPath: $0.treePath) }
+            if let tree, let shared = sharedLanes[id],
+                desired[.session(sessionID: shared.laneOwner)]?.elected == true,
+                await isLaneTree(tree),
+                followed[.session(sessionID: shared.laneOwner)] == nil,
+                setDownStaged[shared.laneOwner] == nil,
+                !fm.fileExists(atPath: stagedStateRoot(shared.laneOwner).path), !isFollowedTree(tree),
+                (try? fm.moveItem(at: staged, to: stagedStateRoot(shared.laneOwner))) != nil
+            {
+                let state = stagedStateRoot(shared.laneOwner)
+                Self.rekeyLaneState(at: state, to: .session(sessionID: shared.laneOwner))
+                if let record = StagingRecord.read(state) {
+                    StagingRecord(
+                        treePath: record.treePath, workspaceGeneration: record.workspaceGeneration + 1
+                    ).write(state)
+                }
+                await environment.log(
+                    "lanes: session \(id.rawValue)'s staged lane from an earlier run moved to session "
+                        + "\(shared.laneOwner.rawValue) for \(HydrangeaSessionLaneGroups.basename(tree.path))")
+                continue
+            }
+            if let tree, !isFollowedTree(tree),
+                !promotions.values.contains(where: {
+                    $0.adopted.worktree.standardizedFileURL == tree.standardizedFileURL
+                })
+            {
+                await removeStagedTree(id, SetDownLane(tree: tree, stateRoot: staged, repo: repo))
+            } else {
+                try? fm.removeItem(at: staged)
+            }
+            await environment.log("lanes: removed session \(id.rawValue)'s staged lane from an earlier run")
+        }
+    }
+
+    /// Removes the unstaged lane an earlier run left for `id`: its state, and its tree when that
+    /// is a lane no lane followed here holds. False when there was none.
+    private func removeUnstagedLane(_ id: SessionID, project: UUID, repo: String?) async -> Bool {
+        let fm = FileManager.default
+        let unstaged = environment.root.appendingPathComponent("lanes")
+            .appendingPathComponent(Self.directoryName(id.rawValue))
+        guard fm.fileExists(atPath: unstaged.path) else { return false }
+        let placed = await environment.delegate.laneCheckoutPath(project: project, session: id)
+        let tree = placed.map { URL(fileURLWithPath: $0) } ?? unstaged.appendingPathComponent("tree")
+        if !isFollowedTree(tree), await isLaneTree(tree) { await worktrees.remove(tree, repo: repo) }
+        try? fm.removeItem(at: unstaged)
+        return true
+    }
+
+    /// Whether `tree`, which a lane's record names, is still a lane this host may adopt into or
+    /// remove: a plain directory or a worktree at a detached HEAD (`LaneWorktree`), and no
+    /// checkout of this host's own (a session's worktree, a project's root). A record can outlive
+    /// its lane (an earlier run's, one an upgrade hands over), and its path be a chat's worktree
+    /// since, on its branch: such a tree is never adopted into, reset or removed.
+    private func isLaneTree(_ tree: URL) async -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: tree.path) else { return true }
+        func canonical(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let path = canonical(tree.path)
+        let sessions = await environment.delegate.standbySessions()
+        guard !sessions.contains(where: { $0.worktreePath.map(canonical) == path }) else { return false }
+        let projects = await environment.delegate.convergenceProjects()
+        guard !projects.contains(where: { canonical($0.rootPath) == path }) else { return false }
+        guard fm.fileExists(atPath: tree.appendingPathComponent(".git").path) else { return true }
+        // Exit 1: HEAD is no symbolic ref (detached). On a branch it is 0; a broken link, 128.
+        guard let result = try? await GitRunner().run(
+            ["symbolic-ref", "-q", "HEAD"], in: tree.path, timeout: 30)
+        else { return false }
+        return result.status == 1
+    }
+
+    /// The lane owner a session shares its worktree's lane with, as the last pass planned it;
+    /// nil for a lane owner, or a session with a lane of its own. Read by tests.
+    func sharedLaneOwner(of session: SessionID) -> SessionID? { sharedLanes[session]?.laneOwner }
+
+    /// Lanes retired and waiting for their worktree's next lane owner. Read by tests.
+    var retiredLaneCount: Int { retiredLanes.count }
 
     // MARK: - Staging at the final path (B6 slice 2)
 
@@ -3578,6 +4424,12 @@ actor HydrangeaNodeLanes {
             record = nil
         }
         let treeThere = fm.fileExists(atPath: tree.path)
+        if treeThere, record != nil, !(await isLaneTree(tree)) {
+            // The record outlived its lane: the path is a chat's worktree now (a resuscitation
+            // rebuilt it, or an earlier run promoted the lane there). Only the record goes.
+            try? fm.removeItem(at: stateRoot)
+            record = nil
+        }
         if treeThere, record == nil {
             // Not this lane's: a chat of this host's, an arrival, a leftover. Never adopted into.
             await environment.log(
@@ -3596,6 +4448,13 @@ actor HydrangeaNodeLanes {
         // Written before the tree exists, so a tree at the path with no record is never this lane's.
         if next != record { next.write(stateRoot) }
         setDownStaged[session] = nil
+        // An unstaged lane an earlier run kept for the session (an upgrade staged its group's lane
+        // here, `collectEarlierLanes`) describes nothing now: staged, it never reaches
+        // `laneDirectories`, which would collect it.
+        if await removeUnstagedLane(session, project: wanted.projectUUID, repo: wanted.repo) {
+            await environment.log(
+                "lanes: removed session \(session.rawValue)'s lane from an earlier run")
+        }
         let replica = LaneReplica(
             subject: .session(sessionID: session), treeRoot: tree, stateRoot: stateRoot,
             cache: chunkCache(),
@@ -3727,21 +4586,33 @@ actor HydrangeaNodeLanes {
             tree: follow.replica.treeRoot, stateRoot: follow.replica.stateRoot, repo: follow.repo)
     }
 
-    /// Set-down staged lanes of sessions the ledger no longer offers at all go.
+    /// Set-down staged lanes of sessions the ledger no longer offers at all go, and so do those of
+    /// sessions with no lane of their own now (one lane per worktree). When a lane followed here
+    /// is staged at the same final path (its group's), only the session's state goes.
     private func collectSetDownStaged() async {
         guard let offered = standbyCandidateSessions else { return }
-        for (session, lane) in setDownStaged
-        where !offered.contains(session) && followed[.session(sessionID: session)] == nil {
+        for (session, lane) in setDownStaged where followed[.session(sessionID: session)] == nil {
+            let laneless = sharedLanes[session] != nil || lanelessSessions[session] != nil
+            guard !offered.contains(session) || laneless else { continue }
             setDownStaged[session] = nil
-            await removeStagedTree(session, lane)
+            if isFollowedTree(lane.tree) {
+                try? FileManager.default.removeItem(at: lane.stateRoot)
+            } else {
+                await removeStagedTree(session, lane)
+            }
         }
     }
 
     /// Removes a staged lane no longer wanted, state and tree. A tree in which the lane kept a
     /// local version is moved aside whole under `<convergence>/standby-set-aside/` instead, and
-    /// unlinked from git, so nothing local is lost.
+    /// unlinked from git, so nothing local is lost. A tree that is no lane any more (its record
+    /// outlived it, and the path is a chat's worktree now) stays: only the state goes.
     private func removeStagedTree(_ session: SessionID, _ lane: SetDownLane) async {
         let fm = FileManager.default
+        guard await isLaneTree(lane.tree) else {
+            try? fm.removeItem(at: lane.stateRoot)
+            return
+        }
         if stagedParked[session]?.isEmpty == false, fm.fileExists(atPath: lane.tree.path) {
             let aside = environment.root.appendingPathComponent("standby-set-aside", isDirectory: true)
                 .appendingPathComponent(
@@ -3778,6 +4649,9 @@ actor HydrangeaNodeLanes {
     /// staged again at this owner generation. False when no staged lane holds `url`.
     func yieldStagedLane(at url: URL) async -> Bool {
         let path = url.standardizedFileURL.path
+        // Records an earlier run left naming the path go too: what is placed there next is no
+        // lane of theirs to adopt into or remove (a resuscitation clearing a leftover, say).
+        defer { forgetStagedRecords(at: path) }
         for (subject, follow) in followed
         where follow.staging != nil && follow.replica.treeRoot.standardizedFileURL.path == path {
             guard case .session(let session) = subject, !follow.frozen, !follow.promoted else {
@@ -3803,11 +4677,33 @@ actor HydrangeaNodeLanes {
         return false
     }
 
-    /// Where `session`'s lane is staged at its final path, while it is followed staged.
-    func stagedTree(_ session: SessionID) -> URL? {
-        guard let follow = followed[.session(sessionID: session)], follow.staging != nil else {
-            return nil
+    /// Removes the staged records on disk naming `path` that no lane followed here holds: an
+    /// earlier run's, or a set-down lane's, whose tree is being cleared for something else.
+    private func forgetStagedRecords(at path: String) {
+        let fm = FileManager.default
+        let root = environment.root.appendingPathComponent("staged", isDirectory: true)
+        guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { return }
+        let held = Set(followed.values.map { $0.replica.stateRoot.standardizedFileURL.path })
+        for name in names {
+            let state = root.appendingPathComponent(name, isDirectory: true)
+            guard !held.contains(state.standardizedFileURL.path),
+                let record = StagingRecord.read(state),
+                URL(fileURLWithPath: record.treePath).standardizedFileURL.path == path
+            else { continue }
+            try? fm.removeItem(at: state)
         }
+    }
+
+    /// Where `session`'s lane is staged at its final path, while it is followed staged. A session
+    /// sharing its lane owner's lane (one lane per worktree) answers that lane's tree: the group's
+    /// worktree, at the final path every member resuscitates at.
+    func stagedTree(_ session: SessionID) -> URL? {
+        if let follow = followed[.session(sessionID: session)], follow.role != .lease {
+            return follow.staging != nil ? follow.replica.treeRoot : nil
+        }
+        guard let shared = sharedLanes[session], let follow = sharedLaneFollow(shared),
+            follow.staging != nil
+        else { return nil }
         return follow.replica.treeRoot
     }
 
@@ -3839,19 +4735,38 @@ actor HydrangeaNodeLanes {
 
     /// Freezes the session's lane and adopts it as the session's worktree at `destination` (B5
     /// §3.6 steps 2–6). The caller activates the session and then calls `finishPromotion`.
+    ///
+    /// A session sharing its lane owner's lane (one lane per worktree) is promoted from that
+    /// lane, at its tip and with no native file from it: the lane's checkpoint and native file are
+    /// the lane owner's, so the caller restores the session's own from shards. So is the native
+    /// file of a lane moved to the session from another of its worktree (`rekeyFollowed`) until
+    /// a checkpoint accepted since the move covers it: until then the lane holds only what
+    /// streamed after the move, and an adoption at the tip would place it unverified.
     func promote(
         _ sessionID: SessionID, ownerGeneration: UInt64?, repoPath: String?, destination: URL,
         branch: String?, rollBackToCheckpoint: Bool, nativePlacement: URL?
     ) async -> Result<HydrangeaLanePromotion, PromotionRefusal> {
-        let subject = LaneSubject.session(sessionID: sessionID)
-        guard let follow = followed[subject], !follow.promoted, follow.role != .lease else {
+        var subject = LaneSubject.session(sessionID: sessionID)
+        var held = followed[subject]?.ownerGeneration
+        var laneOwner: SessionID?
+        if followed[subject].map({ $0.role == .lease }) ?? true, let shared = sharedLanes[sessionID],
+            sharedLaneFollow(shared) != nil
+        {
+            subject = .session(sessionID: shared.laneOwner)
+            held = shared.ownerGeneration
+            laneOwner = shared.laneOwner
+        }
+        // A frozen lane is being adopted already (another session of its worktree, say).
+        guard let follow = followed[subject], !follow.promoted, !follow.frozen,
+            follow.role != .lease
+        else {
             return .failure(.noLane)
         }
-        if let ownerGeneration, follow.ownerGeneration != ownerGeneration {
-            return .failure(.wrongGeneration(follow.ownerGeneration))
+        if let ownerGeneration, held != ownerGeneration {
+            return .failure(.wrongGeneration(held))
         }
         guard let repo = repoPath ?? follow.repo else { return .failure(.noCheckout) }
-        var rollBackToCheckpoint = rollBackToCheckpoint
+        var rollBackToCheckpoint = rollBackToCheckpoint && laneOwner == nil
         if rollBackToCheckpoint, follow.parkedSinceCheckpoint {
             // The undo journal never saw a parked path: a rollback across it is not exact.
             rollBackToCheckpoint = false
@@ -3865,13 +4780,17 @@ actor HydrangeaNodeLanes {
         followed[subject]?.transcriptStreaming = false
         _ = await environment.sendFollow(
             LaneFollowRequest(subject: subject, role: .standby, stop: true), follow.owner)
-        let location = await environment.delegate.nativeTranscript(sessionID)
+        let rekeyed = FileManager.default.fileExists(
+            atPath: follow.replica.stateRoot.appendingPathComponent(Self.rekeyedMarker).path)
+        let nativeFromLane = laneOwner == nil
+            && (!rekeyed || follow.replica.state.checkpoint?.nativeBoundary != nil)
+        let location = nativeFromLane ? await environment.delegate.nativeTranscript(sessionID) : nil
         let request = HydrangeaLaneAdoption.Request(
             replica: follow.replica, repoPath: repo, destination: destination,
             branch: branch ?? follow.branch ?? "nucleic/\(sessionID.rawValue)",
             ownerDeviceID: follow.owner, rollBackToCheckpoint: rollBackToCheckpoint,
-            nativePlacement: nativePlacement,
-            nativeRelativePath: location?.relativePath
+            nativePlacement: nativeFromLane ? nativePlacement : nil,
+            nativeRelativePath: !nativeFromLane ? nil : location?.relativePath
                 ?? follow.replica.state.checkpoint?.nativeBoundary?.relativePath
                 ?? Self.single(follow.replica.nativeRelativePaths),
             worktreeName: Self.directoryName(sessionID.rawValue))
@@ -3879,10 +4798,12 @@ actor HydrangeaNodeLanes {
             let adopted = try await HydrangeaLaneAdoption().adopt(request)
             let promotion = HydrangeaLanePromotion(sessionID: sessionID, adopted: adopted)
             promotions[sessionID] = promotion
+            if case .session(let lane) = subject { promotionLanes[sessionID] = lane }
             followed[subject]?.promoted = true
             stats.promotions += 1
             await environment.log(
-                "lanes: promoted \(Self.describe(subject)) to \(destination.path)"
+                "lanes: promoted \(Self.describe(.session(sessionID: sessionID)))"
+                    + (laneOwner.map { " from \($0.rawValue)'s lane" } ?? "") + " to \(destination.path)"
                     + (adopted.rolledBack ? " at step \(adopted.cut?.stepIndex.map(String.init) ?? "?")" : " at its tip")
                     + (adopted.inPlace ? ", in place" : ""))
             return .success(promotion)
@@ -3900,8 +4821,12 @@ actor HydrangeaNodeLanes {
     /// The session's activation committed (`committed`), or failed and the adoption is put back.
     func finishPromotion(_ sessionID: SessionID, committed: Bool) async {
         guard let promotion = promotions.removeValue(forKey: sessionID) else { return }
-        let subject = LaneSubject.session(sessionID: sessionID)
+        // The lane it was promoted from: its own, or its lane owner's (one lane per worktree).
+        let subject = LaneSubject.session(
+            sessionID: promotionLanes.removeValue(forKey: sessionID) ?? sessionID)
         guard let follow = followed[subject] else { return }
+        // The adoption moved its HEAD: the next attach pass looks again.
+        laneHeads[subject] = nil
         let adoption = HydrangeaLaneAdoption()
         if committed {
             adoption.commit(promotion.adopted, replica: follow.replica)

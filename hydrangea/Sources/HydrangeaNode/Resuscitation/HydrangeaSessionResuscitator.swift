@@ -23,6 +23,9 @@ public enum HydrangeaResuscitationError: Error, Sendable, Equatable {
     case ownershipChanged
     /// Automatic reconstruction refuses unsafe paths or a stale/non-owner candidate envelope.
     case invalidCandidate
+    /// Another session of this Mac uses the worktree path and cannot be joined (archived,
+    /// finished, moving, or on another branch): nothing there was touched.
+    case worktreeInUse(SessionID)
 }
 
 /// Where a resuscitated session's files came from (B6).
@@ -79,6 +82,15 @@ public struct HydrangeaResuscitationEnvironment: Sendable {
     /// Makes a lane staged at the worktree path give it up, when the lane is not used and the
     /// shards or the branch are restored there instead (`HydrangeaNode.yieldStagedStandbyLane`).
     public var yieldStagedLane: @Sendable (URL) async -> Void = { _ in }
+    /// One lane per worktree: who else uses the session's worktree path on this host, and whether
+    /// the session shares its worktree with another of its owner's sessions (an Orchestra
+    /// supervisor and its workers share one; the first of them resuscitated here took the path).
+    /// A live one on the session's branch is joined, as it ran on its owner, instead of the path
+    /// being cleared and restored; any other user of the path stops the resuscitation. Nil: none,
+    /// unless the transfer delegate is a `HydrangeaResuscitationJoinDelegate`.
+    public var worktreeUse: (@Sendable (
+        _ candidate: HydrangeaResuscitationCandidate, _ worktree: URL
+    ) async -> HydrangeaResuscitationWorktreeUse)?
     /// `AppStore.confirmOwnerGone`: only `.hostAbsent` lets a resuscitation proceed.
     public var confirmOwnerGone: @Sendable (String) async -> HydrangeaRelayPresenceProbeResult
     /// The local transcript mirror for a session, with its contiguous held prefix.
@@ -119,6 +131,139 @@ public struct HydrangeaResuscitationEnvironment: Sendable {
         self.restoreFromRemote = restoreFromRemote
         self.restoreNativeTranscript = restoreNativeTranscript
         self.now = now
+    }
+}
+
+/// A resuscitated session's worktree path as the host sees it (one lane per worktree).
+public struct HydrangeaResuscitationWorktreeUse: Sendable, Equatable {
+    /// Who uses the path on this host now, apart from the session itself.
+    public enum Holder: Sendable, Equatable {
+        /// Nobody: anything at the path is a crashed attempt's leftover.
+        case nobody
+        /// A live session (not archived, finished or moving) on the session's branch: the session
+        /// joins its worktree. The base is that session's, else where the worktree stands.
+        case joinable(TransferStagedWorktree)
+        /// A session that cannot be joined: archived, finished, moving, or on another branch.
+        /// Nothing at the path is touched, and the resuscitation stops (`worktreeInUse`).
+        case occupied(SessionID)
+    }
+
+    public var holder: Holder
+    /// Another session of the worktree comes first (`HydrangeaSessionLaneGroups`: one no worker
+    /// spawned, then the oldest), in the dead owner's ledger or here: the session shares that
+    /// one's worktree, so it records no base and never owns the worktree here, whichever of them
+    /// is resuscitated first.
+    public var sharer: Bool
+
+    public init(holder: Holder = .nobody, sharer: Bool = false) {
+        self.holder = holder
+        self.sharer = sharer
+    }
+}
+
+/// The host's `HydrangeaResuscitationEnvironment.worktreeUse`, through its transfer delegate.
+public protocol HydrangeaResuscitationJoinDelegate: Sendable {
+    /// Who else uses `worktree` here, and whether `candidate` shares it with a session that
+    /// comes first.
+    func resuscitationWorktreeUse(
+        _ candidate: HydrangeaResuscitationCandidate, at worktree: URL
+    ) async -> HydrangeaResuscitationWorktreeUse
+}
+
+/// One resuscitation per worktree path at a time, across every resuscitator in the process (the
+/// manual Resuscitate builds one per call, the failover monitor holds its own). The sessions of
+/// one worktree share it; a later one waits its turn, first come first served, and then joins
+/// what the first rebuilt, rather than failing and waiting out the monitor's debounce. Only a
+/// second run of the same session is refused (`alreadyRunning`).
+final class HydrangeaResuscitationPathGate: @unchecked Sendable {
+    static let shared = HydrangeaResuscitationPathGate()
+
+    private struct Waiter {
+        var ticket: UInt64
+        var continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private let lock = NSLock()
+    /// The sessions in, by path: a second run of one resolves to the same path.
+    private var sessions: Set<String> = []
+    private var held: Set<String> = []
+    private var queues: [String: [Waiter]] = [:]
+    /// Tickets not handed the path yet, and those cancelled before they queued.
+    private var pending: Set<UInt64> = []
+    private var cancelled: Set<UInt64> = []
+    private var lastTicket: UInt64 = 0
+
+    /// Takes `path` for `session`, waiting behind whoever holds or awaits it. Throws
+    /// `alreadyRunning` when `session` is being resuscitated in this process already, and
+    /// `CancellationError` when the task is cancelled while it waits.
+    func enter(_ session: SessionID, path: String) async throws {
+        let entry = Self.entry(session, path)
+        let ticket = try lock.withLock { () throws -> UInt64? in
+            guard sessions.insert(entry).inserted else {
+                throw HydrangeaResuscitationError.alreadyRunning
+            }
+            if held.insert(path).inserted { return nil }
+            lastTicket &+= 1
+            pending.insert(lastTicket)
+            return lastTicket
+        }
+        guard let ticket else { return }
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    let now = lock.withLock { () -> Result<Void, any Error>? in
+                        if cancelled.remove(ticket) != nil {
+                            pending.remove(ticket)
+                            return .failure(CancellationError())
+                        }
+                        if held.insert(path).inserted {
+                            pending.remove(ticket)
+                            return .success(())
+                        }
+                        queues[path, default: []].append(Waiter(ticket: ticket, continuation: continuation))
+                        return nil
+                    }
+                    if let now { continuation.resume(with: now) }
+                }
+            } onCancel: {
+                let waiter = lock.withLock { () -> Waiter? in
+                    if let index = queues[path]?.firstIndex(where: { $0.ticket == ticket }) {
+                        let waiter = queues[path]?.remove(at: index)
+                        if queues[path]?.isEmpty == true { queues[path] = nil }
+                        pending.remove(ticket)
+                        return waiter
+                    }
+                    if pending.contains(ticket) { cancelled.insert(ticket) }
+                    return nil
+                }
+                waiter?.continuation.resume(throwing: CancellationError())
+            }
+        } catch {
+            _ = lock.withLock { sessions.remove(entry) }
+            throw error
+        }
+    }
+
+    /// Gives `path` up, to the next session waiting for it if there is one. Synchronous, so a
+    /// `defer` releases it on every way out.
+    func leave(_ session: SessionID, path: String) {
+        let next = lock.withLock { () -> Waiter? in
+            sessions.remove(Self.entry(session, path))
+            guard var queue = queues[path], !queue.isEmpty else {
+                held.remove(path)
+                return nil
+            }
+            let next = queue.removeFirst()
+            queues[path] = queue.isEmpty ? nil : queue
+            pending.remove(next.ticket)
+            return next
+        }
+        // Handed over: the path stays held, now for the next one.
+        next?.continuation.resume()
+    }
+
+    private static func entry(_ session: SessionID, _ path: String) -> String {
+        path + "\u{0}" + session.rawValue
     }
 }
 
@@ -258,6 +403,13 @@ public actor HydrangeaSessionResuscitator {
         let slug = summary.branch.hasPrefix("nucleic/")
             ? String(summary.branch.dropFirst("nucleic/".count)) : id.rawValue
         let worktreeURL = project.worktreeBase.appendingPathComponent(slug, isDirectory: true)
+        // One resuscitation per worktree path at a time, in the whole process: the sessions of
+        // one worktree (an Orchestra supervisor and its workers) share it, and a second one
+        // rebuilding the path while the first runs would clear it under the first. The later one
+        // waits its turn, then joins what the first rebuilt.
+        let pathKey = worktreeURL.standardizedFileURL.path
+        try await HydrangeaResuscitationPathGate.shared.enter(id, path: pathKey)
+        defer { HydrangeaResuscitationPathGate.shared.leave(id, path: pathKey) }
         let transcriptDir = project.transcriptsRoot
             .appendingPathComponent(id.rawValue, isDirectory: true)
         let transcriptURL = transcriptDir.appendingPathComponent("transcript.jsonl")
@@ -300,25 +452,43 @@ public actor HydrangeaSessionResuscitator {
         }
 
         // A crashed earlier attempt left files and no row; clear them the way a transfer does.
-        // B6 slice 2: a standby lane staged at the worktree path is not such a leftover.
+        // B6 slice 2: a standby lane staged at the worktree path is not such a leftover. Nor is
+        // the live worktree of another session this host owns there (one lane per worktree: the
+        // first of its sessions resuscitated here took it); the session joins it. Any other
+        // session of this host using the path stops the resuscitation, and nothing is cleared.
         let provisional = TransferStagedWorktree(
             path: worktreeURL, branch: summary.branch, baseSHA: "")
         let stagedHere = await environment.stagedLane?(id).map {
             $0.standardizedFileURL.resolvingSymlinksInPath().path
                 == worktreeURL.standardizedFileURL.resolvingSymlinksInPath().path
         } ?? false
-        if stagedHere {
+        let use = await worktreeUse(candidate, worktreeURL)
+        var joined: TransferStagedWorktree?
+        if !stagedHere, FileManager.default.fileExists(atPath: worktreeURL.path) {
+            switch use.holder {
+            case .joinable(let live): joined = live
+            case .occupied(let other): throw HydrangeaResuscitationError.worktreeInUse(other)
+            case .nobody: break
+            }
+        }
+        if stagedHere || joined != nil {
             try? FileManager.default.removeItem(at: transcriptDir)
         } else if FileManager.default.fileExists(atPath: worktreeURL.path)
             || FileManager.default.fileExists(atPath: transcriptDir.path)
         {
+            // A staged lane, or a record of one, naming the path is from before: the lane service
+            // gives the path up and forgets it, so nothing adopts into or removes what is
+            // rebuilt here.
+            if FileManager.default.fileExists(atPath: worktreeURL.path) {
+                await environment.yieldStagedLane(worktreeURL)
+            }
             try await discard(staged(provisional))
         }
 
         // B6: this host's standby lane first, with the native file placed from its verified copy.
         var lane: HydrangeaLaneRestore?
         var nativePlacement: URL?
-        if let restoreFromLane = environment.restoreFromLane {
+        if let restoreFromLane = environment.restoreFromLane, joined == nil {
             nativePlacement = await nativeDestination(
                 candidate, mirror: mirror, mirroredHeader: mirroredHeader, project: project,
                 worktree: provisional, resuscitationID: resuscitationID)?.url
@@ -337,10 +507,12 @@ public actor HydrangeaSessionResuscitator {
             await environment.finishLanePromotion(id, committed)
         }
         /// A cleanup that leaves an in-place lane alone (B6 slice 2): once put back, the worktree
-        /// is the staged lane again, so only the transcript this attempt placed beside it goes
-        /// (the native file went back with the lane). Fail-closed on ownership like the rest.
+        /// is the staged lane again, so only what this attempt placed beside it goes: the
+        /// transcript, and a native file it restored from shards (the lane's own copy went back
+        /// with the lane). Fail-closed on ownership like the rest.
         func discardAttempt(_ manifest: TransferStagedSessionManifest, leaseHeld: Bool = false) async {
-            guard lane?.inPlace == true else {
+            // A joined worktree is another session's: like an in-place lane, it stays.
+            guard lane?.inPlace == true || joined != nil else {
                 await discardUncommitted(manifest, leaseHeld: leaseHeld)
                 return
             }
@@ -352,20 +524,35 @@ public actor HydrangeaSessionResuscitator {
                 } catch { return }
             }
             try? FileManager.default.removeItem(at: transcriptDir)
+            for case let placed? in manifest.payloads.map(\.destinationURL)
+            where placed.standardizedFileURL != lane?.nativeTranscript?.standardizedFileURL {
+                try? FileManager.default.removeItem(at: placed)
+            }
         }
-        let worktree: TransferStagedWorktree
+        let chosen: TransferStagedWorktree
         if let lane {
             codeSources[id] = .lane
-            worktree = TransferStagedWorktree(
+            chosen = TransferStagedWorktree(
                 path: URL(fileURLWithPath: lane.restored.worktreePath, isDirectory: true),
                 branch: lane.restored.branch,
                 baseSHA: lane.restored.baseSHA ?? lane.restored.branchTipSHA)
+        } else if let joined {
+            // The worktree another session here runs in: nothing of it is restored.
+            codeSources[id] = nil
+            chosen = joined
         } else {
             if stagedHere { await environment.yieldStagedLane(worktreeURL) }
-            worktree = try await restoreWorktree(
+            chosen = try await restoreWorktree(
                 project: project, projectUUID: projectUUID, sessionID: id,
                 branch: summary.branch, at: worktreeURL)
         }
+        // One lane per worktree: a session sharing its worktree with one that comes first (an
+        // Orchestra worker) records no base, joined, promoted from its lane owner's lane or
+        // rebuilt first alike, so it never owns the worktree here, as it did not on its owner:
+        // deleting or archiving it leaves the worktree and branch to the one that does.
+        let worktree = use.sharer
+            ? TransferStagedWorktree(path: chosen.path, branch: chosen.branch, baseSHA: "")
+            : chosen
         var native = NativeRestore()
         do {
             if automaticActivation != nil,
@@ -453,6 +640,18 @@ public actor HydrangeaSessionResuscitator {
             id, owner: owner, checkpoint: lane?.checkpoint, native: native.path,
             worktree: worktree.path)
         return activation
+    }
+
+    /// Who else uses `worktree` here, and whether the session shares it: the environment's
+    /// answer, else the transfer delegate's, else nobody.
+    private func worktreeUse(
+        _ candidate: HydrangeaResuscitationCandidate, _ worktree: URL
+    ) async -> HydrangeaResuscitationWorktreeUse {
+        if let use = environment.worktreeUse { return await use(candidate, worktree) }
+        guard let host = delegate as? any HydrangeaResuscitationJoinDelegate else {
+            return HydrangeaResuscitationWorktreeUse()
+        }
+        return await host.resuscitationWorktreeUse(candidate, at: worktree)
     }
 
     /// B7: after the claim, re-run the interrupted step or ask the owner. Only a lane rolled back

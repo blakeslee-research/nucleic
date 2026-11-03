@@ -6157,7 +6157,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
 
         var worktree: Worktree?
-        if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA {
+        // An empty base is no fork point: a session sharing another's worktree, which it must
+        // never remove.
+        if let path = session.worktreePath, let branch = session.branch, let baseSHA = session.baseSHA,
+            !baseSHA.isEmpty
+        {
             worktree = Worktree(
                 sessionID: session.id, path: path, branch: branch,
                 baseSHA: baseSHA, createdAt: session.createdAt)
@@ -18378,6 +18382,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         let transferring = Set((try? await database.allActiveTransfers())?.map(\.sessionID) ?? [])
         let allSessions = (try? await database.loadAllSessions()) ?? []
         let deletesBranch = archivedWorktreeCleanupDeletesBranch
+        // A checkout another chat still uses is never reclaimed under it: one worktree is shared
+        // by an Orchestra supervisor and its workers, here or after a group was resuscitated.
+        func canonical(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        let inUse = Set(allSessions.compactMap { other -> String? in
+            guard !other.archived, other.movedToDeviceID == nil else { return nil }
+            return other.worktreePath.map(canonical)
+        })
         for session in allSessions {
             // Hydrangea retire catch-up. Archive retires a chat's anchor refs as it happens, but
             // that only fires on the transition: every chat archived before that shipped still
@@ -18420,7 +18433,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                   session.archived, let archivedAt = session.archivedAt, archivedAt <= cutoff,
                   session.isCompleted || session.movedToDeviceID != nil,
                   let path = session.worktreePath, let branch = session.branch,
-                  let baseSHA = session.baseSHA,
+                  let baseSHA = session.baseSHA, !baseSHA.isEmpty,
+                  !inUse.contains(canonical(path)),
                   let project = projectsByID[session.projectID]
             else { continue }
             if !FileManager.default.fileExists(atPath: path) {
@@ -22675,6 +22689,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         do {
             let identity = try await dependencies.identityLoader.load()
             dependencies.ownerDeviceIDProvider.install(identity.hostID)
+            // Named so a footprint peak during the install (the eviction recovery's owner-index
+            // warm and the first usage walk) shows up in `active=[…]`; it precedes `node-start`.
+            let installTask = HydrangeaActiveTasks.shared.begin("durability-install")
+            defer { HydrangeaActiveTasks.shared.end(installTask) }
             try await node.durabilityRuntimeBox.installIfNeeded(
                 factory: dependencies.durabilityRuntimeFactory,
                 root: (await node.configuration).durabilityStoreRoot,

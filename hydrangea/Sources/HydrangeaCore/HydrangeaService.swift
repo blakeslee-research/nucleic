@@ -2981,6 +2981,8 @@ public final class HydrangeaService {
     }
 
     private func warmVerifiedOwnerIndex() async {
+        let warmTask = HydrangeaActiveTasks.shared.begin("warm-owner-index")
+        defer { HydrangeaActiveTasks.shared.end(warmTask) }
         guard let projects = try? await store.strictKnownProjects() else { return }
         for projectUUID in projects {
             guard let heads = try? await store.strictWriterHeads(projectUUID: projectUUID) else {

@@ -116,7 +116,13 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
                 projectUUID: UUID(uuidString: projectID)
                     ?? HydrangeaService.derivedUUID(fromLegacyID: projectID),
                 branch: candidate.summary.branch.isEmpty ? nil : candidate.summary.branch,
-                standbyDeviceID: candidate.summary.standbyDeviceID))
+                standbyDeviceID: candidate.summary.standbyDeviceID,
+                // One lane per worktree: the node groups the chats sharing a worktree under one
+                // lane, owned by the chat no worker spawned, else the oldest.
+                worktreePath: candidate.summary.worktreePath,
+                workerParentSessionID: candidate.summary.workerParentSessionID,
+                createdAt: candidate.summary.createdAt, status: candidate.summary.status,
+                updatedAt: candidate.summary.updatedAt))
         }
         return result
     }
@@ -126,19 +132,34 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     public func standbySessions() async -> [HydrangeaStandbySession] {
         let local = localProjectIDsByUUID()
         var optedOut: [SessionID] = []
-        let sessions = await hydrangeaCapturableSessionInputs().compactMap {
-            input -> HydrangeaStandbySession? in
+        var laneless: [SessionID] = []
+        let inputs = await hydrangeaCapturableSessionInputs()
+        // One lane per worktree: the node elects once per worktree, for its lane owner, and
+        // publishes no standby for a chat sharing another's lane (`publishedStandbyDeviceID`).
+        let facts = hydrangeaLaneFacts(inputs)
+        let sessions = inputs.compactMap { input -> HydrangeaStandbySession? in
             guard let projectID = local[input.project.uuid] else { return nil }
+            let id = SessionID(rawValue: input.sessionID)
             guard !projectOptsOutOfResuscitation(projectID) else {
-                optedOut.append(SessionID(rawValue: input.sessionID))
+                optedOut.append(id)
                 return nil
             }
+            if facts[id]?.laneless == true { laneless.append(id) }
             return HydrangeaStandbySession(
-                sessionID: SessionID(rawValue: input.sessionID), projectID: projectID.rawValue,
-                projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration)
+                sessionID: id, projectID: projectID.rawValue,
+                projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration,
+                worktreePath: input.worktreePath, workerParentSessionID: facts[id]?.parent,
+                createdAt: facts[id]?.createdAt, laneless: facts[id]?.laneless ?? false)
         }
         // B9 W0: the node logs each reason once per change.
         for id in optedOut { await hydrangeaNode?.noteSessionNotServed(id, reason: "project opted out") }
+        // A chat in its project's root checkout or the nvrsion trunk has no lane and names no
+        // standby, and no standby ever asks for it: said here, in the owner's words for it, so
+        // the Mesh Viewer's log lists it rather than nothing.
+        for id in laneless {
+            await hydrangeaNode?.noteSessionNotServed(
+                id, reason: "no session lane (project root or trunk checkout)")
+        }
         return sessions
     }
 
@@ -219,18 +240,75 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// sessions durability captures, so a moving, archived or finished chat streams nothing. The
     /// standby is the one this Mac stamps on the session's summary.
     public func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
-        guard let input = await hydrangeaCapturableSessionInputs(noteServing: false)
-            .first(where: { $0.sessionID == id.rawValue })
-        else { return nil }
+        let inputs = await hydrangeaCapturableSessionInputs(noteServing: false)
+        guard let input = inputs.first(where: { $0.sessionID == id.rawValue }) else { return nil }
         let optedOut = localProjectIDsByUUID()[input.project.uuid]
             .map(projectOptsOutOfResuscitation) ?? false
+        // One lane per worktree: a chat sharing another's worktree is followed through that
+        // chat's lane, and one in a project root or the nvrsion trunk has none.
+        let lanes = hydrangeaSessionLanes(inputs)
         return HydrangeaSessionWorktree(
             sessionID: id, path: input.worktreePath, branch: input.branch,
             projectUUID: input.project.uuid, ownerGeneration: input.ownerGeneration,
             standbyDeviceID: Self.publishedStandbyDeviceID(
                 elected: hydrangeaNode.map { $0.electedStandby(for: id) } ?? hydrangeaStandbyDeviceID,
                 localDeviceID: hydrangeaOwnerDeviceIDProvider.value(), movedAway: false,
-                optedOut: optedOut))
+                optedOut: optedOut),
+            laneOwnerSessionID: lanes.owners[id].flatMap { $0 == id ? nil : $0 },
+            laneless: lanes.laneless.contains(id))
+    }
+
+    /// What decides a chat's standby lane (one lane per worktree, `HydrangeaSessionLaneGroups`):
+    /// who spawned it and when it was created, from its row, and whether it runs in its
+    /// project's root checkout or the nvrsion trunk, which have no session lane.
+    struct HydrangeaLaneFacts {
+        var parent: SessionID?
+        var createdAt: Date?
+        var laneless: Bool
+    }
+
+    func hydrangeaLaneFacts(
+        _ inputs: [HydrangeaService.SessionInput]
+    ) -> [SessionID: HydrangeaLaneFacts] {
+        let rows = Dictionary(
+            summaries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let trunks = Dictionary(
+            projects.map { (convergenceProject($0, bindings: []).projectUUID, $0.resolvedTrunkPath) },
+            uniquingKeysWith: { first, _ in first })
+        func standardized(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.path
+        }
+        var facts: [SessionID: HydrangeaLaneFacts] = [:]
+        for input in inputs {
+            let id = SessionID(rawValue: input.sessionID)
+            let path = standardized(input.worktreePath)
+            let laneless = path == standardized(input.project.rootPath)
+                || trunks[input.project.uuid].map { path == standardized($0) } == true
+            facts[id] = HydrangeaLaneFacts(
+                parent: rows[id]?.spawnedBySessionID, createdAt: rows[id]?.createdAt,
+                laneless: laneless)
+        }
+        return facts
+    }
+
+    /// Each capturable chat's lane owner (itself for a lane owner), and the chats with no lane.
+    func hydrangeaSessionLanes(
+        _ inputs: [HydrangeaService.SessionInput]
+    ) -> (owners: [SessionID: SessionID], laneless: Set<SessionID>) {
+        let facts = hydrangeaLaneFacts(inputs)
+        var members: [HydrangeaSessionLaneGroups.Member] = []
+        var laneless = Set<SessionID>()
+        for input in inputs {
+            let id = SessionID(rawValue: input.sessionID)
+            guard facts[id]?.laneless != true else {
+                laneless.insert(id)
+                continue
+            }
+            members.append(HydrangeaSessionLaneGroups.Member(
+                sessionID: id, projectUUID: input.project.uuid, worktreePath: input.worktreePath,
+                workerParentSessionID: facts[id]?.parent, createdAt: facts[id]?.createdAt))
+        }
+        return (HydrangeaSessionLaneGroups.laneOwners(members), laneless)
     }
 
     /// Where this Mac keeps its standby lane of a peer's chat (B5 §3.4): `<worktree base>/.lanes/
@@ -372,7 +450,10 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// Since B6 it is the node's per-session election (`HydrangeaNode.electedStandby(for:)`,
     /// the "Standby Mac" pinning it), and nil whenever no peer qualifies, it names this Mac, the
     /// session has moved away, or its project opts out of resuscitation: a nil key is not
-    /// encoded, so every summary without a standby is byte-identical to before.
+    /// encoded, so every summary without a standby is byte-identical to before. One lane per
+    /// worktree: the node answers nil for a chat sharing another's worktree lane, or with none
+    /// (a project root, the nvrsion trunk), so only the lane owner's summary names the standby,
+    /// which every follower plans the worktree's lane from.
     static func publishedStandbyDeviceID(
         elected: String?, localDeviceID: String?, movedAway: Bool, optedOut: Bool = false
     ) -> String? {

@@ -7,6 +7,10 @@ import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
+// os.Logger on Darwin; the stderr shim in Support/PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
 
 /// Durable/index key for one locally held head. Only project-scoped content streams have an
 /// independent lane per writer; every session-scoped stream and the lock stream remain singular.
@@ -2389,32 +2393,116 @@ public actor HydrangeaShardStore {
         }
     }
 
+    private static let usageWalkLog = Logger(subsystem: "com.nucleic", category: "usage")
+
     /// One strict walk of the project directory. Every regular file counts toward
     /// ``HydrangeaUsageAccount/totalBytes``; any entry that is neither a directory nor a regular file, an
     /// unreadable directory, or an overflow fails the whole measurement.
+    ///
+    /// The walk visits every file the project holds (300,000 to 600,000 on a large one) as one
+    /// synchronous job, so each directory's listing runs in its own autorelease pool: the URLs and
+    /// arrays Foundation hands back are otherwise held until the whole walk returns, ~3-5 KB a
+    /// file. It registers as the `usage-walk project=…` active task and logs one `usage walk` line.
     private func measureUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
         usageMeasurementCount += 1
         var account = HydrangeaUsageAccount(measuredAt: now)
         guard try projectDirectoryExists(project) else { return account }
+        let label = project.uuidString.prefix(8)
+        let walkTask = HydrangeaActiveTasks.shared.begin("usage-walk project=\(label)")
+        defer { HydrangeaActiveTasks.shared.end(walkTask) }
+        let walkClock = ContinuousClock()
+        let walkStart = walkClock.now
+        let readFootprint = manifestGraphCache.footprint
+        let startFootprint = readFootprint()
+        var peakFootprint = startFootprint
+        func samplePeakFootprint() {
+            guard let sample = readFootprint() else { return }
+            peakFootprint = max(peakFootprint ?? sample, sample)
+        }
+        var files = 0
+        var directories = 0
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
-        func walk(_ directory: URL, relative: [String]) throws {
-            let entries = try FileManager.default.contentsOfDirectory(
-                at: directory, includingPropertiesForKeys: keys, options: [])
-            for entry in entries {
-                let values = try entry.resourceValues(forKeys: Set(keys))
-                let path = relative + [entry.lastPathComponent]
-                if values.isDirectory == true {
-                    try walk(entry, relative: path)
-                } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
-                    guard account.add(UInt64(size), kind: HydrangeaUsageAccount.Kind(relativePath: path))
-                    else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
-                } else {
-                    throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+        let keySet = Set(keys)
+
+        // Where a directory sits, which is all ``HydrangeaUsageAccount/Kind`` reads of a path: the
+        // top-level directory it descends from, whether a component on the way is hidden, and its
+        // own name. `topLevel` is nil for the project directory itself.
+        struct Position {
+            var topLevel: String?
+            var hidden = false
+            var name = ""
+        }
+        func walk(_ directory: URL, at position: Position) throws {
+            let subdirectories: [(url: URL, position: Position)] = try Self.autoreleasing {
+                let entries = try FileManager.default.contentsOfDirectory(
+                    at: directory, includingPropertiesForKeys: keys, options: [])
+                var subdirectories: [(url: URL, position: Position)] = []
+                for entry in entries {
+                    let values = try entry.resourceValues(forKeys: keySet)
+                    if values.isDirectory == true {
+                        let name = entry.lastPathComponent
+                        var child = position
+                        if child.topLevel == nil { child.topLevel = name }
+                        child.hidden = child.hidden || name.hasPrefix(".")
+                        child.name = name
+                        subdirectories.append((entry, child))
+                    } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
+                        // A blob is a non-hidden file below `objects/` or `manifests/` (quarantined
+                        // when its parent is `quarantine`); anything else counts toward the total only.
+                        var kind = HydrangeaUsageAccount.Kind.other
+                        if let topLevel = position.topLevel, !position.hidden,
+                           topLevel == "objects" || topLevel == "manifests",
+                           !entry.lastPathComponent.hasPrefix(".")
+                        {
+                            kind = position.name == "quarantine" ? .quarantined
+                                : (topLevel == "objects" ? .shard : .manifest)
+                        }
+                        guard account.add(UInt64(size), kind: kind)
+                        else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
+                        files += 1
+                    } else {
+                        throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+                    }
                 }
+                return subdirectories
+            }
+            directories += 1
+            if directories % 64 == 0 { samplePeakFootprint() }
+            for subdirectory in subdirectories {
+                try walk(subdirectory.url, at: subdirectory.position)
             }
         }
-        try walk(projectDir(project), relative: [])
+        try walk(projectDir(project), at: Position())
+        samplePeakFootprint()
+        let elapsed = walkStart.duration(to: walkClock.now).components
+        let elapsedMs = Int(
+            ((Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) * 1000).rounded())
+        let footprintDelta = startFootprint.flatMap { start in
+            peakFootprint.map { $0 > start ? $0 - start : 0 }
+        }
+        let line = Self.usageWalkLine(
+            project: project, files: files, bytes: account.totalBytes, elapsedMs: elapsedMs,
+            peakFootprintDeltaBytes: footprintDelta)
+        Self.usageWalkLog.notice("\(line, privacy: .public)")
         return account
+    }
+
+    /// `usage walk: project=39E59D6F files=… bytes=… elapsedMs=… peakFootprintDeltaBytes=…`; an
+    /// unreadable footprint (everywhere but Darwin) prints `n/a`.
+    static func usageWalkLine(
+        project: UUID, files: Int, bytes: UInt64, elapsedMs: Int, peakFootprintDeltaBytes: UInt64?
+    ) -> String {
+        "usage walk: project=\(project.uuidString.prefix(8)) files=\(files) bytes=\(bytes)"
+            + " elapsedMs=\(elapsedMs)"
+            + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
+    }
+
+    private static func autoreleasing<T>(_ body: () throws -> T) rethrows -> T {
+        #if canImport(ObjectiveC)
+        return try autoreleasepool(invoking: body)
+        #else
+        return try body()
+        #endif
     }
 
     /// Drop a project's account and any remembered failure: the next query measures afresh.

@@ -21,7 +21,9 @@ private let footprintLog = Logger(subsystem: "com.nucleic", category: "footprint
 /// registers it under a name of its own), a lane capture (`lane-capture …`), the lane seed, replica
 /// open and apply (`lane-seed <label>`, `lane-replica-open <label>`, `lane-apply <label>`), the
 /// durability pass and its GC run (`durability-pass`, `durability-gc`) and node start
-/// (`node-start`). Each `begin` is its own entry, so two concurrent transcript fetches both show; a
+/// (`node-start`), and the launch-time durability install, which runs before node start
+/// (`durability-install`, with `warm-owner-index` and `usage-walk project=…` inside it, and the
+/// latter again every reconcile interval). Each `begin` is its own entry, so two concurrent transcript fetches both show; a
 /// token's `end` is idempotent.
 public final class HydrangeaActiveTasks: @unchecked Sendable {
     public static let shared = HydrangeaActiveTasks()
