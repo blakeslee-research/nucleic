@@ -1,5 +1,8 @@
 import Foundation
 import HydrangeaProtocol
+#if canImport(os)
+import os
+#endif
 
 // Provider logins converging across the user's Macs over the credential mesh.
 //
@@ -93,6 +96,7 @@ extension AppStore {
             await refreshConnectedProviders()
             scheduleProviderCredentialPush()
         }
+        logManagedGitPeerChanges()
         // A latched credential's access token expiring is not an event, so look again while one is
         // latched (or a sign-in is showing, to clear it once a newer credential has landed).
         if await claudeCredentialNeedsSeal() || claudeLoginNeeded != nil {
@@ -154,5 +158,144 @@ extension AppStore {
             else { return true }
             return expiresAtMs <= Date().timeIntervalSince1970 * 1_000
         }.value
+    }
+}
+
+// MARK: - Managed Git bundle diagnostics (S5)
+//
+// Read-only: which peers advertise a `git-credential-bundle`, at what revision, whether this Mac
+// can seal to them, and when it last did. An inactive Mac publishes no bundle at all (its manifest
+// carries only kinds it holds), so "active=no" is the signature of the stuck-divergence case the
+// adoption rule in `GitCredentialBundle.adoptionDecision` fixes.
+
+/// What happened the last time this Mac tried to push its Managed Git bundle to a peer.
+public enum ManagedGitSealResult: String, Sendable, Equatable {
+    /// Sealed and handed to the connection.
+    case delivered
+    /// Sealed, but the peer was not connected (or the send failed).
+    case undelivered
+    /// Not sealed: the peer has not shared a sealing key with this Mac yet.
+    case noSealingKey
+}
+
+/// One peer's Managed Git row (Mesh Viewer ▸ Managed Git).
+public struct ManagedGitPeerStatus: Sendable, Equatable, Identifiable {
+    public var id: String { deviceID }
+    public var deviceID: String
+    public var label: String
+    public var connected: Bool
+    /// The peer's manifest lists `git-credential-bundle`: it is active and publishes a bundle.
+    public var advertisesBundle: Bool
+    /// The bundle revision the peer advertised.
+    public var bundleUpdatedAt: Date?
+    /// This Mac has learned the peer's sealing key (a push skips a peer without one).
+    public var sealingKeyKnown: Bool
+    /// When this Mac last sealed a bundle to the peer, and the latest attempt's outcome.
+    public var lastSealAt: Date?
+    public var lastSealResult: ManagedGitSealResult?
+
+    /// `managed-git: peer=<id16> active=<yes|no> rev=<iso|none> sealingKey=<yes|no> lastSeal=<iso|never>`
+    public var logLine: String {
+        "managed-git: peer=\(deviceID.prefix(16)) active=\(advertisesBundle ? "yes" : "no") "
+            + "rev=\(bundleUpdatedAt.map(Self.iso) ?? "none") sealingKey=\(sealingKeyKnown ? "yes" : "no") "
+            + "lastSeal=\(lastSealAt.map(Self.iso) ?? "never")"
+    }
+
+    static func iso(_ date: Date) -> String { date.formatted(.iso8601) }
+}
+
+/// This Mac plus its peers, as the Mesh Viewer renders them.
+public struct ManagedGitDiagnostics: Sendable, Equatable {
+    public var local: GitHubCredentialSettings.ManagedGitStatus
+    public var peers: [ManagedGitPeerStatus]
+}
+
+/// Per-peer seal history and the last logged line, process-wide (an extension cannot add stored
+/// properties to `AppStore`) and keyed by device ID.
+final class ManagedGitDiagnosticsLedger: @unchecked Sendable {
+    static let shared = ManagedGitDiagnosticsLedger()
+
+    private let lock = NSLock()
+    private var seals: [String: (at: Date?, result: ManagedGitSealResult)] = [:]
+    private var loggedLines: [String: String] = [:]
+
+    func record(_ result: ManagedGitSealResult, for deviceID: String, at now: Date) {
+        lock.lock()
+        defer { lock.unlock() }
+        // A skipped push is not a seal: keep the time of the last real one.
+        let previous = seals[deviceID]?.at
+        seals[deviceID] = (result == .noSealingKey ? previous : now, result)
+    }
+
+    func lastSeal(for deviceID: String) -> (at: Date?, result: ManagedGitSealResult)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return seals[deviceID]
+    }
+
+    /// Drop history for devices that are no longer paired.
+    func prune(keeping deviceIDs: Set<String>) {
+        lock.lock()
+        defer { lock.unlock() }
+        seals = seals.filter { deviceIDs.contains($0.key) }
+        loggedLines = loggedLines.filter { deviceIDs.contains($0.key) }
+    }
+
+    /// Whether `line` differs from the one last logged for `deviceID`; remembers it if so.
+    func claimIfChanged(_ line: String, for deviceID: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard loggedLines[deviceID] != line else { return false }
+        loggedLines[deviceID] = line
+        return true
+    }
+}
+
+private let managedGitSyncLog = Logger(subsystem: "com.nucleic", category: "credential-sync")
+
+extension AppStore {
+    /// Called from `syncManagedCredentialsToPeers` for each peer it tried to seal the bundle to.
+    func recordManagedGitSeal(to deviceID: String, result: ManagedGitSealResult) {
+        // An inactive Mac has no bundle to seal, so a missing peer key is not a Managed Git fault.
+        if result == .noSealingKey, GitHubCredentialSettings.authMode == .none { return }
+        ManagedGitDiagnosticsLedger.shared.record(result, for: deviceID, at: Date())
+    }
+
+    /// Every paired Mac and runner (the bundle's recipients; phones get none) with what this Mac
+    /// knows about its Managed Git bundle.
+    func managedGitPeerStatuses() -> [ManagedGitPeerStatus] {
+        let advertisers = credentialManifestAdvertisers(of: .gitCredentialBundle)
+        let connected = Set(meshPeers.filter(\.connected).map(\.deviceID))
+        // No unpair hook lives in this file; the sweep forgets devices that are no longer paired.
+        ManagedGitDiagnosticsLedger.shared.prune(keeping: Set(pairedDevices.map(\.deviceID)))
+        return pairedDevices.filter { $0.kind.canOwnSessions }.map { device in
+            let seal = ManagedGitDiagnosticsLedger.shared.lastSeal(for: device.deviceID)
+            return ManagedGitPeerStatus(
+                deviceID: device.deviceID, label: device.label,
+                connected: connected.contains(device.deviceID),
+                advertisesBundle: advertisers.contains(device.deviceID),
+                bundleUpdatedAt: credentialManifestStamp(of: .gitCredentialBundle, for: device.deviceID),
+                sealingKeyKnown: !(learnedCredentialSealingKey(for: device.deviceID) ?? Data()).isEmpty,
+                lastSealAt: seal?.at, lastSealResult: seal?.result)
+        }
+        .sorted { $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending }
+    }
+
+    /// This Mac's Managed Git state plus the per-peer rows. The local half reads the secret store
+    /// (presence of the managed key), so it runs off the main actor.
+    public func managedGitDiagnostics() async -> ManagedGitDiagnostics {
+        let local = await Task.detached(priority: .utility) {
+            GitHubCredentialSettings.managedGitStatus()
+        }.value
+        return ManagedGitDiagnostics(local: local, peers: managedGitPeerStatuses())
+    }
+
+    /// Log a peer's `managed-git:` line once per change (each sweep, but only when it differs from
+    /// what was last logged for that peer).
+    func logManagedGitPeerChanges() {
+        for peer in managedGitPeerStatuses()
+        where ManagedGitDiagnosticsLedger.shared.claimIfChanged(peer.logLine, for: peer.deviceID) {
+            managedGitSyncLog.notice("\(peer.logLine, privacy: .public)")
+        }
     }
 }

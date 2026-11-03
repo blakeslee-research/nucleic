@@ -528,7 +528,7 @@ protocol-abi kind (the C5 precedent); observational, dropped with a count when t
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
-| B9 Session worktree mirrors on every holder | L | planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
+| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2-W4 planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
 | B10 Drills for B2–B9 | M | todo (continuous) |
 
 **B1 Evacuation E1–E2** ([AGENT_EVACUATION](../../docs/AGENT_EVACUATION.md)), now SDK-only code.
@@ -940,10 +940,10 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1–W4 planned.*
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2–W4 planned.*
 
 ```
-B9 Session worktree mirrors | L | planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
+B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2-W4 planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
 Owner decision 2026-11-01: every Mac holding a project keeps a live copy of every live session worktree at <project>/.nucleic/worktrees/<slug>.
 How: a `mirror` follow role on B5 session lanes; owners serve it to paired direct Macs holding the project and key; followers enumerate from the resuscitation ledger.
 Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors are never promoted or counted as coverage.
@@ -951,7 +951,7 @@ A mirror is a locked, detached, registered worktree at the final path; tree ops 
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
 Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
-Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d, W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
 Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
 ```
 
@@ -2016,7 +2016,7 @@ preferences."
 | S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
 | S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | planned (2026-11-01) |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
-| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | planned (2026-11-01) |
+| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (4a80d1757) |
 
 Transport: `org.hydrangea.shared.files` + `org.hydrangea.shared.values` live views behind `canShareState`,
 own corpora, protocol-abi unchanged. Design: `hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md`.
@@ -2229,6 +2229,48 @@ What to watch in the 1029 soak:
   1.66 GB.
 - Archiving a supervisor hands its lane to a worker with no reset.
 - The usage walk line reports `elapsedMs` and the file count.
+
+**2026-11-03 Canary 1029 soak, 1030 slices (`adc1c43a9`, `4a80d1757`, `9a26a29fc`).** What 1029 showed against its
+watch list:
+
+- Atlas `.lanes` under nucleic holds 2 entries / 197 MB instead of 137.
+- Octopus outboxes are 0 at launch.
+- Launch peaks name `durability-install` and `usage-walk`.
+- The usage walk line reports 509k files in 29 s on octopus with a 415 MB footprint delta. That delta was
+  concurrent launch work: the store is fanned out into 256 subdirectories, so the walk itself is small.
+- No crashes.
+
+What landed:
+
+- `adc1c43a9`: the usage walk streams each directory through an enumerator, drains its pool every 2,048
+  entries, samples the footprint every 65,536 entries, rethrows the first enumeration error and logs `dirs=`.
+- `4a80d1757` (S5): an inactive Mac adopts the mesh's usable active Managed Git bundle unless kept off, and
+  the Mesh Viewer shows the bundle's state per peer.
+- `9a26a29fc` (B9 W1): the mirror follow role served per worktree group, switched off by default.
+
+Review findings fixed before landing:
+
+- W1: a hollow native op zero-filled a re-elected standby; a refusal deleted mirror trees; mirrors leaked
+  after a relaunch; idle lanes spawned git every tick.
+- S5: the opt-out was not discoverable (now in Settings, Git); bundles are accepted only from Mac senders; the
+  usability check applies in every branch.
+
+Follow-ups:
+
+- S5 presence-only Keychain query (needs a `SecretStore` API). S.
+- Unpair prune hook for the bundle state. S.
+- Per-sender keep-off decline memo. S.
+- B9 W2 prerequisites for default-on are unchanged: the seeded first reset and cross-lane chunk dedupe.
+
+Standing test-environment rule: set `GIT_CEILING_DIRECTORIES` to `TMPDIR`. The lane test failures with `TMPDIR`
+on the worktree were git discovering the enclosing repo.
+
+What to watch in the 1030 soak:
+
+- The usage walk delta on octopus falls toward atlas's.
+- The Mesh Viewer Managed Git section shows managed on octopus with a fingerprint, and atlas's bundle state.
+- No mirror lines appear while the switch is off.
+- Lane counts stay at distinct worktrees.
 
 Deferred from the earlier waves:
 

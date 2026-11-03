@@ -2370,6 +2370,8 @@ private struct GitHubAccessSection: View {
     /// through defaults, so this one shows "Signed in to GitHub" instead of offering to clear a
     /// credential the user never pasted.
     @AppStorage(GitHubOAuth.signedInKey) private var signedIn = false
+    /// Per-Mac override: with the mode off, don't adopt another Mac's active configuration.
+    @AppStorage(GitHubCredentialSettings.keepManagedGitOffKey) private var keepOff = false
 
     /// Draft input for the secret being entered; never pre-filled from the Keychain (we don't
     /// read secrets back into the UI). `tokenStored` / `keyStored` reflect whether one is saved.
@@ -2406,6 +2408,12 @@ private struct GitHubAccessSection: View {
                 // Nothing to configure — the GitHub section below is where a user without a
                 // credential is meant to start.
                 Text("Nucleic reaches only public repositories until a credential is configured.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Keep Managed Git off on this Mac", isOn: $keepOff)
+                Text(keepOff
+                    ? "An active configuration from another Mac is not adopted while Managed Git is off on this Mac."
+                    : "Otherwise, the next active configuration from another Mac is adopted and switches Managed Git back on.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             case .token:

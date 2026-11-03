@@ -1602,6 +1602,15 @@ public actor PeerClient {
             && presence[deviceID]?.transport != .relay
     }
 
+    /// Whether `deviceID`'s last Welcome advertised `canServeLaneMirrors` (B9 session worktree
+    /// mirrors), kept while it is away, and its path is not the relay (lanes never ride it, as
+    /// in `canFollowLanes(on:)`): false over the relay. Nil when no Welcome of it is held.
+    public func canServeLaneMirrors(on deviceID: String) -> Bool? {
+        peerCapabilities[deviceID].map {
+            $0.canFollowLanes && $0.canServeLaneMirrors && presence[deviceID]?.transport != .relay
+        }
+    }
+
     /// Attach to, re-attach to, or stop a lane `deviceID` writes. False when the peer cannot serve
     /// lanes now (`canFollowLanes(on:)`), so nothing was sent.
     @discardableResult

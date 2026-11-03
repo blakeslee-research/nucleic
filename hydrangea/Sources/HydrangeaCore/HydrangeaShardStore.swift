@@ -2400,9 +2400,12 @@ public actor HydrangeaShardStore {
     /// unreadable directory, or an overflow fails the whole measurement.
     ///
     /// The walk visits every file the project holds (300,000 to 600,000 on a large one) as one
-    /// synchronous job, so each directory's listing runs in its own autorelease pool: the URLs and
-    /// arrays Foundation hands back are otherwise held until the whole walk returns, ~3-5 KB a
-    /// file. It registers as the `usage-walk project=…` active task and logs one `usage walk` line.
+    /// synchronous job. Each directory is streamed through an enumerator, never listed whole, and
+    /// drains an autorelease pool every 2,048 entries: the URLs and resource values Foundation hands
+    /// back are otherwise held until the pool drains, ~3-5 KB a file, which on a flat directory of
+    /// hundreds of thousands of entries is the whole directory (canary 1029). Hidden entries are
+    /// listed, as before. It registers as the `usage-walk project=…` active task and logs one
+    /// `usage walk` line.
     private func measureUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
         usageMeasurementCount += 1
         var account = HydrangeaUsageAccount(measuredAt: now)
@@ -2423,6 +2426,10 @@ public actor HydrangeaShardStore {
         var directories = 0
         let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
         let keySet = Set(keys)
+        // Entries pulled from a directory's enumerator per autorelease pool, and between footprint
+        // samples inside a directory (directories are sampled every 64 on their own).
+        let poolBatch = 2_048
+        let entrySampleInterval = 65_536
 
         // Where a directory sits, which is all ``HydrangeaUsageAccount/Kind`` reads of a path: the
         // top-level directory it descends from, whether a component on the way is hidden, and its
@@ -2432,39 +2439,66 @@ public actor HydrangeaShardStore {
             var hidden = false
             var name = ""
         }
+        // The enumerator reports a failure through its handler and then stops; the walk rethrows
+        // it, as `contentsOfDirectory` threw before.
+        final class EnumerationFailure: @unchecked Sendable { var error: Error? }
+        var entries = 0
         func walk(_ directory: URL, at position: Position) throws {
-            let subdirectories: [(url: URL, position: Position)] = try Self.autoreleasing {
-                let entries = try FileManager.default.contentsOfDirectory(
-                    at: directory, includingPropertiesForKeys: keys, options: [])
-                var subdirectories: [(url: URL, position: Position)] = []
-                for entry in entries {
-                    let values = try entry.resourceValues(forKeys: keySet)
-                    if values.isDirectory == true {
-                        let name = entry.lastPathComponent
-                        var child = position
-                        if child.topLevel == nil { child.topLevel = name }
-                        child.hidden = child.hidden || name.hasPrefix(".")
-                        child.name = name
-                        subdirectories.append((entry, child))
-                    } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
-                        // A blob is a non-hidden file below `objects/` or `manifests/` (quarantined
-                        // when its parent is `quarantine`); anything else counts toward the total only.
-                        var kind = HydrangeaUsageAccount.Kind.other
-                        if let topLevel = position.topLevel, !position.hidden,
-                           topLevel == "objects" || topLevel == "manifests",
-                           !entry.lastPathComponent.hasPrefix(".")
-                        {
-                            kind = position.name == "quarantine" ? .quarantined
-                                : (topLevel == "objects" ? .shard : .manifest)
+            let failure = EnumerationFailure()
+            guard let enumerator = FileManager.default.enumerator(
+                at: directory, includingPropertiesForKeys: keys,
+                options: [.skipsSubdirectoryDescendants],
+                errorHandler: { _, error in
+                    failure.error = error
+                    return false
+                })
+            else { throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)") }
+            var subdirectories: [(url: URL, position: Position)] = []
+            func visit(_ entry: URL) throws {
+                let values = try entry.resourceValues(forKeys: keySet)
+                if values.isDirectory == true {
+                    let name = entry.lastPathComponent
+                    var child = position
+                    if child.topLevel == nil { child.topLevel = name }
+                    child.hidden = child.hidden || name.hasPrefix(".")
+                    child.name = name
+                    subdirectories.append((entry, child))
+                } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
+                    // A blob is a non-hidden file below `objects/` or `manifests/` (quarantined
+                    // when its parent is `quarantine`); anything else counts toward the total only.
+                    var kind = HydrangeaUsageAccount.Kind.other
+                    if let topLevel = position.topLevel, !position.hidden,
+                       topLevel == "objects" || topLevel == "manifests",
+                       !entry.lastPathComponent.hasPrefix(".")
+                    {
+                        kind = position.name == "quarantine" ? .quarantined
+                            : (topLevel == "objects" ? .shard : .manifest)
+                    }
+                    guard account.add(UInt64(size), kind: kind)
+                    else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
+                    files += 1
+                } else {
+                    throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+                }
+            }
+            var finished = false
+            while !finished {
+                // One pool per bounded batch: a flat directory of hundreds of thousands of entries
+                // would otherwise hold every URL and resource-value dictionary until it ended.
+                try Self.autoreleasing {
+                    var batch = 0
+                    while batch < poolBatch {
+                        guard let entry = enumerator.nextObject() as? URL else {
+                            finished = true
+                            return
                         }
-                        guard account.add(UInt64(size), kind: kind)
-                        else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
-                        files += 1
-                    } else {
-                        throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+                        batch += 1
+                        entries += 1
+                        if entries % entrySampleInterval == 0 { samplePeakFootprint() }
+                        try visit(entry)
                     }
                 }
-                return subdirectories
+                if let error = failure.error { throw error }
             }
             directories += 1
             if directories % 64 == 0 { samplePeakFootprint() }
@@ -2481,18 +2515,20 @@ public actor HydrangeaShardStore {
             peakFootprint.map { $0 > start ? $0 - start : 0 }
         }
         let line = Self.usageWalkLine(
-            project: project, files: files, bytes: account.totalBytes, elapsedMs: elapsedMs,
-            peakFootprintDeltaBytes: footprintDelta)
+            project: project, files: files, directories: directories, bytes: account.totalBytes,
+            elapsedMs: elapsedMs, peakFootprintDeltaBytes: footprintDelta)
         Self.usageWalkLog.notice("\(line, privacy: .public)")
         return account
     }
 
-    /// `usage walk: project=39E59D6F files=… bytes=… elapsedMs=… peakFootprintDeltaBytes=…`; an
-    /// unreadable footprint (everywhere but Darwin) prints `n/a`.
+    /// `usage walk: project=39E59D6F files=… dirs=… bytes=… elapsedMs=… peakFootprintDeltaBytes=…`;
+    /// an unreadable footprint (everywhere but Darwin) prints `n/a`.
     static func usageWalkLine(
-        project: UUID, files: Int, bytes: UInt64, elapsedMs: Int, peakFootprintDeltaBytes: UInt64?
+        project: UUID, files: Int, directories: Int, bytes: UInt64, elapsedMs: Int,
+        peakFootprintDeltaBytes: UInt64?
     ) -> String {
-        "usage walk: project=\(project.uuidString.prefix(8)) files=\(files) bytes=\(bytes)"
+        "usage walk: project=\(project.uuidString.prefix(8)) files=\(files) dirs=\(directories)"
+            + " bytes=\(bytes)"
             + " elapsedMs=\(elapsedMs)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
     }

@@ -20,8 +20,15 @@ public struct LanePublisherStats: Sendable, Equatable {
     public var budgetResets = 0
     /// Frames the admission seam refused; the follower stayed parked where it was.
     public var admissionsRefused = 0
+    /// `resets` by the role of the follower reset (B9): a mirror's reset restarts nothing on the
+    /// owner, so the native tail goes out again only after `nativeTailResets`.
+    public var resetsByRole: [LaneFollowRole: Int] = [:]
 
     public init() {}
+
+    /// Resets of a follower that holds the native file (every role but `.mirror`): each starts
+    /// the session's native tail over.
+    public var nativeTailResets: Int { resets - resetsByRole[.mirror, default: 0] }
 }
 
 /// A bounded "sent, not evicted" set of chunk IDs for one follower: the owner sends only chunks
@@ -140,7 +147,7 @@ public struct LanePublisher: Sendable {
     }
 
     /// A reset in progress: the shadow's listing as it stood at `reset.opSeq`, in parts under the
-    /// frame cap. `next` is the first part not yet produced.
+    /// frame cap (none until its first part is admitted). `next` is the first part not yet produced.
     struct PendingReset: Sendable {
         var reset: LaneReset
         var treeID: String
@@ -322,8 +329,10 @@ public struct LanePublisher: Sendable {
         peer: String, request: LaneFollowRequest, now: Date,
         admit: Admission = { _, _ in true }
     ) -> [LaneFrame] {
+        // A mirror (B9) takes tree ops only: no checkpoint, whatever it asked.
         var follower = Follower(
-            peer: peer, role: request.role.effective, wantsCheckpoints: request.wantsCheckpoints,
+            peer: peer, role: request.role.effective,
+            wantsCheckpoints: request.wantsCheckpoints && request.role.effective != .mirror,
             lastFrameAt: now)
         // Frame numbering continues across re-attaches, so a follower can tell old from new.
         follower.frameSeq = followers[peer]?.frameSeq ?? 0
@@ -401,11 +410,35 @@ public struct LanePublisher: Sendable {
 
     private mutating func beginReset(_ peer: String, reason: LaneResetReason) {
         stats.resets += 1
+        stats.resetsByRole[followers[peer]?.role ?? .follower, default: 0] += 1
         followers[peer]?.sent.removeAll()
         followers[peer]?.missing.removeAll()
-        let pending = resetSnapshot(reason: reason)
-        followers[peer]?.resetOpSeq = pending.reset.opSeq
+        // Not listed yet: the listing is taken when its first part is admitted (`resetPart`), so
+        // a follower held back meanwhile (a first reset waiting for its slot) holds no copy of it.
+        let reset = LaneReset(
+            manifestID: "", writerDeviceID: writerDeviceID, opSeq: log.lastOpSeq,
+            base: capturer.base)
+        let pending = PendingReset(
+            reset: reset, treeID: "", base: capturer.base, parts: [],
+            sizes: [firstPartEstimate()], reason: reason)
+        followers[peer]?.resetOpSeq = reset.opSeq
         followers[peer]?.pendingReset = pending
+    }
+
+    /// What the first part of a reset listing weighs, read without taking the listing: the
+    /// shadow's entries at `listingCost` each, up to one part's budget.
+    private func firstPartEstimate() -> Int {
+        var bytes = 0
+        for (path, entry) in capturer.entries {
+            bytes += Self.listingCost(path, entry)
+            if bytes >= LaneSealer.plaintextBudget { return LaneSealer.plaintextBudget }
+        }
+        return bytes
+    }
+
+    /// One listed path's share of a reset part.
+    private static func listingCost(_ path: String, _ entry: LaneEntry) -> Int {
+        200 + path.utf8.count + (entry.chunks?.count ?? 0) * 70
     }
 
     /// A reset's first part went out: the event the node logs (`drainResetEvents`).
@@ -430,7 +463,7 @@ public struct LanePublisher: Sendable {
         var sizes = [0]
         for path in entries.keys.sorted() {
             let entry = entries[path]!
-            let cost = 200 + path.utf8.count + (entry.chunks?.count ?? 0) * 70
+            let cost = Self.listingCost(path, entry)
             if sizes[sizes.count - 1] + cost > LaneSealer.plaintextBudget,
                 !parts[parts.count - 1].isEmpty
             {
@@ -467,8 +500,9 @@ public struct LanePublisher: Sendable {
     /// Ops that are not a tree diff (the native resume file's appends and resets): logged in the
     /// ring like any capture, so a cursor replay carries them, then every follower is caught up
     /// under `admit`. The node paces how much it reads for them across all followers alike
-    /// (one native tail for all, restarted on any reset), so it should poll only when no
-    /// follower `isParked`.
+    /// (one native tail for all, restarted on a reset of a follower that holds the file,
+    /// `LanePublisherStats.nativeTailResets`), so it should poll only when no such follower
+    /// `isParked`. A mirror takes them hollow (`hollowed`).
     public mutating func publish(
         ops: [LaneOp], now: Date, admit: Admission = { _, _ in true }
     ) -> [String: [LaneFrame]] {
@@ -480,6 +514,23 @@ public struct LanePublisher: Sendable {
             out[peer] = catchUp(peer: peer, now: now, fresh: fresh, admit: admit)
         }
         return out
+    }
+
+    /// Whether a follower takes the native file (B9): a standby or a lease holder. The node
+    /// polls it only then; a lane only mirrors follow never reads it.
+    public var wantsNative: Bool {
+        followers.values.contains { $0.role == .standby || $0.role == .lease }
+    }
+
+    /// A native append as a mirror takes it (B9 §3.3): the record and its opSeq, without the
+    /// bytes, so the op costs the mirror's frame (and its admission) only its header, and the
+    /// follower's opSeqs stay contiguous. Any other op is returned as it is.
+    static func hollowed(_ record: LaneOpRecord) -> LaneOpRecord {
+        guard case .nativeAppend(let id, let path, let offset, let bytes) = record.op, !bytes.isEmpty
+        else { return record }
+        return LaneOpRecord(
+            opSeq: record.opSeq,
+            op: .nativeAppend(backendSessionID: id, relativePath: path, offset: offset, bytes: Data()))
     }
 
     // MARK: - Transcript
@@ -695,15 +746,16 @@ public struct LanePublisher: Sendable {
 
     /// The next part of `peer`'s pending reset. A reset none of whose parts went out yet starts
     /// over from the tip, so the ops captured since need no replay; admission is asked first, at
-    /// the size of the listing it holds, so a follower held back (a first reset waiting for its
-    /// slot) is not listed again on every capture. The first part out records the reset's event.
+    /// the size of the listing it holds (`firstPartEstimate` before it is listed), so a follower
+    /// held back (a first reset waiting for its slot) is never listed on a capture. The listing
+    /// is taken once its first part is admitted. The first part out records the reset's event.
     private mutating func resetPart(_ peer: String, now: Date, admit: Admission) -> Step {
         guard var pending = followers[peer]?.pendingReset else { return .progressed }
         let index = pending.next
         guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit) else {
             return .stopped([])
         }
-        if index == 0, pending.reset.opSeq != log.lastOpSeq {
+        if index == 0, pending.parts.isEmpty || pending.reset.opSeq != log.lastOpSeq {
             pending = resetSnapshot(reason: pending.reason)
             followers[peer]?.resetOpSeq = pending.reset.opSeq
             followers[peer]?.pendingReset = pending
@@ -827,7 +879,10 @@ public struct LanePublisher: Sendable {
             else { return .stopped([]) }
             return .frames([frame])
         }
-        runLoop: for record in window[Int(next - first)...] {
+        // A mirror takes native ops hollow, stripped before they are sized and sealed.
+        let hollow = follower.role == .mirror
+        runLoop: for original in window[Int(next - first)...] {
+            let record = hollow ? Self.hollowed(original) : original
             let opBytes = LaneSealer.approximateSize(of: record)
             // An op whose header alone is near the budget still leaves room for its chunks.
             let opShare = min(opBytes, budget / 2)

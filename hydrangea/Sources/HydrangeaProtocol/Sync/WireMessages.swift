@@ -389,6 +389,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// A borrower opens that namespace, and sends `LaneSubject.lease`, only toward a host
     /// advertising it. Implies `canServeLiveViews` on the same build. Omitted ⇒ `false`.
     public let canServeWorkspaceLeases: Bool
+    /// Whether this host serves its session worktree lanes to holders of the project as
+    /// `LaneFollowRole.mirror` (hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md §3.3), set from
+    /// its mirror switch. A follower asks a host for `.mirror` only when this is set; an older
+    /// host would answer `notDesignated`. Implies `canFollowLanes` on the same build. Omitted ⇒
+    /// `false`.
+    public let canServeLaneMirrors: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -426,7 +432,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canMaterializeProjects: Bool = false,
         canServeLiveViews: Bool = false,
         canFollowLanes: Bool = false,
-        canServeWorkspaceLeases: Bool = false
+        canServeWorkspaceLeases: Bool = false,
+        canServeLaneMirrors: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -472,6 +479,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeLiveViews = canServeLiveViews
         self.canFollowLanes = canFollowLanes
         self.canServeWorkspaceLeases = canServeWorkspaceLeases
+        self.canServeLaneMirrors = canServeLaneMirrors
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -504,6 +512,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canMaterializeProjects, canServeLiveViews
         case canFollowLanes
         case canServeWorkspaceLeases
+        case canServeLaneMirrors
     }
 
     public init(from decoder: Decoder) throws {
@@ -589,6 +598,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canFollowLanes = try c.decodeIfPresent(Bool.self, forKey: .canFollowLanes) ?? false
         self.canServeWorkspaceLeases =
             try c.decodeIfPresent(Bool.self, forKey: .canServeWorkspaceLeases) ?? false
+        self.canServeLaneMirrors =
+            try c.decodeIfPresent(Bool.self, forKey: .canServeLaneMirrors) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -650,6 +661,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canServeWorkspaceLeases {
             try c.encode(true, forKey: .canServeWorkspaceLeases)
+        }
+        if canServeLaneMirrors {
+            try c.encode(true, forKey: .canServeLaneMirrors)
         }
     }
 }

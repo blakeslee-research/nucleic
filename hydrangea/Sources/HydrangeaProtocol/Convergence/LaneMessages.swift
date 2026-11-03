@@ -69,8 +69,14 @@ public struct LaneFollowRole: RawRepresentable, Codable, Sendable, Hashable {
     public static let standby = LaneFollowRole(rawValue: "standby")
     /// Ops only, for a borrowed environment (C5).
     public static let lease = LaneFollowRole(rawValue: "lease")
+    /// Tree ops only, for a holder's read-only copy of a session's worktree, never promoted
+    /// (hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md §3.3): native ops reach it hollow,
+    /// and it takes no transcript, trace tail or checkpoint. Sent only to a host advertising
+    /// `canServeLaneMirrors`. An older host serves it as ``follower``, which no session lane
+    /// authorizes, so it answers `notDesignated` and the connection stays up.
+    public static let mirror = LaneFollowRole(rawValue: "mirror")
 
-    public static let known: Set<LaneFollowRole> = [.follower, .standby, .lease]
+    public static let known: Set<LaneFollowRole> = [.follower, .standby, .lease, .mirror]
     public var effective: LaneFollowRole { Self.known.contains(self) ? self : .follower }
 
     public init(from decoder: any Decoder) throws {

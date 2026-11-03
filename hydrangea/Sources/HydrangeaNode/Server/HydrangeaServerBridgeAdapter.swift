@@ -68,19 +68,24 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             let leasesServed = await node?.servesWorkspaceLeases ?? false
             let liveViewsServed: Bool? = liveViews == nil && !leasesServed ? nil : true
             let lanesServed = await node?.servesLanes ?? false
+            // B9: the host's mirror switch, read each time a Welcome is built.
+            var laneMirrorsServed = false
+            if lanesServed {
+                laneMirrorsServed = await node?.delegates.convergence?.followsSessionMirrors() ?? false
+            }
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(
                     transferPayloadsAvailable,
                     hydrangeaStorage: .replaced(storageAdvertisement),
                     liveViewsServed: liveViewsServed, lanesServed: lanesServed,
-                    leasesServed: leasesServed)
+                    leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed)
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
                 transferEnabled: transferPayloadsAvailable,
                 hydrangeaStorage: .replaced(storageAdvertisement),
                 liveViewsServed: liveViewsServed, lanesServed: lanesServed,
-                leasesServed: leasesServed)
+                leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed)
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -649,7 +654,8 @@ extension WireCapabilities {
         hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
         liveViewsServed: Bool? = nil,
         lanesServed: Bool = false,
-        leasesServed: Bool = false
+        leasesServed: Bool = false,
+        laneMirrorsServed: Bool = false
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
@@ -657,7 +663,8 @@ extension WireCapabilities {
             hydrangeaStorage: hydrangeaStorage,
             liveViewsServed: liveViewsServed,
             lanesServed: lanesServed,
-            leasesServed: leasesServed)
+            leasesServed: leasesServed,
+            laneMirrorsServed: laneMirrorsServed)
     }
 
     func replacingNodeCapabilities(
@@ -666,7 +673,8 @@ extension WireCapabilities {
         hydrangeaStorage: WireHydrangeaStorageOverlay = .unchanged,
         liveViewsServed: Bool? = nil,
         lanesServed: Bool = false,
-        leasesServed: Bool = false
+        leasesServed: Bool = false,
+        laneMirrorsServed: Bool = false
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -752,7 +760,11 @@ extension WireCapabilities {
             // Forced from the node, like `canFollowLanes`: the lease service is node code behind
             // `Delegates.workspaceLeases` and `Configuration.leaseServing` (C5 §2.2 row 1). False
             // keeps the key off the Welcome entirely.
-            canServeWorkspaceLeases: leasesServed)
+            canServeWorkspaceLeases: leasesServed,
+            // Forced from the node, like `canFollowLanes`: the mirror role is served by the node's
+            // lane server, behind the convergence delegate's `followsSessionMirrors` (B9 §3.9).
+            // Never without lanes; false keeps the key off the Welcome entirely.
+            canServeLaneMirrors: lanesServed && laneMirrorsServed)
     }
 }
 

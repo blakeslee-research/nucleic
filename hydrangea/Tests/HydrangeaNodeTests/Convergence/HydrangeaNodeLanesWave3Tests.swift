@@ -75,7 +75,8 @@ import HydrangeaProtocol
         let second = try await git(["rev-parse", "HEAD"], in: mesh.worktree)
         #expect(await mesh.standby.replica(Mesh.subject)?.state.base == second)
         _ = try await git(["fetch", "-q", "origin"], in: repo)
-        await mesh.advance(1)
+        // The HEAD move that failed before the commit was here waits out its 5 s back-off.
+        await mesh.advance(5)
         #expect(try await git(["rev-parse", "HEAD"], in: lane.path) == second)
         #expect(try await git(["status", "--porcelain"], in: lane.path).isEmpty)
         // The lane never moved the session branch or the checkout's own HEAD.
