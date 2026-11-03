@@ -115,6 +115,52 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(await store.usageMeasurementCount == 1)
     }
 
+    /// Canary 1029: one directory holding hundreds of thousands of entries, which a whole-directory
+    /// listing materialised in one array. Streamed in 2,048-entry batches, the totals must still be
+    /// the old walk's — 50,000 manifests flat under `manifests/`, with hidden files, a flat
+    /// `quarantine/`, and subdirectories met part-way through the batches.
+    @Test func aFlatDirectoryOfFiftyThousandManifestsMeasuresLikeThePreChangeWalk() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        let manifests = projectDir.appendingPathComponent("manifests", isDirectory: true)
+        let fileManager = FileManager.default
+        try fileManager.createDirectory(at: manifests, withIntermediateDirectories: true)
+        let flatCount = 50_000
+        for index in 0..<flatCount {
+            let path = manifests.appendingPathComponent("m\(index)").path
+            #expect(fileManager.createFile(atPath: path, contents: Data(repeating: 0x5A, count: 1 + index % 9)))
+            // Subdirectories surface between batches, not only at the ends.
+            if index % 12_500 == 0 {
+                try write(3 + index / 12_500, to: "manifests/sub\(index)/nested", in: projectDir)
+            }
+        }
+        for index in 0..<10 {
+            #expect(fileManager.createFile(
+                atPath: manifests.appendingPathComponent(".hidden\(index)").path,
+                contents: Data(repeating: 0x5A, count: 20)))
+        }
+        for index in 0..<3_000 {
+            try write(2, to: "manifests/quarantine/q\(index)", in: projectDir)
+        }
+        try write(5, to: "objects/aa/shard", in: projectDir)
+        try write(7, to: "heads.json", in: projectDir)
+
+        let expected = try referenceAccount(projectDir)
+        #expect(expected.manifestCount >= flatCount)
+        #expect(expected.quarantinedCount == 3_000)
+
+        let store = makeStore(root: root)
+        let usage = await store.usage(project: project)
+        #expect(usage.manifestCount == expected.manifestCount)
+        #expect(usage.shardCount == expected.shardCount)
+        #expect(usage.quarantinedCount == expected.quarantinedCount)
+        #expect(usage.bytes == expected.blobBytes)
+        let total = try await store.strictTotalUsage()
+        #expect(total.bytesTotal == expected.totalBytes)
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
     @Test func aMissingProjectDirectoryMeasuresEmptyWithoutAWalk() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -180,13 +226,14 @@ struct HydrangeaShardStoreUsageWalkTests {
     @Test func theUsageWalkLineNamesTheProjectAndItsFigures() {
         #expect(
             HydrangeaShardStore.usageWalkLine(
-                project: project, files: 12, bytes: 3456, elapsedMs: 78,
+                project: project, files: 12, directories: 5, bytes: 3456, elapsedMs: 78,
                 peakFootprintDeltaBytes: 9000)
-                == "usage walk: project=6F2A91C4 files=12 bytes=3456 elapsedMs=78"
+                == "usage walk: project=6F2A91C4 files=12 dirs=5 bytes=3456 elapsedMs=78"
                 + " peakFootprintDeltaBytes=9000")
         #expect(
             HydrangeaShardStore.usageWalkLine(
-                project: project, files: 0, bytes: 0, elapsedMs: 0, peakFootprintDeltaBytes: nil)
+                project: project, files: 0, directories: 0, bytes: 0, elapsedMs: 0,
+                peakFootprintDeltaBytes: nil)
                 .hasSuffix(" peakFootprintDeltaBytes=n/a"))
     }
 

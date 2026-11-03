@@ -501,9 +501,14 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     public var isActive: Bool {
         switch mode {
         case .none: return false
-        case .token: return !(token ?? "").isEmpty
-        case .ssh, .managed: return !(sshPrivateKey ?? "").isEmpty
+        case .token: return Self.hasText(token)
+        case .ssh, .managed: return Self.hasText(sshPrivateKey)
         }
+    }
+
+    /// Same trimming as ``GitCredentialBundle``'s `nonBlank`: a whitespace-only secret is not one.
+    private static func hasText(_ value: String?) -> Bool {
+        !(value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Whether Nucleic SSH-signs the commits it creates with the configured key. A Nucleic-managed
@@ -534,6 +539,90 @@ public struct GitHubCredentialConfig: Sendable, Equatable {
     /// key), not on whether the private half is loadable — so Nucleic is credited even if it can't sign.
     public var commitIdentity: (name: String, email: String?)? {
         mode == .managed ? (name: commitName ?? ManagedGitIdentity.name, email: commitEmail) : nil
+    }
+}
+
+extension GitHubCredentialSettings {
+    /// "Keep Managed Git off on this Mac": a per-device choice that stops a peer's active
+    /// ``GitCredentialBundle`` from switching this Mac on while its mode is `.none`
+    /// (``GitCredentialBundle/adoptionDecision(localMode:localUpdatedAt:keepOff:incoming:)``).
+    /// Deliberately **not** part of the bundle and never synced: it is a statement about this Mac,
+    /// and syncing it would let one Mac's refusal switch every Mac off. Off by default.
+    public static let keepManagedGitOffKey = "nucleic.github.keepOffOnThisMac"
+
+    public static var keepManagedGitOff: Bool {
+        UserDefaults.standard.bool(forKey: keepManagedGitOffKey)
+    }
+
+    /// Read-only snapshot of this Mac's Managed Git state for diagnostics (Mesh Viewer ▸ Managed
+    /// Git). Mirrors what `defaults read` shows — mode, revision, key fingerprint — plus whether the
+    /// managed private half is still on this Mac. Reads the secret store (presence only, never the
+    /// key), so callers on the main actor hop off it first.
+    public struct ManagedGitStatus: Sendable, Equatable {
+        public var mode: GitHubAuthMode
+        public var updatedAt: Date?
+        /// `SHA256:<base64>` of the managed public key, as `ssh-keygen -lf` prints it.
+        public var managedKeyFingerprint: String?
+        public var managedPrivateKeyPresent: Bool
+        public var keepOff: Bool
+
+        public init(
+            mode: GitHubAuthMode, updatedAt: Date?, managedKeyFingerprint: String?,
+            managedPrivateKeyPresent: Bool, keepOff: Bool
+        ) {
+            self.mode = mode
+            self.updatedAt = updatedAt
+            self.managedKeyFingerprint = managedKeyFingerprint
+            self.managedPrivateKeyPresent = managedPrivateKeyPresent
+            self.keepOff = keepOff
+        }
+    }
+
+    public static func managedGitStatus() -> ManagedGitStatus {
+        ManagedGitStatus(
+            mode: authMode,
+            updatedAt: managedGitUpdatedAt,
+            managedKeyFingerprint: managedPublicKey.flatMap(sshKeyFingerprint(ofPublicKey:)),
+            managedPrivateKeyPresent: managedPrivateKeyPresentCached(),
+            keepOff: keepManagedGitOff)
+    }
+
+    /// The secret store has no presence-only query, and the viewer polls this every few seconds, so
+    /// the private half is only re-read from the Keychain once a minute (the key changes rarely).
+    private static let presenceCache = PresenceCache()
+    private static let presenceTTL: TimeInterval = 60
+
+    private final class PresenceCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        private var checkedAt: Date?
+
+        func get(now: Date, ttl: TimeInterval, load: () -> Bool) -> Bool {
+            lock.withLock {
+                if let checkedAt, now >= checkedAt, now.timeIntervalSince(checkedAt) < ttl { return value }
+                value = load()
+                checkedAt = now
+                return value
+            }
+        }
+    }
+
+    private static func managedPrivateKeyPresentCached() -> Bool {
+        presenceCache.get(now: Date(), ttl: presenceTTL) {
+            !(GitHubCredentialStore.loadManagedPrivateKey() ?? "").isEmpty
+        }
+    }
+
+    /// The `SHA256:<base64>` fingerprint of an OpenSSH public key line (`ssh-ed25519 AAAA… comment`),
+    /// byte-for-byte what `ssh-keygen -lf` prints: SHA-256 over the base64-decoded key blob, base64
+    /// with the padding dropped. `nil` for a line that isn't `<type> <base64>`.
+    public static func sshKeyFingerprint(ofPublicKey line: String) -> String? {
+        let fields = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard fields.count >= 2, fields[0].hasPrefix("ssh-") || fields[0].hasPrefix("ecdsa-"),
+              let blob = Data(base64Encoded: String(fields[1])), !blob.isEmpty
+        else { return nil }
+        let digest = Data(SHA256.hash(data: blob))
+        return "SHA256:" + digest.base64EncodedString().replacingOccurrences(of: "=", with: "")
     }
 }
 
@@ -660,16 +749,39 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
         Self.setOrClear(sshConfig, GitHubCredentialSettings.sshConfigKey, defaults)
         Self.setOrClear(commitName, GitHubCredentialSettings.managedCommitNameKey, defaults)
         Self.setOrClear(commitEmail, GitHubCredentialSettings.managedCommitEmailKey, defaults)
-        Self.setOrClear(managedPublicKey, GitHubCredentialSettings.managedPublicKeyKey, defaults)
+        // A bundle that carries no managed key (a `.token`/`.ssh` Mac's) must not destroy one this
+        // Mac already holds: the key is registered on GitHub, and wiping it here would force a
+        // re-registration the moment the mesh returns to managed mode. Mode and every other slot
+        // still follow the bundle; only the managed key pair is kept — private half and the public
+        // half that matches it (capture() never forwards a private key outside `.managed` mode, so
+        // keeping it leaks nothing, and nothing outside `.managed` mode reads it).
+        let keepsLocalManagedKey = Self.keepsLocalManagedKey(
+            incomingMode: GitHubAuthMode(rawValue: authMode), incomingPrivateKey: managedPrivateKey,
+            localPrivateKey: GitHubCredentialStore.loadManagedPrivateKey())
+        if !keepsLocalManagedKey {
+            Self.setOrClear(managedPublicKey, GitHubCredentialSettings.managedPublicKeyKey, defaults)
+        }
 
         Self.saveOrDelete(token, GitHubCredentialStore.saveToken, GitHubCredentialStore.deleteToken)
         Self.saveOrDelete(
             sshPrivateKey, GitHubCredentialStore.saveSSHPrivateKey, GitHubCredentialStore.deleteSSHPrivateKey)
         Self.saveOrDelete(
             sshPassphrase, GitHubCredentialStore.saveSSHPassphrase, GitHubCredentialStore.deleteSSHPassphrase)
-        Self.saveOrDelete(
-            managedPrivateKey, GitHubCredentialStore.saveManagedPrivateKey,
-            GitHubCredentialStore.deleteManagedPrivateKey)
+        if !keepsLocalManagedKey {
+            Self.saveOrDelete(
+                managedPrivateKey, GitHubCredentialStore.saveManagedPrivateKey,
+                GitHubCredentialStore.deleteManagedPrivateKey)
+        }
+    }
+
+    /// Whether landing a bundle leaves this Mac's managed key pair alone: the bundle isn't a
+    /// `.managed` one, brings no private key of its own, and a private key is held here.
+    static func keepsLocalManagedKey(
+        incomingMode: GitHubAuthMode?, incomingPrivateKey: String?, localPrivateKey: String?
+    ) -> Bool {
+        incomingMode != .managed
+            && (incomingPrivateKey ?? "").isEmpty
+            && !(localPrivateKey ?? "").isEmpty
     }
 
     /// Adopt this identity **only if** it post-dates the local one, then record the incoming stamp
@@ -686,15 +798,103 @@ public struct GitCredentialBundle: Sendable, Codable, Equatable {
     /// after landing, this device's revision is identical to the sender's, so neither out-ranks the
     /// other. The fingerprint is recomputed from the newly-applied content for the same reason —
     /// see ``GitHubCredentialSettings/markManagedGitChangedIfContentDiffers()``.
+    ///
+    /// One exception to newest-wins: a Mac whose mode is `.none` publishes nothing (``capture`` is
+    /// nil), so its local stamp only records when the user last touched Settings ▸ Git and says
+    /// nothing about which configuration is better. It adopts an active bundle whatever the
+    /// stamps say — otherwise a locally-newer inactive Mac refuses the bundle until the active Mac's
+    /// next content change. "Keep Managed Git off on this Mac"
+    /// (``GitHubCredentialSettings/keepManagedGitOffKey``) opts a Mac out of that.
     @discardableResult
     public func applyIfNewer() -> Bool {
-        let incoming = updatedAt ?? .distantPast
-        let local = GitHubCredentialSettings.managedGitUpdatedAt ?? .distantPast
-        guard incoming > local else { return false }
+        let decision = Self.adoptionDecision(
+            localMode: GitHubCredentialSettings.authMode,
+            localUpdatedAt: GitHubCredentialSettings.managedGitUpdatedAt,
+            keepOff: GitHubCredentialSettings.keepManagedGitOff, incoming: self)
+        switch decision {
+        case .declineStale: return false
+        case .declineKeepOff:
+            // Every push re-delivers the same revision; say so once per sender revision.
+            if Self.noteKeepOffDecline(updatedAt) {
+                gitCredentialLog.notice("Managed Git bundle from the mesh declined: kept off on this Mac.")
+            }
+            return false
+        case .adoptInactive:
+            let rev = (updatedAt ?? .distantPast).formatted(.iso8601)
+            gitCredentialLog.notice(
+                "Managed Git bundle adopted from the mesh while off on this Mac (rev \(rev, privacy: .public))")
+        case .adoptNewer: break
+        }
         apply()
         GitHubCredentialSettings.setManagedGitRevision(
-            incoming, fingerprint: GitHubCredentialSettings.managedGitContentFingerprint())
+            updatedAt ?? .distantPast,
+            fingerprint: GitHubCredentialSettings.managedGitContentFingerprint())
         return true
+    }
+
+    private static let lastDeclinedRevision = DeclineMemo()
+
+    private final class DeclineMemo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var last: Date??
+        /// True when `revision` differs from the one last recorded (and records it).
+        func isNew(_ revision: Date?) -> Bool {
+            lock.withLock {
+                if let last, last == revision { return false }
+                last = .some(revision)
+                return true
+            }
+        }
+    }
+
+    static func noteKeepOffDecline(_ revision: Date?) -> Bool { lastDeclinedRevision.isNew(revision) }
+
+    /// What landing an incoming bundle does on this Mac.
+    public enum Adoption: Equatable, Sendable {
+        /// The incoming revision is strictly newer than the local one.
+        case adoptNewer
+        /// An inactive Mac (`.none`) adopting an active bundle regardless of stamps.
+        case adoptInactive
+        /// Not newer than the local revision.
+        case declineStale
+        /// An inactive Mac with "Keep Managed Git off on this Mac" set.
+        case declineKeepOff
+    }
+
+    /// The adoption rule as a pure function (``applyIfNewer`` feeds it the live defaults):
+    ///
+    /// | local mode | incoming | keep-off | outcome |
+    /// |---|---|---|---|
+    /// | `.none` | usable | off | adopt, whatever the stamps |
+    /// | `.none` | usable | on | decline |
+    /// | any | unusable (`none`, unknown mode, blank secret) | either | decline |
+    /// | `.token`/`.ssh`/`.managed` | usable | either | newest-wins (strictly newer) |
+    ///
+    /// An unusable bundle is declined everywhere: applying it would switch the mode on with no
+    /// secret behind it, or (for an incoming `.managed`) delete this Mac's own managed key.
+    public static func adoptionDecision(
+        localMode: GitHubAuthMode, localUpdatedAt: Date?, keepOff: Bool, incoming: GitCredentialBundle
+    ) -> Adoption {
+        guard incoming.isUsable else { return .declineStale }
+        if localMode == .none {
+            return keepOff ? .declineKeepOff : .adoptInactive
+        }
+        return (incoming.updatedAt ?? .distantPast) > (localUpdatedAt ?? .distantPast)
+            ? .adoptNewer : .declineStale
+    }
+
+    /// Whether the bundle names a mode with a secret behind it — what `capture()` guarantees for a
+    /// bundle a peer built, re-checked here so a malformed one can't switch an inactive Mac onto
+    /// a credential that doesn't exist.
+    var isUsable: Bool {
+        // Unwrapped first: `.none` on an optional would match `Optional.none`, not `GitHubAuthMode.none`.
+        guard let mode = GitHubAuthMode(rawValue: authMode) else { return false }
+        switch mode {
+        case .token: return Self.nonBlank(token) != nil
+        case .ssh: return Self.nonBlank(sshPrivateKey) != nil
+        case .managed: return Self.nonBlank(managedPrivateKey) != nil
+        case .none: return false
+        }
     }
 
     /// Clear this device's whole Managed Git identity — every default and every secret slot the

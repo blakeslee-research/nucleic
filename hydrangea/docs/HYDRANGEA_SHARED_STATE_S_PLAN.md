@@ -381,6 +381,9 @@ confirmations (§9, §5); and conflicts, with Restore from Backups. The Mesh Vie
 
 ## 8. S5 Managed Git bundle verification
 
+**Status: LANDED 2026-11-03 (`4a80d1757`).** Adoption rule as built: an inactive Mac adopts a usable active bundle regardless of stamps unless `nucleic.github.keepOffOnThisMac` (per-device, unsynced) is set; a non-managed bundle keeps the managed key pair.
+Bundles are landed from Mac senders only and must pass the usability check in every branch; active Macs keep newest-wins.
+
 **Diagnostic.** The owner runs this on each Mac; on atlas as `services`, because defaults and the Keychain are per
 user.
 
@@ -539,7 +542,7 @@ within 10 s on LAN, except within 45 s for `.git/config` (§4.7). Status todo; i
 | S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
 | S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | planned (2026-11-01) |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
-| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | planned (2026-11-01) |
+| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (`4a80d1757`) |
 Transport: org.hydrangea.shared.files + org.hydrangea.shared.values live views behind canShareState,
 own corpora, protocol-abi unchanged. Design: hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md.
 Needs (all on dev): credential mesh, B5 lane parts, SDK live views; A6 independent. Acceptance MS (Track S).

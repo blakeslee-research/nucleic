@@ -346,6 +346,12 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// edit another holder's lock keeps out is parked, which reads as lost work until the status
     /// surface exists.
     func implicitPathLocks() async -> Bool
+    /// Whether this host keeps session worktree mirrors (B9,
+    /// hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md): it follows, as a read-only mirror,
+    /// the worktree lane of each live peer session of a project it holds, and serves its own
+    /// sessions' worktree lanes to such holders. Off by default, like `followsRootLanes`, so a
+    /// host that does not implement it neither mirrors nor advertises `canServeLaneMirrors`.
+    func followsSessionMirrors() async -> Bool
 }
 
 public extension HydrangeaConvergenceHostDelegate {
@@ -362,4 +368,5 @@ public extension HydrangeaConvergenceHostDelegate {
     func nativeTranscript(_ id: SessionID) async -> HydrangeaNativeTranscriptLocation? { nil }
     func followsRootLanes() async -> Bool { false }
     func implicitPathLocks() async -> Bool { false }
+    func followsSessionMirrors() async -> Bool { false }
 }

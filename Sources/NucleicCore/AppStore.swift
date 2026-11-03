@@ -24397,6 +24397,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     func credentialManifestAdvertisers(of kind: CredentialKind) -> Set<String> {
         Set(deviceCredentialManifests.compactMap { $0.value.descriptors[kind] == nil ? nil : $0.key })
     }
+    /// The revision stamp `deviceID` last advertised for `kind`, or nil if it holds none (read-only,
+    /// for the Managed Git diagnostics).
+    func credentialManifestStamp(of kind: CredentialKind, for deviceID: String) -> Date? {
+        deviceCredentialManifests[deviceID]?.descriptors[kind]
+    }
     /// Delivery is two-phase: handing ciphertext to a connection records `pending`; only the
     /// authenticated runner's next manifest can turn that into `acked`, using the durable revision
     /// it reports for this Mac's producer id. Pending never suppresses a resend.
@@ -25388,7 +25393,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             distributionEpoch: distributionEpoch)
         var recipients: [(deviceID: String, sealingKey: Data, kinds: [CredentialKind])] = []
         for id in targets {
-            guard let key = deviceCredentialManifests[id]?.sealingKey, !key.isEmpty else { continue }
+            guard let key = deviceCredentialManifests[id]?.sealingKey, !key.isEmpty else {
+                recordManagedGitSeal(to: id, result: .noSealingKey)
+                continue
+            }
             // Only an authenticated manifest ack suppresses this producer revision. A successful
             // socket delivery is merely pending, and therefore deliberately re-seals here.
             let alreadySealed = projectKeyBundle.map {
@@ -25436,6 +25444,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 markProjectKeyBundlePending(to: id, revision: revision)
             }
             let delivered = await host.pushCredentialUpdate(to: id, envelope)
+            if kinds.contains(.gitCredentialBundle) { recordManagedGitSeal(to: id, result: delivered ? .delivered : .undelivered) }
             if let revision = pushedProjectRevision {
                 if delivered {
                     if projectKeyBundleNeedsPush(to: id, revision: revision) {

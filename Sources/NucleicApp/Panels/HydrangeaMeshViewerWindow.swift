@@ -136,6 +136,7 @@ struct HydrangeaMeshViewerView: View {
                     HydrangeaFleetGateSection()
                     HydrangeaLeasesSection()
                     HydrangeaStandbySection()
+                    HydrangeaManagedGitSection()
                     if !hydrangeaSessions.isEmpty {
                         HydrangeaSessionsSection(sessions: hydrangeaSessions)
                     }

@@ -303,6 +303,8 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
+    /// B9: whether the peer's last Welcome advertised `canServeLaneMirrors`; nil when none is held.
+    func peerServesLaneMirrors(_ deviceID: String) async -> Bool?
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -316,6 +318,7 @@ extension HydrangeaPeerClientRuntime {
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {}
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool { false }
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool { false }
+    func peerServesLaneMirrors(_ deviceID: String) async -> Bool? { nil }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -472,6 +475,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
         await client.sendLaneAck(ack, to: deviceID)
+    }
+    func peerServesLaneMirrors(_ deviceID: String) async -> Bool? {
+        await client.canServeLaneMirrors(on: deviceID)
     }
     func fetchTranscript(
         _ sessionID: SessionID,

@@ -501,6 +501,29 @@ extension HydrangeaNode {
             await trace.receiveFollowedTail(tail, projectUUID: projectUUID)
         }
         trace.recordedHook.set { [tap = laneTranscriptTap] id in tap.note(id) }
+        // B9 W1 session worktree mirrors, behind the delegate's `followsSessionMirrors`. Owner: a
+        // peer is served a mirror only when its card shows a Mac holding the session's project (a
+        // descriptor matching this host's) and the project key, the election's checks; a session
+        // the host leaves out of `standbySessions` (its project opts out) is mirrored by no one.
+        // Follower: a peer is asked for one only when its last Welcome advertised
+        // `canServeLaneMirrors`.
+        environment.mirrorPeerEligible = { [weak self] sessionID, projectUUID, peer in
+            guard let inputs = await self?.standbyElectionInputs(),
+                let card = inputs.peers.first(where: { $0.deviceID == peer })?.presence,
+                card.kind == .mac,
+                card.decryptableProjectKeyGenerations.contains(where: { $0.projectUUID == projectUUID })
+            else { return false }
+            let session = await delegate.standbySessions().first { $0.sessionID == sessionID }
+            let ownerProject = inputs.ownerPresence?.projects.first {
+                $0.projectID.rawValue == session?.projectID
+            }
+            return card.projects.contains { held in
+                held.projectID.rawValue == session?.projectID || (ownerProject.map(held.matches) ?? false)
+            }
+        }
+        environment.peerServesMirrors = { [weak self] peer in
+            await self?.committedClient?.runtime.peerServesLaneMirrors(peer)
+        }
         return environment
     }
 

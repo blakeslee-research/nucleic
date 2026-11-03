@@ -83,6 +83,13 @@ struct ManagedGitSyncTests {
     /// reconfigured from being reverted by a sibling that reconnects with a stale copy.
     @Test func applyIfNewerDeclinesOlderEqualAndUnstampedRevisions() {
         withRestoredRevisionClock {
+            // Pin an active local mode: an inactive (`.none`) Mac adopts an active bundle whatever
+            // the stamps say (`GitCredentialBundle.adoptionDecision`), which would write the real
+            // store from this ungated case.
+            let defaults = UserDefaults.standard
+            let previousMode = defaults.object(forKey: GitHubCredentialSettings.authModeKey)
+            defaults.set(GitHubAuthMode.managed.rawValue, forKey: GitHubCredentialSettings.authModeKey)
+            defer { defaults.set(previousMode, forKey: GitHubCredentialSettings.authModeKey) }
             let local = Date(timeIntervalSince1970: 1_700_000_000)
             GitHubCredentialSettings.setManagedGitRevision(local, fingerprint: "test-fingerprint")
 

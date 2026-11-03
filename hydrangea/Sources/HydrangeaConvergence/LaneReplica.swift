@@ -201,15 +201,20 @@ public struct LaneReplicaOptions: Sendable, Equatable {
     /// a replica opened `.destructive` (opening a replica `.destructive` over a persisted pending
     /// set drops its epoch so that reset happens).
     public var followerPolicy: LaneFollowerPolicy
+    /// The replica keeps no native resume file (a B9 session worktree mirror, which the owner
+    /// sends native ops hollow): a `nativeAppend` or `nativeReset` applies nothing and only moves
+    /// the cursor past its opSeq, and a fence never waits for native bytes.
+    public var ignoresNativeOps: Bool
 
     public init(
         journal: Bool = false, backupRoot: URL? = nil, parkRoot: URL? = nil,
-        followerPolicy: LaneFollowerPolicy = .destructive
+        followerPolicy: LaneFollowerPolicy = .destructive, ignoresNativeOps: Bool = false
     ) {
         self.journal = journal
         self.backupRoot = backupRoot
         self.parkRoot = parkRoot
         self.followerPolicy = followerPolicy
+        self.ignoresNativeOps = ignoresNativeOps
     }
 }
 
@@ -528,6 +533,20 @@ public final class LaneReplica: @unchecked Sendable {
             }
             let floor = pendingReset?.reset.opSeq ?? state.appliedOpSeq
             for record in batch.ops where record.opSeq > floor {
+                if !options.ignoresNativeOps, case .nativeAppend(_, _, _, let bytes) = record.op,
+                    bytes.isEmpty
+                {
+                    // A hollow append (B9: the owner strips a mirror's native bytes) reached a lane
+                    // that keeps the native file, from a stream meant for a mirror. Applied, it
+                    // would cut the file at its offset and the next append would leave zeros; the
+                    // owner's tail never sends an empty one. Drift: start over from a listing.
+                    laneReplicaLog.warning(
+                        "LANEAPPLY \(self.treeRoot.path, privacy: .public): op \(record.opSeq, privacy: .public) is a native append without its bytes; resetting")
+                    pendingOps.removeAll()
+                    receipt.reattach = true
+                    receipt.resetRequired = true
+                    return receipt
+                }
                 pendingOps[record.opSeq] = record.op
             }
             progressed = progressed || !batch.ops.isEmpty || !batch.chunks.isEmpty
@@ -634,7 +653,10 @@ public final class LaneReplica: @unchecked Sendable {
         if !stopped, missing.isEmpty, let lowest = pendingOps.keys.min(),
             lowest > state.appliedOpSeq + 1
         {
-            // A hole no frame on this connection will fill: replay from the cursor.
+            // A hole no frame on this connection will fill: replay from the cursor. What is held
+            // past it goes: the replay brings it again, and an op an earlier stream left in
+            // flight must not apply once the hole fills.
+            pendingOps.removeAll()
             receipt.reattach = true
             return
         }
@@ -680,7 +702,7 @@ public final class LaneReplica: @unchecked Sendable {
     /// Whether the lane's native copy holds the cut: at least `byteLength` bytes whose prefix of
     /// that length has the cut's digest. A cut with no digest asks only for the length.
     private func nativeReady(_ cut: NativeCut?) -> Bool {
-        guard let cut, cut.byteLength > 0 else { return true }
+        guard let cut, cut.byteLength > 0, !options.ignoresNativeOps else { return true }
         guard let url = nativeURL(cut.relativePath),
             let handle = try? FileHandle(forReadingFrom: url)
         else { return false }
@@ -1145,7 +1167,11 @@ public final class LaneReplica: @unchecked Sendable {
             state.base = commit
             return .applied(0)
         case .nativeAppend(_, let relativePath, let offset, let bytes):
-            guard let url = nativeURL(relativePath) else { return .applied(0) }
+            // A mirror's op is hollow (its bytes stripped by the owner): writing it would leave a
+            // sparse file, so it only moves the cursor.
+            guard !options.ignoresNativeOps, let url = nativeURL(relativePath) else {
+                return .applied(0)
+            }
             let fm = FileManager.default
             try? fm.createDirectory(
                 at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -1157,7 +1183,9 @@ public final class LaneReplica: @unchecked Sendable {
             try? handle.write(contentsOf: bytes)
             return .applied(0)
         case .nativeReset(_, let relativePath):
-            if let url = nativeURL(relativePath) { try? FileManager.default.removeItem(at: url) }
+            if !options.ignoresNativeOps, let url = nativeURL(relativePath) {
+                try? FileManager.default.removeItem(at: url)
+            }
             return .applied(0)
         }
     }

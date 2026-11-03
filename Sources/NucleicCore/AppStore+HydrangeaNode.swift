@@ -2009,13 +2009,21 @@ extension AppStore: HydrangeaCredentialDelegate {
         kind: PeerKind,
         tombstones: [CredentialTombstone]
     ) async -> HydrangeaCredentialLandingResult {
+        // The Managed Git bundle converges Mac ↔ Mac only: an inactive Mac adopts it regardless of
+        // timestamps, so a runner (or any non-Mac) must not be able to push one.
+        var envelope = envelope
+        if kind != .mac, envelope.records.contains(where: { $0.kind == .gitCredentialBundle }) {
+            envelope = SealedCredentialEnvelope(
+                records: envelope.records.filter { $0.kind != .gitCredentialBundle })
+            appMeshLifecycleLog.notice(
+                "Dropped a Managed Git bundle pushed by a non-Mac peer (kind \(kind.rawValue, privacy: .public))")
+        }
         guard let vault = runnerCredentialVault else {
             return await landCredentialUpdate(envelope, tombstones: tombstones)
         }
         // `kind` is the transport's pinned kind for this peer. It is deliberately *not* the
         // authority check: `landCredentialUpdateIntoVault` re-reads the pairing for the project-key
         // record, so a device unpaired between the welcome and this envelope lands nothing.
-        _ = kind
         let landed = await landCredentialUpdateIntoVault(
             envelope, from: deviceID, vault: vault, tombstones: tombstones)
         return HydrangeaCredentialLandingResult(landedKinds: landed)
