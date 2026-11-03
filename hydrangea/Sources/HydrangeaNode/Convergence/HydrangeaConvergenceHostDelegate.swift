@@ -60,10 +60,25 @@ public struct HydrangeaStandbyCandidate: Sendable, Equatable {
     /// standby). This host follows the session's lane when it names this host; when it names none,
     /// when this host's own "Standby Mac" names this host (B5's rule, for a pre-B6 owner).
     public var standbyDeviceID: String?
+    /// The session's worktree on its owner (`SessionSummary.worktreePath`), as published: the
+    /// sessions of one owner and project in one worktree share one lane
+    /// (`HydrangeaSessionLaneGroups`). Nil: the summary names none, and the session has a lane of
+    /// its own, as before.
+    public var worktreePath: String?
+    /// Who spawned the session and when it was created (`SessionSummary.workerParentSessionID`,
+    /// `createdAt`): what picks the lane owner of its worktree.
+    public var workerParentSessionID: SessionID?
+    public var createdAt: Date?
+    /// The owner's status and last activity: a finished session has no lane, and past the
+    /// per-peer bound the lanes left out are the oldest idle ones.
+    public var status: SessionStatus?
+    public var updatedAt: Date?
 
     public init(
         sessionID: SessionID, ownerDeviceID: String, ownerGeneration: UInt64, complete: Bool,
-        projectUUID: UUID? = nil, branch: String? = nil, standbyDeviceID: String? = nil
+        projectUUID: UUID? = nil, branch: String? = nil, standbyDeviceID: String? = nil,
+        worktreePath: String? = nil, workerParentSessionID: SessionID? = nil,
+        createdAt: Date? = nil, status: SessionStatus? = nil, updatedAt: Date? = nil
     ) {
         self.sessionID = sessionID
         self.ownerDeviceID = ownerDeviceID
@@ -72,6 +87,11 @@ public struct HydrangeaStandbyCandidate: Sendable, Equatable {
         self.projectUUID = projectUUID
         self.branch = branch
         self.standbyDeviceID = standbyDeviceID
+        self.worktreePath = worktreePath
+        self.workerParentSessionID = workerParentSessionID
+        self.createdAt = createdAt
+        self.status = status
+        self.updatedAt = updatedAt
     }
 
     /// Whether this host stands by for the session: the owner named it, or named nobody and this
@@ -92,15 +112,30 @@ public struct HydrangeaStandbySession: Sendable, Equatable {
     /// The namespace the session's lane is sealed under: a standby must hold its key.
     public var projectUUID: UUID
     public var ownerGeneration: UInt64
+    /// The session's worktree and what picks its lane owner, as `HydrangeaStandbyCandidate`
+    /// carries them on a standby: the election runs once per worktree, for the lane owner, and
+    /// the sessions sharing its lane name the same standby. Nil path: a lane of its own.
+    public var worktreePath: String?
+    public var workerParentSessionID: SessionID?
+    public var createdAt: Date?
+    /// The session runs in its project's root checkout or the nvrsion trunk: it has no session
+    /// lane, so it names no standby.
+    public var laneless: Bool
 
     public init(
         sessionID: SessionID, projectID: String, projectUUID: UUID,
-        ownerGeneration: UInt64 = SessionOwnership.baselineGeneration
+        ownerGeneration: UInt64 = SessionOwnership.baselineGeneration,
+        worktreePath: String? = nil, workerParentSessionID: SessionID? = nil,
+        createdAt: Date? = nil, laneless: Bool = false
     ) {
         self.sessionID = sessionID
         self.projectID = projectID
         self.projectUUID = projectUUID
         self.ownerGeneration = ownerGeneration
+        self.worktreePath = worktreePath
+        self.workerParentSessionID = workerParentSessionID
+        self.createdAt = createdAt
+        self.laneless = laneless
     }
 }
 
@@ -116,10 +151,17 @@ public struct HydrangeaSessionWorktree: Sendable, Equatable {
     /// election (`HydrangeaNode.electedStandby(for:)`), the "Standby Mac" pinning it. Nil falls back
     /// to this host's "Standby Mac" setting.
     public var standbyDeviceID: String?
+    /// One standby lane per worktree: the session whose lane carries this worktree when that is
+    /// another session (`HydrangeaSessionLaneGroups`), so a standby asking for this session's own
+    /// lane is turned away. Nil: the lane is this session's.
+    public var laneOwnerSessionID: SessionID?
+    /// The session runs in its project's root checkout or the nvrsion trunk: no standby lane.
+    public var laneless: Bool
 
     public init(
         sessionID: SessionID, path: String, branch: String? = nil, projectUUID: UUID,
-        ownerGeneration: UInt64? = nil, standbyDeviceID: String? = nil
+        ownerGeneration: UInt64? = nil, standbyDeviceID: String? = nil,
+        laneOwnerSessionID: SessionID? = nil, laneless: Bool = false
     ) {
         self.sessionID = sessionID
         self.path = path
@@ -127,6 +169,95 @@ public struct HydrangeaSessionWorktree: Sendable, Equatable {
         self.projectUUID = projectUUID
         self.ownerGeneration = ownerGeneration
         self.standbyDeviceID = standbyDeviceID
+        self.laneOwnerSessionID = laneOwnerSessionID
+        self.laneless = laneless
+    }
+}
+
+/// One standby lane per worktree (canary 1028: an Orchestra supervisor and its workers each had
+/// a lane, every one a copy of the same tree). The sessions of one project that run in one
+/// worktree (`worktreePath` as the owner publishes it, compared verbatim: a worker inherits its
+/// supervisor's string) share the lane of one of them, the lane owner: a session no worker
+/// spawned, then the earliest created (to the millisecond), then the lowest ID. The owner and its
+/// standby both compute it, from its live sessions and from the summaries in the standby's
+/// ledger; where they differ, the owner's refusal steers the standby (`HydrangeaNodeLanes`).
+public enum HydrangeaSessionLaneGroups {
+    /// A session as the grouping reads it.
+    public struct Member: Sendable, Equatable {
+        public var sessionID: SessionID
+        public var projectUUID: UUID
+        public var worktreePath: String
+        public var workerParentSessionID: SessionID?
+        public var createdAt: Date?
+
+        public init(
+            sessionID: SessionID, projectUUID: UUID, worktreePath: String,
+            workerParentSessionID: SessionID? = nil, createdAt: Date? = nil
+        ) {
+            self.sessionID = sessionID
+            self.projectUUID = projectUUID
+            self.worktreePath = worktreePath
+            self.workerParentSessionID = workerParentSessionID
+            self.createdAt = createdAt
+        }
+    }
+
+    /// What one lane serves: a project's worktree, by its path as published.
+    public struct Key: Sendable, Hashable {
+        public var projectUUID: UUID
+        public var worktreePath: String
+
+        public init(projectUUID: UUID, worktreePath: String) {
+            self.projectUUID = projectUUID
+            self.worktreePath = worktreePath
+        }
+    }
+
+    /// Whether `a` owns its worktree's lane before `b` would.
+    public static func precedes(_ a: Member, _ b: Member) -> Bool {
+        let (aSpawned, bSpawned) = (a.workerParentSessionID != nil, b.workerParentSessionID != nil)
+        if aSpawned != bSpawned { return !aSpawned }
+        switch (a.createdAt.map(milliseconds), b.createdAt.map(milliseconds)) {
+        case let (x?, y?) where x != y: return x < y
+        case (.some, nil): return true
+        case (nil, .some): return false
+        default: return a.sessionID.rawValue < b.sessionID.rawValue
+        }
+    }
+
+    /// Every worktree's members, its lane owner first.
+    public static func groups(_ members: [Member]) -> [Key: [Member]] {
+        Dictionary(grouping: members) { Key(projectUUID: $0.projectUUID, worktreePath: $0.worktreePath) }
+            .mapValues { $0.sorted(by: precedes) }
+    }
+
+    /// Each member's lane owner; a lane owner maps to itself.
+    public static func laneOwners(_ members: [Member]) -> [SessionID: SessionID] {
+        var owners: [SessionID: SessionID] = [:]
+        for group in groups(members).values {
+            guard let owner = group.first?.sessionID else { continue }
+            for member in group { owners[member.sessionID] = owner }
+        }
+        return owners
+    }
+
+    /// Whether `path` is an nvrsion trunk checkout (`<project root>/.nucleic/trunk`), which every
+    /// nvrsion session of its project runs in and which has no session lane. A standby tells it
+    /// by the path alone.
+    public static func isTrunkPath(_ path: String) -> Bool {
+        var trimmed = Substring(path)
+        while trimmed.count > 1, trimmed.hasSuffix("/") { trimmed = trimmed.dropLast() }
+        return trimmed.hasSuffix("/.nucleic/trunk")
+    }
+
+    /// The worktree's directory name, for log lines.
+    public static func basename(_ path: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return name.isEmpty ? path : name
+    }
+
+    private static func milliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded(.down))
     }
 }
 

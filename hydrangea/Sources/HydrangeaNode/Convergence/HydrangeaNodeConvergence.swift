@@ -572,10 +572,20 @@ actor HydrangeaNodeConvergence {
         await elect(now: now)
         let local = environment.localDeviceID()
         let pin = await environment.standbyDeviceID()
-        let candidates = await environment.delegate.standbyCandidates()
-            .filter { $0.designates(local, pin: pin) }
+        let offered = await environment.delegate.standbyCandidates()
+        var candidates = offered.filter { $0.designates(local, pin: pin) }
         let isStandby = !candidates.isEmpty
         let lanes = isStandby ? await environment.laneCoverage() : HydrangeaLaneCoverageState()
+        if isStandby {
+            // One lane per worktree: a session sharing its lane owner's lane names no standby on
+            // the wire (`elect`); it is this host's while the lane covering it is followed here,
+            // which its lane owner's designation decided.
+            let named = Set(candidates.map(\.sessionID))
+            candidates += offered.filter {
+                !named.contains($0.sessionID) && $0.standbyDeviceID == nil
+                    && lanes.held.contains($0.sessionID)
+            }
+        }
         guard registry.update(
             isStandby: isStandby, localDeviceID: local, candidates: candidates, lanes: lanes)
         else { return }
@@ -586,6 +596,20 @@ actor HydrangeaNodeConvergence {
     /// a line logs once per change, and a group that gains a standby (or goes away) forgets it,
     /// so a later loss logs.
     private var loggedNoStandby: Set<String> = []
+
+    /// A session sharing its worktree's lane: its lane owner, and that one's standby.
+    private struct SharedStandby: Equatable {
+        var laneOwner: SessionID
+        var standby: String?
+    }
+
+    /// The owner's view of each sharing session's standby (one lane per worktree): its lane
+    /// owner's, kept here and never published, since its summary names none.
+    private var sharedStandbys: [SessionID: SharedStandby] = [:]
+
+    /// The standby a session sharing its worktree's lane stands by on through that lane, as the
+    /// last election left it; nil for a session that does not share one. Read by tests.
+    func sharedStandby(for id: SessionID) -> String? { sharedStandbys[id]?.standby }
 
     /// The owner's half (B6): elect every live session's standby and hand the host the sessions
     /// whose answer moved.
@@ -599,21 +623,60 @@ actor HydrangeaNodeConvergence {
         }
         box.setPin(inputs.pin)
         let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []
-        let next = elector.run(sessions: sessions, inputs: inputs, now: now)
+        // One lane per worktree: the election runs for each worktree's lane owner, and a session
+        // with no lane (a project root, the nvrsion trunk) names none. A session sharing a lane
+        // stands by on its lane owner's standby (and misses) here, but names none on the wire: a
+        // follower plans its lane from the lane owner's summary, and one from before one lane per
+        // worktree would otherwise follow each sharer's own lane, which this host refuses.
+        let laneOwners = Self.laneOwners(sessions)
+        let next = elector.run(
+            sessions: sessions.filter { laneOwners[$0.sessionID] == $0.sessionID },
+            inputs: inputs, now: now)
+        var misses = elector.noStandbyMisses
+        var shared: [SessionID: SharedStandby] = [:]
+        for session in sessions {
+            guard let owner = laneOwners[session.sessionID], owner != session.sessionID else {
+                continue
+            }
+            shared[session.sessionID] = SharedStandby(laneOwner: owner, standby: next[owner])
+            misses[session.sessionID] = misses[owner]
+        }
         let changed = box.replace(next, elected: Set(sessions.map(\.sessionID)))
-        let misses = elector.noStandbyMisses
+        let previousShared = sharedStandbys
+        sharedStandbys = shared
         box.setMisses(misses)
         let lines = HydrangeaStandbyElector.noStandbyLines(misses)
         let previous = loggedNoStandby
         loggedNoStandby = Set(lines)
         for line in lines where !previous.contains(line) { await environment.log(line) }
-        guard !changed.isEmpty else { return }
-        for id in changed {
-            let named = box.standby(for: id)
+        let moved = Set(shared.keys).union(previousShared.keys).filter {
+            shared[$0]?.standby != previousShared[$0]?.standby
+        }
+        for id in Set(changed).union(moved).sorted(by: { $0.rawValue < $1.rawValue }) {
+            let named = shared[id].map(\.standby) ?? box.standby(for: id)
             await environment.log(
                 "standby: session \(id.rawValue) now stands by on \(named ?? "no host")")
         }
+        guard !changed.isEmpty else { return }
         await environment.delegate.standbyAssignmentsChanged(changed)
+    }
+
+    /// Each session's worktree lane owner (`HydrangeaSessionLaneGroups`); a session naming no
+    /// worktree is its own, and one with no lane is left out.
+    static func laneOwners(_ sessions: [HydrangeaStandbySession]) -> [SessionID: SessionID] {
+        var owners: [SessionID: SessionID] = [:]
+        var members: [HydrangeaSessionLaneGroups.Member] = []
+        for session in sessions where !session.laneless {
+            guard let path = session.worktreePath, !path.isEmpty else {
+                owners[session.sessionID] = session.sessionID
+                continue
+            }
+            members.append(HydrangeaSessionLaneGroups.Member(
+                sessionID: session.sessionID, projectUUID: session.projectUUID, worktreePath: path,
+                workerParentSessionID: session.workerParentSessionID, createdAt: session.createdAt))
+        }
+        owners.merge(HydrangeaSessionLaneGroups.laneOwners(members)) { own, _ in own }
+        return owners
     }
 }
 

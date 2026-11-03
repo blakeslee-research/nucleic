@@ -189,6 +189,13 @@ struct HydrangeaNetworkActivityPollState {
             case .durability: .durability
             case .garbageCollection: .garbageCollection
             }
+            // The lanes this Mac follows from a peer, one per worktree, and the sessions they carry.
+            if let lanes = Self.sessionLaneCounts(entry.message) {
+                notes.append(.init(kind: kind, peerID: lanes.peer, direction: .inbound,
+                    summary: "\(lanes.lanes) lanes (\(lanes.sessions) sessions)", at: entry.timestamp,
+                    detail: HydrangeaNetworkActivitySanitizer.detail(entry.message)))
+                continue
+            }
             let message = entry.message.lowercased()
             let failed = message.contains("fail") || message.contains("error")
             notes.append(.init(kind: kind, summary: HydrangeaNetworkActivitySanitizer.summary(entry.message),
@@ -196,6 +203,21 @@ struct HydrangeaNetworkActivityPollState {
                 detail: HydrangeaNetworkActivitySanitizer.detail(entry.message)))
         }
         return notes
+    }
+
+    /// The lane service's per-peer line, `lanes: session lanes for <peer>: <n> lanes, <m>
+    /// sessions` (logged once per change): the peer and the two counts.
+    static func sessionLaneCounts(_ message: String) -> (peer: String, lanes: Int, sessions: Int)? {
+        let prefix = "lanes: session lanes for "
+        guard message.hasPrefix(prefix) else { return nil }
+        let rest = message.dropFirst(prefix.count)
+        guard let colon = rest.range(of: ": ") else { return nil }
+        let words = (rest[colon.upperBound...].split(separator: ";").first ?? "")
+            .split(separator: " ")
+        guard words.count >= 4, let lanes = Int(words[0]), words[1].hasPrefix("lanes"),
+              let sessions = Int(words[2]), words[3].hasPrefix("sessions")
+        else { return nil }
+        return (String(rest[..<colon.lowerBound]), lanes, sessions)
     }
 
     struct MirrorSample {

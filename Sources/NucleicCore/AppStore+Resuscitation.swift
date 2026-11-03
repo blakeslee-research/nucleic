@@ -1,5 +1,73 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeaCore
+import HydrangeaNode
+import HydrangeaTransfer
+
+/// One lane per worktree: a chat resuscitated here whose worktree another chat this Mac owns runs
+/// in already (an Orchestra supervisor and its workers share one; the first of them resuscitated
+/// here took the path) joins it, as it ran on its owner, instead of the resuscitator clearing the
+/// path. Any other chat here at the path (archived, finished, moving, on another branch) stops
+/// the resuscitation, so nothing of it is cleared. A chat sharing its worktree with one that comes
+/// first records no base, so it never owns (deletes, reclaims) the worktree here. The
+/// resuscitator asks through its transfer delegate (`makeHydrangeaResuscitator`).
+extension AppStore: HydrangeaResuscitationJoinDelegate {
+    public func resuscitationWorktreeUse(
+        _ candidate: HydrangeaResuscitationCandidate, at worktree: URL
+    ) async -> HydrangeaResuscitationWorktreeUse {
+        let id = candidate.sessionID
+        let summary = candidate.summary
+        // Every chat this Mac holds a row for at the path, live or not; one that moved to another
+        // Mac (its tombstone) holds nothing here.
+        let users = ((try? await database.loadAllSessions()) ?? []).filter {
+            $0.id != id && $0.movedToDeviceID == nil && Self.samePath($0.worktreePath, worktree.path)
+        }
+        // Joined only from what durability captures: live, not archived, not finished, not moving.
+        let live = await hydrangeaCapturableSessionInputs(noteServing: false).first {
+            $0.sessionID != id.rawValue && $0.branch == summary.branch
+                && Self.samePath($0.worktreePath, worktree.path)
+        }
+        var holder = HydrangeaResuscitationWorktreeUse.Holder.nobody
+        if let live {
+            // The base the other chat records for the branch, else where the worktree stands now:
+            // kept only by a chat that comes first in the worktree.
+            var base = live.baseSHA
+            if base?.isEmpty != false {
+                base = (try? await GitRunner().checked(["rev-parse", "HEAD"], in: worktree.path))?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            holder = .joinable(
+                TransferStagedWorktree(path: worktree, branch: summary.branch, baseSHA: base ?? ""))
+        } else if let other = users.first {
+            holder = .occupied(other.id)
+        }
+        // Who comes first in the worktree (`HydrangeaSessionLaneGroups`): the dead owner's other
+        // sessions there as its ledger has them, and the chats here at the path (one of the group
+        // resuscitated earlier has left the ledger).
+        let projectUUID = UUID(uuidString: summary.projectID)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: summary.projectID)
+        func member(_ id: SessionID, _ parent: SessionID?, _ created: Date?) -> HydrangeaSessionLaneGroups.Member {
+            HydrangeaSessionLaneGroups.Member(
+                sessionID: id, projectUUID: projectUUID, worktreePath: worktree.path,
+                workerParentSessionID: parent, createdAt: created)
+        }
+        var others = users.map { member($0.id, $0.spawnedBySessionID, $0.createdAt) }
+        if let published = summary.worktreePath, !published.isEmpty {
+            for other in (resuscitationCandidates ?? [:]).values
+            where other.sessionID != id && other.ownerDeviceID == candidate.ownerDeviceID
+                && other.summary.projectID == summary.projectID
+                && other.summary.worktreePath == published
+            {
+                others.append(member(
+                    other.sessionID, other.summary.workerParentSessionID, other.summary.createdAt))
+            }
+        }
+        let own = member(id, summary.workerParentSessionID, summary.createdAt)
+        return HydrangeaResuscitationWorktreeUse(
+            holder: holder,
+            sharer: others.contains { HydrangeaSessionLaneGroups.precedes($0, own) })
+    }
+}
 
 /// The two app-side rules the shipped item-2 Resuscitate left open (docs/AGENT_RESUSCITATION.md
 /// §10 item 2): which sessions a Mac advertises as rescuable (decision 5's per-project opt-out),

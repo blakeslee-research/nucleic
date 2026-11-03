@@ -224,6 +224,8 @@ struct ResuscitationSection: View {
             return "\(owner) no longer owns that session, so it was left alone."
         case .invalidCandidate:
             return "That session can't be resuscitated automatically."
+        case .worktreeInUse:
+            return "Another chat on this Mac uses that session's worktree, so it was left alone."
         case nil:
             return "Couldn't resuscitate the session: \(error.localizedDescription)"
         }

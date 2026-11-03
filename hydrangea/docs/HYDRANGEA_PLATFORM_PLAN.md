@@ -2044,7 +2044,7 @@ config, preference or project setting on one Mac reaches the other Mac and new s
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-02)
+## Hardening and incidents (2026-10-21 to 2026-11-03)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -2179,6 +2179,56 @@ What to watch in the 1028 soak:
 - Atlas footprint rises by less than ~300 MB during a reconnect.
 - Launch footprint peaks name a task.
 - Fence refusal lines appear once per change.
+
+**2026-11-03 Canary 1028 soak, 1029 slices (`a5384a6dd`, `211d1b094`).** What 1028 showed against its four
+watch items:
+
+- The nucleic GC pass completed in one run instead of looping (251k manifests, 85 MB graph), but with an
+  821 MB transient footprint delta from materializing the manifest listing.
+- 23 large lane frames per reconnect instead of 155, with 1.49 MB listings and 2.80 MB chunk bundles; byte
+  strings are in effect.
+- Fence refusals appear once per head.
+- Footprint peaks named `lane-apply` on atlas, but octopus's launch climb from 627 MB to 1.66 GB in the 20 s
+  after hydration was unattributed.
+
+The new finding: every Orchestra worker session on the supervisor's worktree was elected its own standby
+lane and followed as a full copy of the same tree. Atlas held 137 `.lanes` entries under one project;
+octopus kept 140 outboxes at ~2.8 GB steady footprint; each spawn cost a 1.49 MB listing and each edit N
+captures. The launch climb is diagnosed: the durability install that runs before `node.start` applies the
+cached policy, and `measureUsage` visited every store file in one actor job with no autorelease pool;
+`warmVerifiedOwnerIndex` then decodes a manifest per head. What landed:
+
+- `a5384a6dd`: the usage walk drains an autorelease pool per directory, builds the key set once and
+  classifies by top-level directory (identical totals); it logs `usage walk: project=<8> files=<n> bytes=<n>
+  elapsedMs=<n> peakFootprintDeltaBytes=<n>`, and `usage-walk`, `warm-owner-index` and `durability-install`
+  now name footprint peaks.
+- `211d1b094`: session lanes are one per (project, worktreePath) via `HydrangeaSessionLaneGroups`; sharers
+  alias the owner's standby, and an ending owner hands the publisher to the next over the same capturer and
+  op log with no reset. The follower re-keys its lane in place, lanes are bounded at 64 per owner, and
+  resuscitation serializes per worktree path and joins an occupied worktree on the same branch instead of
+  discarding it. No wire change; protocol-abi 541/541.
+
+Follow-ups:
+
+- GC listing materialization: stream the manifest listing instead of 246k URLs. M.
+- Owner-side capacity miss in the elector for the 64-lane bound. S.
+- Sharers' failover debounce 45 s vs 3 s (`designatedBackup`, `HydrangeaStandbyEvidence`). S.
+- Carry `workerParentSessionID` through the transfer manifest. S.
+- `LaneWorktree.move` prune window. S.
+- An autorelease pool inside `HydrangeaShardStore.manifest` for the owner-index warm. S.
+- `sessionWorktree` O(1). S.
+- Route node lane/standby lines to the unified log. S.
+- Mesh Viewer lane counts and laneless chats as rows. S.
+- Chunk bytes dropped on publisher retire (`LaneOpLog` API). S.
+
+What to watch in the 1029 soak:
+
+- Atlas `.lanes` count per project equals the number of distinct live worktrees.
+- Octopus outboxes are in the tens.
+- Launch peaks name `durability-install`, `usage-walk` or `warm-owner-index`, and the climb is well under
+  1.66 GB.
+- Archiving a supervisor hands its lane to a worker with no reset.
+- The usage walk line reports `elapsedMs` and the file count.
 
 Deferred from the earlier waves:
 

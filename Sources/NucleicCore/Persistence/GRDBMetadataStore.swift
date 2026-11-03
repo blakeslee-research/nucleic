@@ -1343,7 +1343,9 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             status: activation.status == .awaitingInput ? .awaitingInput : .idle,
             worktreePath: manifest.worktree.path.path,
             branch: manifest.worktree.branch,
-            baseSHA: manifest.worktree.baseSHA,
+            // No base: the session shares a worktree another session owns (one lane per
+            // worktree, a resuscitated worker), and gets no worktree handle that could remove it.
+            baseSHA: manifest.worktree.baseSHA.isEmpty ? nil : manifest.worktree.baseSHA,
             model: manifest.record.model,
             effort: manifest.record.effort,
             lastSeq: manifest.record.lastSeq,

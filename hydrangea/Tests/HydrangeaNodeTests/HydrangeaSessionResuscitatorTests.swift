@@ -313,4 +313,110 @@ private actor ProbeScript {
             try await resuscitator.resuscitate(candidate())
         }
     }
+
+    // MARK: - One lane per worktree: the worktree path's other users
+
+    /// A worktree at the session's path holding another chat's work.
+    private func occupiedWorktree(in root: URL) throws -> URL {
+        let worktree = root.appendingPathComponent("worktrees/fix")
+        try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
+        try Data("theirs\n".utf8).write(to: worktree.appendingPathComponent("work.txt"))
+        return worktree
+    }
+
+    @Test func anotherChatAtTheWorktreePathStopsTheResuscitationAndNothingIsCleared() async throws {
+        // Archived, finished, moving, or on another branch: the host answers `.occupied`, and the
+        // path is not a leftover to clear.
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ports = ResuscitationPorts(root: root)
+        let worktree = try occupiedWorktree(in: root)
+        let other = SessionID(rawValue: "archived-chat")
+        var environment = environment(
+            root: root, mirror: try writeMirror(in: root), probes: ProbeScript([.hostAbsent]))
+        environment.worktreeUse = { _, _ in HydrangeaResuscitationWorktreeUse(holder: .occupied(other)) }
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: "this-mac", persistence: ports, ownership: ports, delegate: ports,
+            environment: environment)
+        await #expect(throws: HydrangeaResuscitationError.worktreeInUse(other)) {
+            try await resuscitator.resuscitate(candidate())
+        }
+        #expect(await ports.discarded.isEmpty)
+        #expect(await ports.activated.isEmpty)
+        #expect(FileManager.default.contents(atPath: worktree.appendingPathComponent("work.txt").path)
+            == Data("theirs\n".utf8))
+        #expect(!FileManager.default.fileExists(
+            atPath: root.appendingPathComponent("transcripts/s1").path))
+    }
+
+    @Test func aJoinedSharerRecordsNoBaseAndAFailedJoinRemovesTheNativeFileItRestored() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ports = ResuscitationPorts(root: root)
+        let worktree = try occupiedWorktree(in: root)
+        func joining(_ probes: ProbeScript) throws -> HydrangeaSessionResuscitator {
+            var environment = environment(
+                root: root, mirror: try writeMirror(in: root), probes: probes)
+            environment.worktreeUse = { _, url in
+                HydrangeaResuscitationWorktreeUse(
+                    holder: .joinable(TransferStagedWorktree(
+                        path: url, branch: "nucleic/fix", baseSHA: "supervisor-base")),
+                    sharer: true)
+            }
+            return HydrangeaSessionResuscitator(
+                localDeviceID: "this-mac", persistence: ports, ownership: ports, delegate: ports,
+                environment: environment)
+        }
+        let native = root.appendingPathComponent("claude-home/projects/wt/native-1.jsonl")
+
+        // The owner answers again before the commit: the native file this attempt restored from
+        // shards goes with the transcript; the worktree it joined stays, as it was.
+        await #expect(throws: HydrangeaResuscitationError.ownerNotConfirmedGone(.hostPresent)) {
+            try await joining(ProbeScript([.hostAbsent, .hostPresent])).resuscitate(candidate())
+        }
+        #expect(!FileManager.default.fileExists(atPath: native.path))
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("transcripts/s1").path))
+        #expect(await ports.discarded.isEmpty)
+        #expect(FileManager.default.contents(atPath: worktree.appendingPathComponent("work.txt").path)
+            == Data("theirs\n".utf8))
+
+        // Joined for good, it records no base: the store keeps none, so deleting or archiving it
+        // never removes the worktree or its branch.
+        let activation = try await joining(ProbeScript([.hostAbsent])).resuscitate(candidate())
+        #expect(activation.manifest.worktree.path.standardizedFileURL.path
+            == worktree.standardizedFileURL.path)
+        #expect(activation.manifest.worktree.baseSHA.isEmpty)
+        #expect(activation.manifest.record.baseSHA.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: native.path))
+        #expect(FileManager.default.contents(atPath: worktree.appendingPathComponent("work.txt").path)
+            == Data("theirs\n".utf8))
+    }
+
+    @Test func aLeftoverAtThePathMakesTheLaneServiceForgetItsRecordsFirst() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let ports = ResuscitationPorts(root: root)
+        let leftover = root.appendingPathComponent("worktrees/fix")
+        try FileManager.default.createDirectory(at: leftover, withIntermediateDirectories: true)
+        final class Yields: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urls: [URL] = []
+            func add(_ url: URL) { lock.withLock { urls.append(url) } }
+            var all: [URL] { lock.withLock { urls } }
+        }
+        let yields = Yields()
+        var environment = environment(
+            root: root, mirror: try writeMirror(in: root), probes: ProbeScript([.hostAbsent]))
+        environment.yieldStagedLane = { url in
+            // Asked before the leftover is cleared, while it is still there.
+            #expect(FileManager.default.fileExists(atPath: url.path))
+            yields.add(url)
+        }
+        let resuscitator = HydrangeaSessionResuscitator(
+            localDeviceID: "this-mac", persistence: ports, ownership: ports, delegate: ports,
+            environment: environment)
+        _ = try await resuscitator.resuscitate(candidate())
+        #expect(yields.all.map(\.standardizedFileURL.path) == [leftover.standardizedFileURL.path])
+        #expect(await ports.discarded.count == 1)
+    }
 }
