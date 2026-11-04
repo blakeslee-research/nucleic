@@ -227,15 +227,27 @@ public struct LaneBatch: Sendable, Equatable {
     /// The owner's tree ID after these ops: set on a step fence, so drift between the owner's
     /// shadow and the follower's lane is caught at every checkpoint, not at promotion (§8).
     public var treeID: String?
+    /// B9 W2: chunks the follower asked for, or these ops need, whose bytes another of its lanes
+    /// is carrying to it: it takes them from its shared chunk cache once they land, and asks
+    /// again only if they do not. Sent only to a follower that said it takes them
+    /// (`LaneFollowRequest.chunkRefs`).
+    public var chunkRefs: [String]
+    /// B9 W2: chunks referenced as `chunkRefs` are, but that the follower's device acked lately
+    /// (another lane carried them there): it takes them from its cache, and asks for one at once
+    /// when its cache no longer holds it, since nothing more is on the way.
+    public var ackedRefs: [String]
 
     public init(
         ops: [LaneOpRecord] = [], chunks: [String: Data] = [:],
-        snapshot: LaneSnapshotPart? = nil, treeID: String? = nil
+        snapshot: LaneSnapshotPart? = nil, treeID: String? = nil, chunkRefs: [String] = [],
+        ackedRefs: [String] = []
     ) {
         self.ops = ops
         self.chunks = chunks
         self.snapshot = snapshot
         self.treeID = treeID
+        self.chunkRefs = chunkRefs
+        self.ackedRefs = ackedRefs
     }
 
     public var opSeqRange: ClosedRange<UInt64>? {
@@ -248,6 +260,10 @@ public struct LaneBatch: Sendable, Equatable {
         var chunks: [[String]]?
         var snapshot: LaneSnapshotPart?
         var treeID: String?
+        /// `chunkRefs`, only when there are any: an older follower ignores the key.
+        var refs: [String]?
+        /// `ackedRefs`, only when there are any, like `refs`.
+        var acked: [String]?
     }
 
     /// `u32 header length ‖ header JSON ‖ chunk bytes`, the chunks in the header's order, so bulk
@@ -257,7 +273,8 @@ public struct LaneBatch: Sendable, Equatable {
         let header = Header(
             ops: ops.isEmpty ? nil : ops,
             chunks: order.isEmpty ? nil : order.map { [$0, String(chunks[$0]!.count)] },
-            snapshot: snapshot, treeID: treeID)
+            snapshot: snapshot, treeID: treeID, refs: chunkRefs.isEmpty ? nil : chunkRefs,
+            acked: ackedRefs.isEmpty ? nil : ackedRefs)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let json = try encoder.encode(header)
@@ -287,7 +304,7 @@ public struct LaneBatch: Sendable, Equatable {
         guard offset == bytes.count else { throw LaneBatchError.malformed }
         return LaneBatch(
             ops: header.ops ?? [], chunks: chunks, snapshot: header.snapshot,
-            treeID: header.treeID)
+            treeID: header.treeID, chunkRefs: header.refs ?? [], ackedRefs: header.acked ?? [])
     }
 }
 

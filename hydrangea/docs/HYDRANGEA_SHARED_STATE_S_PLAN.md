@@ -336,6 +336,9 @@ confirmations (§9, §5); and conflicts, with Restore from Backups. The Mesh Vie
 
 ## 6. S3 Nucleic per-project settings
 
+**Status: LANDED 2026-11-04 (`ffed45aee`).** Kill switch `nucleic.sharedState.projectSettings`, default on; no protocol-abi change; `hydrangea/fixtures/project-settings/v1` pins the record. Open: the UI for held entries, the leave-mesh reset call (`resetSharedProjectSettings`), and the `canShareState` capability bit.
+Widening holds as built: a change that widens authority on the receiving Mac is held until confirmed there. Held: sandbox turned off or its image set; autoship turned on or retargeted; the push PR prompt suppressed; an MCP server becoming launchable, auto-allowed or host-placed (resolved through the registry before and after); and the executable `setupScript` and `prelandHook` entries always. Local only: `allowHostExec`, `worktreeBase`, `obsidian`, `resuscitationOptOut`, per-session containers.
+
 - **Shared fields:** `defaultBranch`; `autoShipBranch`, including the push token (`Project.swift:1528-1534`);
   `suppressPushPRPrompt` (`:1535-1537`); `defaultBackend`; `sandbox.enabled|image|idleTimeoutSeconds|sshOverCloudflared`
   (the settings sheet is mainly the sandbox section, `Sources/NucleicApp/Sheets.swift:195-197,225-231`);
@@ -540,7 +543,7 @@ within 10 s on LAN, except within 45 s for `.git/config` (§4.7). Status todo; i
 |---|---|---|
 | S1 Shared home files (~/.claude seed, ~/.codex, MCP files; ~/.gitconfig as keys) | L (17 d) | planned (2026-11-01) |
 | S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
-| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | planned (2026-11-01) |
+| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | landed 2026-11-04 (`ffed45aee`); open: held-entry UI, leave-mesh reset call, `canShareState` bit |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
 | S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (`4a80d1757`) |
 Transport: org.hydrangea.shared.files + org.hydrangea.shared.values live views behind canShareState,

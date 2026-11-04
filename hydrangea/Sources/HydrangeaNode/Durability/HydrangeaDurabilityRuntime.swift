@@ -498,6 +498,11 @@ public actor HydrangeaDurabilityRuntimeBox {
             await service.setAuxiliaryUsage { [slot = traceReplication] in
                 await slot.current?.strictUsage()
             }
+            // The trace root restores and re-measures its own accounts; the budget is evaluated
+            // again when they land (or are dropped) there too, and the termination flush covers it.
+            if let trace = traceReplication.current {
+                await service.bindAuxiliaryUsageVerification(of: trace.store.shards)
+            }
         }
         // The recovery outcome is not discarded any more: a project recovery could neither restore
         // nor finalize still has its serving gate on, and that has to reach diagnostics.

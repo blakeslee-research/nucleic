@@ -1,0 +1,1 @@
+{"lane":{"epoch":1,"frameSeq":3,"ownerGeneration":2,"reset":{"base":"b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9","manifestID":"lane-tree:3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e3e","opSeq":7,"seed":"base","writerDeviceID":"owner-mac"},"sealedOps":"AQID","subject":{"kind":"session","sessionID":"session-1"}},"t":"laneFrame"}

@@ -524,6 +524,11 @@ extension HydrangeaNode {
         environment.peerServesMirrors = { [weak self] peer in
             await self?.committedClient?.runtime.peerServesLaneMirrors(peer)
         }
+        // B9 W2: no new mirror starts while this host shows a strain the standby election counts.
+        environment.hostStrains = { [weak self] in
+            guard let condition = await self?.hostCondition else { return [] }
+            return HydrangeaHostStrain.strains(of: condition)
+        }
         return environment
     }
 

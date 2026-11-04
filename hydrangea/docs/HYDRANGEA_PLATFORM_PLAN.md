@@ -528,7 +528,7 @@ protocol-abi kind (the C5 precedent); observational, dropped with a count when t
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
-| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2-W4 planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
+| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); rest of W2-W4 planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
 | B10 Drills for B2–B9 | M | todo (continuous) |
 
 **B1 Evacuation E1–E2** ([AGENT_EVACUATION](../../docs/AGENT_EVACUATION.md)), now SDK-only code.
@@ -940,10 +940,10 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2–W4 planned.*
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2 partly landed 2026-11-04 (47fedd206); the rest of W2 and W3–W4 planned.*
 
 ```
-B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2-W4 planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
+B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); the rest of W2 and W3-W4 planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
 Owner decision 2026-11-01: every Mac holding a project keeps a live copy of every live session worktree at <project>/.nucleic/worktrees/<slug>.
 How: a `mirror` follow role on B5 session lanes; owners serve it to paired direct Macs holding the project and key; followers enumerate from the resuscitation ledger.
 Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors are never promoted or counted as coverage.
@@ -951,7 +951,8 @@ A mirror is a locked, detached, registered worktree at the final path; tree ops 
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
 Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
-Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d (partly landed 2026-11-04, 47fedd206: seeded first reset, cross-lane chunk references, disk and strain pause; the default-on prerequisites for mirrors are met), W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+W2 remaining: drift sweep with the stat record, mirror mass-omission rule, owner-side empty-listing guard, the `LaneFileSystem` seam with the fault-injection suite, footprint fields.
 Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
 ```
 
@@ -2014,7 +2015,7 @@ preferences."
 |---|---|---|
 | S1 Shared home files (~/.claude seed, ~/.codex, MCP files; ~/.gitconfig as keys) | L (17 d) | planned (2026-11-01) |
 | S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
-| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | planned (2026-11-01) |
+| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | landed 2026-11-04 (`ffed45aee`); open: held-entry UI, leave-mesh reset call, `canShareState` bit |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
 | S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (4a80d1757) |
 
@@ -2044,7 +2045,7 @@ config, preference or project setting on one Mac reaches the other Mac and new s
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-03)
+## Hardening and incidents (2026-10-21 to 2026-11-04)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -2283,6 +2284,61 @@ Deferred from the earlier waves:
 - M5 phase 2 (incremental shard records, immutable checkpoints, manifest).
 - D16 durable effect receipts.
 - Inbound-buffer bounds.
+
+**2026-11-04 Canary 1030 soak, 1031 slices (`aef2247c8`, `47fedd206`, `ffed45aee`).** What 1030 showed against its
+watch list:
+
+- No crashes; outboxes are 3.
+- The Managed Git line shows atlas active with a 2026-09-28 revision and seals delivered.
+- No mirror lines appeared (the switch is off).
+- The usage walk is still 26 s with a 613 MB footprint delta.
+
+The probe (`tools/diagnostics/usage-walk-probe.swift`): every listing strategy over the real store, including
+readdir plus fstatat, costs 20-30 s on octopus's volume with under 13 MB of footprint. The walk's cost is time,
+not memory; the climb was unregistered transcript work in the same window.
+
+What landed:
+
+- `aef2247c8`: the usage account is persisted per project and restored at install without a walk; the strict
+  re-measure runs 20 s later at utility priority; the settled seed, settled backfill, render index rebuild and
+  sidebar index register as named tasks so launch peaks attribute the climb.
+- `47fedd206` (B9 W2, partly): a seeded first reset (`seed=tree`, filled from the follower's git object store),
+  cross-lane chunk references (`refs=`), and a disk and strain pause for new mirrors. 30-lane cold start: 54,139 KiB
+  to 17,937 KiB; 30 listing-only resets on reconnect. The default-on prerequisites are met for mirrors.
+- `ffed45aee` (S3): per-project settings follow the owner between Macs through the project settings live view,
+  per field newest clock wins, authority-widening changes held until confirmed on the receiving Mac.
+
+Review findings fixed before landing:
+
+- W2: digest-only paths were left missing after a listing-only reset; lease lanes drained outside a frame;
+  references undid standby-before-mirrors; the disk floor.
+- Usage account: the restore was not single-use; the handler did not run on every exit from the restored state;
+  failures did not keep the restored account.
+- S3: forks sharing a root commit applied each other's settings; authority-widening fields were not held; clock
+  bounds.
+
+Follow-ups:
+
+- The app's termination path should call `flushUsageAccounts` (the `willTerminate` observer in `AppBootstrap.swift`). S.
+- Leave-mesh should call `resetSharedProjectSettings`. S.
+- The `canShareState` capability bit. S.
+- The UI for held entries. M.
+- `JSONValue.intValue` traps on non-finite numbers (recorded as a gotcha).
+- The atlas ssh agent needs an unlock before the next soak capture.
+- B9 W2 remainder: drift sweep, mass-omission rule, empty-listing guard, `LaneFileSystem` seam and fault
+  injection, footprint fields.
+
+Process note: a worker booted a macOS VM against the standing rule; every prompt now states the rule.
+
+What to watch in the 1031 soak:
+
+- On the second launch a `usage account: ... restored` line, and no usage walk before node start.
+- Install-to-mesh-start under 10 s.
+- The deferred `usage walk` then `verified` lines about 20 s later.
+- Launch peaks naming settled-seed, render-index or sidebar-index.
+- `seed=tree` lines after an owner relaunch, and `refs=` in the per-peer summary.
+- A `shared-state:` line when a project setting is edited on one Mac and applied on the other.
+- The Managed Git section on both Macs.
 
 ---
 

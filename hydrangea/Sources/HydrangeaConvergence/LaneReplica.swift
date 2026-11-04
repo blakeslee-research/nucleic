@@ -144,6 +144,211 @@ public struct LaneReceipt: Sendable, Equatable {
     /// Paths this frame took by digest only (D13), with the reason ("oversized", "unavailable"):
     /// the tree kept whatever it had there.
     public var partial: [String: String] = [:]
+    /// B9 W2: the chunks this frame put in the shared cache, which another lane may be waiting
+    /// for (`LaneReplica.resume(landed:)`).
+    public var landedChunks: Set<String> = []
+    /// B9 W2: the verified listing sits on a base the follower declared (`LaneResetSeed.base`),
+    /// or the lane, no reset completed in yet, declared one (`LaneReplica.seedBase`): the caller
+    /// fills what its own git holds (`LaneGitSeeder`, `LaneReplica.ingestLocalSeed`), then ends
+    /// it (`LaneReplica.finishLocalSeed`, or `cancelLocalSeed` if it never will). No ack goes for
+    /// the reset until then.
+    public var localSeed: LaneLocalSeedRequest?
+}
+
+/// What a verified reset lacks that the follower's own checkout may hold (B9 W2,
+/// `LaneReceipt.localSeed`): the listed files whose chunks the cache lacks, by path, and the
+/// commit to read them at. `token` names the reset it was asked for.
+public struct LaneLocalSeedRequest: Sendable, Equatable {
+    public var base: String
+    public var entries: [String: LaneEntry]
+    public var token: UInt64
+}
+
+/// One blob of a base commit's tree that may fill a seeded reset's files (B9 W2): its object ID,
+/// its size, and the listed paths holding a file of that size there.
+public struct LaneGitBlob: Sendable, Equatable {
+    public var oid: String
+    public var size: UInt64
+    public var paths: [String]
+}
+
+/// Reads what a seeded reset can take from the follower's own checkout rather than the owner (B9
+/// W2, `LaneResetSeed.base`): `blobs` finds the regular files of the base commit's tree at a listed
+/// path and of the listed size (one `git ls-tree -r -l -z`), and `export` writes a batch of them
+/// with `git cat-file --batch` to a file beside the lane's state, so no blob is held in memory
+/// until `LaneReplica.ingestLocalSeed` reads, verifies and cuts it, one at a time.
+public enum LaneGitSeeder {
+    /// About how many blob bytes one `export` writes: the rest go in later batches.
+    public static let batchBytes: UInt64 = 32 * 1024 * 1024
+    /// The largest blob a fill reads (whole, to check its digest); a larger file is the owner's
+    /// to send.
+    public static let maxBlobBytes: UInt64 = 64 * 1024 * 1024
+    static let listTimeout: TimeInterval = 60
+    static let exportTimeout: TimeInterval = 120
+    /// Git's environment for these reads: a partial clone never fetches a blob it lacks from its
+    /// remote; what the checkout does not hold is the owner's to send.
+    static let environment = ["GIT_NO_LAZY_FETCH": "1"]
+
+    /// Whether `base` is a full object ID (40 or 64 hex digits), so `ls-tree` never reads it as
+    /// an option or a revision expression.
+    static func isObjectID(_ base: String) -> Bool {
+        (base.utf8.count == 40 || base.utf8.count == 64) && base.utf8.allSatisfy {
+            (0x30...0x39).contains($0) || (0x61...0x66).contains($0) || (0x41...0x46).contains($0)
+        }
+    }
+
+    /// The base commit's blobs that may fill `request`'s files, in tree order; none when the
+    /// checkout lacks the commit or git failed.
+    public static func blobs(
+        for request: LaneLocalSeedRequest, repo: String, git: GitRunner = GitRunner()
+    ) async -> [LaneGitBlob] {
+        guard !request.entries.isEmpty, isObjectID(request.base),
+            let result = try? await git.run(
+                ["ls-tree", "-r", "-l", "-z", request.base + "^{tree}"], in: repo,
+                env: environment, timeout: listTimeout),
+            result.ok
+        else { return [] }
+        var found: [String: LaneGitBlob] = [:]
+        var order: [String] = []
+        for record in result.stdout.split(separator: "\0") {
+            // `<mode> <type> <object> <size>\t<path>`, the size padded with spaces.
+            guard let tab = record.firstIndex(of: "\t") else { continue }
+            let path = String(record[record.index(after: tab)...])
+            guard let entry = request.entries[path], entry.kind == .file, entry.chunks != nil
+            else { continue }
+            let fields = record[..<tab].split(separator: " ")
+            guard fields.count == 4, fields[0] == "100644" || fields[0] == "100755",
+                fields[1] == "blob", let size = UInt64(fields[3]), size == entry.size,
+                size <= maxBlobBytes
+            else { continue }
+            let oid = String(fields[2])
+            if found[oid] == nil {
+                order.append(oid)
+                found[oid] = LaneGitBlob(oid: oid, size: size, paths: [])
+            }
+            found[oid]?.paths.append(path)
+        }
+        return order.compactMap { found[$0] }
+    }
+
+    /// `blobs` in runs of about `batchBytes` each, in order.
+    public static func batches(_ blobs: [LaneGitBlob]) -> [[LaneGitBlob]] {
+        var runs: [[LaneGitBlob]] = []
+        var bytes: UInt64 = 0
+        for blob in blobs {
+            if runs.isEmpty || (bytes + blob.size > batchBytes && !runs[runs.count - 1].isEmpty) {
+                runs.append([])
+                bytes = 0
+            }
+            runs[runs.count - 1].append(blob)
+            bytes += blob.size
+        }
+        return runs
+    }
+
+    /// Where batch `index` of the fill under `token` goes: beside the lane's state.
+    public static func batchFile(in stateRoot: URL, token: UInt64, index: Int) -> URL {
+        stateRoot.appendingPathComponent("git-seed-\(token)-\(index).blobs")
+    }
+
+    /// Removes the batch files (and their object lists) a run that stopped mid-fill left in
+    /// `stateRoot`; `LaneReplica` does at open.
+    static func sweep(_ stateRoot: URL) {
+        let fm = FileManager.default
+        for name in (try? fm.contentsOfDirectory(atPath: stateRoot.path)) ?? []
+        where name.hasPrefix("git-seed-")
+            && (name.hasSuffix(".blobs") || name.hasSuffix(".blobs.in"))
+        {
+            try? fm.removeItem(at: stateRoot.appendingPathComponent(name))
+        }
+    }
+
+    /// Writes `blobs` as `git cat-file --batch` prints them to `file`. False when git failed, and
+    /// then no file is left.
+    public static func export(
+        _ blobs: [LaneGitBlob], repo: String, to file: URL, git: GitRunner = GitRunner()
+    ) async -> Bool {
+        let fm = FileManager.default
+        let input = file.appendingPathExtension("in")
+        defer { try? fm.removeItem(at: input) }
+        try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let list = blobs.map(\.oid).joined(separator: "\n") + "\n"
+        guard (try? Data(list.utf8).write(to: input)) != nil,
+            let result = try? await git.runRedirected(
+                ["cat-file", "--batch"], in: repo, env: environment, stdinFile: input,
+                stdoutFile: file, timeout: exportTimeout),
+            result.ok
+        else {
+            try? fm.removeItem(at: file)
+            return false
+        }
+        return true
+    }
+}
+
+/// Reads `git cat-file --batch` output one object at a time, never more than one object's bytes
+/// held.
+private struct LaneGitBatchReader {
+    private let handle: FileHandle
+    private var buffer = Data()
+    private var start = 0
+
+    init(_ handle: FileHandle) { self.handle = handle }
+
+    /// The next object's ID and bytes (nil bytes: git found no such object); nil at the end, or
+    /// where the output is not what git writes.
+    mutating func next() -> (oid: String, data: Data?)? {
+        guard let line = line() else { return nil }
+        let fields = line.split(separator: " ")
+        guard let oid = fields.first.map(String.init) else { return nil }
+        if fields.count == 2, fields[1] == "missing" { return (oid, nil) }
+        guard fields.count == 3, let size = Int(fields[2]), size >= 0, let data = take(size),
+            take(1) == Data([0x0A])
+        else { return nil }
+        return (oid, data)
+    }
+
+    /// Up to the next newline, which it consumes.
+    private mutating func line() -> String? {
+        var scanned = start
+        while true {
+            if let newline = buffer[scanned..<buffer.count].firstIndex(of: 0x0A) {
+                defer { start = newline + 1 }
+                return String(decoding: buffer[start..<newline], as: UTF8.self)
+            }
+            scanned = buffer.count - start
+            guard load() else { return nil }
+            scanned += start
+        }
+    }
+
+    private mutating func take(_ count: Int) -> Data? {
+        var data = Data()
+        data.reserveCapacity(count)
+        let held = min(count, buffer.count - start)
+        if held > 0 {
+            data.append(buffer.subdata(in: start..<(start + held)))
+            start += held
+        }
+        while data.count < count {
+            guard let more = try? handle.read(upToCount: count - data.count), !more.isEmpty else {
+                return nil
+            }
+            data.append(more)
+        }
+        return data
+    }
+
+    /// Reads on, after dropping what was consumed; false at the end of the file.
+    private mutating func load() -> Bool {
+        if start > 0 {
+            buffer = start < buffer.count ? buffer.subdata(in: start..<buffer.count) : Data()
+            start = 0
+        }
+        guard let more = try? handle.read(upToCount: 64 * 1024), !more.isEmpty else { return false }
+        buffer.append(more)
+        return true
+    }
 }
 
 /// One path an adopting replica did not write (C5 P8, B5 §10): the tree's own version differed both
@@ -265,6 +470,21 @@ public final class LaneReplica: @unchecked Sendable {
         var seenParts: Set<Int> = []
         var lastPart: Int?
         var partTreeIDs: Set<String> = []
+        /// B9 W2: a listing-only reset (`LaneResetSeed.tree`) took this lane's own tree for its
+        /// listing.
+        var ownTreeAdopted = false
+        /// B9 W2: the fill from the follower's own git a `.base` reset asked for, under `seedToken`.
+        var localSeed: LocalSeed = .notAsked
+        var seedToken: UInt64 = 0
+
+        enum LocalSeed { case notAsked, reading, done }
+
+        /// No listing travelled: the follower's own tree stands for it (B9 W2). The one seed that
+        /// may leave a listing out, since a follower that does not know it refuses the empty
+        /// listing (its ID is not the manifest's): every future seed must carry a complete
+        /// listing, which such a follower takes as a full reset and would otherwise remove what
+        /// it left out.
+        var listingOnly: Bool { reset.seed?.effective == .tree }
 
         /// Whether the parts form `0...lastPart` and the assembled tree is the one the owner
         /// declared (`reset.manifestID`, which the parts' tree ID must repeat).
@@ -319,6 +539,60 @@ public final class LaneReplica: @unchecked Sendable {
     /// The op (or reset position) being applied, for `LaneParked.opSeq`.
     private var applyingOpSeq: UInt64 = 0
 
+    // B9 W2: the seeded first reset and cross-lane chunk references.
+
+    /// How long a lane waits for a chunk the owner said another lane carries
+    /// (`LaneBatch.chunkRefs`) before it asks for it itself: each chunk on its own clock, from
+    /// the reference that named it, however many others land meanwhile.
+    public static let chunkRefWait: TimeInterval = 60
+    /// The least a `.base` reset must lack (the listed sizes of the files it needs) before its
+    /// own git is asked: one frame from the owner is quicker than starting git for less.
+    public static let localSeedMinimumBytes: UInt64 = 64 * 1024
+    /// The commit this lane's attach declared (`LaneFollowRequest.localBase`; the node sets it).
+    /// A lane no reset completed in yet fills from it what the follower's own git holds, whether
+    /// or not the owner marked the reset `LaneResetSeed.base` (its base moved on since, say): the
+    /// fill keeps only blobs whose digest is the listed file's, so another base only fills less.
+    /// A standby rarely gains: a fresh one declares no base (only a mirror looks up its branch's
+    /// commit), and a lane that completed a reset lacks what its owner changed since, which no
+    /// older commit holds; that lane fills only from a `.base` reset.
+    public var seedBase: String?
+    /// The clock that wait runs on; the node's.
+    public var now: @Sendable () -> Date = { Date() }
+    /// Whether this lane's attach asked for chunk references (`LaneFollowRequest.chunkRefs`, the
+    /// node's choice per lane). Off, a reference is a chunk it lacks, asked for at once: nothing
+    /// waits, so nothing drains outside a frame (a lease lane's applies have checks only a frame
+    /// runs). Turned off, what it waited for is asked for at its next drain.
+    public var takesChunkRefs = true {
+        didSet { if !takesChunkRefs { awaitedRefs.removeAll() } }
+    }
+    /// Chunks another lane carries to this host, each waited for in the shared cache until its
+    /// deadline.
+    private var awaitedRefs: [String: Date] = [:]
+    /// A whole, verified listing waits on chunks this host brings itself (another lane, its own
+    /// git): its ack waits too, since one naming no chunk would tell the owner it applied.
+    private var holdResetAck = false
+    /// The frame an ack outside a frame (`resume`, `finishLocalSeed`) names.
+    private var lastFrameSeq: UInt64 = 0
+    private var nextSeedToken: UInt64 = 0
+    private var seedFilled = 0
+    /// The chunks the fill under way put in the shared cache, which other lanes may wait for.
+    private var seedLanded = Set<String>()
+    /// The owner's listing-only reset did not verify against this lane's tree, or the lane opened
+    /// over a reset stopped half-way: it declares no tree until a reset completes.
+    private var declinesTree = false
+    /// Listing-only resets completed from this lane's own tree, resets whose chunks its own git
+    /// filled in part, and the chunks and bytes it filled so.
+    public private(set) var seededListingOnly = 0
+    public private(set) var seededFromGit = 0
+    public private(set) var chunksSeeded = 0
+    public private(set) var bytesSeeded = 0
+    /// Chunk references the owner sent, those that landed through another lane (or were here), and
+    /// those this lane asked for itself: its wait ran out, or the chunk was not here when an acked
+    /// reference (`LaneBatch.ackedRefs`) or a lane taking none (`takesChunkRefs`) named it.
+    public private(set) var chunkRefsReceived = 0
+    public private(set) var chunkRefsResolved = 0
+    public private(set) var chunkRefsExpired = 0
+
     public init(
         subject: LaneSubject, treeRoot: URL, stateRoot: URL, cache: LaneChunkCache,
         options: LaneReplicaOptions = LaneReplicaOptions(),
@@ -332,6 +606,8 @@ public final class LaneReplica: @unchecked Sendable {
         let fm = FileManager.default
         try? fm.createDirectory(at: treeRoot, withIntermediateDirectories: true)
         try? fm.createDirectory(at: stateRoot, withIntermediateDirectories: true)
+        // B9 W2: a git fill a run stopped in the middle of left its batch files.
+        LaneGitSeeder.sweep(stateRoot)
         if let data = try? Data(contentsOf: stateRoot.appendingPathComponent("lane.json")),
             let saved = try? JSONDecoder().decode(LaneReplicaState.self, from: data),
             saved.subject == subject
@@ -355,6 +631,8 @@ public final class LaneReplica: @unchecked Sendable {
             let intent = try? JSONDecoder().decode(LaneApplyIntent.self, from: data)
             recoveredIntent = intent
             state.epoch = nil
+            // B9 W2: and lane.json is not the tree on disk, so it is never declared as one.
+            declinesTree = true
             laneReplicaLog.warning(
                 "LANEAPPLY \(treeRoot.path, privacy: .public): a reset stopped half-way (epoch \(intent?.epoch ?? 0, privacy: .public), op \(intent?.opSeq ?? 0, privacy: .public)); resetting again. Pre-images in \(intent?.backups.joined(separator: ", ") ?? "?", privacy: .public)")
             persist()
@@ -378,6 +656,41 @@ public final class LaneReplica: @unchecked Sendable {
     /// Whether the lane needs its tree read from disk before the first reset (`seed(_:)`).
     public var needsSeed: Bool { state.epoch == nil && state.entries.isEmpty }
 
+    /// B9 W2: the tree this lane holds, for its attach to declare (`LaneFollowRequest.localTreeID`):
+    /// nil when it holds none, holds parked ops or a blocked apply, lacks the bytes of a path it
+    /// holds by digest only (`holdsPartialBytes`), or declines to (a listing-only reset did not
+    /// verify against it, or it opened over a reset stopped half-way) until a reset completes.
+    public var localTreeID: String? {
+        guard !declinesTree, !state.entries.isEmpty, state.pendingReconcile == nil,
+            state.blocked == nil, holdsPartialBytes
+        else { return nil }
+        return state.treeID
+    }
+
+    /// B9 W2: whether the tree holds the bytes of every path it holds by digest only (D13) that
+    /// the owner could send. The tree ID leaves chunk lists out, so a path taken digest-only (the
+    /// owner could not read it then) with nothing here has the ID of one written: a listing-only
+    /// reset would keep it missing for good, where a full one brings its chunks once the owner
+    /// reads it again. A placeholder for a file the owner never read, or one over its size limit,
+    /// never travels either way. Read from disk: a file of the listed size is hashed, and such
+    /// paths are few.
+    private var holdsPartialBytes: Bool {
+        state.partialPaths.allSatisfy { path in
+            guard let entry = state.entries[path], entry.kind == .file, entry.chunks == nil,
+                !entry.isUnavailable, entry.size <= LaneCapturer.defaultMaxFileBytes,
+                let url = safeURL(path)
+            else { return true }
+            return Self.isUnmodified(url, known: entry, seeded: false)
+        }
+    }
+
+    /// B9 W2: the commit this lane's tree sits on, for its attach to declare
+    /// (`LaneFollowRequest.localBase`).
+    public var localBase: String? { state.base }
+
+    /// B9 W2: whether this lane waits for chunks another lane carries (`LaneBatch.chunkRefs`).
+    public var isAwaitingChunks: Bool { !awaitedRefs.isEmpty }
+
     /// Forgets the epoch so the next attach asks for a reset (the files stay: a reset into an
     /// equal tree rewrites nothing).
     public func dropCursor() {
@@ -385,6 +698,7 @@ public final class LaneReplica: @unchecked Sendable {
         pendingOps.removeAll()
         pendingFences.removeAll()
         pendingReset = nil
+        awaitedRefs.removeAll()
         persist()
     }
 
@@ -495,6 +809,8 @@ public final class LaneReplica: @unchecked Sendable {
             pendingReset = PendingReset(epoch: frame.epoch, reset: reset, base: reset.base)
             pendingOps.removeAll()
             pendingFences.removeAll()
+            // B9 W2: what the last stream said another lane carries is asked for afresh.
+            awaitedRefs.removeAll()
         } else if let pending = pendingReset {
             guard frame.epoch == pending.epoch else {
                 receipt.reattach = true
@@ -508,10 +824,32 @@ public final class LaneReplica: @unchecked Sendable {
         }
 
         var progressed = frame.reset != nil
+        lastFrameSeq = frame.frameSeq
         if let batch {
             for (id, bytes) in batch.chunks {
                 cache.put(id, bytes)
                 chunksReceived += 1
+            }
+            receipt.landedChunks = Set(batch.chunks.keys)
+            if !batch.chunkRefs.isEmpty || !batch.ackedRefs.isEmpty {
+                // B9 W2: chunks another lane carries to this host, each waited for in the shared
+                // cache for `chunkRefWait`. One the host acked lately is taken from the cache, or
+                // asked for at once, as is any on a lane that takes no references: nothing more
+                // is on its way.
+                chunkRefsReceived += batch.chunkRefs.count + batch.ackedRefs.count
+                let deadline = now().addingTimeInterval(Self.chunkRefWait)
+                for id in batch.chunkRefs where awaitedRefs[id] == nil {
+                    if cache.contains(id) {
+                        chunkRefsResolved += 1
+                    } else if takesChunkRefs {
+                        awaitedRefs[id] = deadline
+                    } else {
+                        chunkRefsExpired += 1
+                    }
+                }
+                for id in batch.ackedRefs {
+                    if cache.contains(id) { chunkRefsResolved += 1 } else { chunkRefsExpired += 1 }
+                }
             }
             if let part = batch.snapshot, var pending = pendingReset {
                 if part.part < 0 || pending.lastPart != nil
@@ -550,6 +888,7 @@ public final class LaneReplica: @unchecked Sendable {
                 pendingOps[record.opSeq] = record.op
             }
             progressed = progressed || !batch.ops.isEmpty || !batch.chunks.isEmpty
+                || !batch.chunkRefs.isEmpty || !batch.ackedRefs.isEmpty
         }
         if let laneOpSeq = frame.checkpointLaneOpSeq {
             // Ops after the fence belong to the next journal segment.
@@ -565,8 +904,10 @@ public final class LaneReplica: @unchecked Sendable {
         }
         if !progressed && batch == nil {
             receipt.keepalive = true
-            // A blocked apply is retried with every frame, the keepalive included.
-            if state.blocked == nil {
+            // A blocked apply is retried with every frame, the keepalive included; so is a wait
+            // on chunks another lane carries (B9 W2), which may have landed or run out. A lane
+            // that takes no references (`takesChunkRefs`) never waits so.
+            if state.blocked == nil, awaitedRefs.isEmpty {
                 // A fence waiting on the transcript may be ready now.
                 drainFences(&receipt, ready: ready)
                 if receipt.accepted != nil { persist() }
@@ -578,20 +919,157 @@ public final class LaneReplica: @unchecked Sendable {
         drain(&receipt, missing: &missing, ready: ready)
         if receipt.reattach { return receipt }
         persist()
-        if let pending = pendingReset {
-            // Mid-reset the cursor is the reset's epoch, not the one this lane is leaving.
-            receipt.ack = LaneAck(
-                subject: state.subject, epoch: pending.epoch, frameSeq: frame.frameSeq,
-                appliedOpSeq: 0, missingChunks: missing.sorted())
-        } else if let epoch = state.epoch {
-            receipt.ack = LaneAck(
-                subject: state.subject, epoch: epoch, frameSeq: frame.frameSeq,
-                appliedOpSeq: state.appliedOpSeq,
-                transcriptSeq: state.checkpoint?.transcriptSeq,
-                checkpointStepIndex: state.checkpoint?.stepIndex,
-                missingChunks: missing.sorted())
-        }
+        receipt.ack = ack(naming: missing, frameSeq: frame.frameSeq)
         return receipt
+    }
+
+    /// What this lane acks after frame `frameSeq`: its cursor and the chunks it lacks. Mid-reset
+    /// the cursor is the reset's epoch, not the one this lane is leaving; and a whole listing
+    /// waiting on chunks this host brings itself (B9 W2: another lane's, its own git's) acks
+    /// nothing, since an ack naming no chunk would tell the owner the reset applied.
+    private func ack(naming missing: Set<String>, frameSeq: UInt64) -> LaneAck? {
+        if let pending = pendingReset {
+            if holdResetAck { return nil }
+            return LaneAck(
+                subject: state.subject, epoch: pending.epoch, frameSeq: frameSeq,
+                appliedOpSeq: 0, missingChunks: missing.sorted())
+        }
+        guard let epoch = state.epoch else { return nil }
+        return LaneAck(
+            subject: state.subject, epoch: epoch, frameSeq: frameSeq,
+            appliedOpSeq: state.appliedOpSeq,
+            transcriptSeq: state.checkpoint?.transcriptSeq,
+            checkpointStepIndex: state.checkpoint?.stepIndex,
+            missingChunks: missing.sorted())
+    }
+
+    /// B9 W2: drains again outside a frame, once a chunk this lane waits for landed in the shared
+    /// cache through another lane (`landed`, a `LaneReceipt.landedChunks`), or its wait ran out:
+    /// the receipt a frame would give, its ack naming the last frame handled and asking for what
+    /// ran out. Nil when neither happened, or when a reset still waits on more and nothing ran
+    /// out: it applies only whole. `ready` as for `receive`.
+    public func resume(
+        landed: Set<String> = [], ready: ((LaneAcceptedCheckpoint) -> Bool)? = nil
+    ) -> LaneReceipt? {
+        guard !awaitedRefs.isEmpty else { return nil }
+        let time = now()
+        let arrived = landed.count < awaitedRefs.count
+            ? landed.contains(where: { awaitedRefs[$0] != nil })
+            : awaitedRefs.keys.contains(where: { landed.contains($0) })
+        guard arrived || awaitedRefs.values.contains(where: { time >= $0 }) else { return nil }
+        let expired = settleAwaited()
+        if pendingReset?.complete == true, !awaitedRefs.isEmpty, expired == 0 { return nil }
+        return redrain(ready: ready)
+    }
+
+    /// B9 W2: takes into the shared cache what of the blobs in `file` (`LaneGitSeeder.export` of
+    /// `blobs`) fills a file the pending reset lists: each blob read alone, kept only when its
+    /// digest is the listed file's, and cut under `key` as the owner cuts it; only chunks the
+    /// listing names and the cache lacks go in. Returns the chunks and bytes put there.
+    @discardableResult
+    public func ingestLocalSeed(
+        _ file: URL, blobs: [LaneGitBlob], key: HydrangeaLaneKey
+    ) -> (chunks: Int, bytes: Int) {
+        guard let pending = pendingReset, let handle = try? FileHandle(forReadingFrom: file) else {
+            return (0, 0)
+        }
+        defer { try? handle.close() }
+        var reader = LaneGitBatchReader(handle)
+        let cutter = LaneCapturer(root: treeRoot.path, key: key)
+        var filled = (chunks: 0, bytes: 0)
+        for blob in blobs {
+            // Out of step with what was asked for: nothing after it is trusted.
+            guard let object = reader.next(), object.oid == blob.oid else { break }
+            guard let data = object.data else { continue }
+            let digest = HydrangeaLaneKey.digest(data)
+            guard let entry = blob.paths.lazy.compactMap({ pending.entries[$0] })
+                .first(where: { $0.kind == .file && $0.digest == digest }),
+                let names = entry.chunks.map({ Set($0) })
+            else { continue }
+            for (id, chunk) in cutter.cut(data) where names.contains(id) && !cache.contains(id) {
+                cache.put(id, chunk)
+                seedLanded.insert(id)
+                filled.chunks += 1
+                filled.bytes += chunk.count
+            }
+        }
+        chunksSeeded += filled.chunks
+        bytesSeeded += filled.bytes
+        seedFilled += filled.chunks
+        return filled
+    }
+
+    /// B9 W2: ends the fill from the follower's own git that `request` asked for: the reset
+    /// drains again as a frame would and asks the owner only for what its git did not hold, and
+    /// the receipt's `landedChunks` are the chunks the fill put in the shared cache (another lane
+    /// may wait for them). A reset that changed since (a newer one arrived) drains as it stands.
+    /// `ready` as for `receive`.
+    public func finishLocalSeed(
+        _ request: LaneLocalSeedRequest, ready: ((LaneAcceptedCheckpoint) -> Bool)? = nil
+    ) -> LaneReceipt {
+        if pendingReset?.seedToken == request.token, pendingReset?.localSeed == .reading {
+            pendingReset?.localSeed = .done
+            if seedFilled > 0 { seededFromGit += 1 }
+        }
+        seedFilled = 0
+        var receipt = redrain(ready: ready)
+        receipt.landedChunks.formUnion(seedLanded)
+        seedLanded.removeAll()
+        return receipt
+    }
+
+    /// B9 W2: gives up the fill `request` asked for, which will not finish (the lane changed or
+    /// froze meanwhile): the reset no longer waits on it, and its next drain asks the owner for
+    /// every chunk it lacks.
+    public func cancelLocalSeed(_ request: LaneLocalSeedRequest) {
+        seedFilled = 0
+        seedLanded.removeAll()
+        guard pendingReset?.seedToken == request.token, pendingReset?.localSeed == .reading else {
+            return
+        }
+        pendingReset?.localSeed = .done
+    }
+
+    /// Drains outside a frame and gives the receipt a frame would, its ack naming the last frame
+    /// handled.
+    private func redrain(ready: ((LaneAcceptedCheckpoint) -> Bool)?) -> LaneReceipt {
+        touched.removeAll()
+        backedUp.removeAll()
+        parked.removeAll()
+        newlyPending.removeAll()
+        partialNoted.removeAll()
+        var receipt = LaneReceipt()
+        var missing = Set<String>()
+        drain(&receipt, missing: &missing, ready: ready)
+        receipt.touched = touched
+        receipt.backedUp = backedUp
+        receipt.parked = parked
+        receipt.reconciles = newlyPending
+        receipt.partial = partialNoted
+        if receipt.reattach { return receipt }
+        persist()
+        receipt.ack = ack(naming: missing, frameSeq: lastFrameSeq)
+        return receipt
+    }
+
+    /// Drops the awaited chunks the cache holds now, and those whose own wait ran out: those are
+    /// asked for. Returns how many ran out.
+    @discardableResult
+    private func settleAwaited() -> Int {
+        guard !awaitedRefs.isEmpty else { return 0 }
+        let time = now()
+        var expired = 0
+        for (id, deadline) in awaitedRefs {
+            if cache.contains(id) {
+                awaitedRefs[id] = nil
+                chunkRefsResolved += 1
+            } else if time >= deadline {
+                awaitedRefs[id] = nil
+                expired += 1
+            }
+        }
+        chunkRefsExpired += expired
+        return expired
     }
 
     /// Asks pending fences again outside a frame (the transcript caught up on its own).
@@ -608,27 +1086,84 @@ public final class LaneReplica: @unchecked Sendable {
         _ receipt: inout LaneReceipt, missing: inout Set<String>,
         ready: ((LaneAcceptedCheckpoint) -> Bool)?
     ) {
-        if let pending = pendingReset {
+        holdResetAck = false
+        settleAwaited()
+        if var pending = pendingReset {
             guard pending.complete else { return }
+            if pending.listingOnly, !pending.ownTreeAdopted {
+                // B9 W2: no listing travelled: this lane's own tree is the listing once it would
+                // declare it (`localTreeID`) and its ID is the owner's, and nothing else is.
+                // Refused, the next attach declares no tree, so the owner sends the listing.
+                guard pending.entries.isEmpty, localTreeID == pending.reset.manifestID else {
+                    declinesTree = true
+                    rejectReset(&receipt)
+                    return
+                }
+                pending.entries = state.entries
+                pending.ownTreeAdopted = true
+                pendingReset = pending
+            }
             guard pending.verified else {
                 rejectReset(&receipt)
                 return
             }
-            let needed = pending.entries.compactMap { path, entry -> [String]? in
-                if let current = state.entries[path], current.sameContent(as: entry) { return nil }
-                return entry.chunks
-            }.flatMap { $0 }
-            missing = Set(needed.filter { !cache.contains($0) })
-            guard missing.isEmpty else { return }
+            var seedable: [String: LaneEntry] = [:]
+            var lacking = Set<String>()
+            for (path, entry) in pending.entries {
+                // What `finishReset` writes: a path whose content differs, or one held by digest
+                // only that the listing carries the chunks of now (D13: it may never have been
+                // written here).
+                if let current = state.entries[path], current.sameContent(as: entry),
+                    current.chunks != nil || entry.chunks == nil
+                {
+                    continue
+                }
+                let absent = (entry.chunks ?? []).filter { !cache.contains($0) }
+                guard !absent.isEmpty else { continue }
+                lacking.formUnion(absent)
+                if entry.kind == .file { seedable[path] = entry }
+            }
+            // B9 W2: the base its own git fills from: the listing's, marked as the one this
+            // follower declared, or what it declared while no reset ever completed here (its
+            // tree empty, or only read off the disk: `seededPaths`), `seedBase`.
+            let fresh = state.entries.isEmpty || state.seededPaths != nil
+            let fillBase = pending.reset.seed?.effective == .base
+                ? pending.base : fresh ? seedBase : nil
+            if !lacking.isEmpty, pending.localSeed == .notAsked, let base = fillBase,
+                seedable.values.reduce(0, { $0 + $1.size }) >= Self.localSeedMinimumBytes
+            {
+                // B9 W2: its own git fills what it holds at that base first
+                // (`LaneReceipt.localSeed`), and the owner is asked for the rest after.
+                nextSeedToken += 1
+                pendingReset?.localSeed = .reading
+                pendingReset?.seedToken = nextSeedToken
+                receipt.localSeed = LaneLocalSeedRequest(
+                    base: base, entries: seedable, token: nextSeedToken)
+                holdResetAck = true
+                return
+            }
+            if pending.localSeed == .reading {
+                holdResetAck = true
+                return
+            }
+            // B9 W2: a chunk another lane carries is waited for, not asked for.
+            missing = lacking.filter { awaitedRefs[$0] == nil }
+            guard lacking.isEmpty else {
+                if missing.isEmpty { holdResetAck = true }
+                return
+            }
             finishReset(pending, &receipt)
             // A blocked reset holds everything after it: the ops resume from its position.
             if receipt.reattach || receipt.blocked != nil { return }
+            if pending.ownTreeAdopted { seededListingOnly += 1 }
+            declinesTree = false
         }
         var stopped = false
         while let op = pendingOps[state.appliedOpSeq + 1] {
             let lacking = op.chunkIDs.filter { !cache.contains($0) }
             if !lacking.isEmpty {
-                missing.formUnion(lacking)
+                // B9 W2: a chunk another lane carries is waited for, not asked for.
+                missing.formUnion(lacking.filter { awaitedRefs[$0] == nil })
                 break
             }
             applyingOpSeq = state.appliedOpSeq + 1

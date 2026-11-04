@@ -23,7 +23,10 @@ private let footprintLog = Logger(subsystem: "com.nucleic", category: "footprint
 /// durability pass and its GC run (`durability-pass`, `durability-gc`) and node start
 /// (`node-start`), and the launch-time durability install, which runs before node start
 /// (`durability-install`, with `warm-owner-index` and `usage-walk project=…` inside it, and the
-/// latter again every reconcile interval). Each `begin` is its own entry, so two concurrent transcript fetches both show; a
+/// latter again every reconcile interval), and the embedding app's launch-time transcript work:
+/// the settled-sidecar seed load and repair (`settled-seed session=<8>`), the settled-history
+/// backfill rebuild (`settled-backfill session=<8>`), the render-index rebuild
+/// (`render-index session=<8>`), and the sidebar pool index build (`sidebar-index`). Each `begin` is its own entry, so two concurrent transcript fetches both show; a
 /// token's `end` is idempotent.
 public final class HydrangeaActiveTasks: @unchecked Sendable {
     public static let shared = HydrangeaActiveTasks()
