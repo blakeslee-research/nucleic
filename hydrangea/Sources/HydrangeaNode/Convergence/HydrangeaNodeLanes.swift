@@ -121,6 +121,14 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// under the second (an eighth of each default budget), and a mirror never waits for budget.
     var mirrorPeerCeiling: Int = 32 * 1024 * 1024
     var mirrorProcessCeiling: Int = 128 * 1024 * 1024
+    /// B9 W2, the mirror pause: the free and total bytes of the volume holding a path (a mirror's
+    /// tree, or its nearest existing ancestor). The default asks the file system.
+    var volumeCapacity: @Sendable (_ path: String) -> (free: Int64?, total: Int64?) = {
+        HydrangeaNodeLanes.volumeCapacity($0)
+    }
+    /// B9 W2, the mirror pause: the strains this host shows now (`HydrangeaHostStrain.strains(of:)`
+    /// of the node's host condition). Empty, the default: none.
+    var hostStrains: @Sendable () async -> [HydrangeaHostStrain] = { [] }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -253,6 +261,14 @@ actor HydrangeaNodeLanes {
         var mirrorsServed = 0
         var mirrorsFollowed = 0
         var mirrorCeilingRefusals = 0
+        /// B9 W2, follower side: resets completed from this host's own tree with no listing, resets
+        /// its own git filled in part, and the chunks and bytes it filled; follow passes that held
+        /// a new mirror back for disk or strain.
+        var seededListingOnly = 0
+        var seededFromGit = 0
+        var chunksSeeded = 0
+        var bytesSeeded = 0
+        var mirrorStartsPaused = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -357,6 +373,10 @@ actor HydrangeaNodeLanes {
 
     private var served: [LaneSubject: Served] = [:]
     private var outboxes: [OutboxKey: Outbox] = [:]
+    /// B9 W2: what each follower device holds, or is about to, of this host's chunks across every
+    /// lane served to it, shared by those lanes' publishers: a chunk one lane carries to a device
+    /// goes from another lane as a reference.
+    private let followerChunks = LaneFollowerChunks()
 
     /// What a root lane wrote into the checkout since phase 1's applied marker last moved
     /// (B5 root lanes): the marker follows the lane, not just the pins.
@@ -426,6 +446,9 @@ actor HydrangeaNodeLanes {
         /// "Standby Mac" standing in). Nil group: a lane of the session's own.
         var laneGroup: SessionLaneGroup?
         var elected = false
+        /// B9 W2: the commit this host's checkout holds for the session's branch, found when a
+        /// mirror's lane opened with no base of its own: what its attach declares as its base.
+        var localBase: String?
     }
 
     /// A staged lane's native resume file at its placement (B6 slice 2): which lane copy, where,
@@ -676,10 +699,15 @@ actor HydrangeaNodeLanes {
         let peerID = peer.deviceID
         if mirror, served[subject]?.publisher.followers[peerID] == nil { stats.mirrorsServed += 1 }
         // A cold attach (listing and chunk fill) takes one of the peer's first-reset slots, or
-        // waits for one; a replayable cursor does not count.
+        // waits for one; a replayable cursor does not count, nor does a follower that declared
+        // the tree the lane holds (B9 W2: its reset is one small frame and no chunk fill; a
+        // standby's native file may still go out again after it, paced by `pumpSession`).
+        let resetReason = served[subject].flatMap { stream in
+            stream.publisher.attachSeedsFromTree(request)
+                ? nil : stream.publisher.attachResetReason(for: request)
+        }
         let admittedResets = noteAttach(
-            subject, peer: peerID, reason: served[subject]?.publisher.attachResetReason(for: request),
-            role: request.role.effective)
+            subject, peer: peerID, reason: resetReason, role: request.role.effective)
         if let made = produce(subject, { publisher, admit, now in
             publisher.attach(peer: peerID, request: request, now: now, admit: admit)
         }) {
@@ -733,6 +761,7 @@ actor HydrangeaNodeLanes {
                 await environment.log("lanes: not serving \(Self.describe(subject)) from \(path): seed refused (\(reason))")
                 return
             }
+            publisher.sharedChunks = followerChunks
             served[subject] = Served(
                 publisher: publisher, path: path, lastScan: environment.clock.now(),
                 lastValidated: environment.clock.now(), excludedPrefixes: excluded)
@@ -2212,6 +2241,11 @@ actor HydrangeaNodeLanes {
         /// Cold attaches that began waiting for a first-reset slot, and waiting ones given one.
         var deferred = 0
         var promoted = 0
+        /// B9 W2: resets seeded from what the follower declared, and chunks sent it as references
+        /// (another lane carried them), with their bytes.
+        var seeded = 0
+        var refs = 0
+        var refBytes = 0
     }
 
     private var resetSummaries: [String: ResetSummary] = [:]
@@ -2262,6 +2296,16 @@ actor HydrangeaNodeLanes {
     /// line per lane and peer per `resetLogInterval`, and a per-peer summary per
     /// `resetSummaryInterval`. A reset waiting for a first-reset slot logs once it starts.
     private func logResets(_ subject: LaneSubject) {
+        // B9 W2: chunks the lane sent as references count in each peer's summary.
+        if let deduped = served[subject]?.publisher.drainDedupe(), !deduped.isEmpty {
+            let now = environment.clock.now()
+            for (peer, count) in deduped {
+                updateResetSummary(peer, now: now) { summary in
+                    summary.refs += count.chunks
+                    summary.refBytes += count.bytes
+                }
+            }
+        }
         guard let events = served[subject]?.publisher.drainResetEvents(), !events.isEmpty else {
             return
         }
@@ -2273,11 +2317,13 @@ actor HydrangeaNodeLanes {
                 summary.resets += 1
                 summary.bytes += event.bytes
                 summary.reasons[event.reason, default: 0] += 1
+                if event.seed != nil { summary.seeded += 1 }
             }
             if allowLaneLog("reset|\(Self.describe(subject))|\(event.peer)", now: now) {
                 logLaneLine(
                     "lanes: reset \(Self.describe(subject)) for \(peer): "
-                        + "reason=\(event.reason.rawValue) parts=\(event.parts) bytes=\(event.bytes)")
+                        + "reason=\(event.reason.rawValue) parts=\(event.parts) bytes=\(event.bytes)"
+                        + (event.seed.map { " seed=\($0.rawValue)" } ?? ""))
             }
         }
     }
@@ -2286,9 +2332,12 @@ actor HydrangeaNodeLanes {
         let seconds = Int(now.timeIntervalSince(summary.start).rounded())
         let reasons = [LaneResetReason.firstAttach, .staleCursor, .missingChunks, .budget]
             .map { "\($0.rawValue)=\(summary.reasons[$0] ?? 0)" }.joined(separator: " ")
+        // B9 W2, only when there were any: seeded resets, and chunks sent as references.
+        var seeding = summary.seeded > 0 ? "seeded=\(summary.seeded) " : ""
+        if summary.refs > 0 { seeding += "refs=\(summary.refs) refBytes=\(summary.refBytes) " }
         logLaneLine(
             "lanes: resets for \(Self.peerLabel(peer)) in \(seconds)s: resets=\(summary.resets) "
-                + "lanes=\(summary.lanes.count) bytes=\(summary.bytes) \(reasons) "
+                + "lanes=\(summary.lanes.count) bytes=\(summary.bytes) \(reasons) " + seeding
                 + "deferred=\(summary.deferred) promoted=\(summary.promoted)")
     }
 
@@ -2845,6 +2894,8 @@ actor HydrangeaNodeLanes {
             removeOutbox(key, cancellingSink: true)
             detach(key.subject, peer: peer)
         }
+        // B9 W2: nothing more is coming to it, and what it acked is asked afresh.
+        followerChunks.forget(peer: peer)
     }
 
     private func outboxSent(_ key: OutboxKey, generation: UInt64, bytes: Int) {
@@ -2957,6 +3008,8 @@ actor HydrangeaNodeLanes {
         guard let stream = served.removeValue(forKey: subject) else { return }
         stream.watch?.cancel()
         stream.flush?.cancel()
+        // B9 W2: what it claimed or had in flight to any device is not coming.
+        followerChunks.forget(lane: subject)
         if case .projectRoot(let namespace, _) = subject {
             // Nobody streams this root any more: its implicit holds go back now.
             Task { [weak self] in await self?.releaseImplicitLocks(namespace) }
@@ -3157,6 +3210,9 @@ actor HydrangeaNodeLanes {
         await collectSetDownStaged()
         await collectMirrors(desired)
         let connected = desired.isEmpty ? [] : await environment.connectedPeerIDs()
+        // B9 W2: why new mirrors wait this pass (disk, strain); a volume is probed once in
+        // `volumeProbeLifetime`, and each mirror started is taken off it until the next probe.
+        var mirrorPause = MirrorPauseCheck()
         // Session lanes attach first: an owner gives a peer's cold attaches their first-reset
         // slots in the order they come, and a standby's lane should not queue behind every root.
         // Mirrors (B9) attach last.
@@ -3165,11 +3221,29 @@ actor HydrangeaNodeLanes {
             return one != other ? one < other : Self.describe($0) < Self.describe($1)
         }) {
             let wanted = desired[subject]!
+            var opened = false
             if followed[subject] == nil {
+                // B9 W2: no new mirror while its volume is low or this host is strained.
+                if wanted.role == .mirror, case .session(let id) = subject,
+                    await mirrorStartPaused(
+                        await mirrorDirectories(project: wanted.projectUUID, session: id).tree,
+                        &mirrorPause)
+                {
+                    continue
+                }
                 // A lane moving here on the next pass (`rekeySharedLanes`) is not opened afresh.
                 guard !moveTargets.contains(subject), await open(subject, wanted) else { continue }
+                opened = true
             }
             guard var follow = followed[subject], !follow.frozen, !follow.promoted else { continue }
+            // B9 W2: nor the first reset of one kept from before (it holds no cursor yet); one
+            // under way, or with a cursor, carries on, and one just let in is not asked twice.
+            if !opened, follow.role == .mirror, wanted.role == .mirror, !follow.attached,
+                follow.replica.cursor == nil,
+                await mirrorStartPaused(follow.replica.treeRoot, &mirrorPause)
+            {
+                continue
+            }
             if follow.laneGroup != wanted.laneGroup || follow.elected != wanted.elected {
                 followed[subject]?.laneGroup = wanted.laneGroup
                 followed[subject]?.elected = wanted.elected
@@ -3214,6 +3288,9 @@ actor HydrangeaNodeLanes {
             await attachWorktreeIfDue(subject)
             stageNative(subject)
         }
+        await noteMirrorPause(mirrorPause)
+        // B9 W2: a lane whose wait for chunks another lane carries ran out asks for them itself.
+        await resumeAwaitingLanes(landed: [])
     }
 
     /// B9 W0: why `open` last returned false per subject, so each condition logs once and again
@@ -3302,6 +3379,13 @@ actor HydrangeaNodeLanes {
         }
         if dropsCursor, replica.cursor != nil { replica.dropCursor() }
         replica.setOwnerGeneration(wanted.ownerGeneration)
+        // B9 W2: a reference waits on the node's clock; a fresh mirror's lane (no base of its own)
+        // declares the commit this host's checkout holds for the session's branch.
+        replica.now = environment.clock.now
+        var localBase: String?
+        if wanted.role == .mirror, case .session = subject, replica.localBase == nil {
+            localBase = await localBranchCommit(wanted.branch, repo: wanted.repo)
+        }
         guard followed[subject] == nil else { return false }
         cannotFollowLogged[subject] = nil
         followed[subject] = Followed(
@@ -3311,6 +3395,7 @@ actor HydrangeaNodeLanes {
             writeBackSession: wanted.writeBackSession)
         followed[subject]?.laneGroup = wanted.laneGroup
         followed[subject]?.elected = wanted.elected
+        followed[subject]?.localBase = localBase
         if wanted.role == .mirror { stats.mirrorsFollowed += 1 }
         if let staged {
             followed[subject]?.staging = staged.staging
@@ -3332,10 +3417,21 @@ actor HydrangeaNodeLanes {
         {
             transcript = LaneTranscriptCursor(afterSeq: held.seq, revertEpoch: held.epoch)
         }
+        // B9 W2: what a standby's or a mirror's lane holds already seeds the reset its attach
+        // begins, and such a lane, or a root lane, takes a chunk another lane carries from the
+        // shared cache.
+        let declares = Self.declaresLocalTree(subject, follow.role)
+        let takesRefs = Self.takesChunkRefs(subject, follow.role)
+        let localBase = declares ? follow.replica.localBase ?? follow.localBase : nil
+        follow.replica.takesChunkRefs = takesRefs
+        // The base it declares is the one its own git fills a first reset from.
+        follow.replica.seedBase = localBase
         let request = LaneFollowRequest(
             subject: subject, role: follow.role, ownerGeneration: follow.ownerGeneration,
             cursor: follow.replica.cursor, transcript: transcript,
-            wantsCheckpoints: follow.role == .standby)
+            wantsCheckpoints: follow.role == .standby,
+            localTreeID: declares ? follow.replica.localTreeID : nil, localBase: localBase,
+            chunkRefs: takesRefs)
         let sent = await environment.sendFollow(request, follow.owner)
         guard followed[subject] != nil else { return }
         followed[subject]?.attached = sent
@@ -3345,6 +3441,38 @@ actor HydrangeaNodeLanes {
             followed[subject]?.lastFrameAt = environment.clock.now()
             stats.attaches += 1
         }
+    }
+
+    /// B9 W2: whether `subject`'s lane declares what it holds on attach (`localTreeID`,
+    /// `localBase`): a session lane followed as standby or mirror.
+    private static func declaresLocalTree(_ subject: LaneSubject, _ role: LaneFollowRole) -> Bool {
+        guard case .session = subject else { return false }
+        return role == .standby || role == .mirror
+    }
+
+    /// B9 W2: whether `subject`'s lane takes chunk references (`LaneFollowRequest.chunkRefs`): a
+    /// session lane followed as standby or mirror, or a root lane. Never a lease's lanes, either
+    /// way: a lane waiting on a reference drains outside a frame (`resumeAwaitingLanes`, a
+    /// keepalive), which skips the write-back flush, baseline and stamp hold a lease frame runs.
+    static func takesChunkRefs(_ subject: LaneSubject, _ role: LaneFollowRole) -> Bool {
+        switch subject {
+        case .session: return role == .standby || role == .mirror
+        case .projectRoot: return true
+        case .lease: return false
+        }
+    }
+
+    /// B9 W2: the commit this host's checkout holds for a session's branch (phase 1 fast-forwards
+    /// the owner's refs there), which a lane with no base of its own declares.
+    private func localBranchCommit(_ branch: String?, repo: String?) async -> String? {
+        guard let branch, !branch.isEmpty, let repo,
+            let result = try? await worktrees.git.run(
+                ["rev-parse", "--verify", "-q", "refs/heads/\(branch)^{commit}"], in: repo,
+                timeout: 30),
+            result.ok
+        else { return nil }
+        let sha = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return sha.isEmpty ? nil : sha
     }
 
     /// A frame from `peer`. Ignored unless it is the owner this host follows the subject from.
@@ -3434,14 +3562,135 @@ actor HydrangeaNodeLanes {
         else { return }
         let applyTask = HydrangeaActiveTasks.shared.begin(
             "lane-apply \(Self.outboxLaneLabel(frame.subject))")
-        let receipt = follow.replica.receive(frame, sealer: sealer) { accepted in
+        let ready: (LaneAcceptedCheckpoint) -> Bool = { accepted in
             guard streaming, let wanted = accepted.transcriptSeq else { return true }
             return heldNow >= wanted
         }
+        let listedOnlyBefore = follow.replica.seededListingOnly
+        var receipt = follow.replica.receive(frame, sealer: sealer, ready: ready)
         HydrangeaActiveTasks.shared.end(applyTask)
-        if case .session = frame.subject, !leaseProvisional.isEmpty {
+        settleWrites(frame.subject, follow, receipt)
+        var landed = receipt.landedChunks
+        while let request = receipt.localSeed {
+            // B9 W2: the reset lacks what this host's own git may hold at the base it declared:
+            // that fills first, and the owner is asked for the rest.
+            guard let seeded = await seedFromLocalGit(
+                frame.subject, follow, request, key: sealer.key, ready: ready)
+            else { return }
+            receipt = seeded
+            landed.formUnion(seeded.landedChunks)
+        }
+        receipt.landedChunks = landed
+        if follow.replica.seededListingOnly > listedOnlyBefore {
+            stats.seededListingOnly += follow.replica.seededListingOnly - listedOnlyBefore
+            let now = environment.clock.now()
+            if allowLaneLog("seeded|\(Self.describe(frame.subject))", now: now) {
+                logLaneLine(
+                    "lanes: \(Self.describe(frame.subject)) reset from the tree it holds; "
+                        + "no listing travelled")
+            }
+        }
+        // B9 W2: chunks this frame landed in the shared cache may be what other lanes wait for.
+        if !receipt.landedChunks.isEmpty {
+            await resumeAwaitingLanes(landed: receipt.landedChunks, except: frame.subject)
+        }
+        await settleReceipt(receipt, frame: frame, follow: follow, sealer: sealer, from: peer)
+    }
+
+    /// B9 W2: lanes waiting on chunks another lane carries (`LaneReplica.resume`) drain again once
+    /// `landed` brings some, or their wait ran out (`landed` empty: the tick's sweep); each
+    /// receipt is settled as a frame's would be, and what a git fill it asked for lands wakes the
+    /// others in turn. A lease's lanes never wait so (`takesChunkRefs`), and are never drained
+    /// outside a frame.
+    private func resumeAwaitingLanes(landed: Set<String>, except: LaneSubject? = nil) async {
+        var filled = Set<String>()
+        for subject in followed.keys.sorted(by: { Self.describe($0) < Self.describe($1) })
+        where subject != except {
+            guard let follow = followed[subject], !follow.frozen,
+                Self.takesChunkRefs(subject, follow.role), follow.replica.isAwaitingChunks,
+                var receipt = follow.replica.resume(landed: landed, ready: { _ in false })
+            else { continue }
+            settleWrites(subject, follow, receipt)
+            var abandoned = false
+            while let request = receipt.localSeed {
+                guard let seeded = await seedFromLocalGit(
+                    subject, follow, request, key: follow.sealer.key, ready: { _ in false })
+                else {
+                    abandoned = true
+                    break
+                }
+                receipt = seeded
+                filled.formUnion(seeded.landedChunks)
+            }
+            if abandoned { continue }
+            await settleReceipt(
+                receipt, frame: LaneFrame(subject: subject, epoch: 0, frameSeq: 0), follow: follow,
+                sealer: follow.sealer, from: follow.owner)
+        }
+        if !filled.isEmpty { await resumeAwaitingLanes(landed: filled) }
+    }
+
+    /// What an apply wrote, settled right after it, before anything else may run: guest-write
+    /// preservation (C5) for a session lane's tree while a write-back lane of it waits.
+    private func settleWrites(_ subject: LaneSubject, _ follow: Followed, _ receipt: LaneReceipt) {
+        if case .session = subject, !leaseProvisional.isEmpty {
             settleGuestWritePreservation(follow.replica.treeRoot, touched: receipt.touched)
         }
+    }
+
+    /// B9 W2: fills a reset's chunks from this host's own checkout of the project at the base the
+    /// request names (`LaneGitSeeder`, a batch at a time), then ends the seed, which drains the
+    /// reset: the receipt to settle in place of the frame's. Nil when the lane changed meanwhile:
+    /// the fill is given up (`LaneReplica.cancelLocalSeed`), so the reset never waits on it, and
+    /// the cursor replays.
+    private func seedFromLocalGit(
+        _ subject: LaneSubject, _ follow: Followed, _ request: LaneLocalSeedRequest,
+        key: HydrangeaLaneKey, ready: ((LaneAcceptedCheckpoint) -> Bool)?
+    ) async -> LaneReceipt? {
+        let task = HydrangeaActiveTasks.shared.begin("lane-git-seed \(Self.outboxLaneLabel(subject))")
+        defer { HydrangeaActiveTasks.shared.end(task) }
+        var filled = (chunks: 0, bytes: 0)
+        if let repo = follow.repo {
+            let blobs = await LaneGitSeeder.blobs(for: request, repo: repo, git: worktrees.git)
+            for (index, batch) in LaneGitSeeder.batches(blobs).enumerated() {
+                let file = LaneGitSeeder.batchFile(
+                    in: follow.replica.stateRoot, token: request.token, index: index)
+                defer { try? FileManager.default.removeItem(at: file) }
+                guard await LaneGitSeeder.export(batch, repo: repo, to: file, git: worktrees.git),
+                    followed[subject]?.replica === follow.replica
+                else { break }
+                let got = follow.replica.ingestLocalSeed(file, blobs: batch, key: key)
+                filled.chunks += got.chunks
+                filled.bytes += got.bytes
+            }
+        }
+        guard let current = followed[subject], current.replica === follow.replica, !current.frozen
+        else {
+            follow.replica.cancelLocalSeed(request)
+            return nil
+        }
+        if filled.chunks > 0 {
+            stats.seededFromGit += 1
+            stats.chunksSeeded += filled.chunks
+            stats.bytesSeeded += filled.bytes
+        }
+        // Ended before anything else may run, and what its drain wrote settled at once.
+        let receipt = follow.replica.finishLocalSeed(request, ready: ready)
+        settleWrites(subject, follow, receipt)
+        await environment.log(
+            "lanes: \(Self.describe(subject)) filled \(filled.chunks) chunks (\(filled.bytes) bytes) "
+                + "of its reset from this host's git at \(String(request.base.prefix(12))); "
+                + "the owner sends the rest")
+        return receipt
+    }
+
+    /// What a lane's receipt (a frame's, or a drain outside one) asks of the node: logs, echoes,
+    /// the ack, a re-attach, the worktree's HEAD. Its writes were settled right after the apply
+    /// (`settleWrites`).
+    private func settleReceipt(
+        _ receipt: LaneReceipt, frame: LaneFrame, follow: Followed, sealer: LaneSealer,
+        from peer: String
+    ) async {
         if let reason = receipt.ended {
             followed[frame.subject]?.attached = false
             followed[frame.subject]?.endedAt = environment.clock.now()
@@ -3508,6 +3757,12 @@ actor HydrangeaNodeLanes {
             if receipt.resetRequired, case .lease = frame.subject {
                 // A write-back reset is adopted against a fresh baseline: the next pass takes it
                 // once the grantor has caught up, then attaches.
+                followed[frame.subject]?.attached = false
+                return
+            }
+            if receipt.resetRequired, follow.role == .mirror {
+                // B9 W2: a mirror with no cursor starts over like a new one: the next pass
+                // attaches it, under the disk and strain pause (`mirrorStartPaused`).
                 followed[frame.subject]?.attached = false
                 return
             }
@@ -4050,6 +4305,7 @@ actor HydrangeaNodeLanes {
                 subject: subject, writerDeviceID: local, ownerGeneration: ownerGeneration,
                 sealer: old.sealer, capturer: old.capturer, log: old.log),
             path: path, pending: nil, lastScan: now, lastValidated: now)
+        served[subject]?.publisher.sharedChunks = followerChunks
         startWatch(subject, path: path)
         if let native = retired.native, retired.from != sessionID,
             let made = produce(subject, { publisher, admit, now in
@@ -4474,6 +4730,8 @@ actor HydrangeaNodeLanes {
                     ? LaneReplicaOptions(journal: true)
                     : LaneReplicaOptions(journal: true, parkRoot: stagedParkRoot(to)))
         moved.replica.setOwnerGeneration(wanted.ownerGeneration)
+        // B9 W2: its references wait on the node's clock, as every lane's do.
+        moved.replica.now = environment.clock.now
         moved.ownerGeneration = wanted.ownerGeneration
         moved.branch = wanted.branch ?? follow.branch
         moved.laneGroup = wanted.laneGroup
@@ -4708,6 +4966,8 @@ actor HydrangeaNodeLanes {
         plannedMirrorMembers.removeAll()
         mirrorSwitch = nil
         unwantedMirrors.removeAll()
+        mirrorPauseLogged = nil
+        volumeProbes.removeAll()
     }
 
     /// Owner: why `peer` may not follow `sessionID`'s worktree lane as a mirror, or nil when it
@@ -5253,6 +5513,141 @@ actor HydrangeaNodeLanes {
         loggedMirrorEnds[subject] = nil
         mirrorRetryAt[subject] = nil
         if let group = followed[subject]?.laneGroup { mirrorOverloads[group] = nil }
+    }
+
+    // MARK: - Mirror disk and strain pause (B9 W2)
+
+    /// No new mirror under max(10 GiB, 5 %) free on the volume holding the worktree base (B9
+    /// §3.6), well above the standby election's strain rule (`HostDiskProbe`, max(2 GiB, 1 %)):
+    /// mirrors give way long before the host is strained.
+    static let mirrorDiskFloor: Int64 = 10 * 1024 * 1024 * 1024
+    static let mirrorDiskFloorPercent: Int64 = 5
+    /// What one mirror's start is taken to write until its volume is probed again: a session's
+    /// tree (about 90 MiB in §3.6's measure) and a git fill's batch file (32 MiB). The shared
+    /// chunk cache (≤ 1 GiB) is the floor's to cover.
+    static let mirrorStartEstimate: Int64 = 128 * 1024 * 1024
+    /// How long a volume's probe stands: reading a Mac's volume for important use is not free,
+    /// and a mirror waiting for space asks every pass.
+    static let volumeProbeLifetime: TimeInterval = 30
+
+    /// One directory's probe: the capacity read and when, and the mirrors started against it
+    /// since, each taken off its free space at `mirrorStartEstimate`.
+    private struct VolumeProbe {
+        var free: Int64?
+        var total: Int64?
+        var at: Date
+        var started = 0
+    }
+
+    /// The probes of the last `volumeProbeLifetime`, by the directory probed.
+    private var volumeProbes: [String: VolumeProbe] = [:]
+
+    /// What one follow pass found of the pause: this host's strains (read once), and the first
+    /// reason a new mirror waited: the state it names (`key`, no figures) and its log line.
+    private struct MirrorPauseCheck {
+        var strains: [HydrangeaHostStrain]?
+        var reason: (key: String, line: String)?
+        var checked = false
+    }
+
+    /// The state last logged (`lanes: new mirrors wait: …`); nil once new mirrors may start.
+    private var mirrorPauseLogged: String?
+
+    /// Whether a new mirror with its tree at `tree` waits (B9 §3.6): this host shows a strain the
+    /// standby election counts (Low Power Mode, serious or critical heat, a critically low data
+    /// disk), or the volume holding the tree has under `mirrorDiskFloor` free once the mirrors
+    /// started since it was probed are taken off. One that may start is taken off in turn. A
+    /// mirror already followed carries on, its tree kept.
+    private func mirrorStartPaused(_ tree: URL, _ check: inout MirrorPauseCheck) async -> Bool {
+        check.checked = true
+        if check.strains == nil {
+            check.strains = await environment.hostStrains().filter {
+                HydrangeaHostStrain.known.contains($0)
+            }
+        }
+        var reason: (key: String, line: String)?
+        if let strains = check.strains, !strains.isEmpty {
+            let named = Set(strains).map(\.rawValue).sorted().joined(separator: ", ")
+            reason = ("strain (\(named))", "strain (\(named))")
+        } else {
+            let volume = tree.deletingLastPathComponent().standardizedFileURL.path
+            let now = environment.clock.now()
+            var probe: VolumeProbe
+            if let known = volumeProbes[volume], known.at <= now,
+                now.timeIntervalSince(known.at) < Self.volumeProbeLifetime
+            {
+                probe = known
+            } else {
+                let capacity = environment.volumeCapacity(volume)
+                probe = VolumeProbe(free: capacity.free, total: capacity.total, at: now)
+            }
+            let free = probe.free.map { $0 - Int64(probe.started) * Self.mirrorStartEstimate }
+            if let line = Self.volumeStrain((free, probe.total), path: volume) {
+                reason = ("disk (\(volume))", line)
+            } else {
+                probe.started += 1
+            }
+            volumeProbes[volume] = probe
+        }
+        guard let reason else { return false }
+        if check.reason == nil { check.reason = reason }
+        stats.mirrorStartsPaused += 1
+        return true
+    }
+
+    /// Logs the pause once per change of state: `lanes: new mirrors wait: <reason>` (with the
+    /// figures then), then `lanes: new mirrors may start again`. A pass that started no mirror
+    /// changes nothing. Probes past their lifetime go.
+    private func noteMirrorPause(_ check: MirrorPauseCheck) async {
+        let now = environment.clock.now()
+        volumeProbes = volumeProbes.filter {
+            $0.value.at <= now && now.timeIntervalSince($0.value.at) < Self.volumeProbeLifetime
+        }
+        guard check.checked, check.reason?.key != mirrorPauseLogged else { return }
+        mirrorPauseLogged = check.reason?.key
+        await logAfterQueued(
+            check.reason.map { "lanes: new mirrors wait: \($0.line)" }
+                ?? "lanes: new mirrors may start again")
+    }
+
+    /// Why the volume holding `path` takes no new mirror with `capacity` free (`mirrorDiskFloor`),
+    /// or nil. Capacity it cannot read is no strain: missing information must not stop mirrors.
+    static func volumeStrain(_ capacity: (free: Int64?, total: Int64?), path: String) -> String? {
+        guard let free = capacity.free else { return nil }
+        var floor = mirrorDiskFloor
+        if let total = capacity.total, total > 0 {
+            floor = max(floor, total / 100 * mirrorDiskFloorPercent)
+        }
+        guard free < floor else { return nil }
+        return "disk (\(path): \(gibibytes(free)) free, under \(gibibytes(floor)))"
+    }
+
+    private static func gibibytes(_ bytes: Int64) -> String {
+        String(format: "%.2f GiB", Double(bytes) / Double(1 << 30))
+    }
+
+    /// The free and total bytes of the volume holding `path`, or its nearest existing ancestor (a
+    /// mirror's tree may not exist yet), read as `HostDiskProbe.capacity` reads them: on a Mac,
+    /// what is available for important use, purgeable space included.
+    static func volumeCapacity(_ path: String) -> (free: Int64?, total: Int64?) {
+        var probe = URL(fileURLWithPath: path)
+        while !FileManager.default.fileExists(atPath: probe.path), probe.pathComponents.count > 1 {
+            probe = probe.deletingLastPathComponent()
+        }
+        #if canImport(Darwin)
+        guard let values = try? probe.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey,
+        ]) else { return (nil, nil) }
+        return (
+            values.volumeAvailableCapacityForImportantUsage,
+            values.volumeTotalCapacity.map(Int64.init))
+        #else
+        guard let attributes = try? FileManager.default.attributesOfFileSystem(forPath: probe.path)
+        else { return (nil, nil) }
+        return (
+            (attributes[.systemFreeSize] as? NSNumber)?.int64Value,
+            (attributes[.systemSize] as? NSNumber)?.int64Value)
+        #endif
     }
 
     /// The order a follow pass attaches in: session and lease lanes (0), then root and

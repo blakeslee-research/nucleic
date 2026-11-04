@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 import HydrangeaProjectionStore
 import HydrangeaProtocol
 import NucleicProjection
@@ -802,7 +803,10 @@ extension AppStore {
 
     /// The projection's rows grouped for the pool reads (see `SidebarPoolIndex`).
     func sidebarPoolIndex() -> SidebarPoolIndex {
-        SidebarPoolIndex(
+        // Memory attribution (footprint-peak line): the index groups every session row.
+        let indexTask = HydrangeaActiveTasks.shared.begin("sidebar-index")
+        defer { HydrangeaActiveTasks.shared.end(indexTask) }
+        return SidebarPoolIndex(
             rows: projection.sessionRows, localHostID: projectionLocalHostID,
             localProject: {
                 self.localProjectID(

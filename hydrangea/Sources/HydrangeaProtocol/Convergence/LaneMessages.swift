@@ -131,11 +131,24 @@ public struct LaneFollowRequest: Codable, Sendable, Equatable {
     public let wantsCheckpoints: Bool
     /// Detaches.
     public let stop: Bool
+    /// B9 W2, the seeded first reset (hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md §3.6):
+    /// the tree the follower already holds for the lane (its replica's `LaneEntry.treeID`), never
+    /// an empty one. An owner whose listing has this ID resets it without the listing
+    /// (`LaneResetSeed.tree`); an older owner ignores it.
+    public let localTreeID: String?
+    /// B9 W2: the commit the follower's tree sits on, or that its own checkout of the project
+    /// holds for the session's branch. An owner on the same base marks the reset
+    /// `LaneResetSeed.base`, and the follower fills what it can from its own git before it asks.
+    public let localBase: String?
+    /// B9 W2: the follower takes a chunk another of its lanes carries from its shared chunk cache
+    /// (`LaneBatch.chunkRefs`), so the owner may send a reference in place of the bytes.
+    public let chunkRefs: Bool
 
     public init(
         subject: LaneSubject, role: LaneFollowRole = .follower, ownerGeneration: UInt64? = nil,
         cursor: LaneCursor? = nil, transcript: LaneTranscriptCursor? = nil,
-        wantsCheckpoints: Bool = false, stop: Bool = false
+        wantsCheckpoints: Bool = false, stop: Bool = false, localTreeID: String? = nil,
+        localBase: String? = nil, chunkRefs: Bool = false
     ) {
         self.subject = subject
         self.role = role
@@ -144,10 +157,14 @@ public struct LaneFollowRequest: Codable, Sendable, Equatable {
         self.transcript = transcript
         self.wantsCheckpoints = wantsCheckpoints
         self.stop = stop
+        self.localTreeID = localTreeID
+        self.localBase = localBase
+        self.chunkRefs = chunkRefs
     }
 
     private enum CodingKeys: String, CodingKey {
         case subject, role, ownerGeneration, cursor, transcript, wantsCheckpoints, stop
+        case localTreeID, localBase, chunkRefs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -159,6 +176,9 @@ public struct LaneFollowRequest: Codable, Sendable, Equatable {
         transcript = try c.decodeIfPresent(LaneTranscriptCursor.self, forKey: .transcript)
         wantsCheckpoints = try c.decodeIfPresent(Bool.self, forKey: .wantsCheckpoints) ?? false
         stop = try c.decodeIfPresent(Bool.self, forKey: .stop) ?? false
+        localTreeID = try c.decodeIfPresent(String.self, forKey: .localTreeID)
+        localBase = try c.decodeIfPresent(String.self, forKey: .localBase)
+        chunkRefs = try c.decodeIfPresent(Bool.self, forKey: .chunkRefs) ?? false
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -170,6 +190,9 @@ public struct LaneFollowRequest: Codable, Sendable, Equatable {
         try c.encodeIfPresent(transcript, forKey: .transcript)
         if wantsCheckpoints { try c.encode(true, forKey: .wantsCheckpoints) }
         if stop { try c.encode(true, forKey: .stop) }
+        try c.encodeIfPresent(localTreeID, forKey: .localTreeID)
+        try c.encodeIfPresent(localBase, forKey: .localBase)
+        if chunkRefs { try c.encode(true, forKey: .chunkRefs) }
     }
 }
 
@@ -234,21 +257,57 @@ public struct LaneReset: Codable, Sendable, Hashable {
     public let opSeq: UInt64
     /// The commit the snapshot's worktree sits on.
     public let base: String?
+    /// B9 W2: what of the listing the follower declared it holds already (`LaneResetSeed`); nil
+    /// for a full reset. Sent only to a follower that declared a tree or base.
+    public let seed: LaneResetSeed?
 
-    public init(manifestID: String, writerDeviceID: String, opSeq: UInt64, base: String? = nil) {
+    public init(
+        manifestID: String, writerDeviceID: String, opSeq: UInt64, base: String? = nil,
+        seed: LaneResetSeed? = nil
+    ) {
         self.manifestID = manifestID
         self.writerDeviceID = writerDeviceID
         self.opSeq = opSeq
         self.base = base
+        self.seed = seed
     }
 
-    private enum CodingKeys: String, CodingKey { case manifestID, writerDeviceID, opSeq, base }
+    private enum CodingKeys: String, CodingKey { case manifestID, writerDeviceID, opSeq, base, seed }
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         try c.encode(manifestID, forKey: .manifestID)
         try c.encode(writerDeviceID, forKey: .writerDeviceID)
         try c.encode(opSeq, forKey: .opSeq)
         try c.encodeIfPresent(base, forKey: .base)
+        try c.encodeIfPresent(seed, forKey: .seed)
+    }
+}
+
+/// How a reset is seeded from what the follower declared it holds (B9 W2,
+/// `LaneFollowRequest.localTreeID` and `localBase`). Raw string: an unknown value decodes as
+/// itself and means a full reset (`effective` is nil); a listing that does not verify is refused
+/// whatever the value says.
+public struct LaneResetSeed: RawRepresentable, Codable, Sendable, Hashable {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+
+    /// The listing's tree is the one the follower declared: no entries travel (one empty last
+    /// part), and the follower takes its own tree as the listing once its ID is `manifestID`.
+    public static let tree = LaneResetSeed(rawValue: "tree")
+    /// The listing sits on the base the follower declared: it travels whole, and the follower
+    /// fills the chunks of files its own git holds at that commit before it asks for the rest.
+    public static let base = LaneResetSeed(rawValue: "base")
+
+    public static let known: Set<LaneResetSeed> = [.tree, .base]
+    public var effective: LaneResetSeed? { Self.known.contains(self) ? self : nil }
+
+    public init(from decoder: any Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
     }
 }
 

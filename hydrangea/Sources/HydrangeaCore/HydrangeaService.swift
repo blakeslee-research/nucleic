@@ -556,10 +556,55 @@ public final class HydrangeaService {
     ///
     /// nil means the strict read *failed* — genuinely unknown usage, which the budget treats as the
     /// honest unknown it is. It never means "nothing stored".
+    ///
+    /// At install this must not walk the store: the durability install runs before the node
+    /// starts, and a walk of a large replica store (519,571 files, 26 s on canary 1030) held the
+    /// mesh service back by 45 s. The store answers from the usage account the last run persisted
+    /// when the directories still match it, and re-measures strictly in the background; this
+    /// service asks to hear when that lands (``bindUsageVerification()``) and evaluates the
+    /// budget again from the measured figures.
     private func currentUsage() async -> (total: UInt64, counted: UInt64)? {
         if let usageProvider { return await usageProvider() }
+        await bindUsageVerification()
         guard let usage = try? await strictCombinedUsage() else { return nil }
         return (total: usage.bytesTotal, counted: await bytesCountedAgainstCap(from: usage))
+    }
+
+    private var usageVerificationBound = false
+    /// Sibling stores (the trace root's) whose usage accounts this service also flushes.
+    private var auxiliaryUsageStores: [HydrangeaShardStore] = []
+
+    /// Once, before the first measure: the store re-measures a restored account in the
+    /// background, after a delay and yielding between directories, and calls back here when its
+    /// account leaves the restored state, however it does. Registered ahead of the first read
+    /// because that read is what restores.
+    private func bindUsageVerification() async {
+        guard !usageVerificationBound else { return }
+        usageVerificationBound = true
+        await store.setUsageVerificationHandler { [weak self] in
+            await self?.reevaluateBudget()
+        }
+    }
+
+    /// The same for a sibling store whose bytes count against this service's cap (see
+    /// ``setAuxiliaryUsage(_:)``): it restores its own accounts, and the budget has to be
+    /// evaluated again when they are measured, or dropped, there too. Call it before the
+    /// sibling's first read, next to ``setAuxiliaryUsage(_:)``.
+    public func bindAuxiliaryUsageVerification(of sibling: HydrangeaShardStore) async {
+        auxiliaryUsageStores.append(sibling)
+        await sibling.setUsageVerificationHandler { [weak self] in
+            await self?.reevaluateBudget()
+        }
+    }
+
+    /// Writes the usage accounts that have moved since they were last written — this service's
+    /// store and every bound sibling's — so a quit inside the persistence debounce does not leave
+    /// the next launch with a stale file or none. For the app's termination path
+    /// (`NSApplication.willTerminateNotification`); an account that is still only restored is
+    /// not written, and a launch that finds no file walks.
+    public func flushUsageAccounts() async {
+        await store.flushUsageAccounts()
+        for sibling in auxiliaryUsageStores { await sibling.flushUsageAccounts() }
     }
 
     /// Registers the bytes a sibling store holds, to be counted with this store's against the one

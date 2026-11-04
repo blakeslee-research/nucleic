@@ -23,12 +23,28 @@ public struct LanePublisherStats: Sendable, Equatable {
     /// `resets` by the role of the follower reset (B9): a mirror's reset restarts nothing on the
     /// owner, so the native tail goes out again only after `nativeTailResets`.
     public var resetsByRole: [LaneFollowRole: Int] = [:]
+    /// B9 W2, the seeded first reset: resets whose first part went out without a listing, the
+    /// follower having declared the owner's tree (`LaneResetSeed.tree`), and full listings marked
+    /// `LaneResetSeed.base`, the follower having declared the owner's base (it fills from its git).
+    public var seededListingOnly = 0
+    public var seededFromGit = 0
+    /// B9 W2: listing-only resets of a follower that holds the native file (a standby, a lease
+    /// holder) whose attach brought a cursor of this epoch past the last native op: its native
+    /// copy is the owner's, so the native tail goes on rather than start over.
+    public var nativeTailKept = 0
+    /// B9 W2, cross-lane dedupe: chunks sent as a reference (`LaneBatch.chunkRefs`, `ackedRefs`)
+    /// because another lane to the same device carries them or it acked them lately, and their
+    /// bytes (exact from the ring, else an even share of the owning entry's size).
+    public var chunksDeduped = 0
+    public var bytesDeduped = 0
 
     public init() {}
 
     /// Resets of a follower that holds the native file (every role but `.mirror`): each starts
-    /// the session's native tail over.
-    public var nativeTailResets: Int { resets - resetsByRole[.mirror, default: 0] }
+    /// the session's native tail over, but for a listing-only one that kept it (`nativeTailKept`).
+    public var nativeTailResets: Int {
+        resets - resetsByRole[.mirror, default: 0] - nativeTailKept
+    }
 }
 
 /// A bounded "sent, not evicted" set of chunk IDs for one follower: the owner sends only chunks
@@ -57,6 +73,299 @@ struct LaneChunkLedger: Sendable {
     }
 }
 
+/// What each follower device holds, or is about to, of this owner's chunks across every lane it
+/// follows here (B9 W2): a device keeps one chunk cache for all its lanes, so a chunk one lane is
+/// already carrying to it, or that it acked lately, needs no second copy from another lane. One per
+/// owner node, shared by its publishers (`LanePublisher.sharedChunks`): a lane asks it before it
+/// sends a chunk's bytes, and sends a reference instead (`LaneBatch.chunkRefs`, `ackedRefs`).
+///
+/// A chunk's holder is the lane that claimed it: queued for the device (a chunk the device named
+/// missing), then in flight (in a frame produced for it), then acked (the device acked that frame,
+/// so the chunk went into its cache). What a lane claimed or has in flight goes when its stream to
+/// the device starts over or ends; acks stay, up to `ackedCapacity` per device, oldest first out.
+///
+/// Standby before mirrors (B9 §3.6): a mirror sends under its own ceilings and first-reset slots,
+/// so a chunk a mirror has only queued holds back no lane of another role. A standby, lease or root
+/// lane asking for it takes the claim and sends the bytes; one a mirror has in flight, or that
+/// the device acked, is referenced whoever asks.
+public final class LaneFollowerChunks: @unchecked Sendable {
+    /// Acked chunks kept per device.
+    public static let ackedCapacity = 65_536
+    /// Chunk IDs one lane's frames in flight to a device may name; past it the oldest frames are
+    /// forgotten (a hint lost, never a chunk), as `LanePublisher.ChunksInFlight` bounds its own.
+    public static let inFlightCapacity = LanePublisher.maxQueuedMissingChunks
+    /// How long after a device acked a chunk another lane still takes its ask for it as one that
+    /// crossed the ack (and references the chunk) rather than a chunk the cache lost (and sends it).
+    public static let recentAckWindow: TimeInterval = 30
+
+    public enum State: Sendable, Equatable {
+        case claimed
+        case inFlight(frameSeq: UInt64)
+        case acked(at: Date)
+    }
+
+    public struct Holder: Sendable, Equatable {
+        public var lane: LaneSubject
+        /// The role the lane is followed in on the device: a mirror's claim gives way.
+        public var role: LaneFollowRole
+        public var state: State
+    }
+
+    /// How a lane refers to a chunk another lane carries, rather than send its bytes.
+    public enum Reference: Sendable, Equatable {
+        /// Another lane queued it or has it in flight: the follower waits for it to land
+        /// (`LaneBatch.chunkRefs`).
+        case carried
+        /// The device acked it lately: the follower takes it from its cache, or asks for it at
+        /// once when its cache lost it (`LaneBatch.ackedRefs`).
+        case acked
+    }
+
+    private struct Device {
+        var holders: [String: Holder] = [:]
+        /// Per lane, the chunks it claimed or has in flight.
+        var held: [LaneSubject: Set<String>] = [:]
+        /// Per lane, its frames in flight to the device and the chunks each carries, oldest first,
+        /// and how many chunk IDs those frames name (at most `inFlightCapacity`).
+        var frames: [LaneSubject: [(frameSeq: UInt64, ids: [String])]] = [:]
+        var framedIDs: [LaneSubject: Int] = [:]
+        /// Chunks as they were acked, oldest first (some since claimed again), for the bound.
+        var ackedOrder: [String] = []
+        var ackedHead = 0
+        var ackedCount = 0
+    }
+
+    private let lock = NSLock()
+    private var devices: [String: Device] = [:]
+
+    public init() {}
+
+    /// Who holds `id` for `peer`, if anyone.
+    public func holder(_ id: String, peer: String) -> Holder? {
+        lock.withLock { devices[peer]?.holders[id] }
+    }
+
+    /// How `lane`, followed in `role` on `peer`, refers to `id` rather than send it; nil: it sends
+    /// the bytes. Another lane has it in a frame not yet acked, or queued it (a mirror's queue
+    /// holds back only another mirror), or `peer` acked it within `recentAckWindow` of `now`.
+    public func reference(
+        _ id: String, peer: String, lane: LaneSubject, role: LaneFollowRole, now: Date
+    ) -> Reference? {
+        lock.withLock {
+            Self.reference(devices[peer]?.holders[id], lane: lane, role: role, now: now)
+        }
+    }
+
+    /// Whether `lane` refers to `id` rather than send it (`reference`).
+    public func carriedElsewhere(
+        _ id: String, peer: String, lane: LaneSubject, role: LaneFollowRole, now: Date
+    ) -> Bool {
+        reference(id, peer: peer, lane: lane, role: role, now: now) != nil
+    }
+
+    /// `lane` queued `id` for `peer`: it holds it from now on, unless it refers to it instead
+    /// (`reference`) and `force` is not set (a chunk asked for again after a reference). True when
+    /// `lane` holds it.
+    @discardableResult
+    public func claim(
+        _ id: String, peer: String, lane: LaneSubject, role: LaneFollowRole, now: Date,
+        force: Bool = false
+    ) -> Bool {
+        lock.withLock {
+            var device = devices[peer] ?? Device()
+            defer { devices[peer] = device }
+            if !force, Self.reference(device.holders[id], lane: lane, role: role, now: now) != nil {
+                return false
+            }
+            Self.replace(&device, id, Holder(lane: lane, role: role, state: .claimed))
+            return true
+        }
+    }
+
+    /// Every chunk `lane` claimed for `peer` and has not sent: its queue was dropped (a reset).
+    public func releaseClaims(peer: String, lane: LaneSubject) {
+        lock.withLock {
+            guard var device = devices[peer], let held = device.held[lane] else { return }
+            for id in held where Self.claimed(device.holders[id], by: lane) {
+                device.holders[id] = nil
+                device.held[lane]?.remove(id)
+            }
+            devices[peer] = device
+        }
+    }
+
+    /// `lane` gave up one claim on `id` without sending it.
+    public func release(_ id: String, peer: String, lane: LaneSubject) {
+        lock.withLock {
+            guard Self.claimed(devices[peer]?.holders[id], by: lane) else { return }
+            devices[peer]?.holders[id] = nil
+            devices[peer]?.held[lane]?.remove(id)
+        }
+    }
+
+    /// `lane`, followed in `role`, produced frame `frameSeq` carrying the bytes of `ids` to `peer`.
+    public func sent(
+        _ ids: [String], peer: String, lane: LaneSubject, role: LaneFollowRole, frameSeq: UInt64
+    ) {
+        guard !ids.isEmpty else { return }
+        lock.withLock {
+            var device = devices[peer] ?? Device()
+            let holder = Holder(lane: lane, role: role, state: .inFlight(frameSeq: frameSeq))
+            for id in ids { Self.replace(&device, id, holder) }
+            device.frames[lane, default: []].append((frameSeq, ids))
+            device.framedIDs[lane, default: 0] += ids.count
+            // A follower that stops acking: its oldest frames are forgotten, and their chunks go
+            // as bytes again should another lane need them.
+            while device.framedIDs[lane, default: 0] > Self.inFlightCapacity,
+                let oldest = device.frames[lane]?.first
+            {
+                device.frames[lane]?.removeFirst()
+                device.framedIDs[lane, default: 0] -= oldest.ids.count
+                for id in oldest.ids {
+                    guard let holder = device.holders[id], holder.lane == lane,
+                        holder.state == .inFlight(frameSeq: oldest.frameSeq)
+                    else { continue }
+                    device.holders[id] = nil
+                    device.held[lane]?.remove(id)
+                }
+            }
+            devices[peer] = device
+        }
+    }
+
+    /// `peer` acked `lane`'s frames through `frameSeq` at `now`: what they carried is in its cache.
+    public func acked(peer: String, lane: LaneSubject, through frameSeq: UInt64, now: Date) {
+        lock.withLock {
+            guard var device = devices[peer], let frames = device.frames[lane] else { return }
+            var done = 0
+            var ids = 0
+            for frame in frames {
+                guard frame.frameSeq <= frameSeq else { break }
+                done += 1
+                ids += frame.ids.count
+                for id in frame.ids {
+                    guard var holder = device.holders[id], holder.lane == lane,
+                        holder.state == .inFlight(frameSeq: frame.frameSeq)
+                    else { continue }
+                    holder.state = .acked(at: now)
+                    device.holders[id] = holder
+                    device.held[lane]?.remove(id)
+                    device.ackedOrder.append(id)
+                    device.ackedCount += 1
+                }
+            }
+            if done == frames.count {
+                device.frames[lane] = nil
+                device.framedIDs[lane] = nil
+            } else {
+                device.frames[lane] = Array(frames.dropFirst(done))
+                device.framedIDs[lane, default: 0] -= ids
+            }
+            Self.trimAcked(&device)
+            devices[peer] = device
+        }
+    }
+
+    /// `lane`'s stream to `peer` started over or ended: what it claimed or had in flight is not
+    /// coming (a re-attach drops what its outbox held). What `peer` acked stays.
+    public func forget(peer: String, lane: LaneSubject) {
+        lock.withLock {
+            guard var device = devices[peer] else { return }
+            for id in device.held[lane] ?? [] where device.holders[id]?.lane == lane {
+                if case .acked = device.holders[id]?.state { continue }
+                device.holders[id] = nil
+            }
+            device.held[lane] = nil
+            device.frames[lane] = nil
+            device.framedIDs[lane] = nil
+            devices[peer] = device
+        }
+    }
+
+    /// `peer` is gone.
+    public func forget(peer: String) {
+        _ = lock.withLock { devices.removeValue(forKey: peer) }
+    }
+
+    /// `lane` is served no more: its stream to every device ended.
+    public func forget(lane: LaneSubject) {
+        let peers = lock.withLock { Array(devices.keys) }
+        for peer in peers { forget(peer: peer, lane: lane) }
+    }
+
+    /// How many chunks each state holds for `peer` (diagnostics).
+    public func counts(peer: String) -> (claimed: Int, inFlight: Int, acked: Int) {
+        lock.withLock {
+            var counts = (claimed: 0, inFlight: 0, acked: 0)
+            for holder in devices[peer].map({ Array($0.holders.values) }) ?? [] {
+                switch holder.state {
+                case .claimed: counts.claimed += 1
+                case .inFlight: counts.inFlight += 1
+                case .acked: counts.acked += 1
+                }
+            }
+            return counts
+        }
+    }
+
+    private static func reference(
+        _ holder: Holder?, lane: LaneSubject, role: LaneFollowRole, now: Date
+    ) -> Reference? {
+        guard let holder, holder.lane != lane else { return nil }
+        switch holder.state {
+        case .acked(let at):
+            return now.timeIntervalSince(at) < recentAckWindow ? .acked : nil
+        case .claimed:
+            // Standby before mirrors: a mirror's queue holds back only another mirror.
+            return holder.role == .mirror && role != .mirror ? nil : .carried
+        case .inFlight:
+            return .carried
+        }
+    }
+
+    private static func claimed(_ holder: Holder?, by lane: LaneSubject) -> Bool {
+        guard let holder, holder.lane == lane, case .claimed = holder.state else { return false }
+        return true
+    }
+
+    private static func replace(_ device: inout Device, _ id: String, _ new: Holder) {
+        if let old = device.holders[id] {
+            if case .acked = old.state {
+                device.ackedCount -= 1
+            } else if old.lane != new.lane {
+                device.held[old.lane]?.remove(id)
+            }
+        }
+        device.holders[id] = new
+        device.held[new.lane, default: []].insert(id)
+    }
+
+    /// Drops the oldest acks past `ackedCapacity` (a hint lost, never a chunk), and the places
+    /// chunks acked again since left behind.
+    private static func trimAcked(_ device: inout Device) {
+        while device.ackedCount > ackedCapacity, device.ackedHead < device.ackedOrder.count {
+            let id = device.ackedOrder[device.ackedHead]
+            device.ackedHead += 1
+            if case .acked = device.holders[id]?.state {
+                device.holders[id] = nil
+                device.ackedCount -= 1
+            }
+        }
+        if device.ackedOrder.count - device.ackedHead > 2 * ackedCapacity {
+            var seen = Set<String>()
+            var kept: [String] = []
+            for id in device.ackedOrder[device.ackedHead...].reversed() where seen.insert(id).inserted {
+                if case .acked = device.holders[id]?.state { kept.append(id) }
+            }
+            device.ackedOrder = kept.reversed()
+            device.ackedHead = 0
+        } else if device.ackedHead >= 4_096, device.ackedHead * 2 >= device.ackedOrder.count {
+            device.ackedOrder.removeFirst(device.ackedHead)
+            device.ackedHead = 0
+        }
+    }
+}
+
 /// Why a publisher began a reset of a follower (diagnostics; nothing on the wire).
 public enum LaneResetReason: String, Sendable, Equatable {
     /// The attach carried no cursor.
@@ -76,6 +385,8 @@ public struct LaneResetEvent: Sendable, Equatable {
     public var reason: LaneResetReason
     public var parts: Int
     public var bytes: Int
+    /// B9 W2: how it was seeded from what the follower declared; nil for a full reset.
+    public var seed: LaneResetSeed? = nil
 }
 
 /// The owner side of one lane (B5 §3.2, §3.5): the capturer's shadow, the op ring, and every
@@ -137,6 +448,19 @@ public struct LanePublisher: Sendable {
         var missing = MissingChunks()
         var inFlight = ChunksInFlight()
         var owedFences: [OwedFence] = []
+        /// B9 W2: it takes a chunk another of its lanes carries as a reference
+        /// (`LaneFollowRequest.chunkRefs`), so this lane consults `sharedChunks` before sending one.
+        public internal(set) var takesChunkRefs = false
+        /// B9 W2: the tree and base it declared holding when it attached, for the reset that attach
+        /// begins only (`LaneResetSeed`).
+        var declaredTree: String?
+        var declaredBase: String?
+        /// B9 W2: that attach brought a cursor of this epoch past the last native op
+        /// (`lastNativeOpSeq`): it holds the native file as the owner streamed it.
+        var nativeCurrent = false
+        /// B9 W2: chunks this lane sent it a reference for in place of the bytes; asked for again,
+        /// they go as bytes.
+        var referenced = ReferencedChunks()
 
         /// Whether a part of a reset is still to go out.
         public var isResetting: Bool { pendingReset != nil }
@@ -158,6 +482,9 @@ public struct LanePublisher: Sendable {
         /// Why it began, for the event its first part records.
         var reason: LaneResetReason
         var next = 0
+        /// B9 W2: `.tree` is decided when it begins, and goes as it was then (no listing to take);
+        /// `.base` is decided with the listing.
+        var seed: LaneResetSeed? = nil
     }
 
     /// A step fence recorded for a follower that was not caught up when it was cut, produced
@@ -242,6 +569,45 @@ public struct LanePublisher: Sendable {
         }
     }
 
+    /// B9 W2: the chunks one lane referenced to a follower, bounded like `ChunksInFlight`: past
+    /// `maxQueuedMissingChunks` the oldest are forgotten (a hint lost: one asked for again is
+    /// referenced once more before it goes as bytes).
+    struct ReferencedChunks: Sendable {
+        private var order: [String] = []
+        private var head = 0
+        private var members = Set<String>()
+
+        func contains(_ id: String) -> Bool { members.contains(id) }
+
+        mutating func formUnion(_ ids: [String]) {
+            for id in ids where members.insert(id).inserted { order.append(id) }
+            while members.count > LanePublisher.maxQueuedMissingChunks, head < order.count {
+                members.remove(order[head])
+                head += 1
+            }
+            if order.count - head > 2 * LanePublisher.maxQueuedMissingChunks {
+                // Chunks asked for again since left their places behind.
+                var seen = Set<String>()
+                order = Array(order[head...].reversed().filter {
+                    members.contains($0) && seen.insert($0).inserted
+                }.reversed())
+                head = 0
+            } else if head >= 4_096, head * 2 >= order.count {
+                order.removeFirst(head)
+                head = 0
+            }
+        }
+
+        /// Whether `id` was referenced; it is not any more.
+        mutating func remove(_ id: String) -> Bool { members.remove(id) != nil }
+
+        mutating func removeAll() {
+            order.removeAll()
+            head = 0
+            members.removeAll()
+        }
+    }
+
     /// Events per frame: bounds a frame however many events a busy turn appends at once.
     public static let maxEventsPerFrame = 256
 
@@ -258,6 +624,28 @@ public struct LanePublisher: Sendable {
     /// recorded once it starts, not each time it begins again.
     public private(set) var resetEvents: [LaneResetEvent] = []
     static let maxResetEvents = 256
+    /// B9 W2: what each follower device holds or is about to of this owner's chunks across all
+    /// the lanes it follows here, shared by the node's publishers. Nil: every lane sends its own
+    /// copy, as before.
+    public var sharedChunks: LaneFollowerChunks?
+    /// B9 W2: chunks sent as references since `drainDedupe`, and their bytes, per peer.
+    public private(set) var dedupedByPeer: [String: DedupeCount] = [:]
+    /// B9 W2: the last op of the ring's epoch that may have touched the native file (one
+    /// `publish(ops:)` logged; for a ring handed over, its tip, whose ops this publisher cannot
+    /// tell): a follower whose cursor is past it holds the native file as the owner streamed it.
+    private var lastNativeOpSeq: UInt64
+
+    /// B9 W2: chunks one lane sent a peer as references, and their bytes.
+    public struct DedupeCount: Sendable, Equatable {
+        public var chunks = 0
+        public var bytes = 0
+    }
+
+    /// The references sent per peer since the last call.
+    public mutating func drainDedupe() -> [String: DedupeCount] {
+        defer { dedupedByPeer.removeAll() }
+        return dedupedByPeer
+    }
 
     public init(
         subject: LaneSubject, writerDeviceID: String, ownerGeneration: UInt64?,
@@ -269,6 +657,7 @@ public struct LanePublisher: Sendable {
         self.sealer = sealer
         self.capturer = capturer
         self.log = log
+        lastNativeOpSeq = log.lastOpSeq
     }
 
     public var isEmpty: Bool { followers.isEmpty }
@@ -337,6 +726,10 @@ public struct LanePublisher: Sendable {
         // Frame numbering continues across re-attaches, so a follower can tell old from new.
         follower.frameSeq = followers[peer]?.frameSeq ?? 0
         if follower.role == .standby { follower.transcript = request.transcript }
+        // B9 W2: a re-attach drops what its outbox held, so what this lane claimed or had in
+        // flight for the device is not coming; other lanes no longer count on it.
+        sharedChunks?.forget(peer: peer, lane: subject)
+        follower.takesChunkRefs = request.chunkRefs
         if let cursor = request.cursor, log.canReplay(from: cursor),
             let records = log.records(after: cursor.opSeq)
         {
@@ -353,6 +746,13 @@ public struct LanePublisher: Sendable {
             let frames = catchUp(peer: peer, now: now, admit: admit)
             return frames.isEmpty ? [header(for: peer, now: now)] : frames
         }
+        // B9 W2: what it holds seeds the reset this attach begins (`beginReset`, `resetSnapshot`).
+        follower.declaredTree = request.localTreeID
+        follower.declaredBase = request.localBase
+        // A cursor of this epoch past the last native op: no native byte went out since it.
+        follower.nativeCurrent = request.cursor.map {
+            $0.epoch == log.epoch && $0.opSeq >= lastNativeOpSeq && $0.opSeq <= log.lastOpSeq
+        } ?? false
         followers[peer] = follower
         return reset(
             peer: peer, now: now, admit: admit,
@@ -365,6 +765,19 @@ public struct LanePublisher: Sendable {
         guard let cursor = request.cursor else { return .firstAttach }
         if log.canReplay(from: cursor), log.records(after: cursor.opSeq) != nil { return nil }
         return .staleCursor
+    }
+
+    /// Whether `attach(request)` resets the follower without a listing (B9 W2,
+    /// `LaneResetSeed.tree`): it brings no cursor the ring replays, and declares the tree this
+    /// lane's shadow holds now (never an empty one). Mirrors `attach`'s decision; such a reset is
+    /// one small frame and no chunk fill, so the node gives it no first-reset slot. A follower
+    /// holding the native file still has it go out again after the reset, paced as any reset's
+    /// is, unless its cursor is of this epoch and past the last native op (`nativeTailKept`).
+    public func attachSeedsFromTree(_ request: LaneFollowRequest) -> Bool {
+        guard attachResetReason(for: request) != nil, let declared = request.localTreeID,
+            !capturer.shadow.isEmpty
+        else { return false }
+        return declared == capturer.treeID
     }
 
     /// The bytes of the chunks `ids` name, for a log line: exact for what the ring holds, else
@@ -392,6 +805,7 @@ public struct LanePublisher: Sendable {
 
     public mutating func detach(peer: String) {
         followers[peer] = nil
+        sharedChunks?.forget(peer: peer, lane: subject)
     }
 
     /// Resets `peer`: the shadow's listing at the ring's tip, split across frames under the cap
@@ -413,6 +827,33 @@ public struct LanePublisher: Sendable {
         stats.resetsByRole[followers[peer]?.role ?? .follower, default: 0] += 1
         followers[peer]?.sent.removeAll()
         followers[peer]?.missing.removeAll()
+        // B9 W2: what it had queued goes unsent, and what this lane referenced is asked afresh.
+        followers[peer]?.referenced.removeAll()
+        sharedChunks?.releaseClaims(peer: peer, lane: subject)
+        // B9 W2: only the reset an attach begins is seeded from what that attach declared.
+        let declared = Self.seedsFromDeclaration(reason) ? followers[peer]?.declaredTree : nil
+        let nativeCurrent = Self.seedsFromDeclaration(reason)
+            && followers[peer]?.nativeCurrent == true
+        followers[peer]?.declaredTree = nil
+        followers[peer]?.nativeCurrent = false
+        if !Self.seedsFromDeclaration(reason) { followers[peer]?.declaredBase = nil }
+        if let declared, !capturer.shadow.isEmpty, case let treeID = capturer.treeID,
+            declared == treeID
+        {
+            // The follower holds this very tree: one empty part, taken as the tree stands now and
+            // never listed again (the ops captured meanwhile replay from the ring after it). One
+            // that holds the native file as the owner streamed it keeps the native tail going.
+            if nativeCurrent, followers[peer]?.role != .mirror { stats.nativeTailKept += 1 }
+            let pending = PendingReset(
+                reset: LaneReset(
+                    manifestID: treeID, writerDeviceID: writerDeviceID, opSeq: log.lastOpSeq,
+                    base: capturer.base, seed: .tree),
+                treeID: treeID, base: capturer.base, parts: [[:]],
+                sizes: [Self.listingOnlyEstimate], reason: reason, seed: .tree)
+            followers[peer]?.resetOpSeq = pending.reset.opSeq
+            followers[peer]?.pendingReset = pending
+            return
+        }
         // Not listed yet: the listing is taken when its first part is admitted (`resetPart`), so
         // a follower held back meanwhile (a first reset waiting for its slot) holds no copy of it.
         let reset = LaneReset(
@@ -441,24 +882,41 @@ public struct LanePublisher: Sendable {
         200 + path.utf8.count + (entry.chunks?.count ?? 0) * 70
     }
 
+    /// What a listing-only reset's one part weighs (B9 W2): a header, a tree ID and a base.
+    static let listingOnlyEstimate = 1024
+
+    /// Whether a reset begun for `reason` is seeded from what the follower's attach declared:
+    /// the one its attach began (B9 W2); a reset after a lost chunk or a fall behind the ring is
+    /// of a tree that has moved since.
+    private static func seedsFromDeclaration(_ reason: LaneResetReason) -> Bool {
+        reason == .firstAttach || reason == .staleCursor
+    }
+
     /// A reset's first part went out: the event the node logs (`drainResetEvents`).
     private mutating func noteResetStarted(_ peer: String, _ pending: PendingReset) {
         resetEvents.append(LaneResetEvent(
             peer: peer, reason: pending.reason, parts: pending.parts.count,
-            bytes: pending.sizes.reduce(0, +)))
+            bytes: pending.sizes.reduce(0, +), seed: pending.seed))
         if resetEvents.count > Self.maxResetEvents {
             resetEvents.removeFirst(resetEvents.count - Self.maxResetEvents)
         }
+        if pending.seed == .tree { stats.seededListingOnly += 1 }
+        if pending.seed == .base { stats.seededFromGit += 1 }
+        // The listing is taken: what the attach declared has served.
+        followers[peer]?.declaredBase = nil
     }
 
-    /// The shadow's listing at the ring's tip, in parts.
-    private func resetSnapshot(reason: LaneResetReason) -> PendingReset {
+    /// The shadow's listing at the ring's tip, in parts. Marked `LaneResetSeed.base` when the
+    /// follower declared the base this listing sits on (`declaredBase`, B9 W2).
+    private func resetSnapshot(reason: LaneResetReason, declaredBase: String? = nil) -> PendingReset {
         var entries = capturer.entries
         for path in capturer.uncertain { entries[path]?.chunks = nil }
         let treeID = LaneEntry.treeID(entries)
+        let seed: LaneResetSeed? = declaredBase != nil && declaredBase == capturer.base
+            && Self.seedsFromDeclaration(reason) ? .base : nil
         let reset = LaneReset(
             manifestID: treeID, writerDeviceID: writerDeviceID, opSeq: log.lastOpSeq,
-            base: capturer.base)
+            base: capturer.base, seed: seed)
         var parts: [[String: LaneEntry]] = [[:]]
         var sizes = [0]
         for path in entries.keys.sorted() {
@@ -475,7 +933,7 @@ public struct LanePublisher: Sendable {
         }
         return PendingReset(
             reset: reset, treeID: treeID, base: capturer.base, parts: parts, sizes: sizes,
-            reason: reason)
+            reason: reason, seed: seed)
     }
 
     // MARK: - Publish
@@ -508,6 +966,7 @@ public struct LanePublisher: Sendable {
     ) -> [String: [LaneFrame]] {
         guard !ops.isEmpty else { return [:] }
         let records = log.append(ops)
+        if ops.contains(where: Self.isNative) { lastNativeOpSeq = log.lastOpSeq }
         let fresh = Fresh(records: records, chunks: [:])
         var out: [String: [LaneFrame]] = [:]
         for peer in followers.keys.sorted() {
@@ -520,6 +979,14 @@ public struct LanePublisher: Sendable {
     /// polls it only then; a lane only mirrors follow never reads it.
     public var wantsNative: Bool {
         followers.values.contains { $0.role == .standby || $0.role == .lease }
+    }
+
+    /// B9 W2: whether `op` touches the native file (`lastNativeOpSeq`).
+    private static func isNative(_ op: LaneOp) -> Bool {
+        switch op {
+        case .nativeAppend, .nativeReset: return true
+        default: return false
+        }
     }
 
     /// A native append as a mirror takes it (B9 §3.3): the record and its opSeq, without the
@@ -648,6 +1115,9 @@ public struct LanePublisher: Sendable {
         guard var follower = followers[peer], ack.epoch == log.epoch else { return [] }
         follower.ackedOpSeq = max(follower.ackedOpSeq, ack.appliedOpSeq)
         follower.inFlight.acked(through: ack.frameSeq)
+        if follower.takesChunkRefs {
+            sharedChunks?.acked(peer: peer, lane: subject, through: ack.frameSeq, now: now)
+        }
         // An ack from before the newest reset's last part speaks of the tree it replaced.
         let current = follower.pendingReset == nil
             && follower.resetLastFrameSeq.map { ack.frameSeq >= $0 } ?? true
@@ -666,6 +1136,13 @@ public struct LanePublisher: Sendable {
             {
                 // Full: the rest is dropped, and named again by a later ack.
                 guard follower.missing.append(id) else { break }
+                // B9 W2: queued here, so the device's other lanes reference it rather than send
+                // it too. Asked for again after this lane referenced it, it is this lane's to send.
+                if follower.takesChunkRefs {
+                    let again = follower.referenced.remove(id)
+                    sharedChunks?.claim(
+                        id, peer: peer, lane: subject, role: follower.role, now: now, force: again)
+                }
             }
         }
         followers[peer] = follower
@@ -755,8 +1232,12 @@ public struct LanePublisher: Sendable {
         guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit) else {
             return .stopped([])
         }
-        if index == 0, pending.parts.isEmpty || pending.reset.opSeq != log.lastOpSeq {
-            pending = resetSnapshot(reason: pending.reason)
+        // A listing-only one (B9 W2) goes as it began: there is no listing to take afresh.
+        if index == 0, pending.seed != .tree,
+            pending.parts.isEmpty || pending.reset.opSeq != log.lastOpSeq
+        {
+            pending = resetSnapshot(
+                reason: pending.reason, declaredBase: followers[peer]?.declaredBase)
             followers[peer]?.resetOpSeq = pending.reset.opSeq
             followers[peer]?.pendingReset = pending
         }
@@ -780,19 +1261,37 @@ public struct LanePublisher: Sendable {
     }
 
     /// One admitted batch of the chunks `peer` named missing, oldest first. These go whatever
-    /// the ledger says: the follower just said it lacks them.
+    /// the ledger says: the follower just said it lacks them. One another lane carries to the
+    /// device goes as a reference (B9 W2, `LaneBatch.chunkRefs`): the follower takes it from its
+    /// shared cache, and asks again only if it never lands; one the device acked lately goes as
+    /// an acked reference (`ackedRefs`), which it asks for at once if its cache lost it.
     private mutating func missingChunks(
         _ peer: String, now: Date, fresh: Fresh?, admit: Admission
     ) -> Step {
         guard let follower = followers[peer] else { return .stopped([]) }
         var chunks: [String: Data] = [:]
+        var refs: [String] = []
+        var acked: [String] = []
         var bytes = 0
         var consumed = 0
         for id in follower.missing.pending {
+            if let reference = reference(id, peer: peer, now: now) {
+                let cost = Self.refCost(id)
+                if bytes + cost > LaneSealer.plaintextBudget,
+                    !chunks.isEmpty || !refs.isEmpty || !acked.isEmpty
+                {
+                    break
+                }
+                if reference == .acked { acked.append(id) } else { refs.append(id) }
+                bytes += cost
+                consumed += 1
+                continue
+            }
             guard let data = chunkData(id, fresh: fresh) else {
                 // An uncertain path's chunk: a reset would leave it out again, and loop. The
                 // follower keeps what it has until the path reads.
                 if capturer.isUncertain(chunk: id) {
+                    sharedChunks?.release(id, peer: peer, lane: subject)
                     consumed += 1
                     continue
                 }
@@ -800,16 +1299,20 @@ public struct LanePublisher: Sendable {
                 return .progressed
             }
             let cost = Self.chunkCost(id, data)
-            if bytes + cost > LaneSealer.plaintextBudget, !chunks.isEmpty { break }
+            if bytes + cost > LaneSealer.plaintextBudget,
+                !chunks.isEmpty || !refs.isEmpty || !acked.isEmpty
+            {
+                break
+            }
             chunks[id] = data
             bytes += cost
             consumed += 1
         }
-        guard !chunks.isEmpty else {
+        guard !chunks.isEmpty || !refs.isEmpty || !acked.isEmpty else {
             followers[peer]?.missing.removeFirst(consumed)
             return .progressed
         }
-        let batch = LaneBatch(chunks: chunks)
+        let batch = LaneBatch(chunks: chunks, chunkRefs: refs, ackedRefs: acked)
         guard admitted(peer, Self.estimate(batch), admit),
             let frame = emit(batch, to: peer, now: now)
         else { return .stopped([]) }
@@ -871,9 +1374,14 @@ public struct LanePublisher: Sendable {
         var run: [LaneOpRecord] = []
         var chunks: [String: Data] = [:]
         var bytes = 0
+        // B9 W2: chunks another lane carries to the device, or that it acked lately, referenced
+        // in the run's first batch.
+        var refs: [String] = []
+        var acked: [String] = []
+        var refSet = Set<String>()
         // Alone an op overflows a batch: its chunks go ahead of it, in chunk-only batches.
-        func ahead(_ mine: [String: Data]) -> Step {
-            let batch = LaneBatch(chunks: mine)
+        func ahead(_ mine: [String: Data], _ mineRefs: [String], _ mineAcked: [String]) -> Step {
+            let batch = LaneBatch(chunks: mine, chunkRefs: mineRefs, ackedRefs: mineAcked)
             guard admitted(peer, Self.estimate(batch), admit),
                 let frame = emit(batch, to: peer, now: now)
             else { return .stopped([]) }
@@ -887,9 +1395,25 @@ public struct LanePublisher: Sendable {
             // An op whose header alone is near the budget still leaves room for its chunks.
             let opShare = min(opBytes, budget / 2)
             var mine: [String: Data] = [:]
+            var mineRefs: [String] = []
+            var mineAcked: [String] = []
+            var mineRefSet = Set<String>()
             var mineBytes = 0
             for id in record.op.chunkIDs
             where mine[id] == nil && chunks[id] == nil && !follower.sent.contains(id) {
+                // B9 W2: carried to the device by another lane: referenced once, never sent here
+                // unless the follower asks for it.
+                if follower.referenced.contains(id) || refSet.contains(id)
+                    || mineRefSet.contains(id)
+                {
+                    continue
+                }
+                if let reference = reference(id, peer: peer, now: now) {
+                    mineRefSet.insert(id)
+                    if reference == .acked { mineAcked.append(id) } else { mineRefs.append(id) }
+                    mineBytes += Self.refCost(id)
+                    continue
+                }
                 // A chunk no source holds is left out: the follower names it, and the ack
                 // resets it if it is gone everywhere.
                 guard let data = chunkData(id, fresh: fresh) else { continue }
@@ -897,21 +1421,30 @@ public struct LanePublisher: Sendable {
                 if bytes + mineBytes + cost + opShare > budget {
                     if !run.isEmpty { break runLoop }
                     if mine.isEmpty { mine[id] = data }
-                    return ahead(mine)
+                    return ahead(mine, mineRefs, mineAcked)
                 }
                 mine[id] = data
                 mineBytes += cost
             }
             if !run.isEmpty, bytes + mineBytes + opBytes > budget { break }
-            if run.isEmpty, !mine.isEmpty, mineBytes + opBytes > budget { return ahead(mine) }
+            if run.isEmpty, !mine.isEmpty, mineBytes + opBytes > budget {
+                return ahead(mine, mineRefs, mineAcked)
+            }
             run.append(record)
             chunks.merge(mine) { kept, _ in kept }
+            for id in mineRefs where refSet.insert(id).inserted { refs.append(id) }
+            for id in mineAcked where refSet.insert(id).inserted { acked.append(id) }
             bytes += mineBytes + opBytes
             if record.opSeq == cut { break }
         }
         guard !run.isEmpty else { return .stopped([]) }
         var frames: [LaneFrame] = []
-        for batch in LaneSealer.split(run, chunks: chunks) {
+        var batches = LaneSealer.split(run, chunks: chunks)
+        if !batches.isEmpty {
+            batches[0].chunkRefs = refs
+            batches[0].ackedRefs = acked
+        }
+        for batch in batches {
             guard admitted(peer, Self.estimate(batch), admit),
                 let frame = emit(batch, to: peer, now: now)
             else { return .stopped(frames) }
@@ -926,6 +1459,22 @@ public struct LanePublisher: Sendable {
         let ids = batch.chunks.keys.sorted()
         for id in ids { followers[peer]?.sent.insert(id) }
         followers[peer]?.inFlight.note(ids, frameSeq: frame.frameSeq)
+        if let follower = followers[peer], follower.takesChunkRefs {
+            // B9 W2: the device's other lanes reference these now, until the follower acks them.
+            sharedChunks?.sent(
+                ids, peer: peer, lane: subject, role: follower.role, frameSeq: frame.frameSeq)
+        }
+        let referenced = batch.chunkRefs + batch.ackedRefs
+        if !referenced.isEmpty {
+            // An ask older than this frame predates the reference: not one made again after it.
+            followers[peer]?.inFlight.note(referenced, frameSeq: frame.frameSeq)
+            followers[peer]?.referenced.formUnion(referenced)
+            let bytes = missingChunkBytes(referenced)
+            stats.chunksDeduped += referenced.count
+            stats.bytesDeduped += bytes
+            dedupedByPeer[peer, default: DedupeCount()].chunks += referenced.count
+            dedupedByPeer[peer, default: DedupeCount()].bytes += bytes
+        }
         if let last = batch.ops.last?.opSeq, last > followers[peer]?.producedOpSeq ?? 0 {
             followers[peer]?.producedOpSeq = last
         }
@@ -937,6 +1486,21 @@ public struct LanePublisher: Sendable {
     private func chunkData(_ id: String, fresh: Fresh?) -> Data? {
         fresh?.chunks[id] ?? log.chunk(id) ?? capturer.chunkBytes(id)
     }
+
+    /// B9 W2: how `peer` takes `id` from another lane to its device rather than from this one
+    /// (`LaneFollowerChunks.reference`); nil: the bytes go. Asked only for a follower that takes
+    /// references.
+    private func reference(
+        _ id: String, peer: String, now: Date
+    ) -> LaneFollowerChunks.Reference? {
+        guard let sharedChunks, let follower = followers[peer], follower.takesChunkRefs else {
+            return nil
+        }
+        return sharedChunks.reference(id, peer: peer, lane: subject, role: follower.role, now: now)
+    }
+
+    /// A chunk reference's share of a batch header.
+    private static func refCost(_ id: String) -> Int { id.utf8.count + 8 }
 
     private mutating func admitted(_ peer: String, _ bytes: Int, _ admit: Admission) -> Bool {
         if admit(peer, bytes) { return true }
@@ -955,6 +1519,7 @@ public struct LanePublisher: Sendable {
         var bytes = frameOverheadEstimate
         for (id, data) in batch.chunks { bytes += chunkCost(id, data) }
         for record in batch.ops { bytes += LaneSealer.approximateSize(of: record) }
+        for id in batch.chunkRefs + batch.ackedRefs { bytes += refCost(id) }
         return bytes
     }
 

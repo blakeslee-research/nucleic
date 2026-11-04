@@ -352,9 +352,26 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// sessions' worktree lanes to such holders. Off by default, like `followsRootLanes`, so a
     /// host that does not implement it neither mirrors nor advertises `canServeLaneMirrors`.
     func followsSessionMirrors() async -> Bool
+    /// The shared project settings this Mac publishes (Track S, S3,
+    /// hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md §6): one record per repo it holds settings
+    /// for, keyed by repo identity, each field under the stamp it was written with. Empty by
+    /// default: a host that implements none neither serves nor consumes
+    /// `org.hydrangea.project.settings`. The node re-reads this every few seconds and republishes
+    /// to each open view when it changed, so the host does the debouncing.
+    func sharedProjectSettingsRecords() async -> [SharedProjectSettingsRecord]
+    /// Records another Mac published, as one page of its snapshot arrived. The host folds them
+    /// into its ledger per field, applies the winners to the projects it has registered, and keeps
+    /// the rest dormant. `deviceID` is the paired Mac the view is open on, as the transport
+    /// authenticated it: the source a host records for an entry it holds, since it differs from
+    /// the writer an entry names when that Mac relays one it adopted.
+    func applySharedProjectSettings(_ records: [SharedProjectSettingsRecord], from deviceID: String)
+        async
 }
 
 public extension HydrangeaConvergenceHostDelegate {
+    func sharedProjectSettingsRecords() async -> [SharedProjectSettingsRecord] { [] }
+    func applySharedProjectSettings(_ records: [SharedProjectSettingsRecord], from deviceID: String)
+        async {}
     func treeChangeSource() async -> (any HydrangeaTreeChangeSource)? { nil }
     func standbyCandidates() async -> [HydrangeaStandbyCandidate] { [] }
     func standbySessions() async -> [HydrangeaStandbySession] { [] }

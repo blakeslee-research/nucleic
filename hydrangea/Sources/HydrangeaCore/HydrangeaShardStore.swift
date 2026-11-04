@@ -120,6 +120,52 @@ public actor HydrangeaShardStore {
     /// Full project walks performed. Test observability for the "measure once, then account"
     /// invariant; never consulted by production logic.
     private(set) var usageMeasurementCount = 0
+    /// Accounts trusted at install from `usage-account.json` instead of walked. Test
+    /// observability, like ``usageMeasurementCount``.
+    private(set) var usageRestoreCount = 0
+    /// Why each project's persisted account was or was not restored, as logged
+    /// (`usage account: …`). Test observability only.
+    private(set) var usageRestoreOutcomes: [UUID: String] = [:]
+    /// Projects whose persisted account has been looked at once this process. A project is only
+    /// ever restored on its first query: a later absence means the account was dropped on purpose.
+    private var usageRestoreAttempted: Set<UUID> = []
+    /// The strict re-measure in flight per project, which records every mutation made behind the
+    /// walk's back so the result can be brought up to date (see ``verifyRestoredUsage()``).
+    private var usageWalks: [UUID: UsageWalk] = [:]
+    /// The one task that verifies restored accounts, and the callback it makes when it lands.
+    private var usageVerificationTask: Task<Void, Never>?
+    private var usageVerificationHandler: (@Sendable () async -> Void)?
+    /// How long a restore waits before its strict re-measure starts, so the node it was restored
+    /// for is up first. The re-measure yields between directories either way.
+    var usageVerificationDelay: Duration = .seconds(20)
+    /// Projects restored whose leaving the restored state the handler has not been told about
+    /// yet: replaced by a measure, dropped, or forgotten, whichever way it went.
+    private var usageRestoredPending: Set<UUID> = []
+    /// Deferred verifications that ended without settling (a walk that failed, or three that
+    /// concurrent mutations spoiled) since the last time nothing awaited one. The restored account
+    /// stays the answer meanwhile; this only spaces the next attempt out.
+    private(set) var usageVerificationFailedRounds = 0
+    /// The wait before the first retry after such a round; it doubles per round, up to an hour.
+    var usageVerificationBackoffBase: Duration = .seconds(60)
+    static let usageVerificationBackoffCap: Duration = .seconds(3600)
+    /// Mutations the deferred walks applied on top of their result, and the ones they skipped
+    /// because the walk saw them. Test observability.
+    private(set) var usageReplayedMutationCount = 0
+    private(set) var usageObservedMutationCount = 0
+    /// Called after each directory a deferred walk lists, once the store has yielded: the
+    /// project and the directory just listed (relative to the project, `""` for its root). Test
+    /// seam, so a test can interleave a mutation at an exact point of the walk.
+    private var usageWalkStepHook: (@Sendable (UUID, String) async -> Void)?
+    /// Projects whose in-memory account has moved since `usage-account.json` was written, and when
+    /// that started and last happened. Flushed once the deltas go quiet for
+    /// ``usagePersistenceDebounce``, and never later than ``usagePersistenceMaxDelay`` after the
+    /// first.
+    private var usageDirtyProjects: Set<UUID> = []
+    private var usageFirstDirtyAt: ContinuousClock.Instant?
+    private var usageLastDeltaAt: ContinuousClock.Instant?
+    private var usageFlushTask: Task<Void, Never>?
+    var usagePersistenceDebounce: Duration = .seconds(30)
+    var usagePersistenceMaxDelay: Duration = .seconds(300)
     /// Counted across complete multi-call operations. The increment/check contain no suspension
     /// point, so either an operation has acquired its lease or GC has begun its synchronous pass.
     private var projectActivityCounts: [UUID: Int] = [:]
@@ -2362,11 +2408,20 @@ public actor HydrangeaShardStore {
     /// The project's usage account, measured by a strict walk when it is missing or older than
     /// ``usageReconcileInterval``. A failed walk throws, and keeps throwing without re-walking
     /// until ``usageMeasurementRetryInterval`` has passed.
+    ///
+    /// The first query of a project this process makes may instead be answered from the account
+    /// persisted by the last run (see ``restoreUsageAccount(_:)``). That account is served until
+    /// ``verifyRestoredUsage()`` replaces it with a strict measure, so a restored project is
+    /// never walked on the caller's time; one that cannot be restored is walked here, as before.
     private func accountedUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
         if let account = usageAccounts[project],
-           now.timeIntervalSince(account.measuredAt) < Self.usageReconcileInterval
+           account.restoredUnverified
+            || now.timeIntervalSince(account.measuredAt) < Self.usageReconcileInterval
         {
             return account
+        }
+        if usageAccounts[project] == nil, let restored = restoreUsageAccount(project) {
+            return restored
         }
         if let failure = usageMeasurementFailures[project],
            abs(now.timeIntervalSince(failure.at)) < Self.usageMeasurementRetryInterval
@@ -2377,73 +2432,196 @@ public actor HydrangeaShardStore {
             let account = try measureUsage(project, now: now)
             usageAccounts[project] = account
             usageMeasurementFailures[project] = nil
+            persistUsageAccount(project)
             return account
         } catch {
-            usageAccounts[project] = nil
-            let objects = tally(objectsDir(project))
-            let manifests = tally(manifestsDir(project))
-            usageMeasurementFailures[project] = HydrangeaUsageMeasurementFailure(
-                message: String(describing: error), at: now,
-                fallback: HydrangeaStoreUsage(
-                    shardCount: objects.live,
-                    manifestCount: manifests.live,
-                    quarantinedCount: objects.quarantined + manifests.quarantined,
-                    bytes: objects.bytes &+ manifests.bytes))
+            recordUsageMeasurementFailure(project, error: error, at: now)
             throw error
         }
     }
 
+    private func recordUsageMeasurementFailure(_ project: UUID, error: Error, at now: Date) {
+        usageAccounts[project] = nil
+        invalidatePersistedUsage(project)
+        let objects = tally(objectsDir(project))
+        let manifests = tally(manifestsDir(project))
+        usageMeasurementFailures[project] = HydrangeaUsageMeasurementFailure(
+            message: String(describing: error), at: now,
+            fallback: HydrangeaStoreUsage(
+                shardCount: objects.live,
+                manifestCount: manifests.live,
+                quarantinedCount: objects.quarantined + manifests.quarantined,
+                bytes: objects.bytes &+ manifests.bytes))
+    }
+
     private static let usageWalkLog = Logger(subsystem: "com.nucleic", category: "usage")
 
-    /// One strict walk of the project directory. Every regular file counts toward
-    /// ``HydrangeaUsageAccount/totalBytes``; any entry that is neither a directory nor a regular file, an
+    /// The file in each project directory that carries its persisted usage account. It is the one
+    /// file the strict measure does not count (see ``UsageWalk``): its size would otherwise be part
+    /// of the figures it records.
+    static let usageAccountFileName = "usage-account.json"
+
+    /// Bumped when the account file's shape or the meaning of its figures changes; a file from
+    /// another version is not restored.
+    static let usageAccountFormatVersion = 1
+
+    /// How many times the deferred re-measure retries a walk that a concurrent mutation made
+    /// unusable before it drops the restored account and lets the next query measure afresh.
+    static let usageVerificationAttempts = 3
+
+    /// The most entries the fingerprint counts in one directory. A flat directory of hundreds of
+    /// thousands of entries (canary 1029) must not turn the "cheap" check into a listing of it;
+    /// its modification time carries the rest.
+    static let usageFingerprintEntryCap = 4_096
+
+    /// One strict walk of the project directory, as a resumable job: ``step()`` lists one directory
+    /// and queues its subdirectories. The launch measure (``measureUsage(_:now:)``) just loops
+    /// it, as one synchronous job; the deferred re-measure (``verifyRestoredUsage(project:)``)
+    /// yields the store actor between directories, and for that records every mutation the store
+    /// makes while the walk is in flight so the result can be brought up to date.
+    ///
+    /// Every regular file counts toward ``HydrangeaUsageAccount/totalBytes`` — except the project's
+    /// own `usage-account.json`; any entry that is neither a directory nor a regular file, an
     /// unreadable directory, or an overflow fails the whole measurement.
     ///
-    /// The walk visits every file the project holds (300,000 to 600,000 on a large one) as one
-    /// synchronous job. Each directory is streamed through an enumerator, never listed whole, and
-    /// drains an autorelease pool every 2,048 entries: the URLs and resource values Foundation hands
-    /// back are otherwise held until the pool drains, ~3-5 KB a file, which on a flat directory of
-    /// hundreds of thousands of entries is the whole directory (canary 1029). Hidden entries are
-    /// listed, as before. It registers as the `usage-walk project=…` active task and logs one
-    /// `usage walk` line.
-    private func measureUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
-        usageMeasurementCount += 1
-        var account = HydrangeaUsageAccount(measuredAt: now)
-        guard try projectDirectoryExists(project) else { return account }
-        let label = project.uuidString.prefix(8)
-        let walkTask = HydrangeaActiveTasks.shared.begin("usage-walk project=\(label)")
-        defer { HydrangeaActiveTasks.shared.end(walkTask) }
-        let walkClock = ContinuousClock()
-        let walkStart = walkClock.now
-        let readFootprint = manifestGraphCache.footprint
-        let startFootprint = readFootprint()
-        var peakFootprint = startFootprint
-        func samplePeakFootprint() {
-            guard let sample = readFootprint() else { return }
-            peakFootprint = max(peakFootprint ?? sample, sample)
-        }
-        var files = 0
-        var directories = 0
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
-        let keySet = Set(keys)
-        // Entries pulled from a directory's enumerator per autorelease pool, and between footprint
-        // samples inside a directory (directories are sampled every 64 on their own).
-        let poolBatch = 2_048
-        let entrySampleInterval = 65_536
-
-        // Where a directory sits, which is all ``HydrangeaUsageAccount/Kind`` reads of a path: the
-        // top-level directory it descends from, whether a component on the way is hidden, and its
-        // own name. `topLevel` is nil for the project directory itself.
+    /// The walk visits every file the project holds (300,000 to 600,000 on a large one). Each
+    /// directory is streamed through an enumerator, never listed whole, and drains an autorelease
+    /// pool every 2,048 entries: the URLs and resource values Foundation hands back are otherwise
+    /// held until the pool drains, ~3-5 KB a file, which on a flat directory of hundreds of
+    /// thousands of entries is the whole directory (canary 1029). Hidden entries are listed, as
+    /// before. It registers as the `usage-walk project=…` active task and logs one `usage walk`
+    /// line.
+    private final class UsageWalk {
+        /// Where a directory sits, which is all ``HydrangeaUsageAccount/Kind`` reads of a path: the
+        /// top-level directory it descends from, whether a component on the way is hidden, and its
+        /// own name. `topLevel` is nil for the project directory itself.
         struct Position {
             var topLevel: String?
             var hidden = false
             var name = ""
+            /// The components below the project directory.
+            var relative: [String] = []
         }
+
+        /// A mutation the store made while the walk was in flight, in the order it happened.
+        struct Mutation {
+            var kind: HydrangeaUsageAccount.Kind
+            var old: AccountedFileState
+            var new: AccountedFileState
+        }
+
         // The enumerator reports a failure through its handler and then stops; the walk rethrows
         // it, as `contentsOfDirectory` threw before.
-        final class EnumerationFailure: @unchecked Sendable { var error: Error? }
-        var entries = 0
-        func walk(_ directory: URL, at position: Position) throws {
+        private final class EnumerationFailure: @unchecked Sendable { var error: Error? }
+
+        let project: UUID
+        private(set) var account: HydrangeaUsageAccount
+        /// Set when the result can no longer be trusted: the account was dropped or forgotten
+        /// while the walk ran, or a recorded mutation did not fit the figures.
+        var invalidated = false
+        /// The deferred walk runs beside the store's own work, so a directory it queued can be
+        /// removed before it gets there. That is an empty directory, not a failed walk.
+        var toleratesVanishedDirectories = false
+        private(set) var directoriesListed = 0
+        private var stack: [(url: URL, position: Position)]
+        private var tracksMutations = false
+        private var listedKeys = Set<String>()
+        private var pendingKeys: Set<String> = [""]
+        private(set) var mutations: [Mutation] = []
+        /// Mutations ``record(relativePath:kind:from:to:)`` left out because the walk sees them.
+        private(set) var observedMutations = 0
+        /// The directory listed last, relative to the project (`""` for its root).
+        private(set) var lastListedKey = ""
+        private var completionLine = ""
+        private let activeTask: HydrangeaActiveTasks.Token
+        private let readFootprint: @Sendable () -> UInt64?
+        private let startFootprint: UInt64?
+        private var peakFootprint: UInt64?
+        private let clock = ContinuousClock()
+        private let clockStart: ContinuousClock.Instant
+        private var files = 0
+        private var directories = 0
+        private var entries = 0
+        private let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
+        // Entries pulled from a directory's enumerator per autorelease pool, and between footprint
+        // samples inside a directory (directories are sampled every 64 on their own).
+        private let poolBatch = 2_048
+        private let entrySampleInterval = 65_536
+
+        init(
+            project: UUID, directory: URL, now: Date,
+            readFootprint: @escaping @Sendable () -> UInt64?
+        ) {
+            self.project = project
+            self.account = HydrangeaUsageAccount(measuredAt: now)
+            self.stack = [(directory, Position())]
+            self.activeTask = HydrangeaActiveTasks.shared.begin(
+                "usage-walk project=\(project.uuidString.prefix(8))")
+            self.readFootprint = readFootprint
+            self.startFootprint = readFootprint()
+            self.peakFootprint = startFootprint
+            self.clockStart = clock.now
+        }
+
+        /// Starts recording mutations. Only a walk that suspends needs it; the launch measure
+        /// cannot be interleaved with anything.
+        func trackMutations() { tracksMutations = true }
+
+        /// Deregisters the active task. Exactly once, whether the walk finished or failed.
+        func end() { HydrangeaActiveTasks.shared.end(activeTask) }
+
+        private func samplePeakFootprint() {
+            guard let sample = readFootprint() else { return }
+            peakFootprint = max(peakFootprint ?? sample, sample)
+        }
+
+        /// Lists one directory. `false` once nothing is left to list.
+        func step() throws -> Bool {
+            guard let next = stack.popLast() else { return false }
+            try walk(next.url, at: next.position)
+            return !stack.isEmpty
+        }
+
+        /// Whether the walk will see (or has already seen) this path's *current* state, so a
+        /// mutation of it must not be applied on top of the result. True while some directory on
+        /// the way is queued and not yet listed; false once the first directory met going up has
+        /// been listed — including a directory created after its parent was, which no listing will
+        /// ever reach.
+        private func willObserve(_ parent: [String]) -> Bool {
+            var components = parent
+            while true {
+                let key = components.joined(separator: "/")
+                if pendingKeys.contains(key) { return true }
+                if listedKeys.contains(key) { return false }
+                guard !components.isEmpty else { return false }
+                components.removeLast()
+            }
+        }
+
+        /// A mutation the store just made, for ``mutations`` when the walk will not see it.
+        func record(
+            relativePath: [String], kind: HydrangeaUsageAccount.Kind,
+            from old: AccountedFileState, to new: AccountedFileState
+        ) {
+            guard tracksMutations else { return }
+            guard !willObserve(Array(relativePath.dropLast())) else {
+                observedMutations += 1
+                return
+            }
+            mutations.append(Mutation(kind: kind, old: old, new: new))
+        }
+
+        private func walk(_ directory: URL, at position: Position) throws {
+            let key = position.relative.joined(separator: "/")
+            pendingKeys.remove(key)
+            listedKeys.insert(key)
+            lastListedKey = key
+            if toleratesVanishedDirectories {
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory),
+                      isDirectory.boolValue
+                else { return }
+            }
             let failure = EnumerationFailure()
             guard let enumerator = FileManager.default.enumerator(
                 at: directory, includingPropertiesForKeys: keys,
@@ -2453,6 +2631,7 @@ public actor HydrangeaShardStore {
                     return false
                 })
             else { throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)") }
+            let keySet = Set(keys)
             var subdirectories: [(url: URL, position: Position)] = []
             func visit(_ entry: URL) throws {
                 let values = try entry.resourceValues(forKeys: keySet)
@@ -2462,8 +2641,13 @@ public actor HydrangeaShardStore {
                     if child.topLevel == nil { child.topLevel = name }
                     child.hidden = child.hidden || name.hasPrefix(".")
                     child.name = name
+                    child.relative.append(name)
                     subdirectories.append((entry, child))
                 } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
+                    // The persisted account is not part of what it describes.
+                    if position.relative.isEmpty,
+                       entry.lastPathComponent == HydrangeaShardStore.usageAccountFileName
+                    { return }
                     // A blob is a non-hidden file below `objects/` or `manifests/` (quarantined
                     // when its parent is `quarantine`); anything else counts toward the total only.
                     var kind = HydrangeaUsageAccount.Kind.other
@@ -2485,7 +2669,7 @@ public actor HydrangeaShardStore {
             while !finished {
                 // One pool per bounded batch: a flat directory of hundreds of thousands of entries
                 // would otherwise hold every URL and resource-value dictionary until it ended.
-                try Self.autoreleasing {
+                try HydrangeaShardStore.autoreleasing {
                     var batch = 0
                     while batch < poolBatch {
                         guard let entry = enumerator.nextObject() as? URL else {
@@ -2501,23 +2685,56 @@ public actor HydrangeaShardStore {
                 if let error = failure.error { throw error }
             }
             directories += 1
+            directoriesListed += 1
             if directories % 64 == 0 { samplePeakFootprint() }
             for subdirectory in subdirectories {
-                try walk(subdirectory.url, at: subdirectory.position)
+                pendingKeys.insert(subdirectory.position.relative.joined(separator: "/"))
             }
+            stack.append(contentsOf: subdirectories)
         }
-        try walk(projectDir(project), at: Position())
-        samplePeakFootprint()
-        let elapsed = walkStart.duration(to: walkClock.now).components
-        let elapsedMs = Int(
-            ((Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) * 1000).rounded())
-        let footprintDelta = startFootprint.flatMap { start in
-            peakFootprint.map { $0 > start ? $0 - start : 0 }
+
+        /// Closes the measurement and returns its account. The `usage walk` line is not logged
+        /// yet: ``logCompleted()`` does that once the result is known to be usable.
+        func finish() -> HydrangeaUsageAccount {
+            samplePeakFootprint()
+            let elapsed = clockStart.duration(to: clock.now).components
+            let elapsedMs = Int(
+                ((Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) * 1000).rounded())
+            let footprintDelta = startFootprint.flatMap { start in
+                peakFootprint.map { $0 > start ? $0 - start : 0 }
+            }
+            completionLine = HydrangeaShardStore.usageWalkLine(
+                project: project, files: files, directories: directories,
+                bytes: account.totalBytes, elapsedMs: elapsedMs,
+                peakFootprintDeltaBytes: footprintDelta)
+            return account
         }
-        let line = Self.usageWalkLine(
-            project: project, files: files, directories: directories, bytes: account.totalBytes,
-            elapsedMs: elapsedMs, peakFootprintDeltaBytes: footprintDelta)
-        Self.usageWalkLog.notice("\(line, privacy: .public)")
+
+        func logCompleted() {
+            HydrangeaShardStore.usageWalkLog.notice("\(self.completionLine, privacy: .public)")
+        }
+    }
+
+    /// A walk of `project`, or nil when it has no directory (which measures empty).
+    private func beginUsageWalk(_ project: UUID, now: Date) throws -> UsageWalk? {
+        usageMeasurementCount += 1
+        guard try projectDirectoryExists(project) else { return nil }
+        return UsageWalk(
+            project: project, directory: projectDir(project), now: now,
+            readFootprint: manifestGraphCache.footprint)
+    }
+
+    /// One strict walk of the project directory, run to the end without suspending: the measure
+    /// for a project that has no account to restore. Registers as the `usage-walk project=…`
+    /// active task and logs one `usage walk` line (see ``UsageWalk``).
+    private func measureUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
+        guard let walk = try beginUsageWalk(project, now: now) else {
+            return HydrangeaUsageAccount(measuredAt: now)
+        }
+        defer { walk.end() }
+        while try walk.step() {}
+        let account = walk.finish()
+        walk.logCompleted()
         return account
     }
 
@@ -2548,6 +2765,454 @@ public actor HydrangeaShardStore {
         usageAccounts[project] = nil
         usageMeasurementFailures[project] = nil
         strictHeadsMemo[project] = nil
+        invalidatePersistedUsage(project)
+    }
+
+    // MARK: - Persisted usage account
+
+    private func usageAccountURL(_ project: UUID) -> URL {
+        projectDir(project).appendingPathComponent(Self.usageAccountFileName)
+    }
+
+    /// `usage account: project=39E59D6F restored files=… bytes=… measuredAt=…` — a persisted
+    /// account was trusted instead of walked.
+    static func usageAccountRestoredLine(
+        project: UUID, files: Int, bytes: UInt64, measuredAt: Date
+    ) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) restored files=\(files)"
+            + " bytes=\(bytes) measuredAt=\(ISO8601DateFormatter().string(from: measuredAt))"
+    }
+
+    /// `usage account: project=39E59D6F not restored reason=…` — the measure walks instead.
+    static func usageAccountNotRestoredLine(project: UUID, reason: String) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) not restored reason=\(reason)"
+    }
+
+    /// `usage account: project=39E59D6F verified restoredBytes=… measuredBytes=… …` — what the
+    /// deferred strict measure found against the account it replaced.
+    static func usageAccountVerifiedLine(
+        project: UUID, restoredBytes: UInt64, measuredBytes: UInt64, restoredFiles: Int,
+        measuredFiles: Int
+    ) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) verified"
+            + " restoredBytes=\(restoredBytes) measuredBytes=\(measuredBytes)"
+            + " restoredFiles=\(restoredFiles) measuredFiles=\(measuredFiles)"
+    }
+
+    /// `usage account: project=39E59D6F verification deferred reason=… retryInSeconds=…` — the
+    /// deferred strict measure could not settle the project (a walk that failed, or three spoiled
+    /// by concurrent mutations); the restored account keeps serving and another pass follows.
+    static func usageAccountVerificationRetryLine(
+        project: UUID, reason: String, retryInSeconds: Int
+    ) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) verification deferred"
+            + " reason=\(reason) retryInSeconds=\(retryInSeconds)"
+    }
+
+    private func noteUsageAccount(_ project: UUID, _ line: String) {
+        usageRestoreOutcomes[project] = line
+        Self.usageWalkLog.notice("\(line, privacy: .public)")
+    }
+
+    /// The account the last run persisted for `project`, trusted *because the directories it was
+    /// measured against look the same now* — never walked. The answer is `nil`, with the reason
+    /// logged, when the file is missing, unreadable, from another format version, or its
+    /// fingerprint differs; the caller then measures as it always did.
+    ///
+    /// The file is single-use: restoring deletes it. A session that ends before the deferred
+    /// measure lands then leaves nothing for the next launch to trust, which walks instead.
+    ///
+    /// Only the project's first query is eligible. The account comes back marked
+    /// ``HydrangeaUsageAccount/restoredUnverified`` and the strict re-measure that settles it is
+    /// scheduled here, so it lands even for a store no service drives (the trace root's).
+    private func restoreUsageAccount(_ project: UUID) -> HydrangeaUsageAccount? {
+        guard usageRestoreAttempted.insert(project).inserted else { return nil }
+        func decline(_ reason: String) -> HydrangeaUsageAccount? {
+            noteUsageAccount(project, Self.usageAccountNotRestoredLine(project: project, reason: reason))
+            return nil
+        }
+        let data: Data
+        do {
+            data = try Data(contentsOf: usageAccountURL(project))
+        } catch {
+            return decline(isMissingFileError(error) ? "missing" : "unreadable")
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let persisted = try? decoder.decode(HydrangeaPersistedUsageAccount.self, from: data)
+        else { return decline("corrupt") }
+        guard persisted.version == Self.usageAccountFormatVersion,
+              persisted.fingerprint.formatVersion == Self.usageAccountFormatVersion
+        else { return decline("format version \(persisted.version)") }
+        guard persisted.project == project else { return decline("project mismatch") }
+        guard persisted.files >= 0, persisted.shardCount >= 0, persisted.manifestCount >= 0,
+              persisted.quarantinedCount >= 0
+        else { return decline("negative figures") }
+        let blobFiles = persisted.shardCount.addingReportingOverflow(persisted.manifestCount)
+        let allBlobFiles = blobFiles.partialValue.addingReportingOverflow(persisted.quarantinedCount)
+        guard !blobFiles.overflow, !allBlobFiles.overflow, allBlobFiles.partialValue <= persisted.files,
+              persisted.blobBytes <= persisted.totalBytes
+        else { return decline("inconsistent figures") }
+        guard let current = usageFingerprint(project) else { return decline("fingerprint unreadable") }
+        if let difference = persisted.fingerprint.firstDifference(from: current) {
+            return decline("fingerprint mismatch (\(difference))")
+        }
+        var account = HydrangeaUsageAccount(measuredAt: persisted.measuredAt)
+        account.totalBytes = persisted.totalBytes
+        account.blobBytes = persisted.blobBytes
+        account.fileCount = persisted.files
+        account.shardCount = persisted.shardCount
+        account.manifestCount = persisted.manifestCount
+        account.quarantinedCount = persisted.quarantinedCount
+        account.restoredUnverified = true
+        usageAccounts[project] = account
+        usageRestoredPending.insert(project)
+        // Single use: a restored account is never written back, so the file would otherwise stay
+        // in place describing a state older than every delta this session makes — and be trusted
+        // again by a launch that follows a session which ended before its strict measure landed.
+        // Only a measure that completed writes the next one.
+        try? FileManager.default.removeItem(at: usageAccountURL(project))
+        usageRestoreCount += 1
+        noteUsageAccount(project, Self.usageAccountRestoredLine(
+            project: project, files: account.fileCount, bytes: account.totalBytes,
+            measuredAt: account.measuredAt))
+        scheduleUsageVerification()
+        return account
+    }
+
+    /// What ``restoreUsageAccount(_:)`` compares: the modification time and (capped) entry count
+    /// of the directories whose contents decide the figures, the entry count of the project
+    /// directory itself, and the format version.
+    ///
+    /// The project directory's own modification time is deliberately not in it. Every head write
+    /// is a rename into that directory, and so is the account file — a fingerprint that included
+    /// it could never match the file it is stored in. Its entry count (without the account file
+    /// and temps) still catches a file added or removed behind the store's back. `nil` when a
+    /// directory cannot be read.
+    private func usageFingerprint(_ project: UUID) -> HydrangeaUsageFingerprint? {
+        let fileManager = FileManager.default
+        let cap = Self.usageFingerprintEntryCap
+        // An unreadable directory makes the fingerprint unreadable: the enumerator reports the
+        // failure through its handler and ends, which would otherwise count as an empty one.
+        final class Unreadable: @unchecked Sendable { var failed = false }
+        func entryCount(at url: URL, excludingAccountFile: Bool = false) -> Int? {
+            let unreadable = Unreadable()
+            guard let walker = fileManager.enumerator(
+                at: url, includingPropertiesForKeys: nil, options: [.skipsSubdirectoryDescendants],
+                errorHandler: { _, _ in
+                    unreadable.failed = true
+                    return false
+                })
+            else { return nil }
+            let count: Int = Self.autoreleasing {
+                var count = 0
+                while let entry = walker.nextObject() as? URL {
+                    if excludingAccountFile {
+                        let name = entry.lastPathComponent
+                        if name == Self.usageAccountFileName || name.hasPrefix(".tmp-") { continue }
+                    }
+                    count += 1
+                    if count >= cap { break }
+                }
+                return count
+            }
+            return unreadable.failed ? nil : count
+        }
+        guard let rootEntries = entryCount(at: projectDir(project), excludingAccountFile: true)
+        else { return nil }
+        var directories: [HydrangeaUsageFingerprint.Directory] = []
+        for name in ["manifests", "objects", "quarantine", "manifests/quarantine", "objects/quarantine"] {
+            let url = projectDir(project).appendingPathComponent(name, isDirectory: true)
+            do {
+                let attributes = try fileManager.attributesOfItem(atPath: url.path)
+                guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                      let modified = attributes[.modificationDate] as? Date,
+                      let entries = entryCount(at: url)
+                else { return nil }
+                directories.append(.init(
+                    name: name, present: true, mtime: modified.timeIntervalSince1970,
+                    entries: entries))
+            } catch {
+                guard isMissingFileError(error) else { return nil }
+                directories.append(.init(name: name, present: false, mtime: 0, entries: 0))
+            }
+        }
+        return HydrangeaUsageFingerprint(
+            formatVersion: Self.usageAccountFormatVersion, rootEntries: rootEntries,
+            directories: directories)
+    }
+
+    /// Writes `usage-account.json` for a measured account: the figures and the fingerprint of the
+    /// directories as they are now. Atomic, and best effort — a project without a persisted
+    /// account is merely walked at the next launch. An account that is only restored is never
+    /// written back (see ``HydrangeaUsageAccount/restoredUnverified``).
+    @discardableResult
+    private func persistUsageAccount(_ project: UUID) -> Bool {
+        usageDirtyProjects.remove(project)
+        guard let account = usageAccounts[project], !account.restoredUnverified,
+              (try? projectDirectoryExists(project)) == true,
+              let fingerprint = usageFingerprint(project)
+        else { return false }
+        let record = HydrangeaPersistedUsageAccount(
+            version: Self.usageAccountFormatVersion, project: project,
+            measuredAt: account.measuredAt, files: account.fileCount,
+            totalBytes: account.totalBytes, blobBytes: account.blobBytes,
+            shardCount: account.shardCount, manifestCount: account.manifestCount,
+            quarantinedCount: account.quarantinedCount, fingerprint: fingerprint)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            try Self.atomicWrite(
+                try encoder.encode(record), to: usageAccountURL(project), root: root)
+            return true
+        } catch {
+            Self.usageWalkLog.notice(
+                "usage account: project=\(project.uuidString.prefix(8), privacy: .public) write failed: \(String(describing: error), privacy: .public)")
+            return false
+        }
+    }
+
+    /// The persisted account no longer describes the project (it was dropped as inconsistent,
+    /// forgotten, or its measure failed), so it must not be trusted at the next launch; and a
+    /// strict walk in flight must not be installed.
+    private func invalidatePersistedUsage(_ project: UUID) {
+        usageWalks[project]?.invalidated = true
+        usageDirtyProjects.remove(project)
+        try? FileManager.default.removeItem(at: usageAccountURL(project))
+    }
+
+    /// Writes every account that has moved since it was last written. The debounced flush
+    /// calls it; so does the app's termination path (``HydrangeaService/flushUsageAccounts()``),
+    /// so a quit inside the debounce window does not cost the next launch a walk. An account that
+    /// is still only restored is not written (see ``persistUsageAccount(_:)``): there is nothing
+    /// current to write until its strict measure lands.
+    public func flushUsageAccounts() {
+        let projects = usageDirtyProjects
+        usageDirtyProjects = []
+        usageFirstDirtyAt = nil
+        usageLastDeltaAt = nil
+        for project in projects { persistUsageAccount(project) }
+    }
+
+    private func markUsageDirty(_ project: UUID) {
+        let now = ContinuousClock.now
+        usageDirtyProjects.insert(project)
+        usageLastDeltaAt = now
+        if usageFirstDirtyAt == nil { usageFirstDirtyAt = now }
+        guard usageFlushTask == nil else { return }
+        usageFlushTask = Task(priority: .utility) { [weak self] in
+            await self?.runUsageFlushLoop()
+        }
+    }
+
+    /// Sleeps until the deltas have been quiet for ``usagePersistenceDebounce`` (or the first
+    /// of them is ``usagePersistenceMaxDelay`` old), flushes, and ends. Another delta during the
+    /// sleep moves the deadline rather than starting a second task.
+    private func runUsageFlushLoop() async {
+        let clock = ContinuousClock()
+        while let first = usageFirstDirtyAt, let last = usageLastDeltaAt {
+            let due = min(
+                last.advanced(by: usagePersistenceDebounce),
+                first.advanced(by: usagePersistenceMaxDelay))
+            if clock.now >= due {
+                flushUsageAccounts()
+            } else {
+                // A cancelled sleep returns at once with the deadline still ahead; looping on
+                // it would spin. The dirty set stays, and the next delta starts a new loop.
+                do { try await clock.sleep(until: due) } catch { break }
+            }
+        }
+        usageFlushTask = nil
+    }
+
+    // MARK: - Deferred strict re-measure
+
+    /// Projects whose served account is a restored one that no strict walk has confirmed yet.
+    func projectsAwaitingStrictUsage() -> [UUID] {
+        usageAccounts.filter { $0.value.restoredUnverified }.keys
+            .sorted { $0.uuidString < $1.uuidString }
+    }
+
+    /// Whether a deferred strict walk is in flight. Test observability.
+    var usageWalkInFlight: Bool { !usageWalks.isEmpty }
+
+    /// Called, off the store actor, once a deferred pass has found at least one restored project
+    /// out of the restored state — replaced by the measure, failed, or dropped — so the service
+    /// re-evaluates its budget from whatever the figures are now.
+    public func setUsageVerificationHandler(_ handler: (@Sendable () async -> Void)?) {
+        usageVerificationHandler = handler
+    }
+
+    func setUsageVerificationDelay(_ delay: Duration) { usageVerificationDelay = delay }
+
+    func setUsageVerificationBackoffBase(_ base: Duration) { usageVerificationBackoffBase = base }
+
+    func setUsageWalkStepHook(_ hook: (@Sendable (UUID, String) async -> Void)?) {
+        usageWalkStepHook = hook
+    }
+
+    /// Whether a deferred pass is waiting to run. Test observability.
+    var usageVerificationScheduled: Bool { usageVerificationTask != nil }
+
+    func setUsagePersistenceIntervals(debounce: Duration, maxDelay: Duration) {
+        usagePersistenceDebounce = debounce
+        usagePersistenceMaxDelay = maxDelay
+    }
+
+    /// How long the next deferred pass waits: the restore delay, or after a pass that did not
+    /// settle, a doubling backoff from ``usageVerificationBackoffBase`` capped at an hour — the
+    /// restored account is still the answer, so there is no hurry to walk a store that just failed.
+    private func usageVerificationWait() -> Duration {
+        guard usageVerificationFailedRounds > 0 else { return usageVerificationDelay }
+        let doublings = min(usageVerificationFailedRounds - 1, 6)
+        return min(usageVerificationBackoffBase * (1 << doublings), Self.usageVerificationBackoffCap)
+    }
+
+    private func scheduleUsageVerification() {
+        guard usageVerificationTask == nil else { return }
+        let delay = usageVerificationWait()
+        usageVerificationTask = Task(priority: .utility) { [weak self] in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            await self?.runScheduledUsageVerification()
+        }
+    }
+
+    private func runScheduledUsageVerification() async {
+        await verifyRestoredUsage()
+        usageVerificationTask = nil
+        await notifyUsageVerification()
+        if projectsAwaitingStrictUsage().isEmpty {
+            usageVerificationFailedRounds = 0
+        } else {
+            // A project restored while this pass ran asked for a pass of its own, and one whose
+            // walk failed or was spoiled is tried again after a backoff.
+            scheduleUsageVerification()
+        }
+    }
+
+    /// Tells the handler when a restored project has left the restored state since the last
+    /// time — whichever way it left. The budget has to be evaluated from the new figures (or the
+    /// honest unknown) even when no walk settled: an account dropped mid-walk is gone, and the
+    /// next read of it measures.
+    func notifyUsageVerification() async {
+        let left = usageRestoredPending.filter { usageAccounts[$0]?.restoredUnverified != true }
+        guard !left.isEmpty else { return }
+        usageRestoredPending.subtract(left)
+        if let handler = usageVerificationHandler { await handler() }
+    }
+
+    /// Replaces every restored account with a strict measure, one project at a time, and returns
+    /// the projects it settled.
+    @discardableResult
+    func verifyRestoredUsage() async -> [UUID] {
+        var settled: [UUID] = []
+        for project in projectsAwaitingStrictUsage() {
+            if await verifyRestoredUsage(project: project) { settled.append(project) }
+        }
+        return settled
+    }
+
+    /// The strict re-measure of one restored account, off the critical path: it lists one
+    /// directory, then yields the store actor, so heads, shards and every other call are served
+    /// between directories instead of behind a 20-30 s walk (canary 1030).
+    ///
+    /// Because the store keeps working in between, every mutation it makes meanwhile is recorded
+    /// (see ``UsageWalk``) and the ones the walk will not see are applied to the result before it
+    /// is installed. A mutation that does not fit discards the walk, and so does the account
+    /// being dropped meanwhile.
+    ///
+    /// Nothing here may do the synchronous work this path exists to avoid. A walk that fails, or
+    /// that ``usageVerificationAttempts`` mutations spoil in a row, therefore keeps the restored
+    /// account as the answer — no tally of the blob directories, no forgetting that would send
+    /// the next read into a launch-style measure — and asks for another deferred pass after a
+    /// backoff (see ``usageVerificationWait()``).
+    ///
+    /// Until the measured account lands, the restored one is what every reader — the budget, the
+    /// collector, eviction — is served.
+    ///
+    /// - Returns: `true` when the project's account was replaced by the measure (or by an empty
+    ///   one, for a project whose directory is gone); `false` when it was not — nothing to
+    ///   verify, the account was dropped meanwhile, or the walk failed or gave up and the
+    ///   restored account stays. ``notifyUsageVerification()`` tells the handler about every way
+    ///   out of the restored state.
+    func verifyRestoredUsage(project: UUID) async -> Bool {
+        for _ in 0..<Self.usageVerificationAttempts {
+            guard let restored = usageAccounts[project], restored.restoredUnverified,
+                  usageWalks[project] == nil
+            else { return false }
+            let now = Date()
+            let walk: UsageWalk
+            do {
+                guard let started = try beginUsageWalk(project, now: now) else {
+                    // The directory is gone: nothing is held.
+                    usageAccounts[project] = HydrangeaUsageAccount(measuredAt: now)
+                    invalidatePersistedUsage(project)
+                    return true
+                }
+                walk = started
+            } catch {
+                deferUsageVerification(project, reason: String(describing: error))
+                return false
+            }
+            walk.trackMutations()
+            walk.toleratesVanishedDirectories = true
+            usageWalks[project] = walk
+            let stepHook = usageWalkStepHook
+            var failure: Error?
+            do {
+                while try walk.step() {
+                    await Task.yield()
+                    await stepHook?(project, walk.lastListedKey)
+                }
+            } catch {
+                failure = error
+            }
+            walk.end()
+            usageWalks[project] = nil
+            guard !walk.invalidated, usageAccounts[project]?.restoredUnverified == true else {
+                continue
+            }
+            if let failure {
+                deferUsageVerification(project, reason: String(describing: failure))
+                return false
+            }
+            var measured = walk.finish()
+            var consistent = true
+            for mutation in walk.mutations {
+                consistent = consistent
+                    && Self.move(&measured, kind: mutation.kind, from: mutation.old, to: mutation.new)
+            }
+            guard consistent else { continue }
+            walk.logCompleted()
+            usageReplayedMutationCount += walk.mutations.count
+            usageObservedMutationCount += walk.observedMutations
+            let line = Self.usageAccountVerifiedLine(
+                project: project, restoredBytes: restored.totalBytes,
+                measuredBytes: measured.totalBytes, restoredFiles: restored.fileCount,
+                measuredFiles: measured.fileCount)
+            Self.usageWalkLog.notice("\(line, privacy: .public)")
+            usageAccounts[project] = measured
+            usageMeasurementFailures[project] = nil
+            persistUsageAccount(project)
+            return true
+        }
+        if usageAccounts[project]?.restoredUnverified == true {
+            // Mutations kept spoiling the walk. The restored account keeps serving.
+            deferUsageVerification(
+                project, reason: "\(Self.usageVerificationAttempts) walks spoiled by concurrent mutations")
+        }
+        return false
+    }
+
+    /// A deferred walk that could not settle `project`: the restored account stays, and the next
+    /// pass is scheduled after a longer wait.
+    private func deferUsageVerification(_ project: UUID, reason: String) {
+        usageVerificationFailedRounds += 1
+        let line = Self.usageAccountVerificationRetryLine(
+            project: project, reason: reason,
+            retryInSeconds: Int(usageVerificationWait().components.seconds))
+        noteUsageAccount(project, line)
     }
 
     /// The project a store path belongs to, and the path's components below the project
@@ -2575,18 +3240,21 @@ public actor HydrangeaShardStore {
     /// drops the project's ``strictHeadsMemo`` entry too.
     @discardableResult
     private func accounted<T>(_ urls: URL..., body: () throws -> T) rethrows -> T {
-        let tracked = urls.compactMap { url -> (url: URL, project: UUID, kind: HydrangeaUsageAccount.Kind)? in
+        let tracked = urls.compactMap {
+            url -> (url: URL, project: UUID, relativePath: [String], kind: HydrangeaUsageAccount.Kind)? in
             guard let location = usageLocation(of: url) else { return nil }
             strictHeadsMemo[location.project] = nil
             guard usageAccounts[location.project] != nil else { return nil }
-            return (url, location.project, HydrangeaUsageAccount.Kind(relativePath: location.relativePath))
+            return (
+                url, location.project, location.relativePath,
+                HydrangeaUsageAccount.Kind(relativePath: location.relativePath))
         }
         guard !tracked.isEmpty else { return try body() }
         let before = tracked.map { accountedFileState($0.url) }
         defer {
             for (index, entry) in tracked.enumerated() {
                 applyUsageDelta(
-                    project: entry.project, kind: entry.kind,
+                    project: entry.project, relativePath: entry.relativePath, kind: entry.kind,
                     from: before[index], to: accountedFileState(entry.url))
             }
         }
@@ -2628,11 +3296,12 @@ public actor HydrangeaShardStore {
         }
     }
 
-    private func applyUsageDelta(
-        project: UUID, kind: HydrangeaUsageAccount.Kind,
+    /// Moves `account` from one state of a file to another. `false` when the figures do not fit
+    /// (a removal of something never counted, an overflow, an unreadable state).
+    private static func move(
+        _ account: inout HydrangeaUsageAccount, kind: HydrangeaUsageAccount.Kind,
         from old: AccountedFileState, to new: AccountedFileState
-    ) {
-        guard var account = usageAccounts[project] else { return }
+    ) -> Bool {
         var consistent = true
         switch old {
         case .absent: break
@@ -2644,7 +3313,22 @@ public actor HydrangeaShardStore {
         case .file(let bytes): consistent = consistent && account.add(bytes, kind: kind)
         case .unknown: consistent = false
         }
-        usageAccounts[project] = consistent ? account : nil
+        return consistent
+    }
+
+    private func applyUsageDelta(
+        project: UUID, relativePath: [String], kind: HydrangeaUsageAccount.Kind,
+        from old: AccountedFileState, to new: AccountedFileState
+    ) {
+        guard var account = usageAccounts[project] else { return }
+        guard Self.move(&account, kind: kind, from: old, to: new) else {
+            usageAccounts[project] = nil
+            invalidatePersistedUsage(project)
+            return
+        }
+        usageAccounts[project] = account
+        usageWalks[project]?.record(relativePath: relativePath, kind: kind, from: old, to: new)
+        markUsageDirty(project)
     }
 
     private func projectDirectoryExists(_ project: UUID) throws -> Bool {
@@ -4436,13 +5120,22 @@ struct HydrangeaUsageAccount: Equatable {
     var quarantinedCount = 0
     /// Shards, manifests and quarantine — ``HydrangeaStoreUsage/bytes``.
     var blobBytes: UInt64 = 0
+    /// Every regular file counted in ``totalBytes``, whatever its kind.
+    var fileCount = 0
     var measuredAt: Date
+    /// Restored from `usage-account.json` on the strength of its fingerprint and not yet
+    /// confirmed by a strict walk. Served as is until the deferred re-measure replaces it, never
+    /// aged out by ``HydrangeaShardStore/usageReconcileInterval`` (the re-measure is the
+    /// reconcile), and never written back: re-fingerprinting it would launder it into a trusted
+    /// snapshot.
+    var restoredUnverified = false
 
     /// `false` on overflow, leaving the account unusable.
     mutating func add(_ bytes: UInt64, kind: Kind) -> Bool {
         let total = totalBytes.addingReportingOverflow(bytes)
         guard !total.overflow else { return false }
         totalBytes = total.partialValue
+        fileCount += 1
         guard kind != .other else { return true }
         let blob = blobBytes.addingReportingOverflow(bytes)
         guard !blob.overflow else { return false }
@@ -4458,8 +5151,9 @@ struct HydrangeaUsageAccount: Equatable {
 
     /// `false` when the file was never counted — the account has drifted from the disk.
     mutating func remove(_ bytes: UInt64, kind: Kind) -> Bool {
-        guard totalBytes >= bytes else { return false }
+        guard totalBytes >= bytes, fileCount > 0 else { return false }
         totalBytes -= bytes
+        fileCount -= 1
         guard kind != .other else { return true }
         guard blobBytes >= bytes else { return false }
         blobBytes -= bytes
@@ -4483,6 +5177,61 @@ struct HydrangeaUsageMeasurementFailure {
     var message: String
     var at: Date
     var fallback: HydrangeaStoreUsage
+}
+
+/// `<project>/usage-account.json`: a measured ``HydrangeaUsageAccount`` and the fingerprint of the
+/// directories it was measured against, so the next launch can trust it instead of walking the
+/// project before the node starts.
+struct HydrangeaPersistedUsageAccount: Codable, Equatable {
+    var version: Int
+    var project: UUID
+    var measuredAt: Date
+    /// Every counted regular file, whatever its kind.
+    var files: Int
+    var totalBytes: UInt64
+    /// Shards, manifests and quarantine.
+    var blobBytes: UInt64
+    var shardCount: Int
+    var manifestCount: Int
+    var quarantinedCount: Int
+    var fingerprint: HydrangeaUsageFingerprint
+}
+
+/// What ``HydrangeaPersistedUsageAccount`` was true of, cheaply read: the directories whose entries
+/// decide the figures (`manifests/`, `objects/`, `quarantine/` and the two quarantines below the
+/// first two) by modification time and entry count (capped), the project directory's own entry
+/// count, and the format version. A directory's modification time moves when an entry is created,
+/// removed or renamed directly in it, which is how a fan-out directory appearing, a quarantine
+/// move or a file dropped in behind the store's back shows; a blob written into an existing fan-out
+/// directory does not — which is what the deferred strict re-measure is for.
+struct HydrangeaUsageFingerprint: Codable, Equatable {
+    struct Directory: Codable, Equatable {
+        var name: String
+        var present: Bool
+        /// Seconds since 1970, as the file system reported it.
+        var mtime: Double
+        var entries: Int
+    }
+
+    var formatVersion: Int
+    /// Entries of the project directory, without `usage-account.json` and temp files.
+    var rootEntries: Int
+    var directories: [Directory]
+
+    /// The first thing that differs from `other`, named for the log; nil when they match.
+    func firstDifference(from other: HydrangeaUsageFingerprint) -> String? {
+        if formatVersion != other.formatVersion { return "format version" }
+        if rootEntries != other.rootEntries { return "project entries" }
+        for directory in directories {
+            guard let current = other.directories.first(where: { $0.name == directory.name }) else {
+                return "\(directory.name) missing"
+            }
+            if directory.present != current.present { return "\(directory.name) presence" }
+            if directory.mtime != current.mtime { return "\(directory.name) mtime" }
+            if directory.entries != current.entries { return "\(directory.name) entries" }
+        }
+        return directories.count == other.directories.count ? nil : "directory set"
+    }
 }
 
 public struct HydrangeaStoreUsage: Codable, Sendable, Equatable {

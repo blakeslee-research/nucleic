@@ -336,6 +336,9 @@ public enum TranscriptRenderIndex {
   public static func prepareSidecarsForAppender(
     transcriptURL: URL, events: [AgentEvent], session: String
   ) -> SidecarPreparation {
+    // Memory attribution (footprint-peak line): the seed load decodes the settled sidecar.
+    let seedTask = HydrangeaActiveTasks.shared.begin("settled-seed session=\(session.prefix(8))")
+    defer { HydrangeaActiveTasks.shared.end(seedTask) }
     let reader = Reader(transcriptURL: transcriptURL)
     // A pool lane mid-rebuild has swapped the settled file in and is still appending to it, so a
     // load now could read a valid partial prefix, return without joining, and leave the appender
@@ -1415,6 +1418,9 @@ public enum TranscriptRenderIndex {
       key: "index:\(transcriptURL.path)",
       signature: knownEvents.map { "\($0.count):\($0.last?.seq ?? 0)" } ?? "none"
     ) {
+      let renderIndexTask = HydrangeaActiveTasks.shared.begin(
+        "render-index session=\(transcriptURL.deletingPathExtension().lastPathComponent.prefix(8))")
+      defer { HydrangeaActiveTasks.shared.end(renderIndexTask) }
       try runIndexRebuild(transcriptURL: transcriptURL, events: knownEvents, report: report)
     }
   }
@@ -1602,6 +1608,9 @@ public enum TranscriptRenderIndex {
       key: "settled:\(transcriptURL.path)",
       signature: "\(events.count):\(events.last?.seq ?? 0):\(policy)"
     ) {
+      let backfillTask = HydrangeaActiveTasks.shared.begin(
+        "settled-backfill session=\(transcriptURL.deletingPathExtension().lastPathComponent.prefix(8))")
+      defer { HydrangeaActiveTasks.shared.end(backfillTask) }
       try runSettledHistoryRebuild(transcriptURL: transcriptURL, events: events, policy: policy)
     }
   }

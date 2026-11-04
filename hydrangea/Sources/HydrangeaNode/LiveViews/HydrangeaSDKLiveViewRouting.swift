@@ -39,6 +39,10 @@ extension HydrangeaNode {
                 [weak self] projectUUID in
                 await self?.durabilityHeads(projectUUID: projectUUID) ?? []
             }
+        case SharedProjectSettingsChannel.namespace:
+            // Track S, S3: this Mac's shared project settings records. The producer answers
+            // `.forbidden` unless the opener is a paired Mac (`HydrangeaProjectSettingsProducer`).
+            return try await openProjectSettingsView(request, sink: sink)
         default:
             throw LiveViewTerminated(reason: .unsupported)
         }

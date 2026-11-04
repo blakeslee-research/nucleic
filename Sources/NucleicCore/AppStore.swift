@@ -2475,6 +2475,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             refreshOpenRemoteSessionStatus()
             refreshSidebarProjectOrder()
             noteMeshPeerConnectivity(from: oldValue)
+            syncSharedProjectSettingsWithPeers()
         }
     }
     /// Whether launch hydration has published this Mac's persisted chats. Until it has, an empty
@@ -7277,8 +7278,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
 
     /// Persist edits to a project's configuration (e.g. sandbox settings) and refresh the
     /// in-memory list. Sandbox changes take effect on the next turn started in the project.
-    public func updateProject(_ project: Project) async {
+    /// `publishShared` is false for a write that is not the user's edit, which then never reaches
+    /// the shared project settings (`noteSharedProjectSettingsEdit`).
+    public func updateProject(_ project: Project, publishShared: Bool = true) async {
         let wasSandboxed = projectsByID[project.id]?.sandbox?.enabled == true
+        let preSaveProject = projectsByID[project.id]
         // Toggling nvrsion is always safe: a session's versioning mode is fixed at creation (its
         // working dir is either the shared trunk or a per-session worktree, see `isNvrsionSession`),
         // so flipping the project only affects *new* chats — existing chats keep their mode and never
@@ -7290,6 +7294,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             lastError = "Update project failed: \(error)"
             return
         }
+        await noteSharedProjectSettingsEdit(
+            old: preSaveProject, new: project, publishShared: publishShared)
         // Sandboxing turned off → tear down every container in the project now. The save
         // above means new turns are already host-spawned, so we only need to drain and
         // remove the existing ones. Done in the background (it waits for in-flight turns to
@@ -22732,6 +22738,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lifecycleOwner = nil
             }
             await node.start()
+            syncSharedProjectSettingsWithPeers()
         } else {
             // The coalesced credential worker retries the pass; until it succeeds the node stays
             // unstarted and this is the only trace of why.
@@ -29267,7 +29274,8 @@ extension AppStore: SyncHostBridge {
             var sandbox = project.sandbox ?? ProjectSandbox(enabled: project.effectiveSandbox != nil)
             sandbox.sshOverCloudflared = want
             project.sandbox = sandbox
-            await updateProject(project)
+            // The dispatcher's value, not this Mac's user's edit: not published.
+            await updateProject(project, publishShared: false)
         }
         let attachments = request.attachments.map {
             PendingAttachment(filename: $0.filename, data: $0.data)
