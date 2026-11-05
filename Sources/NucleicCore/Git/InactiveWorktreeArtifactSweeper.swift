@@ -9,6 +9,10 @@ public actor InactiveWorktreeArtifactSweeper {
     private let database: any SessionMetadataStore
     private let worktrees: any WorktreeManaging
     private let interval: Duration
+    /// B9 W3: the session whose lane the Hydrangea node keeps at a path (a staged standby's tree,
+    /// or a session mirror's, which can sit at a tombstone's `<base>/<slug>`), or nil. Such a path
+    /// is the node's, and never cleaned here. Nil: no node is asked.
+    private let laneTreeOwner: (@Sendable (String) async -> SessionID?)?
 
     /// Last session mutation observed after a successful clean. The minute loop still notices an
     /// active→inactive transition promptly, but does not walk a large, unchanged checkout again on
@@ -17,11 +21,13 @@ public actor InactiveWorktreeArtifactSweeper {
 
     public init(
         database: any SessionMetadataStore, worktrees: any WorktreeManaging,
-        interval: Duration = InactiveWorktreeArtifactSweeper.defaultInterval
+        interval: Duration = InactiveWorktreeArtifactSweeper.defaultInterval,
+        laneTreeOwner: (@Sendable (String) async -> SessionID?)? = nil
     ) {
         self.database = database
         self.worktrees = worktrees
         self.interval = interval
+        self.laneTreeOwner = laneTreeOwner
     }
 
     /// Start the process-lifetime sweep loop. The unstructured task retains this actor until the
@@ -61,6 +67,11 @@ public actor InactiveWorktreeArtifactSweeper {
                   FileManager.default.fileExists(atPath: path),
                   cleanupWatermarks[session.id].map({ $0 < session.updatedAt }) ?? true
             else { continue }
+            // The node's tree, not this row's: skipped until the row changes again.
+            if let laneTreeOwner, await laneTreeOwner(path) != nil {
+                cleanupWatermarks[session.id] = session.updatedAt
+                continue
+            }
 
             let worktree = Worktree(
                 sessionID: session.id, path: path, branch: branch, baseSHA: baseSHA,

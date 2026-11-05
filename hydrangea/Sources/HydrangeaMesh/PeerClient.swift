@@ -1611,6 +1611,12 @@ public actor PeerClient {
         }
     }
 
+    /// Whether `deviceID`'s last Welcome advertised `canShareState` (the shared project settings
+    /// live view, Track S), kept while it is away. Nil when no Welcome of it is held.
+    public func canShareState(on deviceID: String) -> Bool? {
+        peerCapabilities[deviceID]?.canShareState
+    }
+
     /// Attach to, re-attach to, or stop a lane `deviceID` writes. False when the peer cannot serve
     /// lanes now (`canFollowLanes(on:)`), so nothing was sent.
     @discardableResult

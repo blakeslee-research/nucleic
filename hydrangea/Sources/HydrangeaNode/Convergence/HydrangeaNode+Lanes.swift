@@ -84,6 +84,41 @@ public extension HydrangeaNode {
         await laneService?.yieldStagedLane(at: worktree) ?? false
     }
 
+    /// B9 W3: the session whose lane the node keeps at `path`, a staged standby's tree or a
+    /// session mirror's (followed, set down, or an earlier run's); nil for any other path. A host
+    /// sweeper that reclaims, cleans or discards worktrees leaves such a path alone: the node
+    /// removes it itself, unlocked and never under a process working in it. Until the lanes run
+    /// (the service not made yet, or not started, or stopped) the disk answers: the mirror and
+    /// staged records under `<durabilityStoreRoot>/convergence`, and a mirror's lock on the tree
+    /// (`HydrangeaNodeLanes.recordedTreeOwner`).
+    func stagedTreeOwner(_ path: String) async -> SessionID? {
+        if let service = laneService, await service.isStarted {
+            return await service.stagedTreeOwner(path)
+        }
+        return HydrangeaNodeLanes.recordedTreeOwner(
+            path, root: configuration.durabilityStoreRoot.appendingPathComponent(
+                "convergence", isDirectory: true))
+    }
+
+    /// Whether this node's lanes run (B9 W3): the host's archived-worktree sweep leaves a moved
+    /// chat's worktree path alone until they have once.
+    func lanesStarted() async -> Bool {
+        await laneService?.isStarted ?? false
+    }
+
+    /// `stagedTreeOwner` for a host with no node yet, from the disk alone: the records under
+    /// `durabilityStoreRoot` and a mirror's lock on the tree at `path`. No git runs.
+    static func recordedLaneTreeOwner(_ path: String, durabilityStoreRoot: URL) -> SessionID? {
+        HydrangeaNodeLanes.recordedTreeOwner(
+            path, root: durabilityStoreRoot.appendingPathComponent("convergence", isDirectory: true))
+    }
+
+    /// The session a mirror's `git worktree lock` on the tree at `path` names, or nil: a mirror
+    /// this host keeps says so in `git worktree list`. No git runs.
+    static func mirrorLockOwner(_ path: String) -> SessionID? {
+        HydrangeaNodeLanes.mirrorSession(lockedAt: URL(fileURLWithPath: path))
+    }
+
     /// A durable step (or, with no checkpoint and no cut, a turn boundary) on a session this host
     /// owns: its lane's pending changes go out, then a step fence to every follower (B5 §3.5).
     func noteStepCheckpoint(

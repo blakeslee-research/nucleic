@@ -43,6 +43,10 @@ extension HydrangeaNode {
             // Track S, S3: this Mac's shared project settings records. The producer answers
             // `.forbidden` unless the opener is a paired Mac (`HydrangeaProjectSettingsProducer`).
             return try await openProjectSettingsView(request, sink: sink)
+        case SharedPreferencesChannel.namespace:
+            // Track S, S2: this Mac's shared preferences records. The producer answers
+            // `.forbidden` unless the opener is a paired Mac (`HydrangeaSharedPreferencesProducer`).
+            return try await openSharedPreferencesView(request, sink: sink)
         default:
             throw LiveViewTerminated(reason: .unsupported)
         }

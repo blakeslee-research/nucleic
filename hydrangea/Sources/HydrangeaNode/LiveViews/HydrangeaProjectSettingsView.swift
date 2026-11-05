@@ -281,12 +281,18 @@ extension HydrangeaNode {
     }
 
     /// Open `org.hydrangea.project.settings` on a paired Mac and fold what it sends into the host,
-    /// until the view ends. False when it could not be opened (no client, the peer is not a Mac, or
-    /// it refused). A caller reopens it when the peer reconnects.
+    /// until the view ends. False when it could not be opened (no client, the peer is not a Mac, its
+    /// Welcome did not advertise `canShareState`, or it refused). A caller reopens it when the peer
+    /// reconnects.
     @discardableResult
     public func syncProjectSettings(with deviceID: String) async -> Bool {
         guard let environment = projectSettingsEnvironment(), let client = committedClient,
             await environment.peerKind(deviceID) == .mac,
+            // Not gated on `canShareState` this build: a 1031 peer serves S3 without advertising
+            // the bit, so gating would sync one way only across a mixed pair. A pre-S3 peer just
+            // answers `unsupported` and is retried every 30 s.
+            // TODO(2026-11-05): restore `await client.runtime.peerSharesState(deviceID) == true`
+            // in the build after next, once every peer in the fleet advertises the bit.
             let params = try? JSONValue(parsing: ProtocolJSON.encode(SharedProjectSettingsParams()))
         else { return false }
         guard

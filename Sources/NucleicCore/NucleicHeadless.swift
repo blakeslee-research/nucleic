@@ -199,7 +199,11 @@ public enum NucleicHeadless {
         }
         // Headless runners accumulate the same per-session build output as the cockpit. Start the
         // process-lifetime minute sweep here because they have no NucleicApp initializer.
-        InactiveWorktreeArtifactSweeper(database: database, worktrees: worktrees).start()
+        InactiveWorktreeArtifactSweeper(
+            database: database, worktrees: worktrees,
+            laneTreeOwner: { [weak store] path in
+                await store?.hydrangeaLaneTreeOwner(path, skipping: "the artifact sweep")
+            }).start()
         return store
     }
 

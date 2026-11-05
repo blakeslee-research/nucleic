@@ -48,6 +48,62 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return Self.convergenceFlag(Self.implicitLocksDefaultsKey, default: false)
     }
 
+    /// Whether this Mac keeps session worktree mirrors (B9,
+    /// hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md): a live, read-only copy of each live
+    /// session another Mac runs in a project this Mac holds, at the session's own worktree path
+    /// here when that is free (`standbyStaging`'s), and this Mac's own sessions served to the Macs
+    /// that keep one. Off for its first canary, as the containment switches stayed off one more
+    /// canary (the plan's default-on waits for a clean soak): `nucleic.convergence.sessionMirrors`
+    /// = true turns it on. The node reads it on every follow pass and every Welcome it builds, so
+    /// it applies without a relaunch; another Mac asks this one for mirrors once it next connects.
+    /// Off again, the mirrors end and their trees go. Tests with fake node dependencies run no
+    /// lanes.
+    public func followsSessionMirrors() async -> Bool {
+        guard Self.hydrangeaNodeServerDependenciesOverride == nil else { return false }
+        return Self.convergenceFlag(Self.sessionMirrorsDefaultsKey, default: false)
+    }
+
+    /// Whether `nucleic.convergence.sessionMirrors` is on here (`followsSessionMirrors`), for the
+    /// Mesh Viewer.
+    public var sessionMirrorsEnabled: Bool {
+        Self.convergenceFlag(Self.sessionMirrorsDefaultsKey, default: false)
+    }
+
+    /// B9 W3: the session whose lane the node keeps at `path`, a staged standby's tree or a
+    /// session mirror's, or nil. The archived-worktree sweep, the artifact sweeper and the
+    /// transfer and resuscitation discards ask before they touch a worktree, and leave such a
+    /// path to the node, which removes it itself; `purpose` names the asker in the line each path
+    /// logs once. With no node yet (the archive sweep runs before remote access makes one), the
+    /// disk answers: a tree whose git worktree lock says `nucleic mirror …`, or one a mirror or
+    /// staged record the node left names, is still the node's.
+    public func hydrangeaLaneTreeOwner(
+        _ path: String, skipping purpose: String? = nil
+    ) async -> SessionID? {
+        let found: SessionID?
+        if let node = hydrangeaNode {
+            found = await node.stagedTreeOwner(path)
+        } else {
+            found = HydrangeaNode.recordedLaneTreeOwner(
+                path, durabilityStoreRoot: storageLocations.hydrangeaStore)
+        }
+        guard let owner = found else { return nil }
+        if let purpose, Self.hydrangeaLaneTreeSkips.insert("\(purpose)|\(path)").inserted {
+            meshDiag(.transfer,
+                "lanes: \(purpose) left \(path) alone: the node keeps session \(owner.short)'s "
+                    + "staged standby or mirror there")
+        }
+        return owner
+    }
+
+    /// The (purpose, path) pairs `hydrangeaLaneTreeOwner` has logged.
+    private static var hydrangeaLaneTreeSkips: Set<String> = []
+
+    /// The session worktree mirrors this Mac keeps of other Macs' sessions and serves them, with
+    /// its lane counts (B9 W3), for the Mesh Viewer. Empty before the node exists.
+    public func laneMirrorReport() async -> HydrangeaLaneMirrorReport {
+        await hydrangeaNode?.laneMirrorReport() ?? HydrangeaLaneMirrorReport()
+    }
+
     /// Where the parked-edit panel reads from (B5 phase 4's status surface): the node's own parked
     /// state, with Retry and Discard, while this Mac runs a node. With none it is a read-only scan
     /// of the aside copies under the durability store; see `ParkedEditsDiskScanner` for what that
@@ -91,6 +147,8 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
 
     static let rootLanesDefaultsKey = "nucleic.convergence.rootLanes"
     static let implicitLocksDefaultsKey = "nucleic.convergence.implicitLocks"
+    /// B9's switch (`followsSessionMirrors`), which Settings ▸ Hydrangea ▸ Devices binds.
+    public nonisolated static let sessionMirrorsDefaultsKey = "nucleic.convergence.sessionMirrors"
 
     /// A boolean convergence setting: the stored value, else `default`.
     static func convergenceFlag(
@@ -335,6 +393,10 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// from there: Claude's JSONL in the CLI's project directory for that path, a Codex rollout at
     /// its own path under `CODEX_HOME`. A sandboxed project stages no native file (its CLI home is
     /// per chat), so its lane is never prepared material. Nil: the lane stays under `.lanes/`.
+    ///
+    /// It is also where a session mirror goes (B9 W3): the node places one at this worktree path
+    /// when nothing else is there (no chat of this Mac's, no staged standby), else under `.lanes/`,
+    /// and never uses the native placement for one. Off, a mirror stays under `.lanes/` too.
     public func standbyStaging(
         project: UUID, session: SessionID, branch: String?
     ) async -> HydrangeaStandbyStaging? {

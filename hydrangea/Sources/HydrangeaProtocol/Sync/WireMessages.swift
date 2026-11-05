@@ -395,6 +395,13 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// host would answer `notDesignated`. Implies `canFollowLanes` on the same build. Omitted ⇒
     /// `false`.
     public let canServeLaneMirrors: Bool
+    /// Whether this host serves the Track S shared-state views — `org.hydrangea.shared.values`
+    /// (S2) and `org.hydrangea.project.settings` (S3,
+    /// hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md §6) — and folds what a peer sends on them.
+    /// A Mac opens S2 only toward a host advertising it; an older host answers `unsupported`. The
+    /// S3 consumer does not gate on it yet (a build that has S3 but predates the bit does not
+    /// advertise it). Omitted ⇒ `false`.
+    public let canShareState: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -433,7 +440,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canServeLiveViews: Bool = false,
         canFollowLanes: Bool = false,
         canServeWorkspaceLeases: Bool = false,
-        canServeLaneMirrors: Bool = false
+        canServeLaneMirrors: Bool = false,
+        canShareState: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -480,6 +488,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canFollowLanes = canFollowLanes
         self.canServeWorkspaceLeases = canServeWorkspaceLeases
         self.canServeLaneMirrors = canServeLaneMirrors
+        self.canShareState = canShareState
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -513,6 +522,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canFollowLanes
         case canServeWorkspaceLeases
         case canServeLaneMirrors
+        case canShareState
     }
 
     public init(from decoder: Decoder) throws {
@@ -600,6 +610,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canServeWorkspaceLeases) ?? false
         self.canServeLaneMirrors =
             try c.decodeIfPresent(Bool.self, forKey: .canServeLaneMirrors) ?? false
+        self.canShareState = try c.decodeIfPresent(Bool.self, forKey: .canShareState) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -664,6 +675,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canServeLaneMirrors {
             try c.encode(true, forKey: .canServeLaneMirrors)
+        }
+        if canShareState {
+            try c.encode(true, forKey: .canShareState)
         }
     }
 }

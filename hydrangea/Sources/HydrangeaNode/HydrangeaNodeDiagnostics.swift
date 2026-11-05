@@ -84,6 +84,16 @@ public extension HydrangeaNode {
     }
 }
 
+/// B9 W3: the session worktree mirrors, read by the app's Mesh Viewer.
+public extension HydrangeaNode {
+    /// The mirrors this Mac keeps of other Macs' sessions (session, worktree, owner, and whether
+    /// following, held, set down or waiting for disk or strain) and serves them, with its lane and
+    /// mirror counts. Empty before the lanes start. Read-only.
+    func laneMirrorReport() async -> HydrangeaLaneMirrorReport {
+        await laneService?.mirrorReport() ?? HydrangeaLaneMirrorReport()
+    }
+}
+
 public enum HydrangeaServerState: String, Codable, Sendable, Equatable, CaseIterable {
     case off
     case starting
