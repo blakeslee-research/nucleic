@@ -2765,12 +2765,19 @@ private struct ControlSettingsTab: View {
                         .font(.caption)
                 }
 
-                Toggle("Enable Autoship on new chats by default", isOn: $defaultAutoShip)
-                    .onChange(of: defaultAutoShip) { _, enabled in
-                        if enabled { defaultAuto = true }  // shipping implies autonomous
+                // The coupling lives in the binding, so only a click here turns Auto on: an Autoship
+                // value another Mac set (Track S, S2) writes the defaults without it. The derived
+                // Auto write is not an edit of the user's, so it is not published either.
+                Toggle("Enable Autoship on new chats by default", isOn: Binding(
+                    get: { defaultAutoShip },
+                    set: { enabled in
+                        defaultAutoShip = enabled
+                        if enabled {  // shipping implies autonomous
+                            store.suppressSharedPreferencePublishing { defaultAuto = true }
+                        }
                         store.defaultAuto = defaultAuto
                         store.defaultAutoShip = enabled
-                    }
+                    }))
                 LearnMoreLink("What is Nucleic Control?", url: SupportURL.nucleicControl)
             }
 
@@ -3860,10 +3867,32 @@ private struct HydrangeaDevicesSettingsTab: View {
             // Which Mac stands by for this Mac's chats (B6), and the experimental implicit file
             // locks with their parked-edit list (B5 phase 4).
             StandbyMacPickerSection()
+            // Live copies of other Macs' session worktrees (B9).
+            SessionMirrorSettingsSection()
             ParkedEditsSettingsSection()
             WorkspaceLeaseSettingsSection()
         }
         .formStyle(.grouped)
+    }
+}
+
+/// **Session mirrors** (hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md W3): the
+/// `nucleic.convergence.sessionMirrors` switch, off until turned on. On, this Mac keeps a live,
+/// read-only copy of each chat another Mac runs in a project this Mac holds, at the chat's own
+/// worktree path here when that is free, and serves its own chats to the Macs that keep one; off,
+/// those copies go. This Mac's own copies follow the switch within a second; the Macs that mirror
+/// this one learn it serves mirrors from its Welcome, so they start on their next connection to
+/// it. The Mesh Viewer's Mirrors section lists the copies.
+private struct SessionMirrorSettingsSection: View {
+    @AppStorage(AppStore.sessionMirrorsDefaultsKey) private var sessionMirrors = false
+
+    var body: some View {
+        Section("Session mirrors") {
+            Toggle("Mirror other Macs' live session worktrees", isOn: $sessionMirrors)
+            Text("Keep a live copy of other Macs' session worktrees for the projects this Mac holds. "
+                 + "Macs that mirror its sessions start on their next connection to this Mac.")
+                .settingsCaption()
+        }
     }
 }
 

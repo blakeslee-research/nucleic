@@ -286,29 +286,45 @@ struct NucleicApp: App {
             }
             store.hydrangeaSettingsChangedHook = projectHydrangeaSettings
             projectHydrangeaSettings(store.hydrangeaSettings)
-            store.defaultModel = ModelCatalog.storedDefaultModel
-            store.defaultEffort = ModelCatalog.storedDefaultEffort
-            // Normalized through `storedSupervisorChoice` so a supervisor stored before the list was
-            // shortened (or with an effort no longer offered) launches on a real entry.
-            store.defaultSupervisorModel = ModelCatalog.storedSupervisorChoice.model
-            store.defaultSupervisorEffort = ModelCatalog.storedSupervisorChoice.effort
-            store.defaultOrchestraWorkerModel = ModelCatalog.storedOrchestraWorkerChoice
-            store.defaultOrchestraMaxConcurrentWorkers = ModelCatalog.storedDefaultOrchestraMaxWorkers
-            store.defaultIntelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
-            // The same two settings the Mac's own composers read, handed to the store so a paired
-            // phone's rail routes under the identical policy (SYNC §5.2 — see RemoteIntelligence).
-            store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
-            store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
-            store.contextSwitchEnabled = ModelCatalog.storedContextSwitchEnabled
-            store.projectMisrouteEnabled = ModelCatalog.storedProjectMisrouteEnabled
-            store.defaultAuto = ModelCatalog.storedDefaultAuto
-            store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
-            store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
-            store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
-            store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
-            store.archivedWorktreeCleanupInterval = ArchivedWorktreeCleanupPolicy.stored.interval
-            store.archivedWorktreeCleanupDeletesBranch =
-                ArchivedWorktreeCleanupPolicy.storedDeletesBranch
+            // The preferences the store keeps a copy of: pushed now, and again whenever a value
+            // another Mac set is written to the defaults (Track S, S2), which these copies don't
+            // follow on their own. The Settings panes push theirs on appear and on change.
+            let pushStoredPreferences: @MainActor () -> Void = { [weak store] in
+                guard let store else { return }
+                store.defaultModel = ModelCatalog.storedDefaultModel
+                store.defaultEffort = ModelCatalog.storedDefaultEffort
+                // Normalized through `storedSupervisorChoice` so a supervisor stored before the
+                // list was shortened (or with an effort no longer offered) launches on a real
+                // entry.
+                store.defaultSupervisorModel = ModelCatalog.storedSupervisorChoice.model
+                store.defaultSupervisorEffort = ModelCatalog.storedSupervisorChoice.effort
+                store.defaultOrchestraWorkerModel = ModelCatalog.storedOrchestraWorkerChoice
+                store.defaultOrchestraMaxConcurrentWorkers =
+                    ModelCatalog.storedDefaultOrchestraMaxWorkers
+                store.defaultIntelligenceLevel = ModelCatalog.storedDefaultIntelligenceLevel
+                // The same two settings the Mac's own composers read, handed to the store so a
+                // paired phone's rail routes under the identical policy (SYNC §5.2 — see
+                // RemoteIntelligence).
+                store.intelligenceRoutingEnabled = ModelCatalog.storedIntelligenceSliderEnabled
+                store.intelligencePinnedProvider = ModelCatalog.storedIntelligencePinnedProvider
+                store.contextSwitchEnabled = ModelCatalog.storedContextSwitchEnabled
+                store.projectMisrouteEnabled = ModelCatalog.storedProjectMisrouteEnabled
+                store.defaultAuto = ModelCatalog.storedDefaultAuto
+                store.defaultAutoShip = ModelCatalog.storedDefaultAutoShip
+                store.summarizeToolCalls = TranscriptDisplay.storedSummarizeToolCalls
+                store.toolSummaryScope = TranscriptDisplay.storedToolSummaryScope
+                store.autoArchiveIdleInterval = AutoArchivePolicy.stored.interval
+                store.archivedWorktreeCleanupInterval =
+                    ArchivedWorktreeCleanupPolicy.stored.interval
+                store.archivedWorktreeCleanupDeletesBranch =
+                    ArchivedWorktreeCleanupPolicy.storedDeletesBranch
+            }
+            pushStoredPreferences()
+            store.sharedPreferencesAppliedHook = { [weak store] in
+                pushStoredPreferences()
+                // A paired phone's rail is projected from the routing values just pushed.
+                store?.refreshRemoteIntelligenceCatalogAfterSettingsChange()
+            }
             // Archived-chat retention (opt-in, "Never" default): deletes on an Optimized-storage
             // Mac, compresses on an All-Copies one — the role rides along for that branch.
             store.sessionDataRetentionInterval = SessionDataRetentionPolicy.stored.interval
@@ -331,7 +347,10 @@ struct NucleicApp: App {
             // Build output can dwarf a linked checkout during one turn. Sweep inactive/archived
             // session worktrees every minute, independently of the day-scale archive policy.
             InactiveWorktreeArtifactSweeper(
-                database: database, worktrees: worktrees).start()
+                database: database, worktrees: worktrees,
+                laneTreeOwner: { [weak store] path in
+                    await store?.hydrangeaLaneTreeOwner(path, skipping: "the artifact sweep")
+                }).start()
             _store = State(initialValue: store)
             NucleicAppDelegate.launchHandler = {
                 // A windowless (login-agent) launch has no root view to start hydration, so start

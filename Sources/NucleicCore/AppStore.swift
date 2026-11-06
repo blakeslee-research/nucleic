@@ -2476,6 +2476,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             refreshSidebarProjectOrder()
             noteMeshPeerConnectivity(from: oldValue)
             syncSharedProjectSettingsWithPeers()
+            syncSharedPreferencesWithPeers()
         }
     }
     /// Whether launch hydration has published this Mac's persisted chats. Until it has, an empty
@@ -14781,6 +14782,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 code: .unsupported,
                 message: "A materialized start can't inherit another session's checkout.")
         }
+        // B9 W3: no chat starts in a tree the Hydrangea node keeps for another Mac's session: a
+        // mirror (its worktree lock says so) or this Mac's staged standby of it.
+        if let inherited = inheritWorktreeFrom?.worktreePath, await hydrangeaLaneTreeOwner(inherited) != nil {
+            throw WireError(
+                code: .unsupported,
+                message: HydrangeaNode.mirrorLockOwner(inherited) != nil
+                    ? "That worktree is a read-only mirror of another Mac's session."
+                    : "That worktree is this Mac's staged standby of another Mac's session.")
+        }
         // Presence-bearing attribution includes local/null rows: omitting a new local session
         // would make the node document's session set diverge from the rollback column map. The
         // preparation guard runs before anything is allocated (trunk, scratch dir, worktree,
@@ -18353,6 +18363,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// it would buy nothing and would need a schema.
     private var hydrangeaSweptRetiredSessions: Set<SessionID> = []
 
+    /// Whether the Hydrangea node's lanes have run since launch (B9 W3), latched by the
+    /// archived-worktree sweep, which leaves moved chats' checkouts alone until they have.
+    @ObservationIgnored private var hydrangeaLanesRanOnce = false
+
     /// One archived-worktree cleanup pass. Reclaims the worktree checkout of every **Done**
     /// chat (``Session/isCompleted`` — a finished run, or a last turn classified `.completed`)
     /// that has stayed archived longer than `archivedWorktreeCleanupInterval`, freeing the disk
@@ -18397,6 +18411,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard !other.archived, other.movedToDeviceID == nil else { return nil }
             return other.worktreePath.map(canonical)
         })
+        if !hydrangeaLanesRanOnce, await hydrangeaNode?.lanesStarted() == true {
+            hydrangeaLanesRanOnce = true
+        }
         for session in allSessions {
             // Hydrangea retire catch-up. Archive retires a chat's anchor refs as it happens, but
             // that only fires on the transition: every chat archived before that shipped still
@@ -18443,6 +18460,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                   !inUse.contains(canonical(path)),
                   let project = projectsByID[session.projectID]
             else { continue }
+            // B9 W3: a moved chat's tombstone keeps its `<base>/<slug>`, where this Mac's mirror of
+            // the live session may be (its lanes place one there): until the node's lanes have run
+            // once this launch, no moved chat's checkout is reclaimed.
+            if session.movedToDeviceID != nil, !hydrangeaLanesRanOnce { continue }
+            // B9 W3: a staged standby or a session mirror at this row's path (a tombstone keeps its
+            // `<base>/<slug>`, which a mirror of the same session may take) is the node's, not the
+            // row's: never committed, pinned or removed here.
+            if FileManager.default.fileExists(atPath: path),
+                await hydrangeaLaneTreeOwner(path, skipping: "the archived-worktree sweep") != nil
+            {
+                continue
+            }
             if !FileManager.default.fileExists(atPath: path) {
                 // Nothing left to reclaim — unless the branch-deleting policy still owes this
                 // chat its branch. The `branchExists` probe is a git call, so it's deliberately
@@ -22739,6 +22768,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             }
             await node.start()
             syncSharedProjectSettingsWithPeers()
+            syncSharedPreferencesWithPeers()
         } else {
             // The coalesced credential worker retries the pass; until it succeeds the node stays
             // unstarted and this is the only trace of why.
@@ -26188,6 +26218,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await syncHost?.tombstone(deviceID: deviceID)
             projectKeySharingGrants[deviceID] = nil
         }
+        // What the old mesh shared (its ledger, what was applied, what was held) is not this
+        // Mac's to carry into the next one.
+        resetSharedProjectSettings(reason: "left the mesh")
+        resetSharedPreferences(reason: "left the mesh")
         // The node owns durable membership, but this projection can still be populated while the
         // server is stopped (and therefore has no SyncHost callback to refresh it). Retire exactly
         // the peers captured above only after admission has drained and the node has tombstoned
@@ -26298,6 +26332,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             projectKeyStartupNeedsNodeStart = false
             return
         }
+        resetSharedProjectSettings(reason: "mesh identity reset")
+        resetSharedPreferences(reason: "mesh identity reset")
         for device in devicesToClear {
             await mirrorStore.removeSource(device.deviceID)
             try? await castStore?.removeCasts(origin: device.deviceID)
@@ -27678,11 +27714,17 @@ extension AppStore: SyncHostBridge {
             .map { URL(fileURLWithPath: $0.rootPath, isDirectory: true) }
             ?? manifest.project.root
         var worktreeError: Error?
+        // B9 W3: a staged standby or a session mirror at the path (no arrival staged there yet,
+        // and the node's yield did not clear it) is the node's to remove: left alone here.
+        let nodeKeepsPath = await hydrangeaLaneTreeOwner(
+            manifest.worktree.path.path, skipping: "a transfer or resuscitation discard") != nil
         do {
-            try await WorktreeTransferRepository(worktrees).discardWorktree(
-                TransferDiscardWorktreeRequest(
-                    transferID: manifest.transferID, sessionID: manifest.record.sessionID,
-                    projectRoot: projectRoot, worktree: manifest.worktree))
+            if !nodeKeepsPath {
+                try await WorktreeTransferRepository(worktrees).discardWorktree(
+                    TransferDiscardWorktreeRequest(
+                        transferID: manifest.transferID, sessionID: manifest.record.sessionID,
+                        projectRoot: projectRoot, worktree: manifest.worktree))
+            }
         } catch {
             worktreeError = error
         }

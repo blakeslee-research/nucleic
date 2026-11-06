@@ -345,6 +345,18 @@ public struct HeldSharedProjectSetting: Identifiable, Sendable, Equatable {
     public let heldAt: Date
 }
 
+/// A shared field applied here from another Mac, for the Mesh Viewer's attribution list.
+public struct AppliedSharedProjectSetting: Identifiable, Sendable, Equatable {
+    public var id: String { "\(projectID.rawValue)/\(field)" }
+    public let projectID: ProjectID
+    public let projectName: String
+    public let field: String
+    /// The Mac that wrote it (first 16 characters of its device ID).
+    public let device: String
+    /// When it was written, by that Mac's clock.
+    public let at: Date
+}
+
 /// The persisted state: the ledger, this install's incarnation, what was last acted on per field,
 /// and the held entries. `<dataRoot>/shared-state/v1/project-settings.json`, `0600`, written with
 /// ProtocolJSON.
@@ -368,6 +380,9 @@ final class SharedProjectSettingsStore {
         var seeded: Set<String> = []
         /// The owner device ID this state was built under. Another one starts it over.
         var deviceID: String?
+        /// The stamp of each held entry the user dismissed, per project and field: acted on, never
+        /// applied. Optional so a state written before it existed still reads.
+        var dismissed: [String: [String: SharedProjectSettingsStamp]]?
     }
 
     static let shared = SharedProjectSettingsStore(
@@ -853,18 +868,39 @@ extension AppStore {
     }
 
     /// Allow a held setting on this Mac: it is written, and stays what this Mac runs until another
-    /// write supersedes it. False when it is no longer pending or the project is gone.
+    /// write supersedes it. False when it is no longer pending (gone, or superseded by a newer
+    /// write), the project is gone, or a branch it names is not in the repo yet (it stays held).
     @discardableResult
     public func confirmHeldSharedProjectSetting(projectID: ProjectID, field: String) async -> Bool {
         let store = SharedProjectSettingsStore.shared
-        guard let index = store.state.held.firstIndex(where: {
+        guard let held = store.state.held.first(where: {
             $0.projectID == projectID.rawValue && $0.field == field
-        }), var project = projects.first(where: { $0.id == projectID }) else { return false }
-        let held = store.state.held[index]
-        guard SharedProjectSettingsFields.apply(held.entry.value, field: field, to: &project) else {
+        }), let project = projects.first(where: { $0.id == projectID }) else { return false }
+        // Still the newest write of the field: one that superseded the hold since is not what the
+        // user is confirming (the next pass drops the hold).
+        let descriptors = await projectDescriptors()
+        guard let descriptor = descriptors.first(where: { $0.projectID == projectID }),
+            store.state.ledger.winners(for: SharedProjectSettingsFields.identity(of: descriptor))
+                .fields[field]?.stamp == held.entry.stamp
+        else { return false }
+        // A branch field applies only once its ref exists here, confirmed or not.
+        if let branch = SharedProjectSettingsFields.branchName(field, held.entry.value),
+            !(await sharedProjectBranchExists(branch, in: project.rootPath))
+        {
+            store.logOnce(
+                "confirm-waiting|\(projectID.rawValue)|\(field)|\(branch)",
+                "shared-state: project \(projectID.rawValue.prefix(8)) \(field) not confirmed, "
+                    + "still held (ref \(branch) not here)")
             return false
         }
-        await updateProject(project, publishShared: false)
+        // Re-read after the awaits: the hold may have gone, and the project changed.
+        guard store.state.held.contains(where: {
+            $0.projectID == projectID.rawValue && $0.field == field
+                && $0.entry.stamp == held.entry.stamp
+        }), var updated = projects.first(where: { $0.id == projectID }),
+            SharedProjectSettingsFields.apply(held.entry.value, field: field, to: &updated)
+        else { return false }
+        await updateProject(updated, publishShared: false)
         store.state.held.removeAll { $0.projectID == projectID.rawValue && $0.field == field }
         store.state.applied[projectID.rawValue, default: [:]][field] = held.entry.stamp
         store.save()
@@ -878,8 +914,39 @@ extension AppStore {
     /// refused one.
     public func dismissHeldSharedProjectSetting(projectID: ProjectID, field: String) {
         let store = SharedProjectSettingsStore.shared
+        if let held = store.state.held.first(where: {
+            $0.projectID == projectID.rawValue && $0.field == field
+        }) {
+            store.state.dismissed = store.state.dismissed ?? [:]
+            store.state.dismissed?[projectID.rawValue, default: [:]][field] = held.entry.stamp
+        }
         store.state.held.removeAll { $0.projectID == projectID.rawValue && $0.field == field }
         store.save()
+    }
+
+    /// The shared fields most recently applied here from another Mac, newest first (at most 10).
+    /// Left out: what this Mac wrote itself, an entry held or dismissed here (acted on, never
+    /// written), and a clock-zero fill (it has no time of its own).
+    public var recentlyAppliedSharedProjectSettings: [AppliedSharedProjectSetting] {
+        let own = hydrangeaOwnerDeviceIDProvider.value()
+        let state = SharedProjectSettingsStore.shared.state
+        var applied: [AppliedSharedProjectSetting] = []
+        for (projectID, fields) in state.applied {
+            guard let project = projects.first(where: { $0.id.rawValue == projectID }) else {
+                continue
+            }
+            for (field, stamp) in fields where stamp.device != own && stamp.ms > 0 {
+                let held = state.held.contains {
+                    $0.projectID == projectID && $0.field == field && $0.entry.stamp == stamp
+                }
+                guard !held, state.dismissed?[projectID]?[field] != stamp else { continue }
+                applied.append(AppliedSharedProjectSetting(
+                    projectID: project.id, projectName: project.name, field: field,
+                    device: String(stamp.device.prefix(16)),
+                    at: Date(timeIntervalSince1970: Double(stamp.ms) / 1000)))
+            }
+        }
+        return Array(applied.sorted { $0.at > $1.at }.prefix(10))
     }
 
     // MARK: Peers
@@ -890,7 +957,9 @@ extension AppStore {
     /// switch off every peer view stops.
     public func syncSharedProjectSettingsWithPeers() {
         let store = SharedProjectSettingsStore.shared
-        guard SharedStateSettings.projectSettingsEnabled(), let node = hydrangeaNode else {
+        guard meshSelfKind == .mac, SharedStateSettings.projectSettingsEnabled(),
+            let node = hydrangeaNode
+        else {
             stopSharedProjectSettingsPeers()
             return
         }

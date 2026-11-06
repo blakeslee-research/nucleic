@@ -1,6 +1,7 @@
 import AppKit
 import NucleicCore
 import Observation
+import OSLog
 import ServiceManagement
 import SwiftUI
 
@@ -255,6 +256,51 @@ final class NucleicAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    /// Set by `AppBootstrap`: shuts the MCP bridge down and flushes the Hydrangea usage accounts,
+    /// the latter bounded by its own timeout.
+    static var terminationFlush: (@MainActor () async -> (completed: Bool, elapsed: Duration))?
+    /// Whether a terminate has begun the flush above; the `willTerminate` observer reads it so the
+    /// bridge is not shut down twice.
+    static var terminationFlushStarted = false
+    private static let terminationLog = Logger(subsystem: "com.nucleic", category: "termination")
+
+    /// Quit waits for the usage flush instead of racing it from `willTerminate`: that handler can
+    /// neither wait (a nested run loop does not drain the main queue when quit began inside a
+    /// main-queue block, and every step of the flush needs the main actor) nor be skipped.
+    /// `.terminateLater` returns control to the run loop, which does service the main actor. The
+    /// reply is always sent within ~2 s — by the flush finishing or by the deadline — so a relaunch
+    /// (`AppRelaunch` starts the new instance after 1 s) is never held up.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // A second terminate while one is in flight rides on the first's reply.
+        if Self.terminationFlushStarted { return .terminateLater }
+        guard let flush = Self.terminationFlush else { return .terminateNow }
+        Self.terminationFlushStarted = true
+        var replied = false
+        let reply: @MainActor (String) -> Void = { message in
+            guard !replied else { return }
+            replied = true
+            Self.terminationLog.notice("usage flush: \(message, privacy: .public)")
+            NSApp.reply(toApplicationShouldTerminate: true)
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        Task { @MainActor in
+            let result = await flush()
+            if result.completed {
+                reply("done in \(Int(result.elapsed / .milliseconds(1))) ms")
+            } else {
+                reply("timed out")
+            }
+        }
+        // Backstop: the flush is itself capped at 2 s, but nothing here may hold the quit past it
+        // even if the bridge or the runtime hop wedges.
+        Task { @MainActor in
+            try? await clock.sleep(until: start.advanced(by: .milliseconds(2200)))
+            reply("timed out")
+        }
+        return .terminateLater
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {

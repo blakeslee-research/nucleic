@@ -1,0 +1,1 @@
+{"device":"mac-c","extra":{"note":"from a newer build"},"v":2,"values":{"broken":{"counter":1,"device":"mac-c"},"nucleic.appearance":{"counter":0,"device":"mac-c","incarnation":"inc-c","ms":1800000009000,"note":"ignored","value":"light"},"nucleic.future.pref":{"counter":3,"device":"mac-c","incarnation":"inc-c","ms":1800000009000,"value":{"nested":[1,2,{"a":true}],"on":false}}}}

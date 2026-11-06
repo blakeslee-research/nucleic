@@ -125,8 +125,11 @@ enum AppBootstrap {
         else { return }
         store.defaultModel = resolved.model
         store.defaultEffort = resolved.effort
-        UserDefaults.standard.set(resolved.model, forKey: ModelCatalog.defaultModelKey)
-        UserDefaults.standard.set(resolved.effort, forKey: ModelCatalog.defaultEffortKey)
+        // Settled on this Mac's own providers, so not an edit to share with the others (Track S).
+        store.suppressSharedPreferencePublishing {
+            UserDefaults.standard.set(resolved.model, forKey: ModelCatalog.defaultModelKey)
+            UserDefaults.standard.set(resolved.effort, forKey: ModelCatalog.defaultEffortKey)
+        }
     }
 
     private static func installAppLifetimeHooks(store: AppStore) {
@@ -148,8 +151,18 @@ enum AppBootstrap {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { _ in
+            // The MCP shutdown and the usage flush normally already ran from the delegate's
+            // `applicationShouldTerminate` (`.terminateLater`), which can wait for them; this
+            // handler cannot — the process exits when it returns, and a nested run loop does not
+            // drain the main queue when quit began inside a main-queue block. Only a terminate
+            // that skipped the delegate still needs the bridge shut down here.
+            guard !NucleicAppDelegate.terminationFlushStarted else { return }
             Task { await store.mcpShutdownBridge() }
         })
+        NucleicAppDelegate.terminationFlush = {
+            Task { await store.mcpShutdownBridge() }
+            return await store.flushHydrangeaUsageAccounts(timeout: .seconds(2))
+        }
         observeObsidianRunState(store: store)
     }
 

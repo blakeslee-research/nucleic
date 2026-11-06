@@ -315,6 +315,31 @@ struct HydrangeaFleetGateSummaryTests {
         #expect(silent.replacingTransferEnabled(true).canRestoreHydrangeaRetainedRootsV1)
     }
 
+    /// `canShareState` (Track S): omitted on the wire when false, round-trips when true, and the
+    /// node overlay sets it from `shareStateServed` on both doors without disturbing other bits.
+    @Test func canShareStateRoundTripsAndOverlays() throws {
+        let base = WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: [])
+        #expect(base.canShareState == false)
+        let off = try ProtocolJSON.encodeToString(base)
+        #expect(!off.contains("canShareState"))
+        #expect(try ProtocolJSON.decode(WireCapabilities.self, fromString: off).canShareState == false)
+
+        let on = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canShareState: true)
+        let onJSON = try ProtocolJSON.encodeToString(on)
+        #expect(onJSON.contains("canShareState"))
+        #expect(try ProtocolJSON.decode(WireCapabilities.self, fromString: onJSON).canShareState)
+
+        let served = base.replacingNodeCapabilities(
+            directPathEnabled: true, transferEnabled: true, shareStateServed: true)
+        #expect(served.canShareState)
+        #expect(served.canModifyToolInput)
+        #expect(base.replacingNodeCapabilities(
+            directPathEnabled: true, transferEnabled: true).canShareState == false)
+        #expect(base.replacingTransferEnabled(true, shareStateServed: true).canShareState)
+        #expect(base.replacingTransferEnabled(true).canShareState == false)
+    }
+
     private func device(
         _ id: String, kind: PeerKind, observation: PeerWireObservation?
     ) -> HydrangeaPairedDevice {

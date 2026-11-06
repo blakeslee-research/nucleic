@@ -1907,7 +1907,7 @@ final class MirrorLaneServices: @unchecked Sendable {
         let root = LaneSubject.projectRoot(projectUUID: rootProject, writerDeviceID: Self.ownerID)
         let sink = MirrorFrameSink()
         await mesh.owner.serve(LaneFollowRequest(subject: root), from: Self.peer("peer-mac"), sink: sink.sink)
-        #expect(source.options(under: rootPath)?.excludedPrefixes == [".nucleic/worktrees/.lanes"])
+        #expect(source.options(under: rootPath)?.excludedPrefixes == [".nucleic/worktrees"])
         #expect(source.options(under: rootPath)?.excludesNestedWatches == true)
         // A session lane's watch leaves nothing out.
         mesh.knobs.setEligible(["peer-mac"])

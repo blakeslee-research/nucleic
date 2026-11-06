@@ -390,11 +390,19 @@ public enum SharedProjectSettingsMerge {
     public static func newestPerField(
         _ records: [SharedProjectSettingsRecord]
     ) -> [String: SharedProjectSettingsEntry] {
+        newestPerField(maps: records.map(\.fields))
+    }
+
+    /// `newestPerField(_:)` over bare per-field maps: the schema-blind fold the shared preferences
+    /// ledger (`SharedPreferencesLedger`) reuses, one map per Mac.
+    public static func newestPerField(
+        maps: [[String: SharedProjectSettingsEntry]]
+    ) -> [String: SharedProjectSettingsEntry] {
         var result: [String: SharedProjectSettingsEntry] = [:]
         var zero: [String: SharedProjectSettingsEntry] = [:]
         var contested: Set<String> = []
-        for record in records {
-            for (name, entry) in record.fields {
+        for fields in maps {
+            for (name, entry) in fields {
                 if entry.clock.isZero {
                     if let held = zero[name] {
                         if held.value != entry.value {

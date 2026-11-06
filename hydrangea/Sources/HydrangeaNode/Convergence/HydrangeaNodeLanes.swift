@@ -129,6 +129,12 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// B9 W2, the mirror pause: the strains this host shows now (`HydrangeaHostStrain.strains(of:)`
     /// of the node's host condition). Empty, the default: none.
     var hostStrains: @Sendable () async -> [HydrangeaHostStrain] = { [] }
+    /// B9 W3, the no-cwd guard: whether a process has its working directory in a tree or below it
+    /// (a shell someone opened in a mirror), so the tree is never deleted under it. The default
+    /// reads the host's process table, with no lsof (`processWorkingDirectoryInside`).
+    var treeInUse: @Sendable (_ tree: URL) -> Bool = {
+        HydrangeaNodeLanes.processWorkingDirectoryInside($0)
+    }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -269,6 +275,12 @@ actor HydrangeaNodeLanes {
         var chunksSeeded = 0
         var bytesSeeded = 0
         var mirrorStartsPaused = 0
+        /// B9 W3: mirrors set down because every session of their worktree settled, mirror trees
+        /// moved aside whole rather than deleted under a process working in them, and removals
+        /// of one put off for that reason.
+        var mirrorsSetDown = 0
+        var mirrorTreesSetAside = 0
+        var mirrorRemovalsDeferred = 0
     }
 
     private let environment: HydrangeaNodeLanesEnvironment
@@ -1742,7 +1754,7 @@ actor HydrangeaNodeLanes {
         guard let source else { return }
         // A lane lists its tree through git, which never reads a nested working tree's files: a
         // shared source leaves another watch's tree under this one out of this stream. A root
-        // lane's leaves out the host's lane directory too (B9 W1, `rootWatchExclusions`).
+        // lane's leaves out the host's worktree base too (B9 W3, `rootWatchExclusions`).
         let stream = source.changes(
             under: path, options: HydrangeaTreeWatchOptions(
                 excludedPrefixes: served[subject]?.excludedPrefixes ?? [], excludesNestedWatches: true))
@@ -3204,15 +3216,30 @@ actor HydrangeaNodeLanes {
                 await switchRole(subject, to: wanted)
                 continue
             }
+            // B9 W3, settled mirroring: every session of its worktree finished, so the mirror is
+            // set down, tree and state kept, until one is live again or the group leaves the
+            // ledger (`collectMirrors`).
+            if follow.role == .mirror, wanted == nil, let group = follow.laneGroup,
+                settledMirrors[group] != nil
+            {
+                await setDownMirror(subject, follow)
+                continue
+            }
             await discard(subject)
             await environment.log("lanes: stopped following \(Self.describe(subject))")
         }
         await collectSetDownStaged()
         await collectMirrors(desired)
+        // B9 W3: every mirror tree kept here stays locked, held and set down ones included, and
+        // what was moved aside is pruned.
+        await relockMirrors()
+        await pruneMirrorAsidesIfDue()
         let connected = desired.isEmpty ? [] : await environment.connectedPeerIDs()
         // B9 W2: why new mirrors wait this pass (disk, strain); a volume is probed once in
         // `volumeProbeLifetime`, and each mirror started is taken off it until the next probe.
         var mirrorPause = MirrorPauseCheck()
+        // B9 W3: the mirrors this pass held back, for the Mesh Viewer (`mirrorReport`).
+        waitingMirrors = [:]
         // Session lanes attach first: an owner gives a peer's cold attaches their first-reset
         // slots in the order they come, and a standby's lane should not queue behind every root.
         // Mirrors (B9) attach last.
@@ -3229,6 +3256,7 @@ actor HydrangeaNodeLanes {
                         await mirrorDirectories(project: wanted.projectUUID, session: id).tree,
                         &mirrorPause)
                 {
+                    noteMirrorWaiting(subject, wanted, mirrorPause)
                     continue
                 }
                 // A lane moving here on the next pass (`rekeySharedLanes`) is not opened afresh.
@@ -3242,6 +3270,7 @@ actor HydrangeaNodeLanes {
                 follow.replica.cursor == nil,
                 await mirrorStartPaused(follow.replica.treeRoot, &mirrorPause)
             {
+                noteMirrorWaiting(subject, wanted, mirrorPause)
                 continue
             }
             if follow.laneGroup != wanted.laneGroup || follow.elected != wanted.elected {
@@ -3323,7 +3352,8 @@ actor HydrangeaNodeLanes {
         switch subject {
         case .session(let sessionID):
             if wanted.role == .mirror {
-                // B9 W1: under the host's lane path, never staged at the final path (W3).
+                // B9 W3: at the group's final path when it is free, else under the host's lane
+                // path (`mirrorPlacement`); never staged, and no native file.
                 replica = await mirrorReplica(sessionID, wanted)
                 break
             }
@@ -3366,6 +3396,9 @@ actor HydrangeaNodeLanes {
                 subject: subject, treeRoot: tree, stateRoot: stateRoot, cache: chunkCache(),
                 options: LaneReplicaOptions(parkRoot: leaseParked.parkRoot(leaseID)))
         }
+        // B9 W3: the lock a move holds across its rename, left by a crash, goes; the move is
+        // finished first (`LaneWorktree.clearMovingLock`).
+        if case .session = subject { LaneWorktree.clearMovingLock(replica.treeRoot) }
         // A write-back lane's baseline is the owner's published state, taken before its attach.
         if replica.needsSeed, replica.options.parkRoot == nil {
             // Files already there (a root checkout, or a lane from an earlier run): the first
@@ -3984,6 +4017,13 @@ actor HydrangeaNodeLanes {
         let lane = follow.replica.treeRoot
         let attached = LaneWorktree.isAttached(lane)
         if attached, let head = laneHeads[subject], head.replica === follow.replica, head.base == base {
+            // B9 W3: a mirror's worktree stays locked while it is followed (a lock taken off by
+            // hand is put back); with the lock in place no git runs.
+            if follow.role == .mirror, !LaneWorktree.isLocked(lane) {
+                guard attachingWorktrees.insert(subject).inserted else { return }
+                defer { attachingWorktrees.remove(subject) }
+                await lockMirror(subject, lane, repo: repo)
+            }
             return
         }
         if let retry = worktreeRetries[subject], retry.replica === follow.replica, retry.base == base,
@@ -3996,20 +4036,35 @@ actor HydrangeaNodeLanes {
         guard attachingWorktrees.insert(subject).inserted else { return }
         defer { attachingWorktrees.remove(subject) }
         worktreeGitPasses += 1
+        // A failed try waits from when it began, however long its git took meanwhile.
+        let started = environment.clock.now()
         if attached {
             var standing = await worktrees.head(lane) == base
+            // B9 W3: a mirror's HEAD on a branch (checked out there by hand) is never moved: a
+            // `reset --mixed` would move the branch. Asked again after the usual back-off.
+            if !standing, follow.role == .mirror, Self.headIsOnBranch(lane) {
+                await noteMirrorOnBranch(subject, lane)
+                noteWorktreeTry(subject, follow.replica, base: base, succeeded: false, at: started)
+                return
+            }
             if !standing { standing = await worktrees.moveHead(lane, to: base) }
             if standing { laneHeads[subject] = LaneHead(replica: follow.replica, base: base) }
-            noteWorktreeTry(subject, follow.replica, base: base, succeeded: standing)
+            noteWorktreeTry(subject, follow.replica, base: base, succeeded: standing, at: started)
+            if follow.role == .mirror { await lockMirror(subject, lane, repo: repo) }
             return
         }
+        // B9 W3: what an earlier lane left registered at a mirror's path (a locked entry whose
+        // directory went, a move a crash cut short) is cleared before the mirror registers there.
+        if follow.role == .mirror { await worktrees.dropStaleEntries(at: lane, repo: repo) }
         let made = await worktrees.attach(
             lane, repo: repo, base: base, name: Self.directoryName(id.rawValue))
-        noteWorktreeTry(subject, follow.replica, base: base, succeeded: made)
+        noteWorktreeTry(subject, follow.replica, base: base, succeeded: made, at: started)
         if made {
             laneHeads[subject] = LaneHead(replica: follow.replica, base: base)
             stats.worktreesAttached += 1
             await environment.log("lanes: \(Self.describe(subject)) is a worktree of \(repo)")
+            // B9 W3: a mirror is a locked worktree from the moment it is one.
+            if follow.role == .mirror { await lockMirror(subject, lane, repo: repo) }
         }
     }
 
@@ -4030,8 +4085,11 @@ actor HydrangeaNodeLanes {
     /// Passes of `attachWorktreeIfDue` that ran git. Read by tests.
     private(set) var worktreeGitPasses = 0
 
+    /// A try's outcome: a failed one waits `delay` from `started`, when the try began, so the
+    /// time its git took does not push the next one back.
     private func noteWorktreeTry(
-        _ subject: LaneSubject, _ replica: LaneReplica, base: String, succeeded: Bool
+        _ subject: LaneSubject, _ replica: LaneReplica, base: String, succeeded: Bool,
+        at started: Date
     ) {
         guard !succeeded else {
             worktreeRetries[subject] = nil
@@ -4042,8 +4100,7 @@ actor HydrangeaNodeLanes {
             delay = min(last.delay * 2, Self.worktreeRetryMax)
         }
         worktreeRetries[subject] = WorktreeRetry(
-            replica: replica, base: base, at: environment.clock.now().addingTimeInterval(delay),
-            delay: delay)
+            replica: replica, base: base, at: started.addingTimeInterval(delay), delay: delay)
     }
 
     /// The follower's lane for a subject. Read by tests and the drills.
@@ -4124,8 +4181,18 @@ actor HydrangeaNodeLanes {
             await flushRootMarker(namespace, writer: writer)
         }
         guard let follow = followed.removeValue(forKey: subject) else { return }
-        if case .session = subject {
-            await worktrees.remove(follow.replica.treeRoot, repo: follow.repo)
+        if case .session(let id) = subject {
+            if follow.role == .mirror {
+                // B9 W3: its local edits set aside first, and never under a process working in
+                // it: kept, tree and state (its record) stay, and the earlier-run sweep
+                // (`collectMirrors`) asks again.
+                let removal = await removeMirrorTree(
+                    follow.replica.treeRoot, session: id, project: follow.projectUUID,
+                    repo: follow.repo, baseline: follow.replica.state)
+                if removal == .kept { return }
+            } else {
+                await worktrees.remove(follow.replica.treeRoot, repo: follow.repo)
+            }
         }
         // A root lane's tree is the project's own checkout: only the lane's state goes.
         try? FileManager.default.removeItem(at: follow.replica.stateRoot)
@@ -4669,13 +4736,20 @@ actor HydrangeaNodeLanes {
         // Staged at the group's final path, which is every member's: only its state moves.
         var (tree, state) = (oldTree, stagedStateRoot(to))
         if before.role == .mirror {
-            (tree, state) = await mirrorDirectories(project: wanted.projectUUID, session: to)
+            // B9 W3: at the group's final path, which every member shares, the tree stays.
+            let placed = await mirrorPlacement(
+                project: wanted.projectUUID, session: to, branch: wanted.branch ?? before.branch,
+                keeping: oldTree)
+            (tree, state) = (placed.tree, placed.state)
         } else if before.staging == nil {
             (tree, state) = await laneDirectories(
                 project: wanted.projectUUID, session: to, repo: before.repo)
         }
         let fm = FileManager.default
-        if tree.standardizedFileURL != oldTree.standardizedFileURL, fm.fileExists(atPath: tree.path) {
+        // Paths, not URLs: a URL made for a directory that exists ends in a slash (B9 W3: a
+        // mirror's tree at its final path stays where it is).
+        let treeMoves = tree.standardizedFileURL.path != oldTree.standardizedFileURL.path
+        if treeMoves, fm.fileExists(atPath: tree.path) {
             // Something an earlier run left under `to`'s name: it describes nothing now.
             await worktrees.remove(tree, repo: before.repo)
         }
@@ -4688,7 +4762,7 @@ actor HydrangeaNodeLanes {
         laneHeads[source] = nil
         do {
             try? fm.removeItem(at: state)
-            if tree.standardizedFileURL != oldTree.standardizedFileURL {
+            if treeMoves {
                 try worktrees.move(oldTree, to: tree)
             }
             try fm.createDirectory(at: state, withIntermediateDirectories: true)
@@ -4697,8 +4771,21 @@ actor HydrangeaNodeLanes {
             }
             try? fm.removeItem(at: oldState)
         } catch {
-            await worktrees.remove(oldTree, repo: follow.repo)
-            await worktrees.remove(tree, repo: follow.repo)
+            if follow.role == .mirror {
+                // B9 W3: wherever the move left the mirror's tree, it goes as every mirror tree
+                // does: local edits set aside, never under a process (`removeMirrorTree`).
+                _ = await removeMirrorTree(
+                    oldTree, session: from, project: follow.projectUUID, repo: follow.repo,
+                    baseline: follow.replica.state, keepingRecord: true)
+                if treeMoves {
+                    _ = await removeMirrorTree(
+                        tree, session: to, project: follow.projectUUID, repo: follow.repo,
+                        baseline: follow.replica.state, keepingRecord: true)
+                }
+            } else {
+                await worktrees.remove(oldTree, repo: follow.repo)
+                await worktrees.remove(tree, repo: follow.repo)
+            }
             try? fm.removeItem(at: oldState)
             try? fm.removeItem(at: state)
             _ = await environment.sendFollow(
@@ -4818,7 +4905,7 @@ actor HydrangeaNodeLanes {
             let tree = StagingRecord.read(staged).map { URL(fileURLWithPath: $0.treePath) }
             if let tree, let shared = sharedLanes[id],
                 desired[.session(sessionID: shared.laneOwner)]?.elected == true,
-                await isLaneTree(tree),
+                await isLaneTree(tree) == .lane,
                 followed[.session(sessionID: shared.laneOwner)] == nil,
                 setDownStaged[shared.laneOwner] == nil,
                 !fm.fileExists(atPath: stagedStateRoot(shared.laneOwner).path), !isFollowedTree(tree),
@@ -4837,8 +4924,9 @@ actor HydrangeaNodeLanes {
                 continue
             }
             if let tree, !isFollowedTree(tree),
+                // Paths, not URLs: a URL made for a directory that exists ends in a slash.
                 !promotions.values.contains(where: {
-                    $0.adopted.worktree.standardizedFileURL == tree.standardizedFileURL
+                    $0.adopted.worktree.standardizedFileURL.path == tree.standardizedFileURL.path
                 })
             {
                 await removeStagedTree(id, SetDownLane(tree: tree, stateRoot: staged, repo: repo))
@@ -4859,35 +4947,67 @@ actor HydrangeaNodeLanes {
         let placed = await environment.delegate.laneCheckoutPath(project: project, session: id)
         let tree = placed.map { URL(fileURLWithPath: $0) } ?? unstaged.appendingPathComponent("tree")
         // A mirror's tree (B9) shares the host's lane path: it is the mirror's to keep or remove.
-        if !isFollowedTree(tree), !isMirrorTree(tree, of: id), await isLaneTree(tree) {
+        if !isFollowedTree(tree), !isMirrorTree(tree, of: id), await isLaneTree(tree) == .lane {
             await worktrees.remove(tree, repo: repo)
         }
         try? fm.removeItem(at: unstaged)
         return true
     }
 
+    /// What `isLaneTree` found.
+    enum LaneTreeVerdict: Sendable, Equatable {
+        case lane
+        case notLane
+        /// git could not say (it failed or timed out, or the link is broken): nothing is adopted
+        /// into or removed, and the caller asks again later (B9 W3).
+        case unknown
+    }
+
     /// Whether `tree`, which a lane's record names, is still a lane this host may adopt into or
     /// remove: a plain directory or a worktree at a detached HEAD (`LaneWorktree`), and no
     /// checkout of this host's own (a session's worktree, a project's root). A record can outlive
     /// its lane (an earlier run's, one an upgrade hands over), and its path be a chat's worktree
-    /// since, on its branch: such a tree is never adopted into, reset or removed.
-    private func isLaneTree(_ tree: URL) async -> Bool {
+    /// since, on its branch: such a tree is never adopted into, reset or removed. A mirror's tree
+    /// (`mirrorOf`) says what it is with no git (B9 W3, `isMarkedLane`).
+    private func isLaneTree(_ tree: URL, mirrorOf session: SessionID? = nil) async -> LaneTreeVerdict {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: tree.path) else { return true }
-        func canonical(_ path: String) -> String {
-            URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
-        }
-        let path = canonical(tree.path)
+        guard fm.fileExists(atPath: tree.path) else { return .lane }
+        let path = Self.canonicalTreePath(tree.path)
         let sessions = await environment.delegate.standbySessions()
-        guard !sessions.contains(where: { $0.worktreePath.map(canonical) == path }) else { return false }
+        guard !sessions.contains(where: { $0.worktreePath.map(Self.canonicalTreePath) == path }) else {
+            return .notLane
+        }
         let projects = await environment.delegate.convergenceProjects()
-        guard !projects.contains(where: { canonical($0.rootPath) == path }) else { return false }
-        guard fm.fileExists(atPath: tree.appendingPathComponent(".git").path) else { return true }
+        guard !projects.contains(where: { Self.canonicalTreePath($0.rootPath) == path }) else {
+            return .notLane
+        }
+        if Self.isMarkedLane(tree, session: session) { return .lane }
+        guard fm.fileExists(atPath: tree.appendingPathComponent(".git").path) else { return .lane }
         // Exit 1: HEAD is no symbolic ref (detached). On a branch it is 0; a broken link, 128.
         guard let result = try? await GitRunner().run(
             ["symbolic-ref", "-q", "HEAD"], in: tree.path, timeout: 30)
-        else { return false }
-        return result.status == 1
+        else { return .unknown }
+        switch result.status {
+        case 1: return .lane
+        case 0: return .notLane
+        default: return .unknown
+        }
+    }
+
+    /// B9 W3: whether `tree` is a lane by its own marks, read with no git: a mirror's lock
+    /// (`mirrorLockReason`, any session's: a mirror moved to another member keeps its lock) or a
+    /// lock a move left, or, for `session`'s mirror, the administrative entry its attach named
+    /// after the lane (`lane-<id>`, git adding digits when the name was taken).
+    static func isMarkedLane(_ tree: URL, session: SessionID?) -> Bool {
+        if let reason = LaneWorktree.lockReason(tree),
+            reason.hasPrefix(mirrorLockPrefix) || reason == LaneWorktree.movingLockReason
+        {
+            return true
+        }
+        guard let session, let admin = LaneWorktree.adminDirectory(of: tree) else { return false }
+        let expected = "lane-" + directoryName(session.rawValue)
+        let name = admin.lastPathComponent
+        return name.hasPrefix(expected) && name.dropFirst(expected.count).allSatisfy(\.isNumber)
     }
 
     /// The lane owner a session shares its worktree's lane with, as the last pass planned it;
@@ -4900,9 +5020,11 @@ actor HydrangeaNodeLanes {
     // MARK: - Session worktree mirrors (B9 W1)
 
     // hydrangea/docs/HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md §3, adapted to one lane per worktree: a
-    // mirror is per worktree group, and follows the group's lane under its lane owner. W1 keeps a
-    // mirror under the host's lane path (`.lanes/<id>`), unlocked; the final path, the worktree
-    // lock and settled mirroring are W3's, with the app's sweepers and guards.
+    // mirror is per worktree group, and follows the group's lane under its lane owner. Since W3 a
+    // mirror lives at the group's final path when that is free, else under the host's lane path
+    // (`.lanes/<id>`), as a locked worktree either way, is never deleted under a process working
+    // in it, and is set down while every session of its group is settled; the app's sweepers ask
+    // `stagedTreeOwner` before they touch a worktree.
 
     /// The first back-off after an owner refused a mirror as overloaded; each refusal in a row
     /// doubles it, up to `laneRefusalHold` (10 min).
@@ -4947,6 +5069,55 @@ actor HydrangeaNodeLanes {
     private var mirrorSwitch: Bool?
     /// Mirror state directories no pass wants, by name, and since when.
     private var unwantedMirrors: [String: Date] = [:]
+    /// B9 W3, settled mirroring: the groups whose every session settled, and the lane its kept
+    /// mirror is under (set down, `setDownMirror`), as the last pass planned them.
+    private var settledMirrors: [SessionLaneGroup: LaneSubject] = [:]
+    /// Since when this run has seen each group settled, for one whose members carry no activity
+    /// time (`setDownMirrorIdleLimit`).
+    private var mirrorSettledSince: [SessionLaneGroup: Date] = [:]
+    /// The set-down mirrors the last pass did not keep, by state directory name, and why: past
+    /// the bound, idle too long, or new mirrors waiting for disk (`collectMirrors` says so).
+    private var setDownDropped: [String: String] = [:]
+    /// Whether the last pause check held a new mirror back for disk (`noteMirrorPause`): every
+    /// set-down mirror goes first.
+    private var mirrorDiskLow = false
+    /// The mirrors the last pass held back for disk or strain, for the Mesh Viewer.
+    private var waitingMirrors: [LaneSubject: WaitingMirror] = [:]
+    /// Mirror trees whose removal was put off (a process works in one, its local edits could not
+    /// be set aside, git could not say what it is), by path: nothing about one runs again before
+    /// `at`, the wait doubling from `mirrorRemovalRetryFirst` to `mirrorRemovalRetryMax`, and
+    /// each logged once.
+    private var mirrorRemovalRetries: [String: MirrorRemovalRetry] = [:]
+    private var loggedMirrorsInUse: Set<String> = []
+    /// A mirror's lock git refused: not asked again before this.
+    private var mirrorLockRetryAt: [LaneSubject: Date] = [:]
+    /// Sessions whose mirror made way for an arriving transfer or a resuscitation, and when: their
+    /// group is not mirrored again for `laneRefusalHold`.
+    private var mirrorsYielded: [SessionID: Date] = [:]
+    /// What the placement line last said per session (`mirrorReplica`).
+    private var loggedMirrorPlacements: [SessionID: String] = [:]
+    /// Mirror removals that got past their wait and asked what the tree is (git, the host): a
+    /// tree put off asks nothing until its wait is over. Read by tests.
+    private(set) var mirrorRemovalChecks = 0
+    /// When the set-aside trees and mirror backups were last pruned (`pruneMirrorAsidesIfDue`).
+    private var lastMirrorAsidePrune: Date?
+    /// The first wait before a put-off mirror removal is asked again, doubled by each one after
+    /// it, up to the second.
+    static let mirrorRemovalRetryFirst: TimeInterval = 5
+    static let mirrorRemovalRetryMax: TimeInterval = 300
+    /// How long a lock git refused waits before it is asked for again.
+    static let mirrorLockRetry: TimeInterval = 60
+    /// A set-down mirror whose group was last active longer ago than this goes.
+    static let setDownMirrorIdleLimit: TimeInterval = 7 * 24 * 3600
+    /// Trees moved aside and mirror backups are kept this long, and in all no more than
+    /// `mirrorAsideMaxBytes` (the newest one always stays); pruned at most every
+    /// `mirrorAsidePruneInterval`, and under a root as soon as a tree is moved aside there.
+    static let mirrorAsideMaxAge: TimeInterval = 14 * 24 * 3600
+    static let mirrorAsideMaxBytes: Int64 = 1 << 30
+    static let mirrorAsidePruneInterval: TimeInterval = 3600
+    /// The directory beside a host's lanes (`<worktree base>/.lanes/`) that mirror trees are moved
+    /// aside into.
+    static let mirrorAsideDirectory = ".set-aside"
     /// How long a mirror an earlier run left waits, unwanted, before it goes while mirrors are on:
     /// a ledger still loading takes nothing away.
     static let mirrorCollectGrace: TimeInterval = 60
@@ -4968,6 +5139,18 @@ actor HydrangeaNodeLanes {
         unwantedMirrors.removeAll()
         mirrorPauseLogged = nil
         volumeProbes.removeAll()
+        settledMirrors.removeAll()
+        mirrorSettledSince.removeAll()
+        setDownDropped.removeAll()
+        mirrorDiskLow = false
+        waitingMirrors.removeAll()
+        mirrorRemovalRetries.removeAll()
+        loggedMirrorsInUse.removeAll()
+        mirrorLockRetryAt.removeAll()
+        mirrorsYielded.removeAll()
+        loggedMirrorPlacements.removeAll()
+        loggedMirrorsOnBranch.removeAll()
+        setDownMirrorStates.removeAll()
     }
 
     /// Owner: why `peer` may not follow `sessionID`'s worktree lane as a mirror, or nil when it
@@ -5076,6 +5259,8 @@ actor HydrangeaNodeLanes {
     ) async {
         heldMirrors = []
         plannedMirrorMembers = [:]
+        settledMirrors = [:]
+        setDownDropped = [:]
         guard let local else {
             mirrorSwitch = nil
             return
@@ -5091,6 +5276,7 @@ actor HydrangeaNodeLanes {
             let holding = refused.filter { now.timeIntervalSince($0.value) < Self.laneRefusalHold }
             return holding.isEmpty ? nil : holding
         }
+        mirrorsYielded = mirrorsYielded.filter { now.timeIntervalSince($0.value) < Self.laneRefusalHold }
         for owner in Set(candidates.map(\.ownerDeviceID)).subtracting([local]).sorted() {
             guard let serves = await environment.peerServesMirrors(owner) else { continue }
             // Its mirrors were held while it served none (its switch was off, or only the relay
@@ -5121,6 +5307,10 @@ actor HydrangeaNodeLanes {
         }
         var planned: [PlannedMirror] = []
         var eligible: [String: Int] = [:]
+        var setDownGroups: [String: Int] = [:]
+        // B9 W3: the set-down mirrors this pass could keep, the lane each is under, and since when
+        // its group is idle.
+        var settling: [(group: SessionLaneGroup, subject: LaneSubject, idleSince: Date)] = []
         for (group, list) in grouped {
             let ordered = list.sorted {
                 HydrangeaSessionLaneGroups.precedes(Self.laneMember($0, group), Self.laneMember($1, group))
@@ -5137,7 +5327,10 @@ actor HydrangeaNodeLanes {
                     return member.standbyDeviceID == local || desired[subject] != nil
                         || followed[subject].map { $0.role != .mirror && ($0.frozen || $0.promoted) }
                             == true
-                })
+                }),
+                // B9 W3: a mirror that made way for an arriving transfer or a resuscitation here is
+                // not opened again while that lands.
+                !ordered.contains(where: { mirrorsYielded[$0.sessionID] != nil })
             else { continue }
             let mirroredNow = mirroredGroups[group]
             let recordedMember = ordered.first {
@@ -5149,6 +5342,24 @@ actor HydrangeaNodeLanes {
                 LaneSubject.session(sessionID: $0.sessionID) == mirroredNow?.subject
             } ?? recordedMember
             let live = ordered.filter { $0.status?.isTerminal != true }
+            // B9 W3, settled mirroring: every session of the group finished (or was interrupted, or
+            // errored). The mirror this host keeps for it is set down, tree and state, neither
+            // followed nor held, until one of them is live again or the group leaves the ledger;
+            // it counts against the bound behind every live one (below).
+            if live.isEmpty {
+                if mirrored, let kept = mirroredNow?.subject
+                    ?? recordedMember.map({ LaneSubject.session(sessionID: $0.sessionID) })
+                {
+                    let since = mirrorSettledSince[group] ?? now
+                    mirrorSettledSince[group] = since
+                    settling.append((group, kept, ordered.compactMap(\.updatedAt).max() ?? since))
+                }
+                // The owner turned its sessions away as they finished: once one is live again,
+                // the group is asked for at once.
+                mirrorRefusals[group] = nil
+                mirrorOverloads[group] = nil
+                continue
+            }
             let projectUUID = group.key.projectUUID
             if keys[projectUUID] == nil {
                 keys[projectUUID] = await environment.laneKey(projectUUID, nil) != nil
@@ -5167,12 +5378,16 @@ actor HydrangeaNodeLanes {
                     LaneSubject.session(sessionID: candidate.sessionID) == mirroredNow?.subject
                         && mirroredNow?.cursor == true && refused[candidate.sessionID] == nil
                 }
-                member = serving ?? live.first { refused[$0.sessionID] == nil }
+                // B9 W3: a mirror kept on disk (set down, or an earlier run's) resumes under the
+                // member it is kept under, from its cursor; the owner's refusal of that member, if
+                // it is not the lane's now, moves it on in place (`rekeySharedLanes`).
+                let resuming = mirroredNow == nil
+                    ? recordedMember.flatMap { refused[$0.sessionID] == nil ? $0 : nil } : nil
+                member = serving ?? resuming ?? live.first { refused[$0.sessionID] == nil }
                 if member == nil, mirrored { member = underNow ?? ordered[0] }
             } else {
                 // Kept, tree and cursor, until it can be followed again: its owner serves no
-                // mirror (asked again once its Welcome says so), the key is not here, or every
-                // member finished.
+                // mirror (asked again once its Welcome says so), or the key is not here.
                 member = underNow ?? ordered[0]
             }
             guard let member else { continue }
@@ -5191,6 +5406,36 @@ actor HydrangeaNodeLanes {
         let cap = max(0, environment.maxMirrorLanes)
         let kept = Array(ranked.prefix(cap))
         let leftOut = Dictionary(grouping: ranked.dropFirst(cap), by: \.group.ownerDeviceID)
+        // B9 W3: set-down mirrors take what room the live ones leave under the bound, the most
+        // recently active first. One whose group was idle past `setDownMirrorIdleLimit`, every one
+        // while new mirrors wait for disk, and those past the bound are not kept: `collectMirrors`
+        // removes them (their local edits set aside) and says why.
+        var room = max(0, cap - kept.count)
+        for settled in settling.sorted(by: {
+            $0.idleSince != $1.idleSince
+                ? $0.idleSince > $1.idleSince : Self.describe($0.subject) < Self.describe($1.subject)
+        }) {
+            guard case .session(let id) = settled.subject else { continue }
+            let why: String?
+            if mirrorDiskLow {
+                why = "new mirrors wait for disk"
+            } else if now.timeIntervalSince(settled.idleSince) > Self.setDownMirrorIdleLimit {
+                why = "idle more than \(Int(Self.setDownMirrorIdleLimit / 86_400)) days"
+            } else if room == 0 {
+                why = "over the bound of \(environment.maxMirrorLanes) mirror lanes"
+            } else {
+                why = nil
+            }
+            if let why {
+                setDownDropped[Self.directoryName(id.rawValue)] = why
+                continue
+            }
+            room -= 1
+            settledMirrors[settled.group] = settled.subject
+            setDownGroups[settled.group.ownerDeviceID, default: 0] += 1
+        }
+        let settledGroups = Set(settling.map(\.group))
+        mirrorSettledSince = mirrorSettledSince.filter { settledGroups.contains($0.key) }
         for mirror in kept {
             let projectUUID = mirror.group.key.projectUUID
             let subject = LaneSubject.session(sessionID: mirror.laneOwner.sessionID)
@@ -5204,7 +5449,7 @@ actor HydrangeaNodeLanes {
         }
         mirrorRetryAt = mirrorRetryAt.filter { desired[$0.key]?.role == .mirror }
         loggedMirrorEnds = loggedMirrorEnds.filter { desired[$0.key]?.role == .mirror }
-        await logMirrors(kept, eligible: eligible, leftOut: leftOut)
+        await logMirrors(kept, eligible: eligible, leftOut: leftOut, setDown: setDownGroups)
     }
 
     /// `owner` serves mirrors again: the holds and back-offs its refusals set for its groups go.
@@ -5221,9 +5466,11 @@ actor HydrangeaNodeLanes {
     /// for <worktree> from <owner>`, and per owner `lanes: mirrors for <owner>: <n> lanes (<m>
     /// groups)`, `m` counting each of its groups a mirror could follow or keeps here and `n` those
     /// it does, then `; <k> held` for those of them kept but not followed now, then the ones the
-    /// bound left out, last ranked first.
+    /// bound left out, last ranked first, then `; <s> set down` for its groups whose every session
+    /// settled (B9 W3), which none of the others counts.
     private func logMirrors(
-        _ kept: [PlannedMirror], eligible: [String: Int], leftOut: [String: [PlannedMirror]]
+        _ kept: [PlannedMirror], eligible: [String: Int], leftOut: [String: [PlannedMirror]],
+        setDown: [String: Int] = [:]
     ) async {
         var lines: [String] = []
         var groups: [SessionLaneGroup: String] = [:]
@@ -5239,7 +5486,9 @@ actor HydrangeaNodeLanes {
         loggedMirrors = groups
         var peers: [String: String] = [:]
         let byPeer = Dictionary(grouping: kept, by: \.group.ownerDeviceID)
-        for peer in Set(byPeer.keys).union(eligible.keys).union(loggedMirrorPeers.keys).sorted() {
+        for peer in Set(byPeer.keys).union(eligible.keys).union(setDown.keys)
+            .union(loggedMirrorPeers.keys).sorted()
+        {
             let count = byPeer[peer]?.count ?? 0
             var line = "lanes: mirrors for \(Self.peerLabel(peer)): \(count) lanes "
                 + "(\(eligible[peer] ?? 0) groups)"
@@ -5252,7 +5501,8 @@ actor HydrangeaNodeLanes {
                 line += "; over the bound of \(environment.maxMirrorLanes), \(out.count) "
                     + "groups not mirrored (" + named.joined(separator: ", ") + ")"
             }
-            if count == 0, eligible[peer] == nil {
+            if let settled = setDown[peer] { line += "; \(settled) set down" }
+            if count == 0, eligible[peer] == nil, setDown[peer] == nil {
                 // Nothing from this owner any more: said once, then forgotten.
                 if loggedMirrorPeers[peer] != nil { lines.append(line) }
                 continue
@@ -5264,37 +5514,175 @@ actor HydrangeaNodeLanes {
         for line in lines { await logAfterQueued(line) }
     }
 
-    /// A mirror's replica (`mirrorDirectories`, `mirrorOptions`), its record written first
-    /// (`MirrorRecord`), so a tree with no record is never a mirror's. A mirror an earlier run kept
-    /// at another tree (the host placed its lanes elsewhere since) goes, tree and state, and this
-    /// one starts over where it now belongs.
+    /// A mirror's replica (`mirrorPlacement`, `mirrorOptions`), its record written first
+    /// (`MirrorRecord`), so a tree with no record is never a mirror's. A mirror kept at another
+    /// tree before (under `.lanes/` while its final path was taken, or before the host placed its
+    /// lanes elsewhere) moves to where it now belongs, state and cursor with it; one that cannot
+    /// move goes, tree and state, and this one starts over there. Since W3 the tree a held record
+    /// names is checked before it is trusted: gone (deleted by hand), its state describes nothing
+    /// and goes, so the attach is a reset; there but no lane any more (`isLaneTree`: a chat's
+    /// worktree since, or one git cannot vouch for), it is neither claimed nor reset into, and
+    /// the mirror is placed afresh while that tree's removal is asked for (`removeMirrorTree`).
     private func mirrorReplica(_ session: SessionID, _ wanted: Desired) async -> LaneReplica {
-        let (tree, state) = await mirrorDirectories(project: wanted.projectUUID, session: session)
+        let fm = FileManager.default
+        let state = mirrorStateRoot(session)
+        var held = MirrorRecord.read(state)
+        var claimable = true
+        if let record = held, !isFollowedTree(URL(fileURLWithPath: record.treePath)) {
+            let heldTree = URL(fileURLWithPath: record.treePath)
+            if !fm.fileExists(atPath: heldTree.path) {
+                // Whatever git still registers at the path (a locked entry) goes with the state.
+                await worktrees.remove(heldTree, repo: record.repo)
+                try? fm.removeItem(at: state)
+                held = nil
+                await environment.log(
+                    "lanes: mirror of session \(session.rawValue): its tree at \(heldTree.path) is "
+                        + "gone; it starts over")
+            } else if await isLaneTree(heldTree, mirrorOf: session) != .lane {
+                claimable = false
+            }
+        }
+        let placed = await mirrorPlacement(
+            project: wanted.projectUUID, session: session, branch: wanted.branch,
+            keeping: claimable ? held.map { URL(fileURLWithPath: $0.treePath) } : nil)
+        let tree = placed.tree
         let record = MirrorRecord(
             sessionID: session.rawValue, projectUUID: wanted.projectUUID,
             treePath: tree.standardizedFileURL.path, repo: wanted.repo)
-        let held = MirrorRecord.read(state)
+        var stateKept = held != nil
         if let held, held.treePath != record.treePath {
             let old = URL(fileURLWithPath: held.treePath)
-            if !isFollowedTree(old), await isLaneTree(old) { await worktrees.remove(old, repo: held.repo) }
-            try? FileManager.default.removeItem(at: state)
+            var moved = false
+            if claimable, !isFollowedTree(old), fm.fileExists(atPath: old.path),
+                !fm.fileExists(atPath: tree.path), await isLaneTree(old, mirrorOf: session) == .lane
+            {
+                moved = (try? worktrees.move(old, to: tree)) != nil
+            }
+            if moved {
+                await environment.log(
+                    "lanes: mirror of session \(session.rawValue) moved from \(old.path) to \(tree.path)")
+            } else {
+                if !isFollowedTree(old) {
+                    _ = await removeMirrorTree(
+                        old, session: session, project: held.projectUUID, repo: held.repo,
+                        baseline: Self.savedLaneState(state), keepingRecord: true)
+                }
+                try? fm.removeItem(at: state)
+                stateKept = false
+            }
+        } else if held != nil, !claimable {
+            // The tree there is not vouched for, and it is where the mirror goes (its lane path):
+            // the state goes, so the attach is a reset that backs up what differs before it
+            // rewrites it, rather than a cursor resumed over an unknown tree.
+            try? fm.removeItem(at: state)
+            stateKept = false
         }
-        if held != record { record.write(state) }
+        if !stateKept || held != record { record.write(state) }
+        // Followed again: a removal put off for this tree is moot, and a later one logs afresh.
+        forgetMirrorRemoval(tree.standardizedFileURL.path)
+        let line = placed.final
+            ? "lanes: mirroring session \(session.rawValue) from \(Self.peerLabel(wanted.owner)) at "
+                + tree.path
+            : placed.taken.map {
+                "lanes: mirror of session \(session.rawValue): final path \($0.path) is taken "
+                    + "(\($0.why)); mirroring it under \(HydrangeaLanePlacement.directory)/"
+            }
+        if let line, loggedMirrorPlacements[session] != line {
+            loggedMirrorPlacements[session] = line
+            await environment.log(line)
+        }
         return LaneReplica(
             subject: .session(sessionID: session), treeRoot: tree, stateRoot: state,
             cache: chunkCache(), options: mirrorOptions(session))
     }
 
-    /// A mirror's tree and state: the tree where the host places lanes (`.lanes/<id>` beside its
-    /// worktrees), else under its state, which sits apart from standby lanes' (`mirrors/<id>`), so
-    /// neither reads the other's cursor and the earlier-run sweep leaves it alone.
+    /// A mirror's tree and state when its final path is not used: the tree where the host places
+    /// lanes (`.lanes/<id>` beside its worktrees), else under its state, which sits apart from
+    /// standby lanes' (`mirrors/<id>`), so neither reads the other's cursor and the earlier-run
+    /// sweep leaves it alone. The disk and strain pause probes this tree's volume, its worktrees'.
     private func mirrorDirectories(
         project: UUID, session: SessionID
     ) async -> (tree: URL, state: URL) {
-        let state = mirrorsRoot.appendingPathComponent(
-            Self.directoryName(session.rawValue), isDirectory: true)
+        let state = mirrorStateRoot(session)
         let placed = await environment.delegate.laneCheckoutPath(project: project, session: session)
         return (placed.map { URL(fileURLWithPath: $0) } ?? state.appendingPathComponent("tree"), state)
+    }
+
+    private func mirrorStateRoot(_ session: SessionID) -> URL {
+        mirrorsRoot.appendingPathComponent(Self.directoryName(session.rawValue), isDirectory: true)
+    }
+
+    /// B9 W3: where a mirror's tree goes. At the group's final path, the `<worktree base>/<slug>`
+    /// the owner decision names and a resuscitation of its lane owner would restore it at (the
+    /// host's `standbyStaging`, whose native placement a mirror never uses; nil, as with
+    /// `nucleic.resuscitation.stageAtFinalPath` off, keeps mirrors under `.lanes/`), when that
+    /// path is free (`mirrorFinalPathTaken`); else `mirrorDirectories`. `keeping` is the tree this
+    /// mirror holds already, which never takes the path from itself. `taken` is the final path
+    /// passed over and why, for the log.
+    private func mirrorPlacement(
+        project: UUID, session: SessionID, branch: String?, keeping: URL?
+    ) async -> (tree: URL, state: URL, final: Bool, taken: (path: String, why: String)?) {
+        let fallback = await mirrorDirectories(project: project, session: session)
+        guard let staging = await environment.delegate.standbyStaging(
+            project: project, session: session, branch: branch)
+        else { return (fallback.tree, fallback.state, false, nil) }
+        let tree = URL(fileURLWithPath: staging.worktreePath).standardizedFileURL
+        if let why = await mirrorFinalPathTaken(tree, session: session, keeping: keeping) {
+            return (fallback.tree, fallback.state, false, (tree.path, why))
+        }
+        // The tree it holds there already, spelled as it is (a URL made for a directory that
+        // exists ends in a slash).
+        if let keeping, keeping.standardizedFileURL.path == tree.path {
+            return (keeping, fallback.state, true, nil)
+        }
+        return (tree, fallback.state, true, nil)
+    }
+
+    /// Why a mirror of `session` may not take `tree`, its final path, or nil when it may. The
+    /// staged standby's rule (B6: a path holding a tree the lane did not create is taken): any
+    /// other lane of this host's there (followed, a set-down staged lane, a staged or mirror
+    /// record), a session of this host's running there, or anything on disk there that is not
+    /// this mirror's own tree.
+    private func mirrorFinalPathTaken(
+        _ tree: URL, session: SessionID, keeping: URL?
+    ) async -> String? {
+        let path = tree.standardizedFileURL.path
+        let ours = keeping?.standardizedFileURL.path == path
+        for (subject, follow) in followed
+        where follow.replica.treeRoot.standardizedFileURL.path == path {
+            if ours, follow.role == .mirror { continue }
+            return "\(Self.describe(subject))'s \(follow.role.rawValue) lane is there"
+        }
+        if let staged = setDownStaged.first(where: { $0.value.tree.standardizedFileURL.path == path }) {
+            return "session \(staged.key.rawValue)'s staged tree is there"
+        }
+        let fm = FileManager.default
+        let stagedRoot = environment.root.appendingPathComponent("staged", isDirectory: true)
+        for name in (try? fm.contentsOfDirectory(atPath: stagedRoot.path)) ?? [] {
+            let state = stagedRoot.appendingPathComponent(name, isDirectory: true)
+            if let record = StagingRecord.read(state),
+                URL(fileURLWithPath: record.treePath).standardizedFileURL.path == path
+            {
+                return "a staged lane's record names it"
+            }
+        }
+        for (other, record) in unfollowedMirrorRecords()
+        where other != session && record.treePath == path && !ours {
+            return "session \(other.rawValue)'s mirror is there"
+        }
+        let canonical = Self.canonicalTreePath(path)
+        if await environment.delegate.standbySessions().contains(where: {
+            $0.worktreePath.map(Self.canonicalTreePath) == canonical
+        }) {
+            return "a chat of this Mac runs there"
+        }
+        if fm.fileExists(atPath: path), !ours { return "a tree that is no mirror's is there" }
+        return nil
+    }
+
+    /// A path as the sweepers and the guards compare it: standardized, symlinks resolved.
+    static func canonicalTreePath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
     }
 
     private var mirrorsRoot: URL {
@@ -5381,6 +5769,10 @@ actor HydrangeaNodeLanes {
         for follow in followed.values where follow.role == .mirror {
             wanted.insert(follow.replica.stateRoot.lastPathComponent)
         }
+        // B9 W3: a set-down mirror stays while its group is in the ledger (`settledMirrors`).
+        for subject in settledMirrors.values {
+            if case .session(let id) = subject { wanted.insert(Self.directoryName(id.rawValue)) }
+        }
         let now = environment.clock.now()
         var unwanted: [String: Date] = [:]
         for name in names.sorted() where !wanted.contains(name) {
@@ -5393,13 +5785,35 @@ actor HydrangeaNodeLanes {
             let record = MirrorRecord.read(state)
             if let record {
                 let tree = URL(fileURLWithPath: record.treePath)
-                if !isFollowedTree(tree), await isLaneTree(tree) {
-                    await worktrees.remove(tree, repo: record.repo)
+                if isFollowedTree(tree) {
+                    // A lane followed here holds the tree now (a mirror re-adopted it, or the lane
+                    // opened in its place kept it): only the record of the old one goes.
+                    try? fm.removeItem(at: state)
+                    continue
+                }
+                // B9 W3: local edits set aside first, and never under a process working in it:
+                // kept, and asked again once its wait is over.
+                if await removeMirrorTree(
+                    tree, session: SessionID(rawValue: record.sessionID),
+                    project: record.projectUUID, repo: record.repo,
+                    baseline: Self.savedLaneState(state)) == .kept
+                {
+                    unwanted[name] = since
+                    continue
                 }
             }
             try? fm.removeItem(at: state)
-            await environment.log(
-                "lanes: removed session \(record?.sessionID ?? name)'s mirror from an earlier run")
+            let id = record?.sessionID ?? name
+            let setDownHere = setDownMirrorStates.remove(name) != nil
+            if let why = setDownDropped[name] {
+                await environment.log("lanes: removed session \(id)'s set-down mirror: \(why)")
+            } else if setDownHere {
+                await environment.log(
+                    "lanes: removed session \(id)'s set-down mirror: "
+                        + (switchedOn ? "its sessions left the ledger" : "mirrors are off"))
+            } else {
+                await environment.log("lanes: removed session \(id)'s mirror from an earlier run")
+            }
         }
         unwantedMirrors = unwanted
     }
@@ -5408,15 +5822,75 @@ actor HydrangeaNodeLanes {
     /// role's state goes: the lane opened in its place keeps the tree when its own is the same
     /// path (an unstaged lane and a mirror share the host's lane path), seeding from it so its
     /// first reset rewrites only what differs; any other tree goes. One opened in place of a
-    /// mirror drops whatever cursor it reopens (`open`).
+    /// mirror drops whatever cursor it reopens (`open`). Since W3 a tree kept from a mirror is
+    /// unlocked, every mirror tree that goes is removed under the no-cwd guard with its local
+    /// edits set aside (`removeMirrorTree`), and a mirror at the final path its elected standby
+    /// stages at makes way before the standby opens. A mirror's tree the new lane would follow
+    /// unstaged (an unelected standby's, a lease's) moves to that lane's path (`.lanes/<id>`) and
+    /// is unlocked before it opens, so its first reset rewrites only what differs; one holding
+    /// local edits, which that reset would overwrite with no backup, is set aside instead.
     private func switchRole(_ subject: LaneSubject, to wanted: Desired) async {
         guard let follow = followed.removeValue(forKey: subject) else { return }
         laneHeads[subject] = nil
-        try? FileManager.default.removeItem(at: follow.replica.stateRoot)
+        let fm = FileManager.default
+        try? fm.removeItem(at: follow.replica.stateRoot)
+        var tree = follow.replica.treeRoot.standardizedFileURL
+        var cleared = false
+        if follow.role == .mirror, case .session(let id) = subject {
+            let baseline = follow.replica.state
+            let staging = wanted.role == .standby && wanted.elected
+                ? await environment.delegate.standbyStaging(
+                    project: wanted.projectUUID, session: id, branch: wanted.branch)
+                : nil
+            if let staging,
+                URL(fileURLWithPath: staging.worktreePath).standardizedFileURL.path == tree.path
+            {
+                // B9 W3: a mirror at the final path its elected standby stages at makes way first
+                // (W4 adopts it in place): the one promotable copy stages there afresh, rather
+                // than follow unstaged beside a tree it may not adopt.
+                cleared = await removeMirrorTree(
+                    tree, session: id, project: follow.projectUUID, repo: follow.repo,
+                    baseline: baseline, clearing: true, keepingRecord: true) == .removed
+            } else if staging == nil, fm.fileExists(atPath: tree.path), !isFollowedTree(tree) {
+                let (laneTree, _) = await laneDirectories(
+                    project: wanted.projectUUID, session: id, repo: wanted.repo)
+                let target = laneTree.standardizedFileURL
+                if !Self.mirrorTreeDrift(tree, baseline: baseline).isEmpty {
+                    // The new lane would reset into it with no backup: set aside if it is that
+                    // lane's path, else it goes after the open as any tree not kept does.
+                    if target.path == tree.path {
+                        cleared = await removeMirrorTree(
+                            tree, session: id, project: follow.projectUUID, repo: follow.repo,
+                            baseline: baseline, clearing: true, keepingRecord: true) == .removed
+                    }
+                } else if target.path != tree.path, !fm.fileExists(atPath: target.path),
+                    (try? worktrees.move(tree, to: target)) != nil
+                {
+                    await environment.log(
+                        "lanes: the mirror of session \(id.rawValue) at \(tree.path) moves to "
+                            + "\(target.path) for its \(wanted.role.rawValue) lane")
+                    tree = target
+                }
+                // A standby's or a lease's lane is never locked.
+                if !cleared, tree.path == target.path { await worktrees.unlock(tree, repo: follow.repo) }
+            }
+        }
         let opened = await open(subject, wanted, dropsCursor: follow.role == .mirror)
-        let tree = follow.replica.treeRoot.standardizedFileURL
-        let kept = opened && followed[subject]?.replica.treeRoot.standardizedFileURL == tree
-        if !kept, !isFollowedTree(tree) { await worktrees.remove(tree, repo: follow.repo) }
+        // Paths, not URLs: a URL made for a directory that exists ends in a slash.
+        let kept = !cleared && opened
+            && followed[subject]?.replica.treeRoot.standardizedFileURL.path == tree.path
+        if kept, follow.role == .mirror {
+            // A standby's or a lease's lane is never locked.
+            await worktrees.unlock(tree, repo: follow.repo)
+        } else if !kept, !cleared, !isFollowedTree(tree) {
+            if follow.role == .mirror, case .session(let id) = subject {
+                _ = await removeMirrorTree(
+                    tree, session: id, project: follow.projectUUID, repo: follow.repo,
+                    baseline: follow.replica.state, keepingRecord: true)
+            } else {
+                await worktrees.remove(tree, repo: follow.repo)
+            }
+        }
         await environment.log(
             "lanes: \(Self.describe(subject)) switches from \(follow.role.rawValue) to "
                 + wanted.role.rawValue + (kept ? "; its tree stays" : ""))
@@ -5457,20 +5931,23 @@ actor HydrangeaNodeLanes {
         return process > 0 && process >= environment.mirrorProcessCeiling
     }
 
-    /// What a root lane's watch leaves out, relative to the root: the directory the host keeps
-    /// lanes in (`<worktree base>/.lanes`), when it lies under the root, so a mirror's or a
-    /// standby's writes there never wake the root's capture or overflow its watch into a rescan.
-    /// Nothing for any other lane.
+    /// What a root lane's watch leaves out, relative to the root: the host's worktree base (the
+    /// directory holding its lane directory, `<worktree base>/.lanes`), when it lies under the
+    /// root, so the writes of a mirror or a staged standby at a session's final path (B9 W3), or
+    /// of a lane under `.lanes/`, never wake the root's capture or overflow its watch into a
+    /// rescan. The base is git-excluded, and every worktree in it is watched on its own. Nothing
+    /// for any other lane.
     private func rootWatchExclusions(_ subject: LaneSubject, root: String) async -> [String] {
         guard case .projectRoot(let namespace, _) = subject,
             let placed = await environment.delegate.laneCheckoutPath(
                 project: namespace, session: SessionID(rawValue: "lane"))
         else { return [] }
-        let lanes = URL(fileURLWithPath: placed).deletingLastPathComponent()
+        let worktreeBase = URL(fileURLWithPath: placed).deletingLastPathComponent()
+            .deletingLastPathComponent()
         let base = URL(fileURLWithPath: root)
         for (inner, outer) in [
-            (lanes.standardizedFileURL.path, base.standardizedFileURL.path),
-            (lanes.resolvingSymlinksInPath().path, base.resolvingSymlinksInPath().path),
+            (worktreeBase.standardizedFileURL.path, base.standardizedFileURL.path),
+            (worktreeBase.resolvingSymlinksInPath().path, base.resolvingSymlinksInPath().path),
         ] {
             let prefix = outer.hasSuffix("/") ? outer : outer + "/"
             if inner.hasPrefix(prefix), inner.count > prefix.count {
@@ -5514,6 +5991,833 @@ actor HydrangeaNodeLanes {
         mirrorRetryAt[subject] = nil
         if let group = followed[subject]?.laneGroup { mirrorOverloads[group] = nil }
     }
+
+    // MARK: - Mirror placement, locks and settling (B9 W3)
+
+    /// A mirror the last pass held back for disk or strain, and what the Mesh Viewer names it by.
+    private struct WaitingMirror {
+        var state: HydrangeaLaneMirrorReport.Entry.State
+        var owner: String
+        var worktreePath: String?
+    }
+
+    /// Mirror state directories set down this run (`setDownMirror`), by name: their removal says
+    /// why.
+    private var setDownMirrorStates: Set<String> = []
+
+    /// `subject`'s mirror waited this pass for disk or strain (`mirrorStartPaused`): strain when
+    /// the pass found one, which the pause asks about before the disk.
+    private func noteMirrorWaiting(
+        _ subject: LaneSubject, _ wanted: Desired, _ check: MirrorPauseCheck
+    ) {
+        waitingMirrors[subject] = WaitingMirror(
+            state: check.strains?.isEmpty == false ? .waitingForStrain : .waitingForDisk,
+            owner: wanted.owner, worktreePath: wanted.laneGroup?.key.worktreePath)
+    }
+
+    /// Settled mirroring: stops following a mirror whose every session settled (its stop went
+    /// out), leaving its tree, lock and state (`mirrors/<id>`, cursor included) where they are, as
+    /// a staged lane is set down. Once a session of its group is live again it is followed from
+    /// that state over the same tree (by cursor, or by a reset that rewrites only what differs
+    /// when the owner's lane started over), and it goes when the group leaves the ledger or
+    /// mirrors go off (`collectMirrors`).
+    private func setDownMirror(_ subject: LaneSubject, _ follow: Followed) async {
+        followed[subject] = nil
+        laneHeads[subject] = nil
+        setDownMirrorStates.insert(follow.replica.stateRoot.lastPathComponent)
+        stats.mirrorsSetDown += 1
+        let worktree = follow.laneGroup?.key.worktreePath ?? follow.replica.treeRoot.path
+        await environment.log(
+            "lanes: set down the mirror of \(Self.describe(subject)): every session of "
+                + HydrangeaSessionLaneGroups.basename(worktree) + " settled; its tree stays at "
+                + follow.replica.treeRoot.path)
+    }
+
+    /// What `removeMirrorTree` did.
+    private enum MirrorTreeRemoval: Equatable {
+        /// Nothing of the mirror is left at the path: removed, or moved aside whole.
+        case removed
+        /// The tree stays, its removal asked again once its wait is over: a process works in it,
+        /// its local edits could not be set aside, git could not say what it is, or it could not
+        /// be removed.
+        case kept
+        /// The path is no lane any more (a session's worktree, a project's root): left alone.
+        case notOurs
+    }
+
+    /// A put-off mirror removal: not asked again before `at`; `delay` is the wait that set it.
+    private struct MirrorRemovalRetry {
+        var at: Date
+        var delay: TimeInterval
+    }
+
+    /// Removes a mirror's tree, unlocked first and through git (`LaneWorktree.remove`), with its
+    /// guards. A tree whose removal was put off asks nothing (no git, no host call) until its wait
+    /// is over, unless the path is needed now (`clearing`: an arriving transfer, a resuscitation,
+    /// the elected standby). A path that is no lane any more (`isLaneTree`: a session of this
+    /// host's runs there, or it is a project's root) is left alone; one git cannot vouch for is
+    /// put off. A tree a process works in (`treeInUse`: a shell someone opened there) is not
+    /// deleted under it: when the path is needed now it is moved aside whole by a rename, which
+    /// keeps the process's directory (`setMirrorTreeAside`), else it is put off. A tree holding
+    /// what its lane did not put there (`mirrorTreeDrift` against `baseline`, the mirror's lane
+    /// state) is moved aside whole the same way, so no local edit is deleted. A put-off removal
+    /// waits `mirrorRemovalRetryFirst`, doubling to `mirrorRemovalRetryMax`, and logs once; its
+    /// record is written afresh with `keepingRecord` (for a caller whose state goes), its lane
+    /// state with it, so the earlier-run sweep (`collectMirrors`) finds and compares it. A tree
+    /// already gone has the registration it left behind cleared, which `git worktree add` would
+    /// otherwise refuse.
+    private func removeMirrorTree(
+        _ tree: URL, session: SessionID, project: UUID, repo: String?, baseline: LaneReplicaState?,
+        clearing: Bool = false, keepingRecord: Bool = false
+    ) async -> MirrorTreeRemoval {
+        let fm = FileManager.default
+        let key = tree.standardizedFileURL.path
+        if !clearing, let retry = mirrorRemovalRetries[key], environment.clock.now() < retry.at {
+            if keepingRecord {
+                writeKeptMirrorRecord(key, session: session, project: project, repo: repo, baseline)
+            }
+            return .kept
+        }
+        guard fm.fileExists(atPath: tree.path) else {
+            await worktrees.remove(tree, repo: repo)
+            forgetMirrorRemoval(key)
+            return .removed
+        }
+        mirrorRemovalChecks += 1
+        let putOff: (String) async -> MirrorTreeRemoval = { why in
+            await self.putOffMirrorRemoval(
+                tree, session: session, project: project, repo: repo, baseline: baseline,
+                keepingRecord: keepingRecord, why: why)
+        }
+        switch await isLaneTree(tree, mirrorOf: session) {
+        case .notLane:
+            forgetMirrorRemoval(key)
+            return .notOurs
+        case .unknown:
+            return await putOff("could not be told from a chat's worktree (git did not answer)")
+        case .lane:
+            break
+        }
+        let inUse = environment.treeInUse(tree)
+        if inUse, !clearing { return await putOff("is in use (a process works in it)") }
+        let drift = inUse ? [] : Self.mirrorTreeDrift(tree, baseline: baseline)
+        if inUse || !drift.isEmpty {
+            guard let aside = await setMirrorTreeAside(
+                tree, session: session, project: project, repo: repo)
+            else {
+                return await putOff(
+                    inUse ? "is in use (a process works in it)"
+                        : "holds local edits that could not be moved aside")
+            }
+            forgetMirrorRemoval(key)
+            let why = inUse
+                ? "is in use (a process works in it)"
+                : "holds local edits (" + drift.joined(separator: ", ") + ")"
+            await environment.log(
+                "lanes: the mirror of session \(session.rawValue) at \(tree.path) \(why); moved "
+                    + "aside to \(aside.path)")
+            return .removed
+        }
+        await worktrees.remove(tree, repo: repo)
+        guard !fm.fileExists(atPath: tree.path) else { return await putOff("could not be removed") }
+        forgetMirrorRemoval(key)
+        return .removed
+    }
+
+    /// Puts a mirror tree's removal off (`removeMirrorTree`): its wait doubles from
+    /// `mirrorRemovalRetryFirst` to `mirrorRemovalRetryMax`, `lanes: the mirror of session <id>
+    /// at <path> <why>; it stays, and its removal is asked again` logs once per tree, and with
+    /// `keepingRecord` its record and lane state are written afresh beside the others.
+    private func putOffMirrorRemoval(
+        _ tree: URL, session: SessionID, project: UUID, repo: String?, baseline: LaneReplicaState?,
+        keepingRecord: Bool, why: String
+    ) async -> MirrorTreeRemoval {
+        let key = tree.standardizedFileURL.path
+        let delay = mirrorRemovalRetries[key].map { min($0.delay * 2, Self.mirrorRemovalRetryMax) }
+            ?? Self.mirrorRemovalRetryFirst
+        mirrorRemovalRetries[key] = MirrorRemovalRetry(
+            at: environment.clock.now().addingTimeInterval(delay), delay: delay)
+        stats.mirrorRemovalsDeferred += 1
+        if keepingRecord {
+            writeKeptMirrorRecord(key, session: session, project: project, repo: repo, baseline)
+        }
+        if loggedMirrorsInUse.insert(key).inserted {
+            await environment.log(
+                "lanes: the mirror of session \(session.rawValue) at \(tree.path) \(why); it "
+                    + "stays, and its removal is asked again")
+        }
+        return .kept
+    }
+
+    /// Writes the record (and lane state) of a mirror tree whose removal was put off, for a
+    /// caller whose own state goes or is rewritten, under `mirrors/<id>.kept-<ms>`, unless such a
+    /// kept record names the tree already.
+    private func writeKeptMirrorRecord(
+        _ treePath: String, session: SessionID, project: UUID, repo: String?,
+        _ baseline: LaneReplicaState?
+    ) {
+        guard !mirrorRecordsOnDisk().contains(where: {
+            $0.state.lastPathComponent.contains(".kept-") && $0.record.treePath == treePath
+        }) else { return }
+        let state = mirrorsRoot.appendingPathComponent(
+            "\(Self.directoryName(session.rawValue)).kept-"
+                + "\(Int(environment.clock.now().timeIntervalSince1970 * 1000))",
+            isDirectory: true)
+        MirrorRecord(
+            sessionID: session.rawValue, projectUUID: project, treePath: treePath, repo: repo
+        ).write(state)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let baseline, let data = try? encoder.encode(baseline) {
+            try? data.write(to: state.appendingPathComponent("lane.json"), options: .atomic)
+        }
+    }
+
+    private func forgetMirrorRemoval(_ key: String) {
+        mirrorRemovalRetries[key] = nil
+        loggedMirrorsInUse.remove(key)
+    }
+
+    /// The lane state a mirror's state directory holds (`lane.json`), or nil.
+    static func savedLaneState(_ stateRoot: URL) -> LaneReplicaState? {
+        guard let data = try? Data(contentsOf: stateRoot.appendingPathComponent("lane.json")) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(LaneReplicaState.self, from: data)
+    }
+
+    /// The paths in a mirror's tree its lane did not put there as they are now, the first `limit`
+    /// of them (B9 W3): every file and symlink the tree holds (`.git` left out) is compared with
+    /// the lane's entries the way a protected replica decides what to back up (`LaneReplica`'s
+    /// `backUp`). One the lane never wrote, or only read off the disk (seeded), counts, as does
+    /// one whose kind, symlink target or digest differs, one over the size it hashes, anything
+    /// that is neither a file, a symlink nor a directory, and a directory it cannot read. With no
+    /// state to compare, everything counts. Empty: removing the tree loses nothing of this Mac's.
+    static func mirrorTreeDrift(
+        _ tree: URL, baseline: LaneReplicaState?, limit: Int = 3
+    ) -> [String] {
+        let fm = FileManager.default
+        let root = tree.standardizedFileURL.path
+        guard let walker = fm.enumerator(atPath: root) else { return ["."] }
+        let entries = baseline?.entries ?? [:]
+        let seeded = Set(baseline?.seededPaths ?? [])
+        let files = LiveLaneFileSystem()
+        var drift: [String] = []
+        while drift.count < limit, let relative = walker.nextObject() as? String {
+            let components = relative.split(separator: "/")
+            if components.contains(".git") {
+                walker.skipDescendants()
+                continue
+            }
+            let full = (root as NSString).appendingPathComponent(relative)
+            let kind = walker.fileAttributes?[.type] as? FileAttributeType
+            switch kind {
+            case .typeDirectory?:
+                if !fm.isReadableFile(atPath: full) || !fm.isExecutableFile(atPath: full) {
+                    drift.append(relative + "/")
+                }
+            case .typeSymbolicLink?:
+                let target = try? fm.destinationOfSymbolicLink(atPath: full)
+                guard let known = entries[relative], !seeded.contains(relative),
+                    known.kind == .symlink, let target, known.target == target
+                else {
+                    drift.append(relative)
+                    continue
+                }
+            case .typeRegular?:
+                let size = (walker.fileAttributes?[.size] as? NSNumber)?.uint64Value
+                guard let known = entries[relative], !seeded.contains(relative),
+                    known.kind == .file, let size, size == known.size,
+                    size <= LaneCapturer.defaultMaxFileBytes,
+                    (try? LaneBackup.digest(of: full, fileSystem: files)) == known.digest
+                else {
+                    drift.append(relative)
+                    continue
+                }
+            default:
+                drift.append(relative)
+            }
+        }
+        return drift.sorted()
+    }
+
+    /// Where a mirror's tree is moved aside whole (`setMirrorTreeAside`): `<worktree base>/.lanes/
+    /// .set-aside/`, beside the trees on their volume so the move is a rename; under this node's
+    /// directory (`mirror-set-aside/`) when the host places no lanes, where such a tree lives.
+    private func mirrorAsideRoot(project: UUID, session: SessionID) async -> URL {
+        guard let placed = await environment.delegate.laneCheckoutPath(
+            project: project, session: session)
+        else { return environment.root.appendingPathComponent("mirror-set-aside", isDirectory: true) }
+        return URL(fileURLWithPath: placed).deletingLastPathComponent()
+            .appendingPathComponent(Self.mirrorAsideDirectory, isDirectory: true)
+    }
+
+    /// Moves a mirror's tree aside whole to `<aside root>/<id>-<ms>` (`mirrorAsideRoot`, else this
+    /// node's `mirror-set-aside/`), by a rename only (a copy and a removal would delete the files
+    /// under a process after all), and unlinks it from git (`LaneWorktree.unlink`: its
+    /// administrative entry, lock and all, only when git keeps it there). Nil when no rename
+    /// worked (another volume). What is moved aside is pruned (`pruneMirrorAsides`).
+    private func setMirrorTreeAside(
+        _ tree: URL, session: SessionID, project: UUID, repo: String?
+    ) async -> URL? {
+        let fm = FileManager.default
+        let name = "\(Self.directoryName(session.rawValue))-"
+            + "\(Int(environment.clock.now().timeIntervalSince1970 * 1000))"
+        var roots = [await mirrorAsideRoot(project: project, session: session)]
+        let fallback = environment.root.appendingPathComponent("mirror-set-aside", isDirectory: true)
+        if !roots.contains(where: { $0.standardizedFileURL.path == fallback.standardizedFileURL.path }) {
+            roots.append(fallback)
+        }
+        for root in roots {
+            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+            var aside = root.appendingPathComponent(name, isDirectory: true)
+            var suffix = 1
+            while fm.fileExists(atPath: aside.path) {
+                aside = root.appendingPathComponent("\(name)-\(suffix)", isDirectory: true)
+                suffix += 1
+            }
+            guard rename(tree.path, aside.path) == 0 else { continue }
+            await worktrees.unlink(aside, repo: repo)
+            stats.mirrorTreesSetAside += 1
+            pruneMirrorAsides(root, keeping: aside.lastPathComponent)
+            return aside
+        }
+        return nil
+    }
+
+    /// Prunes the trees moved aside and the mirror backups (B9 W3, `pruneMirrorAsides`) at most
+    /// every `mirrorAsidePruneInterval`: this node's `mirror-set-aside/` and `mirror-backup/`, and
+    /// `.lanes/.set-aside/` beside each project's lanes.
+    private func pruneMirrorAsidesIfDue() async {
+        let now = environment.clock.now()
+        if let last = lastMirrorAsidePrune, last <= now,
+            now.timeIntervalSince(last) < Self.mirrorAsidePruneInterval
+        {
+            return
+        }
+        lastMirrorAsidePrune = now
+        var roots = [environment.root.appendingPathComponent("mirror-set-aside", isDirectory: true)]
+        for project in await environment.delegate.convergenceProjects() {
+            for namespace in project.namespaces {
+                guard let placed = await environment.delegate.laneCheckoutPath(
+                    project: namespace, session: SessionID(rawValue: "lane"))
+                else { continue }
+                let root = URL(fileURLWithPath: placed).deletingLastPathComponent()
+                    .appendingPathComponent(Self.mirrorAsideDirectory, isDirectory: true)
+                if !roots.contains(where: { $0.standardizedFileURL.path == root.standardizedFileURL.path }) {
+                    roots.append(root)
+                }
+            }
+        }
+        for root in roots { pruneMirrorAsides(root) }
+        // Each mirror's backups (`mirrorOptions`) are pruned as one pool.
+        let backups = environment.root.appendingPathComponent("mirror-backup", isDirectory: true)
+        let fm = FileManager.default
+        var calls: [URL] = []
+        for name in (try? fm.contentsOfDirectory(atPath: backups.path)) ?? [] {
+            let directory = backups.appendingPathComponent(name, isDirectory: true)
+            for call in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] {
+                calls.append(directory.appendingPathComponent(call, isDirectory: true))
+            }
+        }
+        prune(calls)
+        for name in (try? fm.contentsOfDirectory(atPath: backups.path)) ?? [] {
+            let directory = backups.appendingPathComponent(name, isDirectory: true)
+            if (try? fm.contentsOfDirectory(atPath: directory.path))?.isEmpty == true {
+                try? fm.removeItem(at: directory)
+            }
+        }
+    }
+
+    /// Prunes the trees moved aside under `root`: each older than `mirrorAsideMaxAge` goes, then
+    /// the oldest while they hold more than `mirrorAsideMaxBytes` in all; the newest (`keeping`,
+    /// when named) always stays.
+    private func pruneMirrorAsides(_ root: URL, keeping newest: String? = nil) {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []
+        prune(names.map { root.appendingPathComponent($0, isDirectory: true) }, keeping: newest)
+    }
+
+    /// `pruneMirrorAsides` over `items`, each dated by the milliseconds in its name (`<id>-<ms>`
+    /// for a tree moved aside, `<ms>-<op>-<uuid>` for a backup: the last part that is a run of
+    /// at least 12 digits), else by its modification date.
+    private func prune(_ items: [URL], keeping newest: String? = nil) {
+        guard !items.isEmpty else { return }
+        let fm = FileManager.default
+        let now = environment.clock.now()
+        func stamp(_ item: URL) -> Date {
+            let parts = item.lastPathComponent.split(separator: "-")
+            for part in parts.reversed() where part.count >= 12 && part.allSatisfy(\.isASCII) {
+                if let ms = Int64(part) { return Date(timeIntervalSince1970: Double(ms) / 1000) }
+            }
+            let attributes = try? FileManager.default.attributesOfItem(atPath: item.path)
+            return (attributes?[.modificationDate] as? Date) ?? now
+        }
+        let dated = items.map { ($0, stamp($0)) }.sorted { $0.1 > $1.1 }
+        var total: Int64 = 0
+        for (index, (item, at)) in dated.enumerated() {
+            let isNewest = newest.map { item.lastPathComponent == $0 } ?? (index == 0)
+            if !isNewest, now.timeIntervalSince(at) > Self.mirrorAsideMaxAge {
+                try? fm.removeItem(at: item)
+                continue
+            }
+            total += Self.directoryBytes(item)
+            if !isNewest, total > Self.mirrorAsideMaxBytes { try? fm.removeItem(at: item) }
+        }
+    }
+
+    /// The bytes of the files under `url` (or of the file itself), symlinks not followed.
+    static func directoryBytes(_ url: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDirectory: ObjCBool = false
+        guard fm.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return 0 }
+        guard isDirectory.boolValue else {
+            return ((try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        var total: Int64 = 0
+        guard let walker = fm.enumerator(atPath: url.path) else { return 0 }
+        while walker.nextObject() != nil {
+            guard walker.fileAttributes?[.type] as? FileAttributeType == .typeRegular else { continue }
+            total += (walker.fileAttributes?[.size] as? NSNumber)?.int64Value ?? 0
+        }
+        return total
+    }
+
+    /// Locks a followed mirror's worktree (`git worktree lock`), its reason naming the session
+    /// and its owner (`mirrorLockReason`), so `git worktree list` says what it is and a prune
+    /// leaves it alone. A lock git refused is asked for again no sooner than `mirrorLockRetry`.
+    /// A lane let go while git ran gives its lock back unless a mirror still keeps that tree, so
+    /// nothing locked is left behind at the path.
+    private func lockMirror(_ subject: LaneSubject, _ lane: URL, repo: String) async {
+        guard case .session(let id) = subject, let follow = followed[subject],
+            follow.role == .mirror, !LaneWorktree.isLocked(lane)
+        else { return }
+        let now = environment.clock.now()
+        if let retry = mirrorLockRetryAt[subject], now < retry { return }
+        let replica = follow.replica
+        let locked = await worktrees.lock(
+            lane, repo: repo, reason: Self.mirrorLockReason(id, owner: follow.owner))
+        mirrorLockRetryAt[subject] = locked ? nil : now.addingTimeInterval(Self.mirrorLockRetry)
+        if let current = followed[subject], current.replica === replica { return }
+        if !FileManager.default.fileExists(atPath: lane.path) {
+            await worktrees.remove(lane, repo: repo)
+        } else if !mirrorKeepsTree(lane) {
+            await worktrees.unlock(lane, repo: repo)
+        }
+    }
+
+    /// B9 W3: every mirror tree this host keeps stays locked. A followed mirror (held, waiting
+    /// or with its owner away included, which no attach pass reaches) or a set-down one whose
+    /// lock was taken off by hand is locked again, no sooner than `mirrorLockRetry` after git
+    /// refused. While the locks are in place this reads two small files per mirror, no git.
+    private func relockMirrors() async {
+        for (subject, follow) in followed where follow.role == .mirror {
+            let lane = follow.replica.treeRoot
+            guard let repo = follow.repo, LaneWorktree.isAttached(lane), !LaneWorktree.isLocked(lane),
+                attachingWorktrees.insert(subject).inserted
+            else { continue }
+            await lockMirror(subject, lane, repo: repo)
+            attachingWorktrees.remove(subject)
+        }
+        let now = environment.clock.now()
+        for (group, subject) in settledMirrors where followed[subject] == nil {
+            guard case .session(let id) = subject, let record = MirrorRecord.read(mirrorStateRoot(id)),
+                let repo = record.repo
+            else { continue }
+            let tree = URL(fileURLWithPath: record.treePath)
+            guard LaneWorktree.isAttached(tree), !LaneWorktree.isLocked(tree) else { continue }
+            if let retry = mirrorLockRetryAt[subject], now < retry { continue }
+            let locked = await worktrees.lock(
+                tree, repo: repo, reason: Self.mirrorLockReason(id, owner: group.ownerDeviceID))
+            mirrorLockRetryAt[subject] = locked ? nil : now.addingTimeInterval(Self.mirrorLockRetry)
+        }
+    }
+
+    /// What every mirror's `git worktree lock` reason starts with (`mirrorLockReason`).
+    static let mirrorLockPrefix = "nucleic mirror "
+
+    /// What a mirror's `git worktree lock` says, as `git worktree list` shows it.
+    static func mirrorLockReason(_ session: SessionID, owner: String) -> String {
+        mirrorLockPrefix + "\(session.rawValue) of \(peerLabel(owner))'s session: read-only; local "
+            + "edits are backed up, then overwritten"
+    }
+
+    /// The session a mirror's lock on `tree` names (`mirrorLockReason`), or nil.
+    static func mirrorSession(lockedAt tree: URL) -> SessionID? {
+        guard let reason = LaneWorktree.lockReason(tree), reason.hasPrefix(mirrorLockPrefix),
+            let id = reason.dropFirst(mirrorLockPrefix.count).split(separator: " ").first
+        else { return nil }
+        return SessionID(rawValue: String(id))
+    }
+
+    /// Whether an attached lane's HEAD may be on a branch: its administrative `HEAD` names a ref
+    /// (`ref: refs/heads/…`) rather than a commit, or cannot be read. A file read; no git runs.
+    static func headIsOnBranch(_ lane: URL) -> Bool {
+        guard let admin = LaneWorktree.adminDirectory(of: lane),
+            let text = try? String(contentsOf: admin.appendingPathComponent("HEAD"), encoding: .utf8)
+        else { return true }
+        return text.hasPrefix("ref:")
+    }
+
+    /// Trees whose mirror found its HEAD on a branch, each logged once.
+    private var loggedMirrorsOnBranch: Set<String> = []
+
+    /// `lanes: the mirror of session <id> at <path> is on a branch; its HEAD is left where it is`,
+    /// once per tree.
+    private func noteMirrorOnBranch(_ subject: LaneSubject, _ lane: URL) async {
+        guard loggedMirrorsOnBranch.insert(lane.standardizedFileURL.path).inserted else { return }
+        await environment.log(
+            "lanes: the mirror of \(Self.describe(subject)) at \(lane.path) is on a branch "
+                + "(checked out there by hand?); its HEAD is left where it is")
+    }
+
+    /// Whether a mirror keeps `tree`: one followed here, set down, or left by an earlier run.
+    private func mirrorKeepsTree(_ tree: URL) -> Bool {
+        let path = tree.standardizedFileURL.path
+        return followed.values.contains {
+            $0.role == .mirror && $0.replica.treeRoot.standardizedFileURL.path == path
+        } || mirrorRecordsOnDisk().contains { $0.record.treePath == path }
+    }
+
+    /// The mirror records on disk no lane followed here holds (set down, an earlier run's, a kept
+    /// tree's), with their state directories.
+    private func mirrorRecordsOnDisk() -> [(state: URL, record: MirrorRecord)] {
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: mirrorsRoot.path)
+        else { return [] }
+        let held = Set(followed.values.map { $0.replica.stateRoot.standardizedFileURL.path })
+        var found: [(state: URL, record: MirrorRecord)] = []
+        for name in names.sorted() {
+            let state = mirrorsRoot.appendingPathComponent(name, isDirectory: true)
+            guard !held.contains(state.standardizedFileURL.path),
+                let record = MirrorRecord.read(state)
+            else { continue }
+            found.append((state, record))
+        }
+        return found
+    }
+
+    /// An arriving transfer or a resuscitation needs `path`, where a mirror lives (followed, set
+    /// down, or an earlier run's): the mirror stops following and its tree goes, unlocked, or is
+    /// moved aside whole while a process works in it or it holds local edits
+    /// (`removeMirrorTree`), its state with it. Its group is not mirrored again for
+    /// `laneRefusalHold`: the arrival's own worktree takes the path. True, counted and logged
+    /// (`made way`), only when the tree left the path; false when no mirror is there, or its tree
+    /// stays (its removal put off, or the tree there is no lane's).
+    private func yieldMirror(at path: String) async -> Bool {
+        for (subject, follow) in followed
+        where follow.role == .mirror && follow.replica.treeRoot.standardizedFileURL.path == path {
+            guard case .session(let session) = subject else { continue }
+            _ = await environment.sendFollow(
+                LaneFollowRequest(subject: subject, role: .mirror, stop: true), follow.owner)
+            followed[subject] = nil
+            laneHeads[subject] = nil
+            mirrorsYielded[session] = environment.clock.now()
+            let removal = await removeMirrorTree(
+                follow.replica.treeRoot, session: session, project: follow.projectUUID,
+                repo: follow.repo, baseline: follow.replica.state, clearing: true)
+            // Put off, the state stays as the tree's record, for the earlier-run sweep.
+            guard removal != .kept else { return false }
+            try? FileManager.default.removeItem(at: follow.replica.stateRoot)
+            guard removal == .removed else { return false }
+            stats.stagedLanesYielded += 1
+            await environment.log("lanes: the mirror of \(Self.describe(subject)) made way at \(path)")
+            return true
+        }
+        for (state, record) in mirrorRecordsOnDisk() where record.treePath == path {
+            let session = SessionID(rawValue: record.sessionID)
+            mirrorsYielded[session] = environment.clock.now()
+            let removal = await removeMirrorTree(
+                URL(fileURLWithPath: record.treePath), session: session,
+                project: record.projectUUID, repo: record.repo,
+                baseline: Self.savedLaneState(state), clearing: true)
+            guard removal != .kept else { return false }
+            try? FileManager.default.removeItem(at: state)
+            guard removal == .removed else { return false }
+            stats.stagedLanesYielded += 1
+            await environment.log("lanes: session \(record.sessionID)'s mirror made way at \(path)")
+            return true
+        }
+        return false
+    }
+
+    /// The session whose lane this host keeps at `path`: a staged standby's tree (followed, set
+    /// down, or named by an earlier run's record) or a mirror's (followed, set down, or left by an
+    /// earlier run), or nil for any other path. What the app's sweepers ask before they reclaim,
+    /// clean or discard a worktree: none of these is a session's own worktree, and the node
+    /// removes them itself. A promoted lane is its session's worktree, and answers nil; so does a
+    /// record that outlived its lane (`isLaneTree`: the path is a session's worktree since). A
+    /// tree git cannot vouch for answers its record's session (the sweepers leave it alone), and
+    /// so does a tree a mirror's lock names that no record does (`mirrorSession(lockedAt:)`).
+    func stagedTreeOwner(_ path: String) async -> SessionID? {
+        let target = Self.canonicalTreePath(path)
+        func at(_ url: URL) -> Bool { Self.canonicalTreePath(url.path) == target }
+        for (subject, follow) in followed where !follow.promoted {
+            guard case .session(let id) = subject, follow.staging != nil || follow.role == .mirror,
+                at(follow.replica.treeRoot)
+            else { continue }
+            return id
+        }
+        if let lane = setDownStaged.first(where: { at($0.value.tree) }) { return lane.key }
+        let mirrors = mirrorRecordsOnDisk().map {
+            (SessionID(rawValue: $0.record.sessionID), URL(fileURLWithPath: $0.record.treePath), true)
+        }
+        var staged: [(SessionID, URL, Bool)] = []
+        let stagedRoot = environment.root.appendingPathComponent("staged", isDirectory: true)
+        let held = Set(followed.values.map { $0.replica.stateRoot.standardizedFileURL.path })
+        for name in ((try? FileManager.default.contentsOfDirectory(atPath: stagedRoot.path)) ?? [])
+            .sorted()
+        {
+            let state = stagedRoot.appendingPathComponent(name, isDirectory: true)
+            guard !held.contains(state.standardizedFileURL.path),
+                let record = StagingRecord.read(state)
+            else { continue }
+            staged.append((Self.stagedSession(state), URL(fileURLWithPath: record.treePath), false))
+        }
+        for (id, tree, mirror) in mirrors + staged where at(tree) {
+            guard await isLaneTree(tree, mirrorOf: mirror ? id : nil) != .notLane else { continue }
+            return id
+        }
+        return Self.mirrorSession(lockedAt: URL(fileURLWithPath: path))
+    }
+
+    /// The session a staged lane's state directory belongs to: its lane state's subject, else its
+    /// name (`directoryName`, which keeps a plain ID as it is).
+    static func stagedSession(_ state: URL) -> SessionID {
+        if case .session(let id)? = savedLaneState(state)?.subject { return id }
+        return SessionID(rawValue: state.lastPathComponent)
+    }
+
+    /// Whether the follow loop runs (`start`, until `stop`).
+    var isStarted: Bool { loopTask != nil }
+
+    /// `stagedTreeOwner` from the disk alone, for a node whose lanes do not run (B9 W3): the
+    /// mirror and staged records under `root` (`<durabilityStoreRoot>/convergence`) naming `path`,
+    /// else a mirror's lock on the tree there (`mirrorSession(lockedAt:)`). No git runs and no
+    /// host call is made, so a record that outlived its lane still answers: a sweeper leaves the
+    /// path alone until the lanes run and say otherwise.
+    static func recordedTreeOwner(_ path: String, root: URL) -> SessionID? {
+        let fm = FileManager.default
+        let target = canonicalTreePath(path)
+        let mirrors = root.appendingPathComponent("mirrors", isDirectory: true)
+        for name in ((try? fm.contentsOfDirectory(atPath: mirrors.path)) ?? []).sorted() {
+            guard let record = MirrorRecord.read(mirrors.appendingPathComponent(name, isDirectory: true)),
+                canonicalTreePath(record.treePath) == target
+            else { continue }
+            return SessionID(rawValue: record.sessionID)
+        }
+        let staged = root.appendingPathComponent("staged", isDirectory: true)
+        for name in ((try? fm.contentsOfDirectory(atPath: staged.path)) ?? []).sorted() {
+            let state = staged.appendingPathComponent(name, isDirectory: true)
+            guard let record = StagingRecord.read(state),
+                canonicalTreePath(record.treePath) == target
+            else { continue }
+            return stagedSession(state)
+        }
+        return mirrorSession(lockedAt: URL(fileURLWithPath: path))
+    }
+
+    /// The mirrors this host follows (following, held, set down, waiting) and serves, with its
+    /// lane counts, for the Mesh Viewer. Read-only: no git runs.
+    func mirrorReport() -> HydrangeaLaneMirrorReport {
+        typealias Entry = HydrangeaLaneMirrorReport.Entry
+        let now = environment.clock.now()
+        var counts = HydrangeaLaneCounts()
+        var following: [Entry] = []
+        for (subject, follow) in followed {
+            switch subject {
+            case .projectRoot: counts.root += 1
+            case .lease: counts.writeBack += 1
+            case .session(let id):
+                switch follow.role {
+                case .mirror:
+                    let tree = follow.replica.treeRoot
+                    let held = heldMirrors.contains(subject)
+                        || mirrorRetryAt[subject].map { now < $0 } == true
+                    let state: Entry.State = held ? .held : waitingMirrors[subject]?.state ?? .following
+                    counts.mirrors += 1
+                    if isAtFinalPath(tree) { counts.mirrorsAtFinalPath += 1 }
+                    if state == .held { counts.mirrorsHeld += 1 }
+                    if waitingMirrors[subject] != nil { counts.mirrorsWaiting += 1 }
+                    following.append(Entry(
+                        sessionID: id,
+                        worktree: HydrangeaSessionLaneGroups.basename(
+                            follow.laneGroup?.key.worktreePath ?? tree.path),
+                        peerDeviceID: follow.owner, state: state, atFinalPath: isAtFinalPath(tree),
+                        locked: LaneWorktree.isLocked(tree)))
+                case .lease:
+                    counts.lease += 1
+                default:
+                    counts.standby += 1
+                    if follow.staging != nil { counts.staged += 1 }
+                }
+            }
+        }
+        counts.setDownStaged = setDownStaged.count
+        for (subject, waiting) in waitingMirrors where followed[subject] == nil {
+            guard case .session(let id) = subject else { continue }
+            counts.mirrorsWaiting += 1
+            following.append(Entry(
+                sessionID: id,
+                worktree: HydrangeaSessionLaneGroups.basename(waiting.worktreePath ?? id.rawValue),
+                peerDeviceID: waiting.owner, state: waiting.state, atFinalPath: false, locked: false))
+        }
+        let records = mirrorRecordsOnDisk()
+        for (group, subject) in settledMirrors where followed[subject] == nil {
+            guard case .session(let id) = subject else { continue }
+            let tree = records.first { $0.record.sessionID == id.rawValue }
+                .map { URL(fileURLWithPath: $0.record.treePath) }
+            counts.mirrorsSetDown += 1
+            following.append(Entry(
+                sessionID: id, worktree: HydrangeaSessionLaneGroups.basename(group.key.worktreePath),
+                peerDeviceID: group.ownerDeviceID, state: .setDown,
+                atFinalPath: tree.map(isAtFinalPath) ?? false,
+                locked: tree.map(LaneWorktree.isLocked) ?? false))
+        }
+        var serving: [Entry] = []
+        counts.served = served.count
+        for (subject, stream) in served {
+            guard case .session(let id) = subject else { continue }
+            for follower in stream.publisher.followers.values where follower.role == .mirror {
+                let parked = outboxes[OutboxKey(subject: subject, peer: follower.peer)]?.parked == true
+                counts.mirrorFollowers += 1
+                if parked { counts.mirrorFollowersParked += 1 }
+                serving.append(Entry(
+                    sessionID: id, worktree: HydrangeaSessionLaneGroups.basename(stream.path),
+                    peerDeviceID: follower.peer, state: parked ? .parked : .serving,
+                    atFinalPath: false, locked: false))
+            }
+        }
+        func ordered(_ entries: [Entry]) -> [Entry] {
+            entries.sorted { ($0.peerDeviceID, $0.sessionID.rawValue) < ($1.peerDeviceID, $1.sessionID.rawValue) }
+        }
+        return HydrangeaLaneMirrorReport(
+            switchOn: mirrorSwitch, followed: ordered(following), served: ordered(serving),
+            counts: counts)
+    }
+
+    /// The lanes this host follows and serves, by role, mirrors included (`mirrorReport`).
+    func laneCounts() -> HydrangeaLaneCounts { mirrorReport().counts }
+
+    /// Whether a mirror's tree is at its final path: neither under the host's lane directory
+    /// (`.lanes/`) nor under this node's own directory.
+    private func isAtFinalPath(_ tree: URL) -> Bool {
+        let path = tree.standardizedFileURL.path
+        let root = environment.root.standardizedFileURL.path
+        return tree.standardizedFileURL.deletingLastPathComponent().lastPathComponent
+            != HydrangeaLanePlacement.directory
+            && path != root && !path.hasPrefix(root + "/")
+    }
+
+    /// Whether a process has its working directory in `tree` or below it, read with no lsof and
+    /// nothing spawned: `/proc/<pid>/cwd` on Linux, `proc_pidinfo` on a Mac, over every user's
+    /// processes this one may read. This process is not counted, nor a git it runs (a lane's
+    /// attach or HEAD move works in the lane). Another user's process it may not read is not
+    /// seen: a tree holding anything its lane did not put there is moved aside, never deleted
+    /// (`mirrorTreeDrift`). When the table cannot be read, one of this user's own live processes
+    /// cannot be, or it lists more than `maxProcessScan`, the answer is unknown, and so yes: the
+    /// tree is kept.
+    static func processWorkingDirectoryInside(_ tree: URL) -> Bool {
+        var resolved = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        let root = realpath(tree.path, &resolved).map { String(cString: $0) }
+            ?? tree.standardizedFileURL.path
+        guard root != "/" else { return false }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        guard let directories = processWorkingDirectories() else { return true }
+        return directories.contains { $0 == root || $0.hasPrefix(prefix) }
+    }
+
+    /// The most processes the probe reads before it gives up (an unknown answer): far past any
+    /// host's usual table, so the probe stays bounded.
+    static let maxProcessScan = 32_768
+
+    #if os(Linux)
+    /// Every readable process's working directory but this one's and its own git children's; nil
+    /// when the answer is unknown (`processWorkingDirectoryInside`).
+    private static func processWorkingDirectories() -> [String]? {
+        let me = getpid()
+        let user = geteuid()
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: "/proc") else {
+            return nil
+        }
+        var found: [String] = []
+        var scanned = 0
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+        for entry in entries {
+            guard let pid = Int32(entry), pid != me else { continue }
+            scanned += 1
+            guard scanned <= maxProcessScan else { return nil }
+            let length = readlink("/proc/\(entry)/cwd", &buffer, buffer.count - 1)
+            guard length > 0 else {
+                // Gone meanwhile or a zombie (`ENOENT`), or another user's it may not read: not
+                // seen. One of this user's that cannot be read leaves the answer unknown.
+                let failure = errno
+                if failure == ENOENT || failure == ESRCH { continue }
+                var owner = stat()
+                if stat("/proc/\(entry)", &owner) == 0, owner.st_uid == user { return nil }
+                continue
+            }
+            buffer[length] = 0
+            let cwd = buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            // `stat`: the name in parentheses (it may hold spaces), then the state, then the ppid.
+            if let stat = try? String(contentsOfFile: "/proc/\(entry)/stat", encoding: .utf8),
+                let open = stat.firstIndex(of: "("), let close = stat.lastIndex(of: ")"), open < close
+            {
+                let name = stat[stat.index(after: open)..<close]
+                let fields = stat[stat.index(after: close)...]
+                    .split(separator: " ", omittingEmptySubsequences: true)
+                if name == "git", fields.count >= 2, Int32(fields[1]) == me { continue }
+            }
+            found.append(cwd)
+        }
+        return found
+    }
+    #elseif canImport(Darwin)
+    /// Every readable process's working directory but this one's and its own git children's; nil
+    /// when the answer is unknown (`processWorkingDirectoryInside`).
+    private static func processWorkingDirectories() -> [String]? {
+        let bytes = proc_listpids(UInt32(PROC_ALL_PIDS), 0, nil, 0)
+        guard bytes > 0 else { return nil }
+        var pids = [pid_t](repeating: 0, count: Int(bytes) / MemoryLayout<pid_t>.stride + 16)
+        let filled = pids.withUnsafeMutableBytes {
+            proc_listpids(UInt32(PROC_ALL_PIDS), 0, $0.baseAddress, Int32($0.count))
+        }
+        guard filled > 0 else { return nil }
+        let listed = Int(filled) / MemoryLayout<pid_t>.stride
+        guard listed <= maxProcessScan else { return nil }
+        let me = getpid()
+        let user = geteuid()
+        var found: [String] = []
+        for pid in pids.prefix(listed) where pid > 0 && pid != me {
+            var info = proc_bsdinfo()
+            let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+            let described = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize
+            var paths = proc_vnodepathinfo()
+            let pathsSize = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+            guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &paths, pathsSize) == pathsSize else {
+                // Gone meanwhile, a zombie (status 5, `SZOMB`), or another user's it may not
+                // read: not seen. One of this user's live ones that cannot be read leaves the
+                // answer unknown.
+                if described, info.pbi_uid == user, info.pbi_status != 5 { return nil }
+                continue
+            }
+            var directory = paths.pvi_cdir.vip_path
+            let cwd = withUnsafeBytes(of: &directory) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            guard !cwd.isEmpty else { continue }
+            if described, info.pbi_ppid == UInt32(bitPattern: me) {
+                var command = info.pbi_comm
+                let name = withUnsafeBytes(of: &command) {
+                    String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+                }
+                if name == "git" { continue }
+            }
+            found.append(cwd)
+        }
+        return found
+    }
+    #else
+    private static func processWorkingDirectories() -> [String]? { [] }
+    #endif
 
     // MARK: - Mirror disk and strain pause (B9 W2)
 
@@ -5603,6 +6907,8 @@ actor HydrangeaNodeLanes {
         volumeProbes = volumeProbes.filter {
             $0.value.at <= now && now.timeIntervalSince($0.value.at) < Self.volumeProbeLifetime
         }
+        // B9 W3: while new mirrors wait for disk, the set-down ones go first (`addMirrorFollows`).
+        if check.checked { mirrorDiskLow = check.reason?.key.hasPrefix("disk") == true }
         guard check.checked, check.reason?.key != mirrorPauseLogged else { return }
         mirrorPauseLogged = check.reason?.key
         await logAfterQueued(
@@ -5726,12 +7032,42 @@ actor HydrangeaNodeLanes {
                 tree: URL(fileURLWithPath: held.treePath), stateRoot: stateRoot, repo: wanted.repo))
             record = nil
         }
-        let treeThere = fm.fileExists(atPath: tree.path)
-        if treeThere, record != nil, !(await isLaneTree(tree)) {
-            // The record outlived its lane: the path is a chat's worktree now (a resuscitation
-            // rebuilt it, or an earlier run promoted the lane there). Only the record goes.
-            try? fm.removeItem(at: stateRoot)
-            record = nil
+        var treeThere = fm.fileExists(atPath: tree.path)
+        if treeThere, record != nil {
+            switch await isLaneTree(tree) {
+            case .notLane:
+                // The record outlived its lane: the path is a chat's worktree now (a resuscitation
+                // rebuilt it, or an earlier run promoted the lane there). Only the record goes.
+                try? fm.removeItem(at: stateRoot)
+                record = nil
+            case .unknown:
+                // B9 W3: git could not say what is there: nothing is adopted into, and the record
+                // stays for the next time the lane opens.
+                await environment.log(
+                    "lanes: session \(session.rawValue)'s final path \(tree.path) could not be "
+                        + "checked (git did not answer); following it unstaged")
+                return nil
+            case .lane:
+                break
+            }
+        }
+        if treeThere, record == nil, !isFollowedTree(tree),
+            let mirror = mirrorRecordsOnDisk().first(where: { $0.record.treePath == tree.path })
+        {
+            // B9 W3: a mirror's tree there (set down, or an earlier run's) makes way for the
+            // elected standby, the one promotable copy, which stages there afresh.
+            if await removeMirrorTree(
+                tree, session: SessionID(rawValue: mirror.record.sessionID),
+                project: mirror.record.projectUUID, repo: mirror.record.repo,
+                baseline: Self.savedLaneState(mirror.state), clearing: true)
+                == .removed
+            {
+                try? fm.removeItem(at: mirror.state)
+                await environment.log(
+                    "lanes: the mirror at session \(session.rawValue)'s final path made way for "
+                        + "its staged lane")
+            }
+            treeThere = fm.fileExists(atPath: tree.path)
         }
         if treeThere, record == nil {
             // Not this lane's: a chat of this host's, an arrival, a leftover. Never adopted into.
@@ -5912,9 +7248,16 @@ actor HydrangeaNodeLanes {
     /// outlived it, and the path is a chat's worktree now) stays: only the state goes.
     private func removeStagedTree(_ session: SessionID, _ lane: SetDownLane) async {
         let fm = FileManager.default
-        guard await isLaneTree(lane.tree) else {
+        switch await isLaneTree(lane.tree) {
+        case .notLane:
             try? fm.removeItem(at: lane.stateRoot)
             return
+        case .unknown:
+            // B9 W3: git could not say what is there: tree and state stay, its record still
+            // naming the tree for the sweepers (`stagedTreeOwner`).
+            return
+        case .lane:
+            break
         }
         if stagedParked[session]?.isEmpty == false, fm.fileExists(atPath: lane.tree.path) {
             let aside = environment.root.appendingPathComponent("standby-set-aside", isDirectory: true)
@@ -5949,7 +7292,9 @@ actor HydrangeaNodeLanes {
     /// An arriving transfer of a session needs its final path (B6 slice 2, through
     /// `HydrangeaStagedLaneYieldingRepository`): a staged lane there stops following and makes
     /// way, removed or (holding a local version it parked) moved aside, and the session is not
-    /// staged again at this owner generation. False when no staged lane holds `url`.
+    /// staged again at this owner generation. A mirror there makes way too (B9 W3, `yieldMirror`),
+    /// as it does for a resuscitation clearing the path. False when no staged lane or mirror
+    /// holds `url`.
     func yieldStagedLane(at url: URL) async -> Bool {
         let path = url.standardizedFileURL.path
         // Records an earlier run left naming the path go too: what is placed there next is no
@@ -5977,7 +7322,8 @@ actor HydrangeaNodeLanes {
             stats.stagedLanesYielded += 1
             return true
         }
-        return false
+        // B9 W3: a mirror there makes way too, unlocked first, never deleted under a process.
+        return await yieldMirror(at: path)
     }
 
     /// Removes the staged records on disk naming `path` that no lane followed here holds: an
@@ -6199,4 +7545,94 @@ actor HydrangeaNodeLanes {
         case .lease(let id): return "lease \(id.uuidString)"
         }
     }
+}
+
+/// B9 W3: the session worktree mirrors a host follows and serves, for the Mesh Viewer
+/// (`HydrangeaNode.laneMirrorReport`), with its lane counts.
+public struct HydrangeaLaneMirrorReport: Sendable, Equatable {
+    /// One mirror: the session its lane is followed (or served) under, its worktree's directory
+    /// name, the other Mac (the owner it follows, or the follower it serves), and where it stands.
+    public struct Entry: Sendable, Equatable, Identifiable {
+        public enum State: String, Sendable, Equatable, CaseIterable {
+            /// Followed from its owner.
+            case following
+            /// Kept, tree and cursor, but not followed now: its owner serves no mirror here, or
+            /// turned it away for a while, or the project's key is not here.
+            case held
+            /// Every session of its worktree settled: tree kept, nothing followed.
+            case setDown
+            /// Not started: this Mac's volume holding it is low, or this Mac is strained.
+            case waitingForDisk
+            case waitingForStrain
+            /// Owner side: served to the follower, or parked under the mirror ceiling.
+            case serving
+            case parked
+        }
+
+        public var sessionID: SessionID
+        public var worktree: String
+        public var peerDeviceID: String
+        public var state: State
+        /// Follower side: the tree is at the session's final path (else under `.lanes/`), and a
+        /// locked worktree.
+        public var atFinalPath: Bool
+        public var locked: Bool
+
+        public var id: String { "\(peerDeviceID)|\(sessionID.rawValue)" }
+
+        public init(
+            sessionID: SessionID, worktree: String, peerDeviceID: String, state: State,
+            atFinalPath: Bool = false, locked: Bool = false
+        ) {
+            self.sessionID = sessionID
+            self.worktree = worktree
+            self.peerDeviceID = peerDeviceID
+            self.state = state
+            self.atFinalPath = atFinalPath
+            self.locked = locked
+        }
+    }
+
+    /// The host's mirror switch as its follow loop last read it; nil before it could.
+    public var switchOn: Bool?
+    /// The mirrors this host keeps of other Macs' sessions, and those it serves them.
+    public var followed: [Entry]
+    public var served: [Entry]
+    public var counts: HydrangeaLaneCounts
+
+    public init(
+        switchOn: Bool? = nil, followed: [Entry] = [], served: [Entry] = [],
+        counts: HydrangeaLaneCounts = HydrangeaLaneCounts()
+    ) {
+        self.switchOn = switchOn
+        self.followed = followed
+        self.served = served
+        self.counts = counts
+    }
+}
+
+/// The lanes a host follows and serves, by role (B9 W3).
+public struct HydrangeaLaneCounts: Sendable, Equatable {
+    /// Session lanes followed as a standby's, and of them those staged at the final path; staged
+    /// lanes set down.
+    public var standby = 0
+    public var staged = 0
+    public var setDownStaged = 0
+    /// Session lanes a lease grantor follows, root lanes, and leases' write-back lanes.
+    public var lease = 0
+    public var root = 0
+    public var writeBack = 0
+    /// Mirror lanes followed, of them those at their final path and those held; mirrors set down
+    /// and mirrors waiting for disk or strain (followed or not yet).
+    public var mirrors = 0
+    public var mirrorsAtFinalPath = 0
+    public var mirrorsHeld = 0
+    public var mirrorsSetDown = 0
+    public var mirrorsWaiting = 0
+    /// Lanes served, and the mirror followers they serve, of them those parked.
+    public var served = 0
+    public var mirrorFollowers = 0
+    public var mirrorFollowersParked = 0
+
+    public init() {}
 }

@@ -296,6 +296,10 @@ confirmations (§9, §5); and conflicts, with Restore from Backups. The Mesh Vie
 
 ## 5. S2 App preferences
 
+**Status: LANDED 2026-11-05 (`132b1787e`).** Kill switch `nucleic.sharedState.preferences`, default on; leaving the mesh or resetting its identity clears both shared-state stores; `hydrangea/fixtures/shared-values/v1` pins the record; protocol-abi 541/541.
+As built: the registry shares 32 keys (models and efforts, the Orchestra worker model and cap, intelligence routing, approval policy, appearance, composer and chat sounds, archive policies) and keeps every device-bound family local by prefix or name; branch deletion on cleanup stays local. The held set (confirmed on the receiving Mac): `defaultAuto`, `hostExecAutoApprove` and `defaultAutoShip` turning on, unlimited Orchestra workers, archive cleanup leaving Never, and cloud approvals while the relay is off.
+Open: the phone projection of the three display keys, the Settings attribution captions, and migration adopters beyond the launch reconcile.
+
 - **Registry.** Every `nucleic.*` key is `synced`, `synced+phone` or `local`. A completeness test fails on any key
   literal in `Sources/` or `hydrangea/Sources` (`nucleic.sync.transports` lives at
   `hydrangea/Sources/HydrangeaMesh/TailnetTransport.swift:21`) without a class, and classifies interpolated
@@ -337,6 +341,7 @@ confirmations (§9, §5); and conflicts, with Restore from Backups. The Mesh Vie
 ## 6. S3 Nucleic per-project settings
 
 **Status: LANDED 2026-11-04 (`ffed45aee`).** Kill switch `nucleic.sharedState.projectSettings`, default on; no protocol-abi change; `hydrangea/fixtures/project-settings/v1` pins the record. Open: the UI for held entries, the leave-mesh reset call (`resetSharedProjectSettings`), and the `canShareState` capability bit.
+Update 2026-11-05 (`132b1787e`): the held-entry UI, the leave-mesh reset and the `canShareState` bit landed with S2. The project-settings consumer is ungated this build so 1031 peers keep syncing; restore the gate in the build after next.
 Widening holds as built: a change that widens authority on the receiving Mac is held until confirmed there. Held: sandbox turned off or its image set; autoship turned on or retargeted; the push PR prompt suppressed; an MCP server becoming launchable, auto-allowed or host-placed (resolved through the registry before and after); and the executable `setupScript` and `prelandHook` entries always. Local only: `allowHostExec`, `worktreeBase`, `obsidian`, `resuscitationOptOut`, per-session containers.
 
 - **Shared fields:** `defaultBranch`; `autoShipBranch`, including the push token (`Project.swift:1528-1534`);

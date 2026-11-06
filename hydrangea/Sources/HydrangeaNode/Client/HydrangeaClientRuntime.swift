@@ -305,6 +305,8 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
     /// B9: whether the peer's last Welcome advertised `canServeLaneMirrors`; nil when none is held.
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool?
+    /// Track S: whether the peer's last Welcome advertised `canShareState`; nil when none is held.
+    func peerSharesState(_ deviceID: String) async -> Bool?
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -319,6 +321,7 @@ extension HydrangeaPeerClientRuntime {
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool { false }
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool { false }
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool? { nil }
+    func peerSharesState(_ deviceID: String) async -> Bool? { nil }
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -478,6 +481,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool? {
         await client.canServeLaneMirrors(on: deviceID)
+    }
+    func peerSharesState(_ deviceID: String) async -> Bool? {
+        await client.canShareState(on: deviceID)
     }
     func fetchTranscript(
         _ sessionID: SessionID,

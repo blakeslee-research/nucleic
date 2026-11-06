@@ -528,7 +528,7 @@ protocol-abi kind (the C5 precedent); observational, dropped with a count when t
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
-| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); rest of W2-W4 planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
+| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; rest of W2, rest of W3 and W4 planned (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
 | B10 Drills for B2–B9 | M | todo (continuous) |
 
 **B1 Evacuation E1–E2** ([AGENT_EVACUATION](../../docs/AGENT_EVACUATION.md)), now SDK-only code.
@@ -940,10 +940,10 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2 partly landed 2026-11-04 (47fedd206); the rest of W2 and W3–W4 planned.*
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2, the rest of W3 and W4 planned.*
 
 ```
-B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); the rest of W2 and W3-W4 planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
+B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2, the rest of W3 and W4 planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
 Owner decision 2026-11-01: every Mac holding a project keeps a live copy of every live session worktree at <project>/.nucleic/worktrees/<slug>.
 How: a `mirror` follow role on B5 session lanes; owners serve it to paired direct Macs holding the project and key; followers enumerate from the resuscitation ledger.
 Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors are never promoted or counted as coverage.
@@ -951,8 +951,10 @@ A mirror is a locked, detached, registered worktree at the final path; tree ops 
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
 Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
-Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d (partly landed 2026-11-04, 47fedd206: seeded first reset, cross-lane chunk references, disk and strain pause; the default-on prerequisites for mirrors are met), W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
+Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d (partly landed 2026-11-04, 47fedd206: seeded first reset, cross-lane chunk references, disk and strain pause; the default-on prerequisites for mirrors are met), W3 app and surfaces 4 d (largely landed 2026-11-05, 5618f38a5: the switch `nucleic.convergence.sessionMirrors`, default off, final-path placement with locks, one removal path, sweeper awareness, a Mesh Viewer Mirrors section), W4 adoption and Darwin acceptance 3.5 d.
 W2 remaining: drift sweep with the stat record, mirror mass-omission rule, owner-side empty-listing guard, the `LaneFileSystem` seam with the fault-injection suite, footprint fields.
+W3 enable: `defaults write xyz.blakeslee.nucleic.desktop.canary nucleic.convergence.sessionMirrors -bool true` or the Settings toggle (Hydrangea, "Mirror other Macs' live session worktrees"); followers start on their next connection.
+W3 remaining: sidebar "Mirrored here" row, tombstone `worktreePath` clearing, a Network activity flow kind, the owner serving settled sessions once; then W4.
 Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
 ```
 
@@ -2014,10 +2016,10 @@ preferences."
 | Item | Size | Status |
 |---|---|---|
 | S1 Shared home files (~/.claude seed, ~/.codex, MCP files; ~/.gitconfig as keys) | L (17 d) | planned (2026-11-01) |
-| S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | planned (2026-11-01) |
+| S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | landed 2026-11-05 (`132b1787e`); open: phone projection of three display keys, Settings attribution captions, migration adopters beyond the launch reconcile |
 | S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | landed 2026-11-04 (`ffed45aee`); open: held-entry UI, leave-mesh reset call, `canShareState` bit |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
-| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (4a80d1757) |
+| S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (4a80d1757); follow-ups open: presence-only Keychain query, unpair prune |
 
 Transport: `org.hydrangea.shared.files` + `org.hydrangea.shared.values` live views behind `canShareState`,
 own corpora, protocol-abi unchanged. Design: `hydrangea/docs/HYDRANGEA_SHARED_STATE_S_PLAN.md`.
@@ -2045,7 +2047,7 @@ config, preference or project setting on one Mac reaches the other Mac and new s
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-04)
+## Hardening and incidents (2026-10-21 to 2026-11-05)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -2339,6 +2341,55 @@ What to watch in the 1031 soak:
 - `seed=tree` lines after an owner relaunch, and `refs=` in the per-peer summary.
 - A `shared-state:` line when a project setting is edited on one Mac and applied on the other.
 - The Managed Git section on both Macs.
+
+**2026-11-05 Canary 1031 soak, 1032 slices (`5618f38a5`, `132b1787e`, `a45c71dc9`).** What 1031 showed on its first
+launch:
+
+- Every project logged `not restored reason=missing` and was walked, as expected on a first launch; account files
+  were written for all nine projects.
+- The nucleic walk took 37 s and the install 66 s.
+- The 600 MB climb during the walk window is not the transcript seeds either (they start after it) and is
+  consistent with store callers queued behind the blocked actor. The restored path will show on the second launch.
+- atlas was unreachable because the ssh agent was locked.
+
+What landed:
+
+- `5618f38a5` (B9 W3): the mirror switch (default off), final-path placement with locks, one removal path, sweeper
+  awareness, settled mirroring and a Mesh Viewer Mirrors section.
+- `132b1787e` (S2): app preferences follow the owner between Macs (32 shared keys), authority-widening values held
+  for confirmation, a Shared state section in the Mesh Viewer, and the `canShareState` capability bit.
+- `a45c71dc9`: quitting flushes the usage accounts through a bounded `terminateLater` path.
+
+Review findings fixed before landing:
+
+- W3: the sweeper guards failed open before the lane service started; removals deleted unbacked local edits;
+  set-down mirrors were unbounded; removal retries cost too much.
+- S2: `defaultAutoShip` and branch deletion were unheld; leave-mesh did not reset S2; applied values did not reach
+  live state; held S2 entries were invisible.
+- Follow-ups: the run-loop spin flush was replaced by `terminateLater`; the S3 consumer is ungated for mixed
+  1031/1032 pairs.
+
+Follow-ups:
+
+- Phone projection of three display keys (S2). M.
+- Settings attribution captions (S2). S.
+- Migration adopters beyond the launch reconcile (S2). S.
+- Restore the S3 gate in the build after next. S.
+- S5 presence-only Keychain query. S.
+- `removeStagedTree` registry check and `rekeyFollowed` pre-move drift check: the W3 review noted the same bug
+  outside its region. S.
+- B9 W3 remainder: sidebar "Mirrored here", tombstone `worktreePath` clearing, Network activity flow kind, owner
+  serving settled sessions once.
+
+What to watch in the 1032 soak:
+
+- On launch a `usage account: ... restored` line per project, and no `usage walk` before `Hydrangea durability started`.
+- Install-to-mesh under 10 s.
+- The deferred `usage walk` then `verified` lines.
+- `usage flush: done in <n> ms` on quit.
+- `shared-state: preference <key> <- ...` when a preference is changed on one Mac.
+- A held entry in the Mesh Viewer's Shared state section when autoship is turned on on one Mac.
+- No mirror lines while the switch is off, and the Mirrors section showing 'off'.
 
 ---
 
