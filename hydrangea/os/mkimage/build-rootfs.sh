@@ -130,13 +130,32 @@ HOOKS+=(--customize-hook="$OS_DIR/mkimage/hooks/00-identity.sh"' "$1"')
 # above still wants /proc (the late-package dpkg -i runs maintainer scripts too).
 HOOKS+=(--customize-hook="$OS_DIR/mkimage/hooks/proc-mount.sh unmount"' "$1"')
 
+# mmdebstrap's tempdir lives under a WORK dir we own. If mmdebstrap dies between the two
+# proc-mount.sh hooks (a failed apt-get update, a failed install), the unmount hook never
+# runs: mmdebstrap's own cleanup then fails with "rm: skipping …/proc, since it's on a
+# different device" and leaves the host's /proc bind-mounted on the runner. The trap pops
+# anything still mounted under WORK (deepest first) and only then removes it, never
+# crossing a filesystem boundary.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/hydrangeaos-rootfs.XXXXXX")"
+cleanup() {
+  awk -v w="$WORK/" 'index($5, w) == 1 { print $5 }' /proc/self/mountinfo | sort -r |
+    while IFS= read -r m; do umount -l "$m" || true; done
+  rm -rf --one-file-system "$WORK" 2>/dev/null || true
+}
+trap cleanup EXIT
+
 echo "hydrangeaOS $VERSION/$CHANNEL: tier=$TIER arch=$ARCH snapshot=$SNAPSHOT pool=${POOL:-none}"
-mmdebstrap \
+# snapshot.debian.org intermittently 503s ("No healthy backends") from its CDN. apt's
+# default 3 quick retries fail the whole strap on a blip, so retry each fetch up to 10
+# times with apt's exponential backoff (1s, 2s, 4s, … capped at 30s, about 4 min per file).
+TMPDIR="$WORK" mmdebstrap \
   --architectures="$ARCH" \
   --variant=apt \
   --keyring="$DEBIAN_KEYRING" \
   --include="$INCLUDE" \
   --aptopt='Acquire::Check-Valid-Until "false"' \
+  --aptopt='Acquire::Retries "10"' \
+  --aptopt='Acquire::Retries::Delay "true"' \
   --skip=chroot/mount/proc \
   "${HOOKS[@]}" \
   "$SUITE" "$TAR" "${SOURCES[@]}"
