@@ -321,7 +321,8 @@ extension AppStore {
     func hydrangeaNodeClientDependencies() -> HydrangeaNodeClientDependencies {
         var dependencies = HydrangeaNodeClientDependencies.live
         dependencies.intelligenceProfile = meshIntelligenceProfile
-        dependencies.castMigrationPort = HydrangeaAppStoreCastMigrationPort(store: self)
+        dependencies.castMigrationPort = HydrangeaAppStoreCastMigrationPort(
+            store: self, castStore: database as? any CastPersisting)
         dependencies.revertMigrationPort = HydrangeaAppStoreRevertMigrationPort(store: self)
         // The app keeps constructing and owning the one `TranscriptMirrorStore`; the node borrows
         // that same actor instance for the generation it starts.
@@ -2218,13 +2219,16 @@ struct HydrangeaAppStoreIntelligenceExecutor: HydrangeaIntelligenceExecutor {
 /// cursors and routes what arrives into the app's single ingest path.
 struct HydrangeaAppStoreCastMigrationPort: HydrangeaNodeCastMigrationPort {
     weak var store: AppStore?
+    /// The durable cast store (`database as? CastPersisting`, a `let` of the app), captured at
+    /// construction so the pre-serving presence seed reads it without a main-actor hop.
+    let castStore: (any CastPersisting)?
 
     func subscriptionCursors() async -> [CastCursor] {
         await store?.castSubscribeCursors() ?? []
     }
 
     func runnerPresenceSnapshot() async -> [String: RunnerPresence] {
-        await store?.nodeRunnerPresenceSnapshot() ?? [:]
+        await AppStore.nodeRunnerPresenceSnapshot(castStore: castStore)
     }
 
     func publishRunnerPresence(_ presence: RunnerPresence) async {

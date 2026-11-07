@@ -951,9 +951,10 @@ private struct IntelligenceRoutePlaceholderStripe: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @State private var sweep = false
-
     var width: CGFloat
+
+    /// One pass of the highlight across the stripe.
+    private static let sweepPeriod: TimeInterval = 1.05
 
     /// Tracks the row it stands in for, so the skeleton keeps the text's proportions at
     /// accessibility text sizes instead of shrinking away from it.
@@ -961,36 +962,49 @@ private struct IntelligenceRoutePlaceholderStripe: View {
 
     private var highlightWidth: CGFloat { min(42, width * 0.44) }
 
+    /// Where the highlight sits, as a fraction of its travel from fully off the left edge (0) to
+    /// fully off the right (1). Paused for visibility it holds at the midpoint.
+    private func sweepProgress(at date: Date, since start: Date, running: Bool) -> Double {
+        guard running else { return 0.5 }
+        let elapsed = max(0, date.timeIntervalSince(start))
+        return elapsed.truncatingRemainder(dividingBy: Self.sweepPeriod) / Self.sweepPeriod
+    }
+
     private var fillOpacity: Double {
         reduceTransparency || colorSchemeContrast == .increased ? 0.30 : 0.12
     }
 
     var body: some View {
-        Capsule()
-            .fill(Color.secondary.opacity(fillOpacity))
-            .frame(width: width, height: stripeHeight)
-            .overlay(alignment: .leading) {
-                if !reduceMotion {
-                    Capsule()
-                        .fill(LinearGradient(
-                            colors: [
-                                .white.opacity(0),
-                                .white.opacity(0.34),
-                                .white.opacity(0),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing))
-                        .frame(width: highlightWidth, height: stripeHeight)
-                        .offset(x: sweep ? width : -highlightWidth)
-                }
+        // The sweep is drawn from a clock, not run as a `.linear(...).repeatForever` animation: a
+        // `repeatForever` never completes, so its animation group stayed in flight for as long as
+        // the skeleton existed. The gate pauses the clock whenever the stripe can't be seen (window
+        // inactive or occluded, stripe unmounted) and under Reduce Motion.
+        AmbientMotionGate { clock in
+            TimelineView(.animation(minimumInterval: 1 / 30, paused: !clock.running || reduceMotion)) { context in
+                let progress = sweepProgress(at: context.date, since: clock.start, running: clock.running)
+                Capsule()
+                    .fill(Color.secondary.opacity(fillOpacity))
+                    .frame(width: width, height: stripeHeight)
+                    .overlay(alignment: .leading) {
+                        if !reduceMotion {
+                            Capsule()
+                                .fill(LinearGradient(
+                                    colors: [
+                                        .white.opacity(0),
+                                        .white.opacity(0.34),
+                                        .white.opacity(0),
+                                    ],
+                                    startPoint: .leading,
+                                    endPoint: .trailing))
+                                .frame(width: highlightWidth, height: stripeHeight)
+                                .offset(x: -highlightWidth + progress * (width + highlightWidth))
+                        }
+                    }
+                    .clipShape(Capsule())
             }
-            .clipShape(Capsule())
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
-                    sweep = true
-                }
-            }
+            // Refuse animations inherited from an ancestor transaction: nothing here is animatable.
+            .transaction { $0.animation = nil }
+        }
     }
 }
 

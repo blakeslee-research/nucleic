@@ -621,20 +621,38 @@ struct HydrangeaNodeServerRecoveryTests {
             of: "await tearDownCommittedServer(\n"
                 + "                    reason: Self.teardownReason(for: revocation), "
                 + "publishOff: false)\n                return"))
-        let lease = try #require(reconcile.range(of: "nodeServerDidCommit(lease)"))
+        // The lease's fold is a detached follow-up now (the reconcile only launches it), so it
+        // is launched after the verdict, never before a revoked generation is retired.
+        let lease = try #require(reconcile.range(
+            of: "launchServerCommitFollowUp(generationID: generationID, lease: lease)"))
         let client = try #require(reconcile.range(of: "await self.startCommittedClient("))
         #expect(decision.lowerBound < retire.lowerBound)
         #expect(retire.lowerBound < lease.lowerBound)
-        // The lease and the peer client are each installed only right after a check that
-        // consults the permit as well as the node's own ownership.
+        #expect(!reconcile.contains("migrationHook.nodeServerDidCommit"))
+        #expect(!reconcile.contains("await refreshPairedDevices()"))
+        // The peer client is installed only right after a check that consults the permit as
+        // well as the node's own ownership.
         let gate = "guard servingCommittedServer(expectedGenerationID: generationID) != nil else"
         let gates = reconcile.ranges(of: gate)
-        #expect(gates.count == 2)
-        if gates.count == 2 {
-            #expect(gates[0].lowerBound < lease.lowerBound)
-            #expect(lease.upperBound < gates[1].lowerBound)
-            #expect(gates[1].lowerBound < client.lowerBound)
+        #expect(gates.count == 1)
+        if gates.count == 1 {
+            #expect(lease.upperBound < gates[0].lowerBound)
+            #expect(gates[0].lowerBound < client.lowerBound)
         }
+        // The follow-up refreshes the paired devices, then hands the app its lease only while the
+        // generation is still serving (the check after the refresh), and marks the fold landed
+        // in the turn the hook returns.
+        let followUp = try Self.body(
+            of: "    private func runServerCommitFollowUp(\n", in: source)
+        let refresh = try #require(followUp.range(of: "await refreshPairedDevices()"))
+        let followUpGate = try #require(followUp.range(of: gate))
+        let hook = try #require(followUp.range(
+            of: "await serverDependencies.migrationHook.nodeServerDidCommit(lease)"))
+        let folded = try #require(followUp.range(
+            of: "serverCommitFoldedGeneration = generationID"))
+        #expect(refresh.upperBound < followUpGate.lowerBound)
+        #expect(followUpGate.upperBound < hook.lowerBound)
+        #expect(hook.upperBound < folded.lowerBound)
         let serving = try Self.body(
             of: "    func servingCommittedServer(expectedGenerationID: UInt64) "
                 + "-> HydrangeaCommittedServer? {\n",
@@ -1322,7 +1340,9 @@ struct HydrangeaNodeServerRecoveryTests {
         #expect(snapshot.lastError?.message == "Persistence gates not verified: "
             + "meshDispatch(failed: startup persistence preparation did not verify)")
         #expect(harness.snapshot().hosts.isEmpty)
-        #expect(log.lines == [
+        // `start()` also logs its `nodeStart laps:` timing line through the same sink; its
+        // millisecond figures vary by run, so it is excluded from the exact comparison.
+        #expect(log.lines.filter { !$0.contains(HydrangeaNodeStartLaps.linePrefix) } == [
             "error: persistence gate meshDispatch failed: "
                 + "startup persistence preparation did not verify",
             "notice: server not started: \(reason)",

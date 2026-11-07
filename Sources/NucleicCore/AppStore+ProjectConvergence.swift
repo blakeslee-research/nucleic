@@ -294,6 +294,24 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
             uniquingKeysWith: { first, _ in first })
     }
 
+    /// A counter behind a lock, bumped by `AppStore`'s `didSet`s on the state `sessionWorktree(_:)`
+    /// reads and read by the lane service from any thread (`sessionWorktreeGeneration`).
+    final class HydrangeaWorktreeFactsGeneration: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count: UInt64 = 0
+        func bump() { lock.withLock { count &+= 1 } }
+        var value: UInt64 { lock.withLock { count } }
+    }
+
+    /// The lane service's cache key for `sessionWorktree(_:)` answers: moves with the project
+    /// list, the session rows and the live controllers (`hydrangeaWorktreeFactsGeneration`), so
+    /// `serveTick` asks the main actor again only after one of them changed, not every 2 s. A
+    /// move that changes no answer costs one refresh; the lane service also refreshes at least
+    /// every 30 s for facts that move somewhere none of these watch (a transfer claim).
+    public nonisolated var sessionWorktreeGeneration: UInt64? {
+        hydrangeaWorktreeFactsGeneration.value
+    }
+
     /// A live chat worktree this Mac owns, as its lane serves it to the standby (B5 §4.1): the same
     /// sessions durability captures, so a moving, archived or finished chat streams nothing. The
     /// standby is the one this Mac stamps on the session's summary.

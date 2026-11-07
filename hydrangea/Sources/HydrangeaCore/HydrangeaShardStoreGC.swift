@@ -561,6 +561,10 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     var abortedBusy = false
     /// Why the pass was `skippedBusy`, when it was.
     var busy: HydrangeaGCBusyReason?
+    /// For `busy == .activityLease`: the oldest open lease's holder (`<file>:<line>`) and how long
+    /// it had been open when the pass was turned away.
+    var leaseHolder: String?
+    var leaseAgeMs: Int?
     var manifests = 0
     /// Manifests read and verified this pass (the rest the cache vouched for).
     var manifestsDecoded = 0
@@ -575,11 +579,14 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
 
     /// `gc pass: project=39E59D6F outcome=completed manifests=… decoded=… shards=… refs=…
     /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`; a busy pass adds
-    /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped).
+    /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped);
+    /// one turned away by an activity lease adds `leaseHolder=<file>:<line> leaseAgeMs=…`.
     var line: String {
         "gc pass: project=\(projectUUID.uuidString.prefix(8)) outcome=\(outcome.rawValue)"
             + (abortedBusy ? " abortedBusy=true" : "")
             + (busy.map { " busy=\($0.rawValue)" } ?? "")
+            + (leaseHolder.map { " leaseHolder=\($0)" } ?? "")
+            + (leaseAgeMs.map { " leaseAgeMs=\($0)" } ?? "")
             + " manifests=\(manifests) decoded=\(manifestsDecoded) shards=\(shards)"
             + " refs=\(shardRefs) graphBytes=\(graphBytes) bytesFreed=\(bytesFreed)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"

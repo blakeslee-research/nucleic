@@ -427,6 +427,10 @@ public struct LanePublisher: Sendable {
         public var role: LaneFollowRole
         public var wantsCheckpoints: Bool
         public var frameSeq: UInt64 = 0
+        /// Resets begun for this follower, across its re-attaches (an attach replaces the
+        /// follower's other state but not this count): a climbing number on an idle lane is a
+        /// reset loop (the 1033 soak's laneFrame every ~21 s).
+        public internal(set) var resetsBegun = 0
         public var ackedOpSeq: UInt64 = 0
         public var lastFrameAt: Date
         /// Set while a reset listing is out and not yet acked as applied.
@@ -725,6 +729,7 @@ public struct LanePublisher: Sendable {
             lastFrameAt: now)
         // Frame numbering continues across re-attaches, so a follower can tell old from new.
         follower.frameSeq = followers[peer]?.frameSeq ?? 0
+        follower.resetsBegun = followers[peer]?.resetsBegun ?? 0
         if follower.role == .standby { follower.transcript = request.transcript }
         // B9 W2: a re-attach drops what its outbox held, so what this lane claimed or had in
         // flight for the device is not coming; other lanes no longer count on it.
@@ -825,6 +830,7 @@ public struct LanePublisher: Sendable {
     private mutating func beginReset(_ peer: String, reason: LaneResetReason) {
         stats.resets += 1
         stats.resetsByRole[followers[peer]?.role ?? .follower, default: 0] += 1
+        followers[peer]?.resetsBegun += 1
         followers[peer]?.sent.removeAll()
         followers[peer]?.missing.removeAll()
         // B9 W2: what it had queued goes unsent, and what this lane referenced is asked afresh.

@@ -322,6 +322,14 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// The live worktree of a session this host owns, or nil (no worktree, archived, moving):
     /// what its lane serves to the standby.
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree?
+    /// A counter that moves whenever anything ``sessionWorktree(_:)`` reads may have changed: the
+    /// session set, a session's worktree or status, the projects. Synchronous and safe to read
+    /// from any context, so the lane service's 2 s tick can ask whether its cached answers are
+    /// still good without hopping to the host's actor (canary 1033: 24-48 main-actor hops per
+    /// 5 s from `serveTick` alone). A host may bump it more often than needed — that only costs a
+    /// refresh — but never less. Nil, the default: the host offers none, and the lane service
+    /// asks `sessionWorktree` every time, as before.
+    var sessionWorktreeGeneration: UInt64? { get }
     /// Where a followed session's lane lives on this host. Nil: the node's own directory under
     /// its durability root.
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String?
@@ -393,6 +401,7 @@ public extension HydrangeaConvergenceHostDelegate {
     func standbyAssignmentsChanged(_ sessions: [SessionID]) async {}
     func convergenceDidLog(_ line: String) async {}
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
+    var sessionWorktreeGeneration: UInt64? { nil }
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }
     func standbyStaging(project: UUID, session: SessionID, branch: String?) async
         -> HydrangeaStandbyStaging? { nil }

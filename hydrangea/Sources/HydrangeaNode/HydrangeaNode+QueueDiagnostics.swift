@@ -54,6 +54,42 @@ public struct HydrangeaLaneOutboxSnapshot: Sendable, Equatable {
     }
 }
 
+/// One lane's reset and re-attach counters, serving side (`serving`: resets begun for one
+/// follower, `>`) or following side (re-attaches of a lane this host follows from `peer`, the
+/// resets its replica rejected, the last re-attach reason, `<`). A number that climbs between
+/// footprint lines on an idle host is a reset loop.
+public struct HydrangeaLaneResetSnapshot: Sendable, Equatable {
+    public var lane: String
+    public var peer: String
+    public var serving: Bool
+    public var resetsSent: Int
+    public var resetsRejected: Int
+    public var reattaches: Int
+    public var lastReattachReason: String?
+
+    public init(
+        lane: String, peer: String, serving: Bool, resetsSent: Int = 0, resetsRejected: Int = 0,
+        reattaches: Int = 0, lastReattachReason: String? = nil
+    ) {
+        self.lane = lane
+        self.peer = peer
+        self.serving = serving
+        self.resetsSent = resetsSent
+        self.resetsRejected = resetsRejected
+        self.reattaches = reattaches
+        self.lastReattachReason = lastReattachReason
+    }
+
+    /// `session:CAAF084B>291d146d sent=N` (serving) or
+    /// `session:CAAF084B<291d146d rejected=N reattach=N last=stall` (following).
+    var summary: String {
+        serving
+            ? "\(lane)>\(peer.prefix(8)) sent=\(resetsSent)"
+            : "\(lane)<\(peer.prefix(8)) rejected=\(resetsRejected) reattach=\(reattaches) "
+                + "last=\(lastReattachReason ?? "none")"
+    }
+}
+
 /// One snapshot of the node's outbound queues. Build it with ``HydrangeaNode/queueDiagnostics()``,
 /// or with ``make(outboxes:connections:topCount:)`` from fakes.
 public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
@@ -96,6 +132,9 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// The validated-closure memo's counters (`HydrangeaValidatedClosureMemo.processStats`), when
     /// the caller supplied them. Only the node does; the line leaves them out otherwise.
     public var closureMemo: HydrangeaValidatedClosureMemo.Stats?
+    /// The lanes whose resets or re-attaches repeat, most first (`HydrangeaLaneResetSnapshot`):
+    /// at most `defaultTopCount`. Empty on a healthy node, and the summary leaves it out then.
+    public var laneResets: [HydrangeaLaneResetSnapshot] = []
 
     /// The no-progress deadline (`SyncHost.defaultBulkNoProgressDeadline`, 120 s): a queue that old
     /// has stopped moving, and a stuck connection is closed about then.
@@ -144,10 +183,17 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     public static func make(
         outboxes: [HydrangeaLaneOutboxSnapshot], connections: [ConnectionBacklogSnapshot],
         topCount: Int = defaultTopCount, listener: SyncListenerSupervisionSnapshot? = nil,
-        closureMemo: HydrangeaValidatedClosureMemo.Stats? = nil
+        closureMemo: HydrangeaValidatedClosureMemo.Stats? = nil,
+        laneResets: [HydrangeaLaneResetSnapshot] = []
     ) -> HydrangeaQueueDiagnostics {
         var result = HydrangeaQueueDiagnostics()
         result.closureMemo = closureMemo
+        // Ties break by name so the line is stable between samples.
+        result.laneResets = Array(
+            laneResets.sorted {
+                ($0.resetsSent + $0.reattaches + $0.resetsRejected, $1.lane, $1.peer)
+                    > ($1.resetsSent + $1.reattaches + $1.resetsRejected, $0.lane, $0.peer)
+            }.prefix(topCount))
         if let listener {
             result.listenerRestarts = listener.restarts
             result.listenerDown = listener.recovering + (listener.acceptStreamDead ? 1 : 0)
@@ -235,6 +281,11 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
         if listenerRestarts != 0 || listenerDown != 0 {
             line += " listenerRestarts=\(listenerRestarts) listenerDown=\(listenerDown)"
         }
+        // Like the stalled peers, only when there is something to read: an idle lane that keeps
+        // resetting or re-attaching (`laneResets=[session:CAAF084B>291d146d sent=40,...]`).
+        if !laneResets.isEmpty {
+            line += " laneResets=[\(laneResets.map(\.summary).joined(separator: ","))]"
+        }
         if let closureMemo { line += " \(closureMemo.summary)" }
         return line
     }
@@ -263,10 +314,11 @@ extension HydrangeaNode {
     /// transports' buffers. Empty before the lanes and the server have started.
     public func queueDiagnostics() async -> HydrangeaQueueDiagnostics {
         let outboxes = await laneService?.outboxDiagnostics() ?? []
+        let laneResets = await laneService?.laneResetDiagnostics() ?? []
         let connections = await committedServer?.host.connectionBacklogDiagnostics() ?? []
         let listener = await committedServer?.host.listenerSupervisionDiagnostics()
         return HydrangeaQueueDiagnostics.make(
             outboxes: outboxes, connections: connections, listener: listener,
-            closureMemo: HydrangeaValidatedClosureMemo.processStats)
+            closureMemo: HydrangeaValidatedClosureMemo.processStats, laneResets: laneResets)
     }
 }

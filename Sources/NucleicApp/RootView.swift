@@ -2143,26 +2143,49 @@ struct SessionRow: View {
 /// the eye. It swells from a faint resting tint up to a brighter peak and back on a slow
 /// beat — never collapsing to nothing, so the row stays marked even at the trough. Self
 /// contained: the caller gates it on `needsAttention`, so it only ever exists while a
-/// row needs attention; appearing kicks off the repeating pulse, disappearing ends it.
-/// Honors Reduce Motion — holds at a steady mid tint instead of pulsing.
+/// row needs attention.
+///
+/// The beat is computed per frame from a `TimelineView`'s date rather than run as an animation.
+/// It used to be `.easeInOut(duration: 1.3).repeatForever(autoreverses: true)` armed by
+/// `.onAppear`, and a `repeatForever` never completes: the animation group stayed in flight for
+/// the life of the row — even with the window occluded or in the background — keeping the main
+/// thread in display cycles (`NSDisplayCycleFlush` → `runAnimationGroup`) on an otherwise idle app.
+/// The gate pauses the clock whenever the row can't be seen, and the paused wash holds at the
+/// midpoint of the beat. Honors Reduce Motion — holds at a steady mid tint instead of pulsing.
 private struct AttentionPulseFill: View {
     @Environment(\.appPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Toggled true on appear, which — combined with the autoreversing `repeatForever`
-    /// animation below — bounces the tint between its resting and peak opacity forever.
-    @State private var pulsing = false
+
+    /// One full swell and back, matching the 1.3s ease each half of the old autoreverse took.
+    private static let period: TimeInterval = 2.6
 
     var body: some View {
-        // Steady mid tint under Reduce Motion; otherwise oscillate faint (0.10) ↔ bright
-        // (0.30). The status dot and trailing icons stay legible over the wash.
-        let opacity = reduceMotion ? 0.18 : (pulsing ? 0.30 : 0.10)
-        RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius, style: .continuous)
-            .fill(palette.attention.opacity(opacity))
-            .animation(reduceMotion ? nil
-                       : .easeInOut(duration: 1.3).repeatForever(autoreverses: true),
-                       value: pulsing)
-            .onAppear { pulsing = true }
-            .accessibilityHidden(true)
+        AmbientMotionGate { clock in
+            // Slow ambient light, not direct manipulation: 20fps reads as continuous.
+            TimelineView(.animation(minimumInterval: 1 / 20, paused: !clock.running || reduceMotion)) { context in
+                // Steady mid tint under Reduce Motion; otherwise oscillate faint (0.10) ↔ bright
+                // (0.30). The status dot and trailing icons stay legible over the wash.
+                let opacity = reduceMotion
+                    ? 0.18
+                    : 0.10 + 0.20 * swell(at: context.date, since: clock.start, running: clock.running)
+                RoundedRectangle(cornerRadius: SidebarRowMetrics.highlightCornerRadius, style: .continuous)
+                    .fill(palette.attention.opacity(opacity))
+            }
+            // Refuse animations inherited from an ancestor transaction: nothing here is animatable.
+            .transaction { $0.animation = nil }
+        }
+        .accessibilityHidden(true)
+    }
+
+    /// Position in the beat: 0 at the faint resting tint, 1 at the bright peak. A smoothstep
+    /// triangle, which eases into and out of both ends the way `easeInOut` autoreverse did.
+    /// Paused for visibility it holds at the midpoint.
+    private func swell(at date: Date, since start: Date, running: Bool) -> Double {
+        guard running else { return 0.5 }
+        let elapsed = max(0, date.timeIntervalSince(start))
+        let phase = elapsed.truncatingRemainder(dividingBy: Self.period) / Self.period
+        let triangle = phase < 0.5 ? phase * 2 : (1 - phase) * 2
+        return triangle * triangle * (3 - 2 * triangle)
     }
 }
 

@@ -978,16 +978,50 @@ public actor HydrangeaShardStore {
     /// graph cache, so it runs under a lease. A lease acquired while eviction is pending sees the
     /// project as empty through the serving APIs; eviction commit rechecks this count and will not
     /// remove a directory under a live lease.
+    ///
+    /// `holder` names the caller (`<file>:<line>`, taken from the call site by default) so a GC
+    /// pass turned away by the lease can say who held it and for how long.
     public func withProjectActivity<Result: Sendable>(
         project: UUID,
+        holder: String = #fileID,
+        line: UInt = #line,
         operation: @escaping @Sendable () async throws -> Result
     ) async rethrows -> Result {
         projectActivityCounts[project, default: 0] += 1
+        nextActivityLeaseID &+= 1
+        let leaseID = nextActivityLeaseID
+        projectActivityLeases[project, default: []].append(
+            ProjectActivityLease(
+                id: leaseID, holder: "\(holder):\(line)", since: ContinuousClock.now))
         defer {
             let remaining = projectActivityCounts[project, default: 1] - 1
             projectActivityCounts[project] = remaining == 0 ? nil : remaining
+            projectActivityLeases[project]?.removeAll { $0.id == leaseID }
+            if projectActivityLeases[project]?.isEmpty == true { projectActivityLeases[project] = nil }
         }
         return try await operation()
+    }
+
+    /// One open ``withProjectActivity(project:holder:line:operation:)`` lease, for the GC pass line.
+    private struct ProjectActivityLease {
+        let id: UInt64
+        let holder: String
+        let since: ContinuousClock.Instant
+    }
+
+    /// The open leases per project, in the order they were taken (so `first` is the oldest).
+    /// Mirrors ``projectActivityCounts``; only the GC pass line reads it.
+    private var projectActivityLeases: [UUID: [ProjectActivityLease]] = [:]
+    private var nextActivityLeaseID: UInt64 = 0
+
+    /// The oldest open activity lease on `project` and how long it has been open: what a pass
+    /// turned away by the lease reports (`leaseHolder=` / `leaseAgeMs=`), so the owner can judge
+    /// whether the lease is a long read or a stuck one. Nil when no lease is open.
+    func oldestActivityLease(project: UUID) -> (holder: String, ageMs: Int)? {
+        guard let lease = projectActivityLeases[project]?.first else { return nil }
+        let age = lease.since.duration(to: ContinuousClock.now).components
+        let ms = age.seconds * 1000 + age.attoseconds / 1_000_000_000_000_000
+        return (lease.holder, Int(max(0, ms)))
     }
 
     /// - Parameter fullModePolicy: The capability-gated Stage-2b input. `reportOnly` and
@@ -1012,7 +1046,9 @@ public actor HydrangeaShardStore {
         /// lock fold behind the app's ~20 s lock snapshot holds one — and is checked once, where
         /// the pass stops suspending. On 1027 that lease aborted every warm phase of a
         /// 246,725-manifest project, which then re-listed and re-sorted itself on every producer
-        /// pass, 14-20 s each.
+        /// pass, 14-20 s each. A lease already open when the pass is called turns it away before
+        /// the warm phase (1033: 11 such passes in 2 h cost 8-69 s each); one that opens during
+        /// the warm phase is still found at the post-warm check.
         func busyReason() -> HydrangeaGCBusyReason? {
             if pendingEvictions[project] != nil { return .evictionPending }
             if projectActivityCounts[project, default: 0] > 0 { return .activityLease }
@@ -1111,6 +1147,21 @@ public actor HydrangeaShardStore {
             return report
         }
 
+        // An open activity lease turns the pass away here, before anything is listed, decoded or
+        // sorted: the pass would be skipped at the post-warm check below anyway, and on 1033 that
+        // late skip cost 8-69 s and a 340-507 MB footprint delta for nothing, 11 times in 2 h.
+        // The line says who holds the lease and for how long, so the owner can decide whether
+        // GC should wait for it (when GC may run is unchanged: never under a lease).
+        if let busy = busyReason() {
+            stats.busy = busy
+            if busy == .activityLease, let lease = oldestActivityLease(project: project) {
+                stats.leaseHolder = lease.holder
+                stats.leaseAgeMs = lease.ageMs
+            }
+            report.outcome = .skippedBusy
+            return report
+        }
+
         /// A fan-out listing in the `$0.path < $1.path` order the dictionary pass read it in,
         /// without rendering two paths per comparison: every entry is `<dir>/<fan-out>/<name>`
         /// under the one `dir`, so `<fan-out>/<name>` — for a blob `put` wrote, the id behind its
@@ -1186,6 +1237,10 @@ public actor HydrangeaShardStore {
         if let busy = busyReason() {
             stats.busy = busy
             stats.manifests = warmListed
+            if busy == .activityLease, let lease = oldestActivityLease(project: project) {
+                stats.leaseHolder = lease.holder
+                stats.leaseAgeMs = lease.ageMs
+            }
             report.outcome = .skippedBusy
             return report
         }

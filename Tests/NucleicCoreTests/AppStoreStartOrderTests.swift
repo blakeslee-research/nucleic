@@ -74,7 +74,7 @@ struct AppStoreStartOrderTests {
         }
         let line = try #require(phaseLines.first)
         // Names appear in the order they ran, each with a duration in whole milliseconds.
-        let names = ["prepare", "install", "quarantine", "nodeStart", "settle"]
+        let names = ["prepare", "install", "quarantine", "nodeStart", "followUp", "settle"]
         var searchFrom = line.startIndex
         for name in names {
             let range = try #require(

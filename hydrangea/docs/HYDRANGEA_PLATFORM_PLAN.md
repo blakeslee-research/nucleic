@@ -2544,6 +2544,133 @@ What to watch in the 1033 soak:
 - `CPU sustained:` absent (a fire names the burn in `top threads=[...]`).
 - The launch footprint line's fds well under 600 and threads far below 193.
 
+**2026-11-07 Canary 1033 soak, 1034 slices (uncommitted on the branch).** What 1033 showed against its watch list
+(both Macs on 1033, 0.10.15, from 2026-11-06 20:50 (host PID 84689) and 20:51 (atlas PID 52443); window about 2 h
+15 m; the host was loaded by other apps, load 8.7 with 1Password at 168% CPU, mediaanalysisd 118% and Preview 72%):
+
+- Milestones once per Mac: host `Hydrangea durability started in 9226 ms` and `mesh started in 10223 ms`; atlas
+  2394 / 3335 ms. Fail on the host by 223 ms, pass on atlas. 6.6 s of the host's mesh start went to hydrating 17
+  chats before `startSyncServer` began.
+- `startSyncServer phases`: host `nodeStart=20163` ms, atlas 1703. Fail on the host: `node.start()` returned about
+  18 s after the server was running. The time sat after `publishRunningIfServing`, in `refreshPairedDevices`,
+  `nodeServerDidCommit` (a main-actor fold), `startCommittedClient`'s main-actor hops (`nodeServerDidCommit`, the
+  runner-presence seed through `AppStore.nodeRunnerPresenceSnapshot`) and `synchronizeSettingsConsumer`, while the
+  main actor was saturated by launch hydration (the first 2.69 MB sessionList to atlas went out 11 s after its
+  session opened; footprint 803 -> 1,616 MB under `active=[node-start, durability-pass]`).
+- `install done` 645 ms host / 206 ms atlas: pass.
+- Usage: accounts restored per project (9 host / 5 atlas), `verified` after every walk, and no `not restored` or
+  `usage walk` after any completed GC pass: pass. The host's nucleic walk took 61,377 ms with a 540 MB delta (87.8 s
+  in 1032): fail against 40 s, because the 1033 quiet gate paused it for every 10 s `durability-pass`. Small
+  projects 150-162 ms: pass.
+- Fds and threads: host 177 / 26 at launch, max 199 / 33; atlas 85 / 11, max 85 / 15; no `fdBreakdown` line: pass.
+- `usage flush: done` 277 ms host / 6 ms atlas (from the 1032 processes quitting): pass.
+- Redial ladder: not observable. atlas was still on 1032 when the host relaunched (`reconnected after 3 attempts,
+  8 s`); the host's 1033 reconnected to the upgraded atlas after 1 attempt, 0 s.
+- Shared-state preference line: absent (no preference was changed). No mirror lines: pass.
+- Idle CPU: fail. Lifetime averages 60.8% host / 38.1% atlas. A 5 s sample at 2 h 16 m (2,100 ticks, 1,599 busy,
+  about 0.76 core) put the main thread at 988 ticks (about 0.47 core) in `NSDisplayCycleFlush` ->
+  `NSHostingView.layout` -> `runAnimationGroup` with every ui-counter at +0, which is a `repeatForever` animation
+  never completing. Then `HydrangeaNodeLanes.serveTick` 72 (`sessionWorktree` / `hydrangeaLaneFacts` on the main
+  actor), convergence `followPass` 32, thread-creation churn 115, CBOR/JSON about 85, hang-watchdog 84.
+  `HydrangeaRestore.chain` / `ShardStore.manifest` / `LockLedger.fold` were 0 / 3 / 0 and there were zero gitrunner
+  waitpid threads: the 1032 Hydrangea burn (about 0.9 core) is gone and Hydrangea is about 0.07 core. No `CPU
+  sustained:` line (the tier needs 10 idle minutes above 0.5 core and the main-thread burn alone is under it).
+- Closure memo at the latest lines: host hits 13,075, misses 1,598, stepsSaved 1,672,049, splices 1,250,
+  invalidations 30, mismatches 0, chains 16, entries 1,046; atlas hits 10,888, misses 27, splices 10, chains 7,
+  entries 1,014. Hits climb about 1.5/s and atlas misses move only with GC rounds. Host misses climbed about 12 a
+  minute: the 16-chain cap held sixteen 1-entry chains that evicted the roughly 1,000-entry nucleic chain.
+- Health: pass. shed 0; no crash, EXC, jetsam, pressure, forcedGrowth or pending-reconcile; errors only three `peer
+  disconnected` and one `cast publish failed on runner.presence: CancellationError()`; no iPhone lines; 2.69 MB
+  sessionList frames went to atlas over awdl0.
+
+Other observations:
+
+- From 21:04 to 22:52 the host re-sent `large frame: laneFrame 1511703 bytes` to atlas every about 21 s (about 4
+  MB/min while idle). The session lane CAAF084B>291d146d held `outboxPeakBytes` 11,188,131 (four 2.8 MB reset parts)
+  for 90 min with `connBacklogBytes` about 5.6 MB, `paused=1`, `outboxesParked=1`. A reset part takes 20-40 s over
+  AWDL, longer than the 15 s stall allowance, and `receive()` zeroed `stallStrikes` on every frame, even an
+  incomplete reset's parts, so the 1033 back-off 15 -> 30 -> 60 -> 120 s never grew. The follower re-attached every
+  15 s and the owner superseded the outbox and began another reset, forever.
+- atlas's 39E59D6F GC returned `skippedBusy busy=activityLease` 11 times in 2 h, each attempt costing 8-69 s and a
+  340-507 MB delta before deciding.
+- Footprint: host phys 1,343 MB at launch, 2,828 MB peak (RSS max 4,109 MB at 21:09); atlas 390 MB at launch, 1,292
+  MB peak during a GC attempt; the host's 39E59D6F GC took 150 s with a 711 MB delta at 21:01, then 70-93 s hourly.
+
+What landed (uncommitted on the branch today, four slices):
+
+- A, idle animation: `AttentionPulseFill` (RootView), `OrchestraEffortLabel` (OrchestraStyle) and
+  `IntelligenceRoutePlaceholderStripe` (IntelligenceSlider) drop `repeatForever` for `TimelineView(.animation(paused:))` driven by a shared `AmbientMotionGate` (mounted,
+  `controlActiveState != .inactive`, and the hosting window's `occlusionState` visible via an NSView reader) at 20-30
+  fps while visible, holding the midpoint when paused. No animation group exists for an idle window.
+- B, slow resets: `HydrangeaNodeLanes.receive` zeroes `stallStrikes` only when the replica is not mid-reset and the
+  receipt does not re-attach (`lastFrameAt` still updates on every frame), so the back-off reaches 120 s and a slow
+  reset completes. Reattach reasons are stall, rejected-reset, reset-required and replay. `LanePublisher.Follower`
+  gains `resetsBegun`. The footprint line gains ` laneResets=[session:<id>>peer sent=N | session:<id><peer
+  rejected=N reattach=N last=<reason>]` (top 5, omitted when empty).
+- C, node start: `HydrangeaNodeStartLaps` logs `nodeStart laps: monitor= convergence= lanes= workspaceLeases=
+  reconcile.prereqs= reconcile.generation= reconcile.followUpSpawn= client.rendezvous= ... client.commitHook=
+  settingsConsumer= clientBeforeFold= total=` once per start (mesh-lifecycle) and `nodeStart follow-up generation
+  <g>: pairedDevices= serverDidCommit=`. `refreshPairedDevices` and `nodeServerDidCommit` now run as one detached
+  follow-up (it rechecks the committed server, is chained per generation and is drained by `tearDownCommittedServer`
+  before `nodeGenerationWillStop`). The runner-presence seed read starts at the top of `startCommittedClient` off the
+  main actor (`nodeRunnerPresenceSnapshot` is a nonisolated static over the captured cast store) and is applied
+  before `runtime.start()`. `start()` keeps its semantics (it waits for the fold); the new
+  `startDetachingServerCommitFollowUp()` is what `startSyncServer` calls, and it then awaits the follow-up as a
+  `followUp=` lap. If the client commits before the fold lands, the follow-up publishes presence once and the laps
+  line shows `clientBeforeFold=1`.
+- D, GC and walk: `collectGarbage` checks the activity lease at entry, before any listing or decode, and logs
+  `skippedBusy busy=activityLease leaseHolder=<file>:<line> leaseAgeMs=<n> manifests=0 decoded=0`
+  (`withProjectActivity` records holder and age; the post-warm check stays). The closure memo's chain table is
+  budgeted by entries only (131,072; chains under 8 entries are not stored; eviction takes the chain with the fewest
+  entries per LRU slot first). `launchWindowPrefixes` drops `durability-pass` (`durability-gc`, `gc project=`,
+  `transcript-fetch`, lane seeds, `settled-backfill` and the render/sidebar index still pause the walk).
+  `serveTick`'s `sessionWorktree` lookup is served from `HydrangeaSessionWorktreeCache`, keyed by the host
+  delegate's new `sessionWorktreeGeneration` (`AppStore.hydrangeaWorktreeFactsGeneration`, bumped from
+  projects/summaries/controllers) with a 30 s max age.
+- Tests: `HydrangeaNodeLanesTests` +2 (a slowly arriving reset is not restarted every 15 s; keepalives of a
+  caught-up lane still lift the back-off), `HydrangeaNodeQueueDiagnosticsTests` +1, `HydrangeaNodeStartLapsTests`
+  (new), `HydrangeaNodeServerRecoveryTests` (source pin rewritten; `refusedReconcilePublishesReason` filters the laps
+  line), `AppStoreStartOrderTests` (followUp phase), `AppStoreHydrangeaNodeLifecycleTests` +3,
+  `HydrangeaShardStoreGCLeaseEntryTests` (new), `HydrangeaShardStoreGCTests` (two cases now open the lease
+  mid-warm), `HydrangeaValidatedClosureMemoChainBudgetTests` (new), `HydrangeaValidatedClosureMemoTests` (fixtures),
+  `HydrangeaShardStoreUsageWalkTests` +2, `HydrangeaServeTickWorktreeCacheTests` (new).
+
+Verification:
+
+- Linux: the whole package builds; the 14-suite filter passes 207 tests; HydrangeaCoreTests 937 with the 14 known
+  `HydrangeaKeyCustodyTests` Linux-as-root issues (`usageAccountFollowsEveryMutationWithoutRewalking` now passes);
+  Node/Mesh 1,578 with the 106 known Linux-as-root lane/lease issues; purity 180/8, convergence 549/0, abi 541/541.
+- Darwin (owner's Mac, host_exec, `--build-system native`): the root package builds its tests; the touched suites
+  pass (142 tests: AppStoreStartOrder, AppStoreHydrangeaNodeLifecycle, AppStoreMeshStopVisibility,
+  HydrangeaProvisionRedrain, LaunchClock, CredentialMesh); `make dev` builds the app (the SwiftUI changes compile);
+  the SDK core/node/mesh serial run passes 2,494 tests in 229 suites (1,515 s).
+
+Follow-ups:
+
+- The stall test still cannot see transport backlog (a follower only knows its own). M.
+- The `serveTick` cache refreshes on every summaries mutation while chats stream. S.
+- `usageVerificationQuietGate`'s doc comment still mentions the durability pass. S.
+- The main-actor saturation at launch (17 chats hydrating) remains the reason mesh start sits at about 10 s. M.
+- The GC-under-lease policy (never under a lease) is the owner's call now that skips are free. Owner.
+- Preview.app and 1Password on the host skew soak timings. Owner.
+
+What to watch in the 1034 soak:
+
+- With the app idle on the mesh (conns=1), `ps -o %cpu` under ~10%, and a fresh 5 s `sample` with main-thread
+  `NSDisplayCycleFlush` near zero (a few percent with an attention row visible in a key window is expected).
+- No repeating `large frame: laneFrame` lines while idle, and `laneResets=` absent from the footprint line (or its
+  `last=` naming the reason).
+- `nodeStart laps:` naming the phase that carries any remaining time, `clientBeforeFold=`, the `nodeStart
+  follow-up` durations, and `startSyncServer phases:` with `followUp=`; `nodeStart` under 5 s on the host and
+  `mesh started` under 10,000 ms.
+- `gc pass ... skippedBusy busy=activityLease leaseHolder= leaseAgeMs=` with `manifests=0 decoded=0` and `elapsedMs`
+  near 0 on atlas, and whether 39E59D6F ever completes.
+- `closureMemoChains` well below 16 with `closureMemoEntries` steady above about 1,000, and host misses flat while
+  idle.
+- The nucleic walk under 40 s on the host with a delta well under 540 MB.
+- A 1033 -> 1034 install showing `usage flush: done` on both Macs and atlas's redial gaps of about 3/6/12/24/30 s.
+- Unchanged: a `shared-state: preference` line (the owner must change one), and the iPhone sessionList size.
+
 ---
 
 ## Order and milestones
