@@ -161,14 +161,22 @@ extension HydrangeaNode {
         startingClientGenerationID = generationID
         let diagnosticsLog = self.diagnosticsLog
         let nodeClock = serverDependencies.clock
+        // The durable runner-presence read starts now and is applied right before the runtime
+        // starts (below): it overlaps the rendezvous, discovery and runtime construction instead
+        // of queueing behind them, and nothing waits on the app's main actor for it (the port's
+        // snapshot reads the cast store directly).
+        let castPort = serverDependencies.clientDependencies.castMigrationPort
+        let presenceSeed = Task { await castPort.runnerPresenceSnapshot() }
         await server.transports.startRendezvousPublisher { message in
             diagnosticsLog.append(subsystem: .server, message: message, at: nodeClock.now())
         }
+        nodeStartLaps?.lap("client.rendezvous")
         await publishClientDiagnostics(
             state: .starting,
             generationID: generationID,
             peerCount: 0,
             lastError: nil)
+        nodeStartLaps?.lap("client.starting")
 
         let discovery: (any HydrangeaLANDiscoveryRuntime)?
         if server.transports.committedTransportIsActive(.lan) {
@@ -178,6 +186,7 @@ extension HydrangeaNode {
         } else {
             discovery = nil
         }
+        nodeStartLaps?.lap("client.discovery")
 
         let config = PeerClient.Config(
             deviceID: server.identity.hostID,
@@ -240,9 +249,15 @@ extension HydrangeaNode {
             return
         }
 
+        nodeStartLaps?.lap("client.runtimeMake")
         await installClientHandlers(runtime, generationID: generationID)
-        seedRunnerPresence(await serverDependencies.clientDependencies.castMigrationPort
-            .runnerPresenceSnapshot())
+        nodeStartLaps?.lap("client.handlers")
+        // Seeded before `runtime.start()`: the seed has no staleness guard (it replaces what the
+        // node holds), so it must land before any live cast can be folded, and the first outbound
+        // traffic (the sessions publish, `nodeClientDidCommit`'s presence card) only exists once
+        // the runtime runs. The read itself began at the top of this function.
+        seedRunnerPresence(await presenceSeed.value)
+        nodeStartLaps?.lap("client.presenceSeed")
         guard clientStartIsCurrent(
             generationID: generationID,
             revision: expectedRevision)
@@ -261,6 +276,7 @@ extension HydrangeaNode {
 
         await runtime.setLocalAddresses(await server.transports.localAddresses(
             identityHostID: server.identity.hostID))
+        nodeStartLaps?.lap("client.observer")
         let presenceStream: AsyncStream<[PeerClient.PeerPresence]>
         do {
             presenceStream = try await runtime.start()
@@ -282,6 +298,7 @@ extension HydrangeaNode {
             return
         }
 
+        nodeStartLaps?.lap("client.runtimeStart")
         let pathMonitor = await serverDependencies.clientDependencies.pathMonitorFactory.makeRuntime(
             generationID,
             { [weak self] in
@@ -297,6 +314,7 @@ extension HydrangeaNode {
             return
         }
 
+        nodeStartLaps?.lap("client.pathMonitor")
         let committed = HydrangeaCommittedClient(
             generationID: generationID,
             revision: expectedRevision,
@@ -309,6 +327,7 @@ extension HydrangeaNode {
         nextPeerSequence = 0
         await serverDependencies.transferTransport.install(
             runtime: runtime, generationID: generationID)
+        nodeStartLaps?.lap("client.transferInstall")
 
         let replication = HydrangeaReplicationGeneration(
             generationID: generationID,
@@ -324,6 +343,7 @@ extension HydrangeaNode {
         committed.replicationGeneration = replication
         currentReplicationGeneration = replication
         await replication.activate()
+        nodeStartLaps?.lap("client.replication")
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else {
             await replication.retire()
             return
@@ -343,6 +363,7 @@ extension HydrangeaNode {
             replicationGenerationID: generationID,
             lastTickAt: durabilityDiagnosticLastTickAt,
             lastError: nil)
+        nodeStartLaps?.lap("client.durabilityDiagnostics")
 
         // Transcript mirroring is generation-scoped policy over a borrowed store: constructed only
         // when one was injected, started before presence flows, stopped with the generation.
@@ -356,6 +377,7 @@ extension HydrangeaNode {
             committed.mirrorPolicy = policy
             await policy.start()
         }
+        nodeStartLaps?.lap("client.mirror")
 
         // `PeerClient.start()` may have emitted already. Nobody drains its buffered stream until
         // after the commit above, so a half-installed client can never reach app state. Every
@@ -401,16 +423,30 @@ extension HydrangeaNode {
             }
         }
         await pathMonitor?.start()
+        nodeStartLaps?.lap("client.pathMonitorStart")
         guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
         await publishClientDiagnostics(
             state: .running,
             generationID: generationID,
             peerCount: 0,
             lastError: nil)
+        nodeStartLaps?.lap("client.running")
+        // Not ordered behind the server-commit follow-up: `nodeClientDidCommit` stores the lease
+        // and schedules the presence card (a fire-and-forget task over `localRunnerPresence`,
+        // which falls back to the host name until the fold lands); awaiting the fold here would
+        // put it back on `start()`'s critical path. When the fold has not landed, this
+        // generation is left for the follow-up, which then schedules one presence publication
+        // (a card published while `syncHost` was nil must not be the last word), and the laps
+        // line counts it as `clientBeforeFold`.
+        if serverCommitFoldedGeneration != generationID {
+            clientCommittedBeforeFoldGeneration = generationID
+            nodeStartLaps?.count("clientBeforeFold")
+        }
         await serverDependencies.migrationHook.nodeClientDidCommit(
             HydrangeaNodeClientLease(
                 generationID: generationID,
                 node: self))
+        nodeStartLaps?.lap("client.commitHook")
     }
 
     private func installClientHandlers(

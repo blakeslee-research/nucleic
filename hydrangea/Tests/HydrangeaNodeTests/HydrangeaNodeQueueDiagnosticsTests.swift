@@ -224,4 +224,40 @@ import HydrangeaProtocol
         snapshot.stalledPeers = 1
         #expect(snapshot.summary.hasSuffix("] listenerRestarts=0 listenerDown=1"))
     }
+
+    @Test func theSummaryNamesTheLanesThatKeepResettingOrReattachingAndOnlyThem() {
+        let healthy = HydrangeaQueueDiagnostics.make(outboxes: [], connections: [])
+        #expect(!healthy.summary.contains("laneResets"))
+
+        let snapshot = HydrangeaQueueDiagnostics.make(
+            outboxes: [], connections: [],
+            laneResets: [
+                HydrangeaLaneResetSnapshot(
+                    lane: "session:CAAF084B", peer: "291d146de2c6b424", serving: true,
+                    resetsSent: 41),
+                HydrangeaLaneResetSnapshot(
+                    lane: "root:39E59D6F", peer: "aabbccdd11223344", serving: false,
+                    resetsRejected: 2, reattaches: 3, lastReattachReason: "stall"),
+                HydrangeaLaneResetSnapshot(
+                    lane: "session:0DF65D06", peer: "291d146de2c6b424", serving: false,
+                    reattaches: 1, lastReattachReason: nil),
+            ])
+        // Most first; `>` serves a follower, `<` follows an owner.
+        #expect(
+            snapshot.summary.hasSuffix(
+                " laneResets=[session:CAAF084B>291d146d sent=41,"
+                    + "root:39E59D6F<aabbccdd rejected=2 reattach=3 last=stall,"
+                    + "session:0DF65D06<291d146d rejected=0 reattach=1 last=none]"))
+        // The suffix never moves the fields before it: it is the healthy line plus the tail.
+        #expect(snapshot.summary.hasPrefix(healthy.summary + " laneResets=["))
+
+        // Bounded like the other top lists.
+        let many = (0..<9).map {
+            HydrangeaLaneResetSnapshot(
+                lane: "session:0000000\($0)", peer: "peer", serving: true, resetsSent: 2 + $0)
+        }
+        let capped = HydrangeaQueueDiagnostics.make(outboxes: [], connections: [], laneResets: many)
+        #expect(capped.laneResets.count == HydrangeaQueueDiagnostics.defaultTopCount)
+        #expect(capped.laneResets.first?.resetsSent == 10)
+    }
 }

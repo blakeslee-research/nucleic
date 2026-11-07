@@ -124,6 +124,29 @@ public actor HydrangeaNode {
 
     var startingClientGenerationID: UInt64?
     var startingClientTask: Task<Void, Never>?
+    /// The start in flight's lap recorder (nil outside `start()`): the reconcile and the
+    /// committed-client start lap into it, `start()` prints the line once on its way out.
+    var nodeStartLaps: HydrangeaNodeStartLaps?
+    /// True while `startDetachingServerCommitFollowUp()` runs: the reconcile then leaves the
+    /// server-commit follow-up to its caller instead of waiting for it.
+    var startDetachesServerCommitFollowUp = false
+    /// The detached tail of a server commit: the paired-devices refresh and the app's
+    /// `nodeServerDidCommit` fold, both main-actor hops that used to sit on `start()`'s critical
+    /// path. Awaited by whatever needs its result: `tearDownCommittedServer` (no late fold may
+    /// land a dead lease after a stop), a following generation's follow-up (folds stay in
+    /// generation order), `startSyncServer`'s tail (it reads `syncHost`, via
+    /// `awaitServerCommitFollowUp()`), and every reconcile except a detached start's. See
+    /// `launchServerCommitFollowUp`.
+    var serverCommitFollowUp: Task<Void, Never>?
+    /// The generation whose `nodeServerDidCommit` fold has landed (set in the turn the hook
+    /// returns), and the generation whose client committed before that: the follow-up then
+    /// schedules exactly one presence publication when the fold lands, so a card the client's
+    /// commit published while `syncHost` was still nil is not the last word.
+    var serverCommitFoldedGeneration: UInt64?
+    var clientCommittedBeforeFoldGeneration: UInt64?
+    /// How many follow-ups republished presence for that reason (the soak's `clientBeforeFold`,
+    /// and what the tests count).
+    var serverFoldPresenceRepublishCount = 0
     var committedClient: HydrangeaCommittedClient?
     var outboundPairingTasks: [UUID: Task<MeshPeer, Error>] = [:]
     var peerSnapshot: HydrangeaPeerSnapshot?
@@ -425,9 +448,35 @@ public actor HydrangeaNode {
 
     /// Idempotent and single-flight. Failures are reported through diagnostics.
     public func start() async {
+        await performStart(detachingServerCommitFollowUp: false)
+    }
+
+    /// `start()` for the app's launch path: the same start, but it returns once the server is
+    /// serving and the client is committed, not once the app has folded the server lease. The
+    /// paired-devices refresh and the app's `nodeServerDidCommit` fold (two main-actor hops) run
+    /// as a detached follow-up beside the client start; the 1033 soak held `start()` 18 s behind
+    /// them while the main actor was saturated. A caller that reads what the fold installs
+    /// (`syncHost`, `syncPairedStore`, the paired list) calls `awaitServerCommitFollowUp()` first.
+    public func startDetachingServerCommitFollowUp() async {
+        await performStart(detachingServerCommitFollowUp: true)
+    }
+
+    private func performStart(detachingServerCommitFollowUp detaching: Bool) async {
         // Memory attribution: a footprint peak while the node comes up names it.
         let startTask = HydrangeaActiveTasks.shared.begin("node-start")
         defer { HydrangeaActiveTasks.shared.end(startTask) }
+        // The 1033 soak's nodeStart=20163 ms named no phase: one line, once per start, says
+        // which await held it (`HydrangeaNodeStartLaps`).
+        let laps = HydrangeaNodeStartLaps()
+        nodeStartLaps = laps
+        startDetachesServerCommitFollowUp = detaching
+        defer {
+            if nodeStartLaps === laps {
+                nodeStartLaps = nil
+                startDetachesServerCommitFollowUp = false
+            }
+            serverRecoveryPolicy.log(.notice, laps.line())
+        }
         if !desiredRunning {
             desiredRunning = true
             desiredRevision &+= 1
@@ -436,12 +485,32 @@ public actor HydrangeaNode {
         startHostConditionSubscription()
         startEvacuationTriggers()
         await resuscitationMonitor?.start()
+        laps.lap("monitor")
         await startConvergence()
+        laps.lap("convergence")
         await startLanes()
+        laps.lap("lanes")
         await startWorkspaceLeases()
-        guard committedServer == nil else { return }
+        laps.lap("workspaceLeases")
+        guard committedServer == nil else {
+            if !detaching { await serverCommitFollowUp?.value }
+            return
+        }
+        // The reconcile reads `startDetachesServerCommitFollowUp`: detached, it leaves the
+        // server-commit follow-up running beside the client start and returns without it; every
+        // other reconcile (a restart, a recovery, a stop's re-reconcile, a plain `start()`)
+        // waits for it, so each returns with the lease folded.
         await reconcileServerIfNeeded()
         try? await persistenceCoordinator.synchronizeSettingsConsumer()
+        laps.lap("settingsConsumer")
+    }
+
+    /// Returns once the server-commit follow-up in flight (the paired-devices refresh and the
+    /// app's `nodeServerDidCommit` fold) has finished; at once when there is none.
+    /// `startDetachingServerCommitFollowUp()` does not wait for it, so a caller that reads what
+    /// the fold installs (`syncHost`, `syncPairedStore`, the paired list) waits here.
+    public func awaitServerCommitFollowUp() async {
+        await serverCommitFollowUp?.value
     }
 
     /// Invalidates the active generation, closes pairing fail-closed, and drains its resources.

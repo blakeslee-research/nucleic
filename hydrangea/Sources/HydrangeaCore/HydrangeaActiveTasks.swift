@@ -75,10 +75,17 @@ public final class HydrangeaActiveTasks: @unchecked Sendable {
     }
 
     /// The launch-window work whose disk and CPU a background walk must not compete with: the
-    /// durability install and pass (and its GC), node start, transcript fetches, lane seeds and
+    /// durability install and the pass's GC, node start, transcript fetches, lane seeds and
     /// captures, and the transcript sidecar rebuilds. A walk's own `usage-walk` is not among them.
+    ///
+    /// The periodic `durability-pass` is deliberately **not** among them (canary 1033): it is
+    /// registered for the whole of every producer turn, which on the host came due every ~10 s, so
+    /// gating on it paused the host's nucleic usage walk for most of its 120 s cap and stretched a
+    /// walk that takes ~25 s into 61 s with a 540 MB footprint delta. What is heavy inside a pass
+    /// registers itself under its own name (`durability-gc`, `gc project=`, `transcript-fetch`,
+    /// `lane-seed`, `lane-capture`), and those still pause the walk.
     public static let launchWindowPrefixes = [
-        "durability-install", "node-start", "durability-pass", "durability-gc", "gc project=",
+        "durability-install", "node-start", "durability-gc", "gc project=",
         "transcript-fetch", "lane-seed", "lane-git-seed", "lane-capture", "settled-backfill",
         "render-index", "sidebar-index",
     ]

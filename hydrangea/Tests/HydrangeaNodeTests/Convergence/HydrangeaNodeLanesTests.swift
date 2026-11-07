@@ -185,6 +185,69 @@ import HydrangeaProtocol
         #expect(await mesh.standbyMatchesOwner())
     }
 
+    /// The 1033 soak's laneFrame every ~21 s: a reset whose remaining frames take longer than the
+    /// 15 s stall allowance to arrive (a multi-MB listing on a slow link) was re-attached at 15 s
+    /// forever, because every frame zeroed the back-off; the owner began the reset again each time
+    /// and the lane never finished it. Only progress lifts the back-off now.
+    @Test func aResetThatArrivesSlowlyIsNotRestartedEveryFifteenSeconds() async throws {
+        let mesh = try await Mesh.make()
+        defer { mesh.cleanup() }
+        // Only a reset's first frame crosses; the chunk frames behind it and the keepalives do not
+        // arrive within the allowance, as on a link still carrying megabytes ahead of them.
+        await mesh.link.setFrameFilter { $0.reset != nil ? [$0] : [] }
+        await mesh.advance(0)
+        for _ in 0..<60 { await mesh.advance(5) }   // 300 s
+        let reattaches = await mesh.standby.stats.stallReattaches
+        // 15, 30, 60, then 120 s apart: four in 300 s (it was one every 15 s, about twenty).
+        #expect(reattaches >= 2 && reattaches <= 5, "\(reattaches)")
+        let resets = await mesh.owner.servedStats(Mesh.subject)?.resets ?? 0
+        #expect(resets >= 2 && resets <= reattaches + 1, "\(resets)")
+
+        // The counters a soak reads: the owner's resets for the follower, the follower's
+        // re-attaches with the last reason.
+        let following = try #require(await mesh.standby.laneResetDiagnostics().first)
+        #expect(!following.serving)
+        #expect(following.reattaches == reattaches)
+        #expect(following.lastReattachReason == "stall")
+        let serving = try #require(await mesh.owner.laneResetDiagnostics().first)
+        #expect(serving.serving)
+        #expect(serving.resetsSent == resets)
+
+        // The link catches up (a reconnect: the frames the filter ate are not coming back): the
+        // reset completes, the back-off lifts, and the lane is quiet again.
+        await mesh.link.setFrameFilter(nil)
+        await mesh.link.setPartitioned(true)
+        await mesh.advance(1)
+        await mesh.link.setPartitioned(false)
+        for _ in 0..<6 { await mesh.advance(5) }
+        #expect(await mesh.standbyMatchesOwner())
+        let settled = await mesh.standby.stats.stallReattaches
+        let settledResets = await mesh.owner.servedStats(Mesh.subject)?.resets ?? 0
+        for _ in 0..<24 { await mesh.advance(5) }   // 120 s more
+        #expect(await mesh.standby.stats.stallReattaches == settled)
+        #expect(await mesh.owner.servedStats(Mesh.subject)?.resets == settledResets)
+    }
+
+    @Test func keepalivesOfACaughtUpLaneStillLiftTheStallBackoff() async throws {
+        let mesh = try await Mesh.make()
+        defer { mesh.cleanup() }
+        await mesh.advance(0)
+        #expect(await mesh.standbyMatchesOwner())
+        // Silence long enough for two stalls (15 s, then 30 s)...
+        await mesh.link.setFrameFilter { _ in [] }
+        for _ in 0..<12 { await mesh.advance(5) }   // 60 s
+        #expect(await mesh.standby.stats.stallReattaches >= 2)
+        // ...then the link is back: the re-attach resumes from the cursor (no reset), and the
+        // keepalives that follow lift the back-off, so a later silence is allowed 15 s again.
+        await mesh.link.setFrameFilter(nil)
+        for _ in 0..<30 { await mesh.advance(5) }
+        #expect(await mesh.standbyMatchesOwner())
+        let before = await mesh.standby.stats.stallReattaches
+        await mesh.link.setFrameFilter { _ in [] }
+        for _ in 0..<5 { await mesh.advance(5) }   // 25 s: one 15 s stall, not a 120 s wait
+        #expect(await mesh.standby.stats.stallReattaches == before + 1)
+    }
+
     @Test func lanesServedFalseKeepsCanFollowLanesOffTheWelcome() throws {
         let base = WireCapabilities(
             canModifyToolInput: true, allowAlwaysScopes: [], canFollowLanes: true)

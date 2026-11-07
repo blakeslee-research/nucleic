@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import HydrangeaContinuity
 import HydrangeaProtocol
 import HydrangeaTestSupport
 
@@ -1611,6 +1612,63 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         case .chat(let requestID), .project(let requestID): requestID
         default: nil
         }
+    }
+
+    // MARK: - The detached server-commit fold
+
+    /// `startSyncServer` starts the node with `startDetachingServerCommitFollowUp()`, so the
+    /// node's `start()` may return before the app has folded the server lease. Everything the
+    /// tail of `startSyncServer` reads (`syncHost`, `syncHostID`, `syncPairedStore`) must be there
+    /// when it returns: it waits on the follow-up as its own `followUp` lap.
+    @Test func startSyncServerReturnsWithTheServerLeaseFolded() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        runtime.installOverride()
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        await fixture.store.startSyncServer()
+
+        let node = try #require(fixture.store.hydrangeaNode, nodeDiagnostics(fixture, runtime))
+        // Nothing is outstanding: the follow-up the launch start left running has finished.
+        await node.awaitServerCommitFollowUp()
+        #expect(fixture.store.syncHost != nil)
+        #expect(fixture.store.syncHostID != nil)
+        #expect(fixture.store.syncPairedStore != nil)
+        #expect(fixture.store.syncRunning)
+        await fixture.store.stopSyncServer()
+    }
+
+    /// The presence seed is a static read over the cast store the port captured, so it neither
+    /// needs the main actor nor an `AppStore`; a store that doesn't persist casts seeds nothing.
+    @Test func presenceSeedWithoutACastStoreIsEmpty() async {
+        let seed = await AppStore.nodeRunnerPresenceSnapshot(castStore: nil)
+        #expect(seed.isEmpty)
+    }
+
+    @Test func presenceSeedReadsTheDurableCardsFromTheCapturedStore() async throws {
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let peerID = "peer-runner"
+        let runner = RunnerPresence(
+            hostName: "Runner", kind: .mac, canRunAgents: true, acceptsMeshDispatch: true,
+            activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        _ = try await fixture.database.ingestCasts([WireCast(
+            originHostID: peerID,
+            channel: MeshCastChannel.runnerPresence,
+            castSeq: 1,
+            mode: .state,
+            key: peerID,
+            typeID: RunnerPresence.typeID,
+            payload: try #require(runner.encodedCastPayload()),
+            sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
+
+        // The store the port captures at construction, read without an `AppStore` in sight.
+        let seed = await AppStore.nodeRunnerPresenceSnapshot(
+            castStore: fixture.store.database as? any CastPersisting)
+        #expect(seed[peerID]?.hostName == "Runner")
+        #expect(seed.count == 1)
     }
 
     /// Attached to the `#require`/`#expect`s that read what the node built from the probe's fake

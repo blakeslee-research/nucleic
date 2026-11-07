@@ -1217,17 +1217,99 @@ struct HydrangeaShardStoreUsageWalkTests {
         let hydration = tasks.begin("hydration chats=17")
         #expect(tasks.isLaunchWindowQuiet)
         for name in [
-            "durability-pass", "durability-install", "node-start", "transcript-fetch session=CAAF084B",
+            "durability-install", "node-start", "durability-gc", "transcript-fetch session=CAAF084B",
             "lane-seed session:CAAF084B", "gc project=39E59D6F", "settled-backfill session=3D04C537",
+            "render-index session=3D04C537", "sidebar-index",
         ] {
             let busy = tasks.begin(name)
             #expect(!tasks.isLaunchWindowQuiet, "\(name) did not hold the window busy")
             tasks.end(busy)
             #expect(tasks.isLaunchWindowQuiet)
         }
+        // The periodic producer turn comes due every ~10 s: gating on it paused the host's walk
+        // for most of its cap (canary 1033). What is heavy inside it registers under its own name.
+        let pass = tasks.begin("durability-pass")
+        #expect(tasks.isLaunchWindowQuiet, "the periodic durability-pass held the window busy")
+        tasks.end(pass)
         tasks.end(walk)
         tasks.end(hydration)
         #expect(!tasks.hasActive(prefixes: ["durability-pass"]))
+    }
+
+    /// A registry token a walk step hook sets and the test reads back.
+    private final class Box<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Value
+        init(_ value: Value) { stored = value }
+        var value: Value {
+            get { lock.withLock { stored } }
+            set { lock.withLock { stored = newValue } }
+        }
+    }
+
+    /// A store gated by `tasks` itself — the registry the real gate reads — rather than by a
+    /// hand-driven latch.
+    private func storeGated(by tasks: HydrangeaActiveTasks, root: URL) async -> HydrangeaShardStore {
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        await store.setUsageVerificationQuietGate { tasks.isLaunchWindowQuiet }
+        return store
+    }
+
+    /// Canary 1033, host: the walk of the nucleic project took 61 s with a 540 MB footprint delta
+    /// because it paused for every 10 s `durability-pass`. One that comes due mid-walk no longer
+    /// pauses it.
+    @Test func aDurabilityPassRegisteredMidWalkDoesNotPauseTheScheduledWalk() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tasks = HydrangeaActiveTasks()
+        let store = await storeGated(by: tasks, root: root)
+        let listed = Counter()
+        let pass = Box<HydrangeaActiveTasks.Token?>(nil)
+        await store.setUsageWalkStepHook { _, _ in
+            listed.bump()
+            // The periodic pass starts after the first directory, and stays for the whole walk.
+            if listed.count == 1 { pass.value = tasks.begin("durability-pass") }
+        }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1, "the walk was held back by a durability-pass")
+        #expect(listed.count > 1)
+        #expect(await store.usageMeasurementCount == 1)
+        #expect(tasks.hasActive(prefixes: ["durability-pass"]), "the pass was meant to span the walk")
+        if let token = pass.value { tasks.end(token) }
+    }
+
+    /// The rest of the launch window still pauses the walk, and still lets it go on its end.
+    @Test func aTranscriptFetchRegisteredMidWalkStillPausesTheScheduledWalk() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tasks = HydrangeaActiveTasks()
+        let store = await storeGated(by: tasks, root: root)
+        let listed = Counter()
+        let fetch = Box<HydrangeaActiveTasks.Token?>(nil)
+        await store.setUsageWalkStepHook { _, _ in
+            listed.bump()
+            if listed.count == 1 { fetch.value = tasks.begin("transcript-fetch session=CAAF084B") }
+        }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        for _ in 0..<200 where listed.count == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(300))
+        let pausedAt = listed.count
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pausedAt == 1)
+        #expect(listed.count == pausedAt, "the walk kept listing through a transcript fetch")
+        #expect(landed.count == 0)
+
+        if let token = fetch.value { tasks.end(token) }
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1)
+        #expect(listed.count > pausedAt)
     }
 
     /// A walk lists one directory at a time, so it holds one enumerator, hence one descriptor,

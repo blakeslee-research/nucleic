@@ -341,6 +341,7 @@ extension HydrangeaNode {
         // generation is the price of never holding a copy that an identity reset cannot reach.
         guard await resolveOwnerIdentityForDurability() else { return }
         await startDurabilityProducerIfNeeded()
+        nodeStartLaps?.lap("reconcile.prereqs")
         guard !serverReconcileInFlight,
               !serverTeardownInFlight,
               !serverResetInFlight
@@ -576,17 +577,29 @@ extension HydrangeaNode {
             // `servingCommittedServer`, which consults the permit: a revocation after the
             // publication installs nothing more, and the failure's handler (or `stop()`) tears
             // the generation down.
-            await refreshPairedDevices()
-            guard servingCommittedServer(expectedGenerationID: generationID) != nil else {
-                return
-            }
+            //
+            // The paired-devices refresh and the app's `nodeServerDidCommit` fold are two
+            // main-actor hops the committed client does not read: they run as one detached
+            // follow-up, in that order, and the client starts beside them. The 1033 soak held
+            // `node.start()` 18 s behind them while the main actor was saturated. The server is
+            // committed and `.running` is published before this point, which is the only thing the
+            // client's dial needs.
+            nodeStartLaps?.lap("reconcile.generation")
             let lease = HydrangeaNodeServerLease(
                 generationID: generationID,
                 identity: identity,
                 store: store,
                 host: host)
-            await serverDependencies.migrationHook.nodeServerDidCommit(lease)
-            guard servingCommittedServer(expectedGenerationID: generationID) != nil else { continue }
+            launchServerCommitFollowUp(generationID: generationID, lease: lease)
+            nodeStartLaps?.lap("reconcile.followUpSpawn")
+            // A detached start (`startDetachingServerCommitFollowUp`) leaves the follow-up to
+            // `startSyncServer`; every other reconcile waits, so a restart, a recovery or a plain
+            // `start()` still returns with the lease folded.
+            let waitsForFollowUp = !startDetachesServerCommitFollowUp
+            guard servingCommittedServer(expectedGenerationID: generationID) != nil else {
+                if waitsForFollowUp { await serverCommitFollowUp?.value }
+                continue
+            }
             let clientTask = Task { [weak self] in
                 guard let self else { return }
                 await self.startCommittedClient(
@@ -596,9 +609,58 @@ extension HydrangeaNode {
             startingClientTask = clientTask
             await clientTask.value
             startingClientTask = nil
+            if waitsForFollowUp { await serverCommitFollowUp?.value }
             guard currentCommittedServer(expectedGenerationID: generationID) != nil else { continue }
             return
         }
+    }
+
+    /// Starts the detached tail of a server commit: refresh the paired devices, then hand the
+    /// app its lease (`nodeServerDidCommit`). Each is a main-actor hop that the node's own
+    /// start never reads (the app's `syncHost`, `syncPairedStore` and paired list), so none of
+    /// them gates the committed client or `start()`'s return.
+    ///
+    /// Ordering it keeps:
+    /// - After the previous generation's follow-up: a later generation's lease must be the last
+    ///   one folded, never overwritten by an earlier fold that was still queued on the main actor.
+    /// - The hook runs only while the generation is still serving (checked after the refresh,
+    ///   the await before it), so a stop or a failure that revoked it first folds no lease;
+    ///   `tearDownCommittedServer` awaits this task before `nodeGenerationWillStop`, so a fold
+    ///   already in flight lands before the app is told the generation is gone.
+    ///
+    /// Its own duration is logged as `nodeStart follow-up …`, since `start()` no longer carries it.
+    func launchServerCommitFollowUp(generationID: UInt64, lease: HydrangeaNodeServerLease) {
+        let previous = serverCommitFollowUp
+        serverCommitFollowUp = Task { [weak self] in
+            await previous?.value
+            guard let self else { return }
+            await self.runServerCommitFollowUp(generationID: generationID, lease: lease)
+        }
+    }
+
+    private func runServerCommitFollowUp(
+        generationID: UInt64, lease: HydrangeaNodeServerLease
+    ) async {
+        let started = ContinuousClock.now
+        await refreshPairedDevices()
+        let refreshed = ContinuousClock.now
+        guard servingCommittedServer(expectedGenerationID: generationID) != nil else { return }
+        await serverDependencies.migrationHook.nodeServerDidCommit(lease)
+        let folded = ContinuousClock.now
+        // One turn: the fold is marked landed and the client's ordering is read together, so the
+        // client's commit either saw it landed (its own presence publication followed the fold)
+        // or left its generation here, and the one republication below covers it.
+        serverCommitFoldedGeneration = generationID
+        if clientCommittedBeforeFoldGeneration == generationID {
+            clientCommittedBeforeFoldGeneration = nil
+            serverFoldPresenceRepublishCount += 1
+            schedulePresencePublication()
+        }
+        serverRecoveryPolicy.log(
+            .notice,
+            "nodeStart follow-up generation \(generationID): "
+                + "pairedDevices=\(HydrangeaNodeStartLaps.milliseconds(from: started, to: refreshed)) ms "
+                + "serverDidCommit=\(HydrangeaNodeStartLaps.milliseconds(from: refreshed, to: folded)) ms")
     }
 
     /// A live mutation of a persistence gate did not verify. Serving stays fail-closed: the whole
@@ -833,6 +895,10 @@ extension HydrangeaNode {
         self.startingClientTask = nil
         startingClientTask?.cancel()
         await startingClientTask?.value
+        // The detached server-commit follow-up lands before the app is told the generation is
+        // going: a fold still in flight installs its lease first, and one that has not reached the
+        // hook sees the revoked generation and folds nothing, so no lease outlives this teardown.
+        await serverCommitFollowUp?.value
         drainCorrelations(generationID: committed.generationID)
         // Cancellation must reach every outbound pairing before callback teardown can suspend;
         // otherwise a pairing can durably pin after its generation has been invalidated.

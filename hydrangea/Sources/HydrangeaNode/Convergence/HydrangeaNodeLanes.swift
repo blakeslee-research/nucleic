@@ -204,6 +204,8 @@ public struct HydrangeaLanePromotion: Sendable {
 /// Frames for one follower leave in the order they were produced, through one outbox each.
 actor HydrangeaNodeLanes {
     static let scanInterval: TimeInterval = 2
+    /// What `serveTick` validates served session lanes against, between host generation bumps.
+    let sessionWorktreeCache = HydrangeaSessionWorktreeCache()
     static let stallTimeout: TimeInterval = 15
     /// The silence after which a follower re-attaches, having re-attached `strikes` times since
     /// its last frame: 15, 30, 60, then 120 s.
@@ -1661,7 +1663,8 @@ actor HydrangeaNodeLanes {
                 now.timeIntervalSince(stream.lastValidated) >= Self.scanInterval
             {
                 served[subject]?.lastValidated = now
-                let worktree = await environment.delegate.sessionWorktree(sessionID)
+                let worktree = await sessionWorktreeCache.worktree(
+                    sessionID, delegate: environment.delegate, now: now)
                 if worktree == nil {
                     // One lane per worktree: the group's next lane owner may take it over, while
                     // another session lives in the worktree; with none left, the lane just ends.
@@ -2748,6 +2751,50 @@ actor HydrangeaNodeLanes {
         }
     }
 
+    /// What one followed lane's re-attaches have cost: how many, the last reason, and the resets
+    /// its replica refused to verify (`rejectedSeen`: the replica's count when last noted).
+    private struct FollowerResetCounters {
+        var reattaches = 0
+        var lastReason: String?
+        var rejectedSeen = 0
+    }
+
+    private var followerResets: [LaneSubject: FollowerResetCounters] = [:]
+
+    private func noteReattach(_ subject: LaneSubject, reason: String, rejected: Int? = nil) {
+        var counters = followerResets[subject] ?? FollowerResetCounters()
+        counters.reattaches += 1
+        counters.lastReason = reason
+        if let rejected { counters.rejectedSeen = rejected }
+        followerResets[subject] = counters
+    }
+
+    /// Per lane, how many resets this host began for each follower (`resetsSent`, on the serving
+    /// side), and how many times it re-attached a lane it follows, with the last reason and the
+    /// resets its replica rejected (the following side). Only lanes that reset more than once,
+    /// re-attached or rejected a reset: a healthy lane resets once on its first attach. A loop
+    /// shows as a number that climbs between footprint lines.
+    func laneResetDiagnostics() -> [HydrangeaLaneResetSnapshot] {
+        var out: [HydrangeaLaneResetSnapshot] = []
+        for (subject, stream) in served {
+            for (peer, follower) in stream.publisher.followers where follower.resetsBegun > 1 {
+                out.append(HydrangeaLaneResetSnapshot(
+                    lane: Self.outboxLaneLabel(subject), peer: String(peer.prefix(16)),
+                    serving: true, resetsSent: follower.resetsBegun))
+            }
+        }
+        for (subject, follow) in followed {
+            let counters = followerResets[subject]
+            let rejected = follow.replica.resetsRejected
+            guard (counters?.reattaches ?? 0) > 0 || rejected > 0 else { continue }
+            out.append(HydrangeaLaneResetSnapshot(
+                lane: Self.outboxLaneLabel(subject), peer: String(follow.owner.prefix(16)),
+                serving: false, resetsRejected: rejected, reattaches: counters?.reattaches ?? 0,
+                lastReattachReason: counters?.lastReason))
+        }
+        return out
+    }
+
     private static func outboxLaneLabel(_ subject: LaneSubject) -> String {
         switch subject {
         case .projectRoot(let projectUUID, _): "root:\(projectUUID.uuidString.prefix(8))"
@@ -3307,6 +3354,7 @@ actor HydrangeaNodeLanes {
             } else if now.timeIntervalSince(follow.lastFrameAt) > Self.stallAllowance(follow.stallStrikes) {
                 stats.stallReattaches += 1
                 followed[subject]?.stallStrikes = follow.stallStrikes + 1
+                noteReattach(subject, reason: "stall")
                 await attach(subject)
             } else if case .session(let id) = subject, follow.role == .standby,
                 !follow.transcriptStreaming, await environment.mirror?.held(id) != nil
@@ -3525,8 +3573,12 @@ actor HydrangeaNodeLanes {
             let left = (receiving[frame.subject] ?? 1) - 1
             receiving[frame.subject] = left > 0 ? left : nil
         }
+        // Any frame proves the owner is there (`lastFrameAt`), but only progress lifts the stall
+        // back-off (`stallStrikes`, below the replica's receive): a reset's parts arriving one per
+        // 20-40 s over a slow link are not progress, and zeroing the back-off on each of them
+        // re-attached the lane at 15 s forever, restarting a multi-MB reset that never finished
+        // (the 1033 soak's laneFrame every ~21 s, ~4 MB/min idle).
         followed[frame.subject]?.lastFrameAt = environment.clock.now()
-        followed[frame.subject]?.stallStrikes = 0
         var sealer = follow.sealer
         // An absent `keyGeneration` on a sealed frame is generation 1.
         if frame.sealedOps != nil || frame.traceTail != nil,
@@ -3602,6 +3654,12 @@ actor HydrangeaNodeLanes {
         let listedOnlyBefore = follow.replica.seededListingOnly
         var receipt = follow.replica.receive(frame, sealer: sealer, ready: ready)
         HydrangeaActiveTasks.shared.end(applyTask)
+        // Progress: a frame the lane took with no reset still waiting on parts or chunks (a
+        // keepalive or ops of a caught-up lane, or the frame that completed a reset). Not the
+        // parts of a reset that is still coming, nor one that was rejected.
+        if !follow.replica.isResetting, !receipt.reattach {
+            followed[frame.subject]?.stallStrikes = 0
+        }
         settleWrites(frame.subject, follow, receipt)
         var landed = receipt.landedChunks
         while let request = receipt.localSeed {
@@ -3786,6 +3844,15 @@ actor HydrangeaNodeLanes {
                         + "\(frame.keyGeneration ?? 1), which this host does not hold")
                 return
             }
+            // A reset the replica refused to verify, a frame it could not open or an epoch it
+            // never reset into (`resetRequired`), or a hole in the ops (a replay).
+            noteReattach(
+                frame.subject,
+                reason: receipt.resetRequired
+                    ? (follow.replica.resetsRejected > (followerResets[frame.subject]?.rejectedSeen ?? 0)
+                        ? "rejected-reset" : "reset-required")
+                    : "replay",
+                rejected: follow.replica.resetsRejected)
             if receipt.resetRequired { follow.replica.dropCursor() }
             if receipt.resetRequired, case .lease = frame.subject {
                 // A write-back reset is adopted against a fresh baseline: the next pass takes it

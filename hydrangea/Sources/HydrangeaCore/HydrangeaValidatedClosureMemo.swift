@@ -106,9 +106,12 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     /// project on 1032 could be one) is simply not retained: the closure table still answers its
     /// unchanged head, and only an advanced head pays a full walk.
     public static let defaultMaxChainEntries = 131_072
-    /// A lane keeps one chain (storing a head drops the chains it extends), so 16 covers every lane
-    /// of a large mesh; the entry budget is the bound that matters.
-    public static let defaultMaxChains = 16
+    /// The shortest chain worth retaining. A fresh walk of a closure shorter than this is at most
+    /// `defaultMinChainEntries - 1` manifest reads, so storing it saves next to nothing — and on
+    /// the 1033 host (closureMemoChains pinned at 16, misses climbing ~12/min while idle) a crowd
+    /// of 1-entry chains, one per short-lived lane, pushed the ~1,000-entry nucleic chain out of a
+    /// 16-chain table, so the walk that was worth caching was the one repeated.
+    public static let defaultMinChainEntries = 8
     /// How often the service logs ``Stats/summary`` (plus once at the first hit after launch).
     public static let reportInterval: TimeInterval = 3600
 
@@ -116,6 +119,7 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     private let maxClosures: Int
     private let maxChainEntries: Int
     private let maxChains: Int
+    private let minChainEntries: Int
     private var closures: [ClosureKey: ClosureEntry] = [:]
     private var chains: [ChainKey: ChainEntry] = [:]
     private var epochs: [UUID: UInt64] = [:]
@@ -126,11 +130,15 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     public init(
         maxClosures: Int = HydrangeaValidatedClosureMemo.defaultMaxClosures,
         maxChainEntries: Int = HydrangeaValidatedClosureMemo.defaultMaxChainEntries,
-        maxChains: Int = HydrangeaValidatedClosureMemo.defaultMaxChains
+        maxChains: Int = .max,
+        minChainEntries: Int = HydrangeaValidatedClosureMemo.defaultMinChainEntries
     ) {
         self.maxClosures = max(maxClosures, 1)
         self.maxChainEntries = max(maxChainEntries, 0)
+        // The chain table is budgeted by total entries, not by chain count: `maxChains` is a hard
+        // ceiling that production leaves off (`.max`); 0 disables chain retention altogether.
         self.maxChains = max(maxChains, 0)
+        self.minChainEntries = max(minChainEntries, 1)
     }
 
     public var stats: Stats { lock.withLock { counters } }
@@ -268,12 +276,24 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     }
 
     /// Retain a validated closure's chain under its head. Chains of the same project that this one
-    /// extends are dropped (it holds them as a prefix); least-recently-used chains go until the
-    /// budget fits. A chain longer than the whole budget is not retained.
+    /// extends are dropped (it holds them as a prefix).
+    ///
+    /// The table is budgeted by **total entries** (``defaultMaxChainEntries``), never by chain
+    /// count, and the rule for what it holds is:
+    ///
+    /// 1. A chain shorter than ``defaultMinChainEntries`` is not stored (its walk is cheap), so
+    ///    short chains cannot crowd out long ones. A chain longer than the whole budget is not
+    ///    stored either.
+    /// 2. When storing would exceed the budget, the chain of least *value* goes first, until the
+    ///    new one fits. A chain's value is its entries per LRU slot: `entries.count` divided by
+    ///    its recency rank (1 for the most recently used chain, 2 for the next, …). So a long
+    ///    chain outlives a short one however recently the short one was used, and among chains of
+    ///    equal length the least recently used goes first (plain LRU).
     func storeChain(_ entries: ChainEntries, projectUUID: UUID, token: Token?) {
         lock.withLock {
             guard let token, epochs[token.projectUUID, default: 0] == token.epoch,
                 let head = entries.last, !entries.isEmpty,
+                entries.count >= minChainEntries,
                 entries.count <= maxChainEntries, maxChains > 0
             else { return }
             for (key, existing) in chains where key.projectUUID == projectUUID {
@@ -287,14 +307,39 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
             while !chains.isEmpty,
                 chains.count >= maxChains
                     || counters.retainedEntries + entries.count > maxChainEntries,
-                let oldest = chains.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key
+                let victim = leastValuableChainLocked()
             {
-                removeChainLocked(oldest)
+                removeChainLocked(victim)
             }
             chains[key] = ChainEntry(entries: entries, token: token, lastUsed: nextUse())
             let added = entries.count
             count { $0.retainedChains += 1; $0.retainedEntries += added }
         }
+    }
+
+    /// The chain with the fewest entries per LRU slot (see ``storeChain(_:projectUUID:token:)``):
+    /// the lowest `entries.count / recencyRank`, the older chain on a tie. Compared as
+    /// cross-products, so no division. Caller holds `lock`.
+    private func leastValuableChainLocked() -> ChainKey? {
+        let byRecency = chains.sorted { $0.value.lastUsed > $1.value.lastUsed }
+        var worst: (key: ChainKey, count: Int, rank: Int, lastUsed: UInt64)?
+        for (index, element) in byRecency.enumerated() {
+            let candidate = (
+                key: element.key, count: element.value.entries.count, rank: index + 1,
+                lastUsed: element.value.lastUsed
+            )
+            guard let current = worst else {
+                worst = candidate
+                continue
+            }
+            // candidate.count / candidate.rank < current.count / current.rank
+            let lhs = candidate.count * current.rank
+            let rhs = current.count * candidate.rank
+            if lhs < rhs || (lhs == rhs && candidate.lastUsed < current.lastUsed) {
+                worst = candidate
+            }
+        }
+        return worst?.key
     }
 
     /// Caller holds `lock`.

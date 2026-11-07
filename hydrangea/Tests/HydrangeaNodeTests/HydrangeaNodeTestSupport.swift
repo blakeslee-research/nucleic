@@ -395,6 +395,8 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
     private var contexts: [HydrangeaQueuedDispatchContext]
     private var resolutions: [[HydrangeaQueuedDispatchResolution]] = []
     private var ingestedEvents = 0
+    private var snapshotGate: NodeTestSuspensionGate?
+    private var snapshotReads = 0
 
     init(
         seededPresence: [String: RunnerPresence] = [:],
@@ -405,10 +407,23 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
     }
 
     func subscriptionCursors() async -> [CastCursor] { [] }
-    func runnerPresenceSnapshot() async -> [String: RunnerPresence] { seededPresence }
+    func runnerPresenceSnapshot() async -> [String: RunnerPresence] {
+        snapshotReads += 1
+        // The seed-order probe: while the gate holds the read, a test can see whether the node
+        // went on to start its client runtime without the seed.
+        if let snapshotGate { await snapshotGate.wait() }
+        return seededPresence
+    }
     func publishRunnerPresence(_ presence: RunnerPresence) async {
         publishedPresence.append(presence)
     }
+    /// Parks every `runnerPresenceSnapshot()` on the returned gate until the test releases it.
+    func holdSnapshot() -> NodeTestSuspensionGate {
+        let gate = NodeTestSuspensionGate()
+        snapshotGate = gate
+        return gate
+    }
+    func snapshotReadCount() -> Int { snapshotReads }
     func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext] { contexts }
     func didResolveQueuedDispatches(
         _ values: [HydrangeaQueuedDispatchResolution]
@@ -1484,6 +1499,11 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     let gate = NodeTestSuspensionGate()
     let sendSignal = NodeTestCounterSignal()
     let clientCommitSignal = NodeTestCounterSignal()
+    /// Counts `nodeServerDidCommit` calls as they arrive, and parks them on `serverCommitGate`
+    /// once `holdServerCommitFold()` is called.
+    let serverCommitArrivals = NodeTestCounterSignal()
+    let serverCommitGate = NodeTestSuspensionGate()
+    private var holdsServerCommit = false
     let timeoutClock: NodeTestClockProbe?
     /// When set, only sleeps of these durations reach `timeoutClock`; every other node timer
     /// stays on the real clock. A probe that models one seam needs this so the node's
@@ -1803,7 +1823,15 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     }
 
     func nodeServerDidCommit(_ lease: HydrangeaNodeServerLease) async {
+        await serverCommitArrivals.record()
+        // The stand-in for a saturated main actor: the fold parks here until released.
+        if lock.nodeTestWithLock({ holdsServerCommit }) { await serverCommitGate.wait() }
         lock.nodeTestWithLock { committedGenerationIDs.append(lease.generationID) }
+    }
+
+    /// Makes every following `nodeServerDidCommit` park on `serverCommitGate`.
+    func holdServerCommitFold() {
+        lock.nodeTestWithLock { holdsServerCommit = true }
     }
 
     func nodeClientDidCommit(_ lease: HydrangeaNodeClientLease) async {

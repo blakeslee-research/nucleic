@@ -1116,10 +1116,11 @@ struct HydrangeaShardStoreGCTests {
         func increment() { lock.withLock { count += 1 } }
     }
 
-    /// atlas on 1027: the lock fold's lease was open whenever the pass came due, so it returned at
-    /// the door without a line. Now it warms under the lease and is skipped only where it stops
-    /// suspending, its pass line saying why.
-    @Test func aPassStartedUnderAnOpenLeaseWarmsAndIsSkippedOnlyWhereItStopsSuspending() async throws {
+    /// atlas on 1027 and 1033: the lock fold's lease was open whenever the pass came due. A lease
+    /// that opens while the warm phase runs is still found where the pass stops suspending, its
+    /// pass line saying why. (One already open when the pass is called is turned away before any
+    /// work: `HydrangeaShardStoreGCLeaseEntryTests`.)
+    @Test func aLeaseOpenedDuringTheWarmPhaseSkipsThePassWhereItStopsSuspending() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = makeStore(root: root)
@@ -1130,16 +1131,24 @@ struct HydrangeaShardStoreGCTests {
         }
         let leaseHeld = Latch()
         let release = Latch()
+        let started = Flag()
         let project = projectUUID
+        let acquired = Latch()
         let lease = Task {
+            await leaseHeld.wait()
             await store.withProjectActivity(project: project) {
-                await leaseHeld.open()
+                await acquired.open()
                 await release.wait()
             }
         }
-        await leaseHeld.wait()
         let warmed = Count()
-        await store.setGarbageCollectionWarmHook(every: 1) { _, _ in warmed.increment() }
+        await store.setGarbageCollectionWarmHook(every: 1) { _, decoded in
+            warmed.increment()
+            guard decoded == 2, started.claim() else { return }
+            await leaseHeld.open()
+            // Hold the warm phase until the lease task has taken its lease.
+            await acquired.wait()
+        }
 
         let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
         #expect(skipped.outcome == .skippedBusy)
@@ -1150,6 +1159,7 @@ struct HydrangeaShardStoreGCTests {
         #expect(stats.manifests == 5)
         #expect(stats.manifestsDecoded == 5)
         #expect(warmed.value == 5)
+        #expect(stats.leaseHolder != nil)
         #expect(await store.garbageCollectionEntrySkip(project: projectUUID).reason == nil)
         #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 5)
 
@@ -1380,8 +1390,9 @@ struct HydrangeaShardStoreGCTests {
     }
 
     /// The first pass after launch on 1027's largest project: a full warm phase, then the lock
-    /// fold's lease where the pass stops suspending. It allocated the most of any pass, so it is
-    /// the one most in need of the relief, `skippedBusy` or not.
+    /// fold's lease where the pass stops suspending (opened here mid-warm: a lease already open at
+    /// entry is turned away before any work and allocates nothing). It allocated the most of any
+    /// pass, so it is the one most in need of the relief, `skippedBusy` or not.
     @Test func thePressureReliefFollowsAPassSkippedBusyAfterAFullWarm() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1395,14 +1406,21 @@ struct HydrangeaShardStoreGCTests {
         await store.setGarbageCollectionPressureRelief { reliefs.record($0) }
         let leaseHeld = Latch()
         let release = Latch()
+        let started = Flag()
         let project = projectUUID
+        let acquired = Latch()
         let lease = Task {
+            await leaseHeld.wait()
             await store.withProjectActivity(project: project) {
-                await leaseHeld.open()
+                await acquired.open()
                 await release.wait()
             }
         }
-        await leaseHeld.wait()
+        await store.setGarbageCollectionWarmHook(every: 1) { _, decoded in
+            guard decoded == 2, started.claim() else { return }
+            await leaseHeld.open()
+            await acquired.wait()
+        }
 
         let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
         #expect(skipped.outcome == .skippedBusy)

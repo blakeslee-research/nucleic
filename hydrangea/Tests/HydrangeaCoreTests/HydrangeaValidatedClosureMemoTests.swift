@@ -87,7 +87,7 @@ struct HydrangeaValidatedClosureMemoTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = HydrangeaShardStore(root: root, keyProvider: { [key] _ in key })
         let chain = try await putChain(5, on: store)
-        let memo = HydrangeaValidatedClosureMemo()
+        let memo = HydrangeaValidatedClosureMemo(minChainEntries: 1)
 
         let older = try await restore(store, memo: nil).chain(
             from: chain[2].id, projectUUID: projectUUID)
@@ -118,7 +118,7 @@ struct HydrangeaValidatedClosureMemoTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = HydrangeaShardStore(root: root, keyProvider: { [key] _ in key })
         let chain = try await putChain(4, on: store)
-        let memo = HydrangeaValidatedClosureMemo()
+        let memo = HydrangeaValidatedClosureMemo(minChainEntries: 1)
         memo.storeChain(chain, projectUUID: projectUUID, token: await token(memo, store))
 
         let generation = await store.contentRemovalGeneration(projectUUID: projectUUID)
@@ -139,7 +139,7 @@ struct HydrangeaValidatedClosureMemoTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = HydrangeaShardStore(root: root, keyProvider: { [key] _ in key })
         let chain = try await putChain(3, on: store)
-        let memo = HydrangeaValidatedClosureMemo()
+        let memo = HydrangeaValidatedClosureMemo(minChainEntries: 1)
         let before = try #require(await token(memo, store))
         memo.storeChain(chain, projectUUID: projectUUID, token: before)
 
@@ -164,7 +164,7 @@ struct HydrangeaValidatedClosureMemoTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = HydrangeaShardStore(root: root, keyProvider: { [key] _ in key })
         let chain = try await putChain(4, on: store)
-        let memo = HydrangeaValidatedClosureMemo()
+        let memo = HydrangeaValidatedClosureMemo(minChainEntries: 1)
         // Ends at chain[2] but does not start parentless: not a closure, so never spliced.
         memo.storeChain(
             Array(chain[1...2]), projectUUID: projectUUID, token: await token(memo, store))
@@ -227,7 +227,7 @@ struct HydrangeaValidatedClosureMemoTests {
     }
 
     @Test func aHeadThatDisagreesIsAMismatchThatDropsTheProject() {
-        let memo = HydrangeaValidatedClosureMemo()
+        let memo = HydrangeaValidatedClosureMemo(minChainEntries: 1)
         let key = HydrangeaValidatedClosureMemo.ClosureKey(pin: pin())
         let token = memo.token(projectUUID: projectUUID, removalGeneration: 0)
         memo.storeClosure(
@@ -258,7 +258,8 @@ struct HydrangeaValidatedClosureMemoTests {
     }
 
     @Test func bothTablesStayInsideTheirBounds() {
-        let memo = HydrangeaValidatedClosureMemo(maxClosures: 2, maxChainEntries: 4, maxChains: 2)
+        let memo = HydrangeaValidatedClosureMemo(
+            maxClosures: 2, maxChainEntries: 4, maxChains: 2, minChainEntries: 1)
         let token = memo.token(projectUUID: projectUUID, removalGeneration: 0)
         let keys = (1...3).map {
             HydrangeaValidatedClosureMemo.ClosureKey(pin: pin(head: "head-\($0)"))
@@ -376,7 +377,8 @@ struct HydrangeaValidatedClosureMemoTests {
             defaultBranch: "main")
     }
 
-    /// host-A's history closure, three captures long, held by `service`.
+    /// host-A's history closure, ten captures long (so at least the memo's 8-entry minimum for a
+    /// retained chain), held by `service`. The name is from when it was three.
     @MainActor
     private func produceThreeCaptures(
         _ f: Fixture, _ service: HydrangeaService
@@ -384,7 +386,10 @@ struct HydrangeaValidatedClosureMemoTests {
         let project = makeProject(f)
         await service.tick(sessions: [], projects: [project])
         var pin = try await service.captureProjectForDispatch(project)
-        for name in ["second", "third"] {
+        for name in [
+            "second", "third", "fourth-capture", "fifth", "sixth", "seventh", "eighth", "ninth",
+            "tenth",
+        ] {
             try await f.commit(name)
             pin = try await service.captureProjectForDispatch(project)
         }

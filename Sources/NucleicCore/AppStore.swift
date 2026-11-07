@@ -692,8 +692,18 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public typealias BackendFactory = @Sendable (Session) -> (any AgentBackend)?
 
     public private(set) var projects: [Project] = [] {
-        didSet { meshNamingGeneration &+= 1 }
+        didSet {
+            meshNamingGeneration &+= 1
+            hydrangeaWorktreeFactsGeneration.bump()
+        }
     }
+    /// Moves whenever anything `sessionWorktree(_:)` reads may have changed — the project list
+    /// (here), the session rows (`summaries`) and the live controllers (`controllers`) — so the
+    /// lane service can cache its per-tick worktree lookups and refresh them only on a change
+    /// (`HydrangeaConvergenceHostDelegate.sessionWorktreeGeneration`). Readable from any thread:
+    /// the lane service reads it without hopping to the main actor. Bumped from `didSet`s so a
+    /// mutation site cannot be missed; an over-bump costs one refresh, never a stale answer.
+    nonisolated let hydrangeaWorktreeFactsGeneration = HydrangeaWorktreeFactsGeneration()
     /// Bumped by every mutation of the state the sidebar's *cross-origin* fold reads to decide
     /// which local project a peer's chat belongs under, and what to label its host: the project
     /// list and its id/descriptor caches, the peer roster, the presence cards, the cloud mirror,
@@ -746,11 +756,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         }
         set {
             summariesGeneration &+= 1
+            hydrangeaWorktreeFactsGeneration.bump()
             withMutation(keyPath: \.summaries) { summariesStorage = newValue }
         }
         _modify {
             access(keyPath: \.summaries)
             summariesGeneration &+= 1
+            hydrangeaWorktreeFactsGeneration.bump()
             _$observationRegistrar.willSet(self, keyPath: \.summaries)
             defer { _$observationRegistrar.didSet(self, keyPath: \.summaries) }
             yield &summariesStorage
@@ -1628,7 +1640,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// passed to the backends.
     let runtimeHost: NucleicRuntimeHost
 
-    private var controllers: [SessionID: SessionController] = [:]
+    private var controllers: [SessionID: SessionController] = [:] {
+        // Every insert and removal (a session starting, ending, transferring, archiving): the
+        // session set `sessionWorktree(_:)` answers over (`hydrangeaWorktreeFactsGeneration`).
+        didSet { hydrangeaWorktreeFactsGeneration.bump() }
+    }
     /// Lightweight rows for every locally-owned persisted session in an active project. These are
     /// retained independently of controllers so list/sync/environment reconciliation never treats
     /// `controllers.keys` as the persisted-session roster. Event bodies remain in canonical JSONL.
@@ -22773,8 +22789,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lifecycleOwner = nil
             }
             _ = lap("quarantine")
-            await node.start()
+            await node.startDetachingServerCommitFollowUp()
             _ = lap("nodeStart")
+            // The detached start returns before the node's server-commit follow-up (the app's
+            // lease fold) has finished; what follows reads `syncHost`, so wait here, as its own
+            // lap.
+            await node.awaitServerCommitFollowUp()
+            _ = lap("followUp")
             await refreshHydrangeaSettings()
             await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
             _ = lap("settle")
@@ -22798,8 +22819,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 lifecycleOwner = nil
             }
             _ = lap("recompute")
-            await node.start()
+            await node.startDetachingServerCommitFollowUp()
             _ = lap("nodeStart")
+            // The detached start returns before the node's server-commit follow-up (the app's
+            // lease fold) has finished; everything below reads `syncHost`, so wait here, as its
+            // own lap.
+            await node.awaitServerCommitFollowUp()
+            _ = lap("followUp")
             // The one presence publication the pass deferred: capabilities and the quarantine
             // state it settled go out once the node can send them.
             await hydrangeaNode?.publishPresenceNow()
@@ -31037,7 +31063,14 @@ extension AppStore: SyncHostBridge {
 
     /// Pre-serving seed for node-owned scoring. Re-read the durable state-channel snapshots so a
     /// relaunch does not wait for peers to re-cast before dispatch can rank them.
-    func nodeRunnerPresenceSnapshot() async -> [String: RunnerPresence] {
+    ///
+    /// Static and nonisolated over the cast store the port captured at construction: the read is
+    /// the store actor's own, so it never hops to (and never queues behind) the main actor. The
+    /// 1033 soak's launch kept the main actor saturated for ~18 s with the node's start waiting on
+    /// this seed.
+    nonisolated static func nodeRunnerPresenceSnapshot(
+        castStore: (any CastPersisting)?
+    ) async -> [String: RunnerPresence] {
         guard let castStore else { return [:] }
         var result: [String: RunnerPresence] = [:]
         for tip in (try? await castStore.castTips()) ?? []
