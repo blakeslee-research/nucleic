@@ -126,11 +126,46 @@ public struct GitRunner: Sendable {
 
     public static let defaultTimeout: TimeInterval = 600
 
+    /// How many `run` / `runRedirected` children this process keeps alive at once. Each live child
+    /// holds ~3 descriptors (two pipes' parent ends plus the waiter's), so an unbounded fan-out —
+    /// the lanes' serve tick, project-content capture and the snapshotter's root observation all
+    /// start at launch — opened ~1,000 descriptors in the first producer pass. Callers beyond the
+    /// limit wait in arrival order; the wait is not part of their `timeout`.
+    ///
+    /// A call takes a slot only if it is short: an explicit `timeout` above
+    /// ``spawnSlotTimeoutCeiling`` (fetch/gc/pack-class work) or no deadline at all takes none, so
+    /// a long operation can never pin the gate against the quick probes. ``defaultTimeout`` is
+    /// the *unspecified* timeout, not a declaration of long work, so a call that left it alone is
+    /// still bounded. `runStreamingInput` (a pack stream paced by its producer) never takes one.
+    public static let maxConcurrentSpawns = 6
+
+    /// Explicit timeouts above this (other than ``defaultTimeout``) declare long work and bypass
+    /// the spawn gate.
+    public static let spawnSlotTimeoutCeiling: TimeInterval = 120
+
+    static let spawnGate = GitSpawnGate(limit: maxConcurrentSpawns)
+
+    /// Whether a call with this `timeout` is bounded by ``spawnGate``.
+    static func takesSpawnSlot(timeout: TimeInterval) -> Bool {
+        guard timeout > 0 else { return false }
+        return timeout <= spawnSlotTimeoutCeiling || timeout == defaultTimeout
+    }
+
+    /// Waits for a slot when `timeout` calls for one; the returned gate is the one to `release()`
+    /// when the child has been reaped and its pipes drained, nil when no slot was taken.
+    private static func acquireSpawnSlot(timeout: TimeInterval) async throws -> GitSpawnGate? {
+        guard takesSpawnSlot(timeout: timeout) else { return nil }
+        try await spawnGate.acquire()
+        return spawnGate
+    }
+
     @discardableResult
     public func run(
         _ args: [String], in cwd: String, env: [String: String] = [:],
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
+        let slot = try await Self.acquireSpawnSlot(timeout: timeout)
+        defer { slot?.release() }
         let process = Process()
         try pointAtExecutable(process, args: args, cwd: cwd, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
@@ -228,6 +263,8 @@ public struct GitRunner: Sendable {
         stdinFile: URL? = nil, stdoutFile: URL? = nil,
         timeout: TimeInterval = GitRunner.defaultTimeout
     ) async throws -> GitCommandResult {
+        let slot = try await Self.acquireSpawnSlot(timeout: timeout)
+        defer { slot?.release() }
         let process = Process()
         try pointAtExecutable(process, args: args, cwd: cwd, env: env)
         process.currentDirectoryURL = URL(fileURLWithPath: cwd)
@@ -1506,5 +1543,101 @@ private final class TerminationSignal: @unchecked Sendable {
                 lock.unlock()
             }
         }
+    }
+}
+
+/// A FIFO, cancellation-aware counting semaphore: at most `limit` holders at once, waiters served
+/// in arrival order. A freed slot is handed straight to the head waiter rather than returned to
+/// the pool, so a newcomer can never overtake a queued caller. A cancelled waiter leaves the
+/// queue and throws `CancellationError` without ever holding a slot.
+final class GitSpawnGate: @unchecked Sendable {
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let lock = NSLock()
+    private let limit: Int
+    private var available: Int
+    private var waiters: [Waiter] = []
+    private var nextID: UInt64 = 0
+
+    init(limit: Int) {
+        precondition(limit > 0, "a spawn gate needs at least one slot")
+        self.limit = limit
+        self.available = limit
+    }
+
+    /// Holders right now (for tests and diagnostics).
+    var inUse: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return limit - available
+    }
+
+    var waiting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return waiters.count
+    }
+
+    /// Split out of `acquire()` because `NSLock` is unavailable from an async body.
+    private func takeFastPath() -> (took: Bool, id: UInt64) {
+        lock.lock()
+        defer { lock.unlock() }
+        nextID += 1
+        guard available > 0, waiters.isEmpty else { return (false, nextID) }
+        available -= 1
+        return (true, nextID)
+    }
+
+    func acquire() async throws {
+        let (took, id) = takeFastPath()
+        if took { return }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                // Cancellation is flagged before its handler runs, and the handler takes this lock:
+                // either we see the flag here, or the handler sees the waiter we append below.
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if available > 0, waiters.isEmpty {  // a release landed while we were suspending
+                    available -= 1
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(Waiter(id: id, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            lock.lock()
+            let index = waiters.firstIndex { $0.id == id }
+            let waiter = index.map { waiters.remove(at: $0) }
+            lock.unlock()
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        lock.lock()
+        if waiters.isEmpty {
+            available = min(available + 1, limit)
+            lock.unlock()
+            return
+        }
+        let next = waiters.removeFirst()
+        lock.unlock()
+        next.continuation.resume()
+    }
+
+    /// Runs `body` holding a slot, releasing it however `body` leaves.
+    func withSlot<T>(_ body: () async throws -> T) async throws -> T {
+        try await acquire()
+        defer { release() }
+        return try await body()
     }
 }

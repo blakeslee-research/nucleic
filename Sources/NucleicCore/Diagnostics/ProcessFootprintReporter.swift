@@ -28,12 +28,18 @@ public struct ProcessFootprintSample: Sendable, Equatable {
     public var externalBytes: UInt64?
     public var reusableBytes: UInt64?
     public var compressedBytes: UInt64?
+    /// `FileDescriptorLimit.DescriptorBreakdown.summary`, taken only when ``openDescriptors`` is
+    /// at or above ``SystemProcessFootprintSampler/descriptorBreakdownThreshold``. Nil below it
+    /// and where the platform has no listing; the line then carries no breakdown.
+    public var descriptorBreakdown: String?
 
     public init(
         footprintBytes: UInt64? = nil, residentBytes: UInt64? = nil, threadCount: Int? = nil,
         openDescriptors: Int? = nil, physFootprintBytes: UInt64? = nil, internalBytes: UInt64? = nil,
-        externalBytes: UInt64? = nil, reusableBytes: UInt64? = nil, compressedBytes: UInt64? = nil
+        externalBytes: UInt64? = nil, reusableBytes: UInt64? = nil, compressedBytes: UInt64? = nil,
+        descriptorBreakdown: String? = nil
     ) {
+        self.descriptorBreakdown = descriptorBreakdown
         self.footprintBytes = footprintBytes
         self.residentBytes = residentBytes
         self.threadCount = threadCount
@@ -128,7 +134,9 @@ public enum ProcessFootprintLineFormat {
             + "queuedBytes=\(highWater.queuedBytes) outboxBytes=\(highWater.laneOutboxBytes) "
             + "connBacklogBytes=\(highWater.connectionBacklogBytes) "
             + "transportBufferedBytes=\(highWater.transportBufferedBytes)"
-        return "process footprint: \(process) | \(queueFields) | \(split) | highWater \(marks)"
+        // Last, and only above the sampler's threshold, so every earlier field keeps its place.
+        let breakdown = sample.descriptorBreakdown.map { " | fdBreakdown \($0)" } ?? ""
+        return "process footprint: \(process) | \(queueFields) | \(split) | highWater \(marks)\(breakdown)"
     }
 
     /// The line logged when the footprint beats the last logged peak by a threshold. Sizes are
@@ -160,8 +168,17 @@ public struct SystemProcessFootprintSampler: ProcessFootprintSampling {
         var result = Self.memory()
         result.threadCount = Self.threadCount()
         result.openDescriptors = FileDescriptorLimit.openDescriptorCount()
+        // Once per minute line, and only when the count is worth explaining: canary 1032 saw 1,145
+        // descriptors one minute after launch and nothing said what held them.
+        if let open = result.openDescriptors, open >= Self.descriptorBreakdownThreshold {
+            result.descriptorBreakdown = FileDescriptorLimit.descriptorBreakdown()?.summary
+        }
         return result
     }
+
+    /// The open-descriptor count from which a minute line carries a breakdown by kind. The
+    /// canary's quiet figure is 80 to 200 and its busy one near 480.
+    public static let descriptorBreakdownThreshold = 600
 
     /// One `task_info` call (Darwin) or one `/proc/self/statm` read: cheap enough for every second.
     public func memorySample() -> ProcessFootprintSample { Self.memory() }
@@ -255,6 +272,8 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     private var highWater = ProcessFootprintHighWater()
     /// The footprint of the last `footprint peak:` line (0 before the first).
     private var loggedPeakBytes: UInt64 = 0
+    /// The queue totals of the last minute sample; nil until one has seen a running node.
+    private var latestQueues: HydrangeaQueueDiagnostics?
 
     /// - Parameters:
     ///   - sampler: the process reads; the system one by default.
@@ -314,6 +333,17 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     /// The marks reached so far. Read by tests.
     var currentHighWater: ProcessFootprintHighWater { lock.withLock { highWater } }
 
+    /// Whether the mesh is idle as of the last minute sample: nothing queued in the lane outboxes
+    /// and no write backlog on any connection. True while no node has reported (nothing mesh-side
+    /// can be burning CPU then). The CPU reporter's low tier reads this to tell a quiet process
+    /// that burns CPU from one that is busy serving the mesh.
+    public var meshIsIdle: Bool {
+        lock.withLock {
+            guard let latestQueues else { return true }
+            return latestQueues.laneOutboxPendingBytes == 0 && latestQueues.connectionBacklogBytes == 0
+        }
+    }
+
     /// Takes one sample, folds it into the high-water marks, logs the line, and returns it.
     /// Internal so tests drive it with a fake sampler instead of a timer.
     @discardableResult
@@ -321,6 +351,7 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
         let sample = sampler.sample()
         let line = lock.withLock { () -> String in
             highWater.absorb(sample, queues, activeTasks: activeTasks.summary)
+            latestQueues = queues
             return ProcessFootprintLineFormat.render(
                 sample: sample, queues: queues, highWater: highWater)
         }

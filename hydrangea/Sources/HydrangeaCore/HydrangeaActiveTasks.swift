@@ -67,6 +67,26 @@ public final class HydrangeaActiveTasks: @unchecked Sendable {
         return try await body()
     }
 
+    /// Whether any active task's name starts with one of `prefixes`.
+    public func hasActive(prefixes: [String]) -> Bool {
+        lock.withLock {
+            entries.values.contains { name in prefixes.contains { name.hasPrefix($0) } }
+        }
+    }
+
+    /// The launch-window work whose disk and CPU a background walk must not compete with: the
+    /// durability install and pass (and its GC), node start, transcript fetches, lane seeds and
+    /// captures, and the transcript sidecar rebuilds. A walk's own `usage-walk` is not among them.
+    public static let launchWindowPrefixes = [
+        "durability-install", "node-start", "durability-pass", "durability-gc", "gc project=",
+        "transcript-fetch", "lane-seed", "lane-git-seed", "lane-capture", "settled-backfill",
+        "render-index", "sidebar-index",
+    ]
+
+    /// Whether none of the ``launchWindowPrefixes`` tasks is running: the quiet the deferred usage
+    /// re-measure waits for (canary 1032).
+    public var isLaunchWindowQuiet: Bool { !hasActive(prefixes: Self.launchWindowPrefixes) }
+
     /// Every active task's name, oldest first.
     public var names: [String] {
         lock.withLock { entries.keys.sorted().compactMap { entries[$0] } }

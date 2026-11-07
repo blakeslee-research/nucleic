@@ -129,7 +129,8 @@ public actor PeerClient {
         /// Mac offers its Apple Foundation Models to a runner peer's mesh AFM queue. Nil (the
         /// default) never advertises.
         public var intelligenceProfile: IntelligenceWorkerProfile?
-        /// Reconnect backoff cap. Attempts grow 1.5 s per consecutive failure up to this.
+        /// Reconnect backoff ceiling. The wait doubles per consecutive failed cycle from 1.5 s, with
+        /// ±20% jitter, up to this (`PeerRedialDamping`).
         public var maxReconnectDelay: Duration
         /// How long a peer with no known addresses waits before re-checking the store.
         public var idleRecheckDelay: Duration
@@ -861,7 +862,7 @@ public actor PeerClient {
     /// `consume` and lets `manage` rebuild its candidate list — Relay first when available, then
     /// direct fallbacks if that baseline cannot be opened.
     public func networkPathChanged() async {
-        resetRedialBackoff()
+        resetRedialBackoff(force: false)
         for (deviceID, client) in liveClients {
             switch presence[deviceID]?.transport {
             // A direct (hole-punched) path is interface-pinned like LAN/relay; dropping it
@@ -879,7 +880,7 @@ public actor PeerClient {
     /// runs the normal hello bootstrap; surviving tailnet sessions explicitly pull authoritative
     /// snapshots and send fresh cast cursors so the peer replays every retained gap.
     public func refreshAfterWake(reconnectStaleTransports: Bool = true) async {
-        resetRedialBackoff()
+        resetRedialBackoff(force: true)
         if reconnectStaleTransports { await networkPathChanged() }
         let clients = liveClients
         for (deviceID, client) in clients {
@@ -1928,6 +1929,12 @@ public actor PeerClient {
     /// When each peer's current outbound session got its welcome; the redial loop reads it once the
     /// session ends to tell a short session from a stable one (`PeerRedialDamping`).
     private var sessionReadyAt: [String: ContinuousClock.Instant] = [:]
+    /// The endpoint that most recently produced a welcome for each peer: first in every budgeted
+    /// cycle after a failure (`PeerRedialDamping.budgeted`).
+    private var welcomedEndpoint: [String: PeerEndpoint] = [:]
+    /// Where each peer's rotation through its LAN addresses resumes, so a down peer's stale
+    /// addresses are all tried across cycles instead of the same few every time.
+    private var endpointCursor: [String: Int] = [:]
     private var dialLog: @Sendable (String) -> Void = { message in
         peerDialLogger.notice("\(message, privacy: .public)")
     }
@@ -2007,6 +2014,13 @@ public actor PeerClient {
         // When the last live session ended, while its rows are still being held for the redial.
         var heldSince: ContinuousClock.Instant?
         while running, !Task.isCancelled {
+            // A reset that landed during the last sleep: this cycle is a fresh start (whole
+            // candidate list), not a budgeted retry.
+            if redialResetEpoch != seenResetEpoch {
+                seenResetEpoch = redialResetEpoch
+                consecutiveFailures = 0
+                damping = false
+            }
             guard let record = await store.device(deviceID),
                   record.kind.canOwnSessions
             else { return }
@@ -2050,6 +2064,18 @@ public actor PeerClient {
                 endpoints.removeAll { $0 == promoted }
                 endpoints.insert(promoted, at: 0)
                 skipLANOptimization.insert(deviceID)
+            }
+            // After a failed cycle a down peer costs a bounded slice of its candidates per cycle,
+            // not every stale address in series (canary 1032: 13 dead LAN addresses at 4 s each
+            // made a 62 s cycle and 17 counted attempts). `lanEndpoints` above stays whole, since
+            // the relay session's LAN optimization probes those on its own.
+            if consecutiveFailures > 0 {
+                let budgeted = PeerRedialDamping.budgeted(
+                    endpoints, welcomed: welcomedEndpoint[deviceID],
+                    cursor: endpointCursor[deviceID] ?? 0,
+                    budget: PeerRedialDamping.budget(afterFailedCycles: consecutiveFailures))
+                endpoints = budgeted.endpoints
+                endpointCursor[deviceID] = budgeted.cursor
             }
             guard !endpoints.isEmpty else {
                 let failure = noteDialFailure(deviceID: deviceID, endpoint: nil, reason: .noAddress)
@@ -2103,6 +2129,7 @@ public actor PeerClient {
                         lanEndpoints: endpoint.transport == .relay ? lanEndpoints : [])
                     {
                         sawSession = true
+                        welcomedEndpoint[deviceID] = endpoint
                         break dialLoop  // session lived and died; restart the candidate list fresh
                     }
                     guard await client.shouldRetryAtLegacyVersion() else {
@@ -2156,7 +2183,8 @@ public actor PeerClient {
             consecutiveFailures = PeerRedialDamping.consecutiveFailures(
                 after: consecutiveFailures, sessionLived: sessionLived)
             let delay = PeerRedialDamping.delay(
-                consecutiveFailures: consecutiveFailures, cap: config.maxReconnectDelay)
+                consecutiveFailures: consecutiveFailures, cap: config.maxReconnectDelay,
+                jitter: redialJitterSource())
             if PeerRedialDamping.isShortSession(sessionLived), !damping, let sessionLived {
                 damping = true
                 dialLog(
@@ -2191,15 +2219,33 @@ public actor PeerClient {
     }
 
     /// Bumped by `networkPathChanged` and `refreshAfterWake`: every redial loop's failure count
-    /// starts over and its backoff sleep ends at once.
+    /// starts over and its backoff sleep ends at once. Nothing else zeroes a count but a session
+    /// that lived (`PeerRedialDamping.consecutiveFailures`).
     private var redialResetEpoch = 0
     /// The backoff sleep each redial loop is in, cancelled by a reset.
     private var redialSleepers: [String: Task<Void, Never>] = [:]
+    /// When a reset last took effect; a path change inside `PeerRedialDamping.pathResetFloor` of it
+    /// is ignored, so a flapping interface cannot hold every loop at its first, shortest delay.
+    private var lastRedialReset: ContinuousClock.Instant?
+    /// Uniform in [0, 1): the jitter source for the redial delay. Tests pin it.
+    private var redialJitterSource: @Sendable () -> Double = { Double.random(in: 0..<1) }
 
     /// The peers whose redial loop is in its backoff sleep. Read by tests.
     var redialBackoffSleeping: [String] { redialSleepers.keys.sorted() }
 
-    private func resetRedialBackoff() {
+    /// Pins the redial delay's jitter (tests); production draws it at random.
+    func setRedialJitterSource(_ source: @escaping @Sendable () -> Double) {
+        redialJitterSource = source
+    }
+
+    /// `force` is a wake; a network path change is `force: false` and is dropped when a reset took
+    /// effect less than `PeerRedialDamping.pathResetFloor` ago.
+    private func resetRedialBackoff(force: Bool) {
+        let now = ContinuousClock.now
+        if !force, let last = lastRedialReset, now - last < PeerRedialDamping.pathResetFloor {
+            return
+        }
+        lastRedialReset = now
         redialResetEpoch += 1
         for sleeper in redialSleepers.values { sleeper.cancel() }
         redialSleepers.removeAll()
@@ -3203,11 +3249,35 @@ struct HydrangeaHeadsAssembly {
 /// The redial loop's backoff counter. A session that ends within `stableSessionThreshold` of its
 /// welcome counts as a failure, not a success: a host that closes every connection seconds in
 /// (build 1025: a reply over the frame cap reset each link 1-6 s after the welcome) otherwise
-/// reset the counter on every cycle and was redialed every 1.5 s forever. The delay stays linear
-/// (1.5 s per failure) under `Config.maxReconnectDelay`.
+/// reset the counter on every cycle and was redialed every 1.5 s forever.
+///
+/// The delay doubles per consecutive failed cycle from 1.5 s (1.5, 3, 6, 12, 24, then the
+/// `Config.maxReconnectDelay` ceiling, 30 s by default) with ±20% jitter, and only a session that
+/// lived resets the count (a wake always does; a network path change does unless one took effect
+/// in the last `pathResetFloor`). Canary 1032 showed the delay was not what cost an unreachable
+/// peer its 70 attempts in 271 s: a "cycle" dialed every candidate in series (13 stale LAN
+/// addresses at 4 s each plus the relay) and each endpoint counts as an attempt, while the
+/// delay between cycles sat at 1.5 s because the count kept being zeroed. After a failed cycle
+/// `budgeted` now bounds a cycle to `cycleEndpointBudget` candidates.
 enum PeerRedialDamping {
     static let stableSessionThreshold: Duration = .seconds(30)
     static let delayStep: Double = 1.5
+    /// Half-width of the delay's jitter band, as a fraction of the delay.
+    static let jitterFraction: Double = 0.2
+    /// A path change this soon after a reset that took effect is ignored.
+    static let pathResetFloor: Duration = .seconds(30)
+    /// The most candidates one redial cycle dials after a failed cycle.
+    static let cycleEndpointBudget = 6
+    /// From this many consecutive failed cycles the peer is plainly down, not blipping: a cycle
+    /// dials only `deepEndpointBudget` candidates (the welcomed endpoint, the relay or tailnet, one
+    /// LAN address), which still reaches a returning peer on its next cycle (at most the delay
+    /// ceiling away).
+    static let deepBackoffFailures = 4
+    static let deepEndpointBudget = 3
+
+    static func budget(afterFailedCycles failures: Int) -> Int {
+        failures >= deepBackoffFailures ? deepEndpointBudget : cycleEndpointBudget
+    }
 
     /// The counter after one pass of the loop. `sessionLived` is how long the session lasted
     /// after its welcome; nil when the pass produced no session at all.
@@ -3216,8 +3286,48 @@ enum PeerRedialDamping {
         return 0
     }
 
-    static func delay(consecutiveFailures: Int, cap: Duration) -> Duration {
-        min(Duration.seconds(Double(max(consecutiveFailures, 1)) * delayStep), cap)
+    /// The wait after `consecutiveFailures` failed cycles. `jitter` is uniform in [0, 1) (0.5 is no
+    /// jitter); the ceiling applies after it, so the longest wait is exactly `cap`.
+    static func delay(consecutiveFailures: Int, cap: Duration, jitter: Double = 0.5) -> Duration {
+        let doublings = min(max(consecutiveFailures, 1) - 1, 16)
+        let factor = 1 + (min(max(jitter, 0), 1) * 2 - 1) * jitterFraction
+        return min(Duration.seconds(delayStep * Double(1 << doublings) * factor), cap)
+    }
+
+    /// The candidates one cycle dials after a failed cycle. Up to `budget`: the endpoint that last
+    /// produced a welcome first, then up to half the budget (at least two) of non-LAN candidates
+    /// (tailnet, relay, DNS-SD) in their planned order, then a window of the plain LAN addresses
+    /// starting at `cursor` (returned advanced), so every stale address is still reached across
+    /// cycles. The planned order of what is selected is kept. A list within the budget comes
+    /// back whole.
+    static func budgeted(
+        _ endpoints: [PeerEndpoint], welcomed: PeerEndpoint?, cursor: Int,
+        budget: Int = cycleEndpointBudget
+    ) -> (endpoints: [PeerEndpoint], cursor: Int) {
+        guard endpoints.count > budget else { return (endpoints, cursor) }
+        func isPlainLAN(_ endpoint: PeerEndpoint) -> Bool {
+            if case .lan = endpoint { return true }
+            return false
+        }
+        let first = welcomed.flatMap { endpoints.contains($0) ? $0 : nil }
+        let rest = endpoints.filter { $0 != first }
+        let lan = rest.filter(isPlainLAN)
+        // Half the budget (at least two) goes to non-LAN candidates, but one slot always stays for
+        // the LAN rotation, so a peer whose every remembered address went stale is still reached.
+        let fixedLimit = max(0, min(
+            max(2, budget / 2), budget - (first == nil ? 0 : 1) - (lan.isEmpty ? 0 : 1)))
+        let fixed = Array(rest.filter { !isPlainLAN($0) }.prefix(fixedLimit))
+        let slots = budget - (first == nil ? 0 : 1) - fixed.count
+        var window: [PeerEndpoint] = []
+        var next = cursor
+        if !lan.isEmpty, slots > 0 {
+            let start = ((cursor % lan.count) + lan.count) % lan.count
+            let take = min(slots, lan.count)
+            window = (0..<take).map { lan[(start + $0) % lan.count] }
+            next = (start + take) % lan.count
+        }
+        let chosen = rest.filter { fixed.contains($0) || window.contains($0) }
+        return ((first.map { [$0] } ?? []) + chosen, next)
     }
 
     /// Whether this pass ended a session too short to count (the case worth one log line).

@@ -102,6 +102,14 @@ public actor HydrangeaShardStore {
     /// drops the project's entry (see ``accounted(_:body:)``), because the migration also reads
     /// manifests. Without it, every diagnostic poll re-decoded and re-migrated both files.
     private var strictHeadsMemo: [UUID: StrictHeadsMemo] = [:]
+    /// Per project, bumped by every removal of a file this actor makes under it (GC, quarantine,
+    /// eviction, whole-directory drops) and by an eviction's prepare. Additions never bump it.
+    /// `HydrangeaValidatedClosureMemo` stamps what it proved with this, so nothing a removal could
+    /// have falsified is served afterwards (``contentRemovalGeneration(projectUUID:)``).
+    private var contentRemovalGenerations: [UUID: UInt64] = [:]
+    /// Manifests ``manifest(id:projectUUID:)`` actually read and decrypted. Test observability for
+    /// the closure memo; never consulted by production logic.
+    private(set) var manifestDecodeCount = 0
     /// Strict head loads that actually read and decoded `heads.json`. Test observability for
     /// the memo; never consulted by production logic.
     private(set) var strictHeadsDecodeCount = 0
@@ -256,7 +264,23 @@ public actor HydrangeaShardStore {
         guard let key = keyProvider(projectUUID) else {
             throw HydrangeaStoreError.keyMissing(projectUUID)
         }
+        manifestDecodeCount += 1
         return try HydrangeaManifest.open(blob, with: HydrangeaCrypto(projectKey: key))
+    }
+
+    /// The project's removal generation (see ``contentRemovalGenerations``), or nil while an
+    /// eviction is pending — when every manifest read answers nil and nothing may be vouched for.
+    public func contentRemovalGeneration(projectUUID: UUID) -> UInt64? {
+        guard pendingEvictions[projectUUID] == nil else { return nil }
+        return contentRemovalGenerations[projectUUID, default: 0]
+    }
+
+    private func noteContentRemoved(_ project: UUID) {
+        contentRemovalGenerations[project, default: 0] &+= 1
+    }
+
+    private func noteContentRemoved(at url: URL) {
+        if let location = usageLocation(of: url) { noteContentRemoved(location.project) }
     }
 
     /// Shard IDs referenced by `manifest` that this store does not hold — what a mirror
@@ -1034,6 +1058,11 @@ public actor HydrangeaShardStore {
             stats.elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
             manifestGraphCache.lastPass[project] = stats
             stats.emit()
+            if report.shardFilesRemoved + report.manifestFilesRemoved
+                + report.quarantineFilesRemoved > 0
+            {
+                persistUsageAfterRemoval(project)
+            }
             HydrangeaActiveTasks.shared.end(gcTask)
             // A pass that listed or decoded manifests leaves freed heap worth handing back,
             // whatever its outcome. The pass that frees the most is the first after launch: it
@@ -2080,6 +2109,7 @@ public actor HydrangeaShardStore {
                 backfilledAt: nil))
             try persistEvictionHistory(history)
             pendingEvictions[project] = token
+            noteContentRemoved(project)
             do {
                 try accountedWriteHeads(savedHeadsData, to: evictingHeadsURL(project))
                 try persistHeads([:], projectUUID: project)
@@ -2420,7 +2450,12 @@ public actor HydrangeaShardStore {
         {
             return account
         }
-        if usageAccounts[project] == nil, let restored = restoreUsageAccount(project) {
+        // A store that holds nothing of the project (the trace root's, asked about every project
+        // the main store collects) has no account to restore: the attempt is neither spent nor
+        // logged, so a `not restored` line only ever names a store that holds the project.
+        if usageAccounts[project] == nil, (try? projectDirectoryExists(project)) != false,
+           let restored = restoreUsageAccount(project)
+        {
             return restored
         }
         if let failure = usageMeasurementFailures[project],
@@ -2513,6 +2548,12 @@ public actor HydrangeaShardStore {
         // The enumerator reports a failure through its handler and then stops; the walk rethrows
         // it, as `contentsOfDirectory` threw before.
         private final class EnumerationFailure: @unchecked Sendable { var error: Error? }
+
+        /// The directory enumerators — each holding a descriptor — this walk holds open now, and the
+        /// most it has held at once. It lists one directory at a time, so the peak is never above
+        /// 1, however many directories there are. Test seam; nothing in production reads it.
+        private(set) var openHandles = 0
+        private(set) var peakOpenHandles = 0
 
         let project: UUID
         private(set) var account: HydrangeaUsageAccount
@@ -2623,14 +2664,25 @@ public actor HydrangeaShardStore {
                 else { return }
             }
             let failure = EnumerationFailure()
-            guard let enumerator = FileManager.default.enumerator(
-                at: directory, includingPropertiesForKeys: keys,
-                options: [.skipsSubdirectoryDescendants],
-                errorHandler: { _, error in
-                    failure.error = error
-                    return false
-                })
+            // Foundation hands the enumerator back autoreleased, and it holds the directory's
+            // descriptor until it is freed. Created inside its own pool, the pool lets go at once
+            // and this scope's reference is the only one: the descriptor closes when the directory
+            // is done, not when some enclosing pool drains — a launch walk that never leaves one
+            // job (515 directories a project) would otherwise hold them all open.
+            let opened: FileManager.DirectoryEnumerator? = HydrangeaShardStore.autoreleasing {
+                FileManager.default.enumerator(
+                    at: directory, includingPropertiesForKeys: keys,
+                    options: [.skipsSubdirectoryDescendants],
+                    errorHandler: { _, error in
+                        failure.error = error
+                        return false
+                    })
+            }
+            guard let enumerator = opened
             else { throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)") }
+            openHandles += 1
+            peakOpenHandles = max(peakOpenHandles, openHandles)
+            defer { openHandles -= 1 }
             let keySet = Set(keys)
             var subdirectories: [(url: URL, position: Position)] = []
             func visit(_ entry: URL) throws {
@@ -2765,6 +2817,7 @@ public actor HydrangeaShardStore {
         usageAccounts[project] = nil
         usageMeasurementFailures[project] = nil
         strictHeadsMemo[project] = nil
+        noteContentRemoved(project)
         invalidatePersistedUsage(project)
     }
 
@@ -2829,6 +2882,15 @@ public actor HydrangeaShardStore {
         guard usageRestoreAttempted.insert(project).inserted else { return nil }
         func decline(_ reason: String) -> HydrangeaUsageAccount? {
             noteUsageAccount(project, Self.usageAccountNotRestoredLine(project: project, reason: reason))
+            return nil
+        }
+        // Nothing to restore for a project this store holds no directory of. Recorded for the
+        // tests, not logged: on 1032 the trace root's first query of each project, right after
+        // the main store's GC pass, logged `not restored reason=missing` and read as the main
+        // account lost to the pass.
+        if (try? projectDirectoryExists(project)) == false {
+            usageRestoreOutcomes[project] = Self.usageAccountNotRestoredLine(
+                project: project, reason: "no project directory")
             return nil
         }
         let data: Data
@@ -2995,6 +3057,20 @@ public actor HydrangeaShardStore {
         for project in projects { persistUsageAccount(project) }
     }
 
+    /// Writes the project's account now, if it has moved since it was last written. A GC pass
+    /// calls it when it removed files: the fingerprint reads directory modification times and
+    /// top-level entry counts, and files removed from inside a fan-out directory change neither,
+    /// so a file written before the pass would still match the directories afterwards and be
+    /// restored — by the next launch, or by a second store over the same root — as the figures
+    /// the pass just freed. Waiting for the debounce leaves that window open for as long as it
+    /// lasts; the pass is infrequent and writes one small file per project it changed.
+    func persistUsageAfterRemoval(_ project: UUID) {
+        guard usageDirtyProjects.contains(project),
+              usageAccounts[project]?.restoredUnverified == false
+        else { return }
+        persistUsageAccount(project)
+    }
+
     private func markUsageDirty(_ project: UUID) {
         let now = ContinuousClock.now
         usageDirtyProjects.insert(project)
@@ -3069,17 +3145,74 @@ public actor HydrangeaShardStore {
         return min(usageVerificationBackoffBase * (1 << doublings), Self.usageVerificationBackoffCap)
     }
 
+    /// The most one scheduled pass waits, in total, for the launch window to go quiet (see
+    /// ``waitForUsageQuiet()``). A pass that has waited this long walks regardless, so a transcript
+    /// fetch that never ends cannot keep a restored account unverified for good.
+    static let defaultUsageVerificationQuietCap: Duration = .seconds(120)
+    /// ``defaultUsageVerificationQuietCap``, replaced only by a test.
+    var usageVerificationQuietCap: Duration = HydrangeaShardStore.defaultUsageVerificationQuietCap
+
+    /// Whether the launch window is quiet, as the scheduled pass asks it: no durability install or
+    /// pass, node start, transcript fetch, lane seed or sidecar rebuild is running. The default
+    /// reads ``HydrangeaActiveTasks``; a test replaces it.
+    var usageVerificationQuietGate: @Sendable () -> Bool = {
+        HydrangeaActiveTasks.shared.isLaunchWindowQuiet
+    }
+    /// How often a pass that is waiting for the quiet looks again.
+    var usageVerificationQuietPoll: Duration = .seconds(1)
+    /// Set while a scheduled pass runs: only it waits for the quiet. The periodic walk and the
+    /// explicit measure (``measureUsage(_:now:)``) never do, and neither does a direct call of
+    /// ``verifyRestoredUsage()``.
+    private var usageVerificationGated = false
+    /// What the running scheduled pass has waited so far, against ``usageVerificationQuietCap``.
+    private var usageQuietWaited: Duration = .zero
+
+    /// The most directory enumerators any one deferred walk held open at once. Test observability.
+    private(set) var usageWalkOpenHandlePeak = 0
+
+    func setUsageVerificationQuietGate(_ gate: @escaping @Sendable () -> Bool) {
+        usageVerificationQuietGate = gate
+    }
+
+    func setUsageVerificationQuietPoll(_ poll: Duration) { usageVerificationQuietPoll = poll }
+
+    func setUsageVerificationQuietCap(_ cap: Duration) { usageVerificationQuietCap = cap }
+
+    /// Holds a scheduled pass back until the launch window is quiet, or until it has waited
+    /// ``usageVerificationQuietCap`` in all. The walk is the one launch job nothing waits on, and
+    /// the soak showed it at a third of the periodic walk's pace — 85 s against 28 s for the same
+    /// 540k files — and, overlapping the durability pass and a transcript fetch, a 46 s walk of a
+    /// project that takes 8 s (canary 1032). Called before each project and between directories,
+    /// so a heavy task that starts mid-walk pauses it too.
+    private func waitForUsageQuiet() async {
+        guard usageVerificationGated else { return }
+        while usageQuietWaited < usageVerificationQuietCap, !usageVerificationQuietGate() {
+            let poll = usageVerificationQuietPoll
+            do { try await Task.sleep(for: poll) } catch {
+                usageQuietWaited = usageVerificationQuietCap
+                return
+            }
+            usageQuietWaited += poll
+        }
+    }
+
     private func scheduleUsageVerification() {
         guard usageVerificationTask == nil else { return }
         let delay = usageVerificationWait()
-        usageVerificationTask = Task(priority: .utility) { [weak self] in
+        // Default priority, not `.utility`: the walk is stat-bound, and at utility QoS it ran at a
+        // third of the pace of the same walk made synchronously (canary 1032). It already yields
+        // the store actor between directories, and waits for the launch window to go quiet.
+        usageVerificationTask = Task(priority: .medium) { [weak self] in
             if delay > .zero { try? await Task.sleep(for: delay) }
             await self?.runScheduledUsageVerification()
         }
     }
 
     private func runScheduledUsageVerification() async {
+        usageVerificationGated = true
+        usageQuietWaited = .zero
         await verifyRestoredUsage()
+        usageVerificationGated = false
         usageVerificationTask = nil
         await notifyUsageVerification()
         if projectsAwaitingStrictUsage().isEmpty {
@@ -3138,6 +3271,7 @@ public actor HydrangeaShardStore {
     ///   out of the restored state.
     func verifyRestoredUsage(project: UUID) async -> Bool {
         for _ in 0..<Self.usageVerificationAttempts {
+            await waitForUsageQuiet()
             guard let restored = usageAccounts[project], restored.restoredUnverified,
                   usageWalks[project] == nil
             else { return false }
@@ -3163,6 +3297,7 @@ public actor HydrangeaShardStore {
             do {
                 while try walk.step() {
                     await Task.yield()
+                    await waitForUsageQuiet()
                     await stepHook?(project, walk.lastListedKey)
                 }
             } catch {
@@ -3170,6 +3305,7 @@ public actor HydrangeaShardStore {
             }
             walk.end()
             usageWalks[project] = nil
+            usageWalkOpenHandlePeak = max(usageWalkOpenHandlePeak, walk.peakOpenHandles)
             guard !walk.invalidated, usageAccounts[project]?.restoredUnverified == true else {
                 continue
             }
@@ -3272,6 +3408,7 @@ public actor HydrangeaShardStore {
     }
 
     private func accountedRemove(_ url: URL) throws {
+        defer { noteContentRemoved(at: url) }
         try accounted(url) { try removeItem(url) }
     }
 
@@ -3381,6 +3518,7 @@ public actor HydrangeaShardStore {
         let qDir = dir.appendingPathComponent("quarantine", isDirectory: true)
         try? FileManager.default.createDirectory(at: qDir, withIntermediateDirectories: true)
         let dst = qDir.appendingPathComponent(url.lastPathComponent)
+        noteContentRemoved(at: url)
         accounted(url, dst) {
             try? FileManager.default.removeItem(at: dst)
             try? FileManager.default.moveItem(at: url, to: dst)

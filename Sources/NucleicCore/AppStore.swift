@@ -22706,6 +22706,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 finishProjectKeyLifecycleTransaction(lifecycleOwner)
             }
         }
+        // Canary 1032 put `durability-install` at +6 s and `node-start` at +29 s with nothing
+        // between them in the log. One line says where the launch went, whichever way this returns.
+        let phaseClock = ContinuousClock()
+        var phaseMark = phaseClock.now
+        var phases: [String] = []
+        func lap(_ name: String) -> Int {
+            let now = phaseClock.now
+            let parts = phaseMark.duration(to: now).components
+            let milliseconds = Int(parts.seconds) * 1_000
+                + Int(parts.attoseconds / 1_000_000_000_000_000)
+            phaseMark = now
+            phases.append("\(name)=\(milliseconds) ms")
+            return milliseconds
+        }
+        defer {
+            logMeshLifecycle(.notice,
+                "startSyncServer phases: \(phases.joined(separator: " ")) "
+                + "sinceLaunch=\(LaunchClock.shared.milliseconds()) ms")
+        }
         await node.stop()
         syncHost = nil
         syncPairedStore = nil
@@ -22721,6 +22740,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             return
         }
         let dependencies = await node.serverDependencies
+        _ = lap("prepare")
         do {
             let identity = try await dependencies.identityLoader.load()
             dependencies.ownerDeviceIDProvider.install(identity.hostID)
@@ -22733,6 +22753,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 root: (await node.configuration).durabilityStoreRoot,
                 escrow: dependencies.durabilityEscrow,
                 ownerDeviceID: dependencies.ownerDeviceIDProvider)
+            let installMilliseconds = lap("install")
+            LaunchClock.notice(category: "durability", "install done in \(installMilliseconds) ms")
         } catch {
             lastError = "Hydrangea latched durability startup failed: \(error)"
             noteSyncServerBailout(lastError ?? "")
@@ -22750,9 +22772,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await finishProjectKeyLifecycleTransactionAndRecompute(owner)
                 lifecycleOwner = nil
             }
+            _ = lap("quarantine")
             await node.start()
+            _ = lap("nodeStart")
             await refreshHydrangeaSettings()
             await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+            _ = lap("settle")
             return
         }
         // The only latch release is inside this reconstruction pass, after durable runner/Mac
@@ -22760,13 +22785,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Its success tail starts the node; failure keeps every activity source disabled and lets
         // the coalesced credential worker retry this pass.
         projectKeyStartupNeedsNodeStart = true
-        if await retryProjectKeyQuarantineAtStartup() {
+        // The pass makes no presence publications of its own here (the node is not running, so
+        // there is nobody to tell and each one queued on the node actor ahead of `start()`): it
+        // notes that presence changed, and exactly one publish follows `node.start()` below.
+        let presenceGate = StartupPresenceGate()
+        let quarantineCompleted = await retryProjectKeyQuarantineAtStartup(presence: presenceGate)
+        _ = lap("quarantine")
+        if quarantineCompleted {
             projectKeyStartupNeedsNodeStart = false
             if let owner = lifecycleOwner {
                 await finishProjectKeyLifecycleTransactionAndRecompute(owner)
                 lifecycleOwner = nil
             }
+            _ = lap("recompute")
             await node.start()
+            _ = lap("nodeStart")
+            // The one presence publication the pass deferred: capabilities and the quarantine
+            // state it settled go out once the node can send them.
+            await hydrangeaNode?.publishPresenceNow()
+            _ = lap("presence")
             syncSharedProjectSettingsWithPeers()
             syncSharedPreferencesWithPeers()
         } else {
@@ -22775,9 +22812,13 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             logMeshLifecycle(.notice,
                 "startSyncServer: project-key quarantine retry did not complete; "
                 + "node start deferred to the credential worker")
+            // The pass's failure paths changed presence (quarantine active); that still goes out,
+            // once, as it did when each path published for itself.
+            if presenceGate.changed { await hydrangeaNode?.publishPresenceNow() }
         }
         await refreshHydrangeaSettings()
         await foldHydrangeaNode(snapshot: await node.diagnostics.serverSnapshot())
+        _ = lap("settle")
     }
 
     private func startDiscoveryDomainHealthObservation() {
@@ -24193,8 +24234,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// open only after the complete pass succeeds; every failure leaves both closed for retry.
     @discardableResult
     func retryProjectKeyQuarantineAtStartup() async -> Bool {
+        await retryProjectKeyQuarantineAtStartup(presence: nil)
+    }
+
+    /// `presence` is the launch path's gate (see ``StartupPresenceGate``): with one, no
+    /// presence is published from inside the pass and the caller publishes once afterwards.
+    @discardableResult
+    func retryProjectKeyQuarantineAtStartup(presence gate: StartupPresenceGate?) async -> Bool {
         closeProjectMaterializationGate()
-        await hydrangeaNode?.publishPresenceNow()
+        await publishStartupPresence(gate)
         let persistedRetryIntent: CredentialTombstone?
         do {
             persistedRetryIntent = try await database.pendingProjectKeyCredentialTombstone()
@@ -24291,7 +24339,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             projectKeyQuarantineActive = true
             lastError = "Project-key quarantine marker could not be decoded or revalidated: \(error)"
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24310,7 +24358,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             projectKeyQuarantineActive = true
             lastError = "Project-key quarantine reconstruction failed: \(error)"
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24322,7 +24370,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             guard let custody else {
                 projectKeyQuarantineActive = true
                 lastError = "Project-key quarantine reconstruction failed: custody is unavailable."
-                await hydrangeaNode?.publishPresenceNow()
+                await publishStartupPresence(gate)
                 scheduleManagedCredentialSyncRetry()
                 return false
             }
@@ -24331,7 +24379,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             } catch {
                 projectKeyQuarantineActive = true
                 lastError = "Project-key startup suppression could not be verified: \(error)"
-                await hydrangeaNode?.publishPresenceNow()
+                await publishStartupPresence(gate)
                 scheduleManagedCredentialSyncRetry()
                 return false
             }
@@ -24352,7 +24400,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard unpurged.isEmpty else {
             unresolvedProjectKeySlots = unpurged
             projectKeyQuarantineActive = true
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24365,7 +24413,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             projectKeyQuarantineActive = true
             lastError = "Project-key startup suppression could not be verified: \(error)"
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24378,7 +24426,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             projectKeyQuarantineActive = true
             lastError = "Project-key revocation reconstruction failed: \(error)"
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24400,7 +24448,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         } catch {
             projectKeyQuarantineActive = true
             lastError = "Project-key startup release could not be verified: \(error)"
-            await hydrangeaNode?.publishPresenceNow()
+            await publishStartupPresence(gate)
             scheduleManagedCredentialSyncRetry()
             return false
         }
@@ -24408,13 +24456,32 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             || projectKeyTombstonePersistencePending
             || !unresolvedProjectKeySlots.isEmpty
             || (custody?.quarantineState ?? .none) != .none
-        await hydrangeaNode?.publishPresenceNow()
+        await publishStartupPresence(gate)
         if projectKeyQuarantineActive {
             scheduleManagedCredentialSyncRetry()
         } else {
             resetManagedCredentialSyncRetryIfIdle()
         }
         return !projectKeyQuarantineActive
+    }
+
+    /// The presence publications the startup quarantine pass would have made while the node is
+    /// not running yet. Each one used to go through the node actor on the launch path, and the
+    /// node was not started until the last of them returned; `startSyncServer` now hands the pass
+    /// a gate, which only notes that presence changed, and publishes once itself after
+    /// `node.start()` (or once on the failure path, where the node stays down).
+    @MainActor
+    final class StartupPresenceGate {
+        private(set) var changed = false
+        func note() { changed = true }
+    }
+
+    private func publishStartupPresence(_ gate: StartupPresenceGate?) async {
+        if let gate {
+            gate.note()
+        } else {
+            await hydrangeaNode?.publishPresenceNow()
+        }
     }
 
     /// Devices that shared a `CredentialManifest` (HYDRANGEA_RUNNER §6): their sealing key (so a

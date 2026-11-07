@@ -129,7 +129,9 @@ import HydrangeaProtocol
 
     @Test func anIdleNodeReportsEmptyTotals() async {
         let node = NodeTestRuntime().makeNode(enabled: [])
-        let snapshot = await node.queueDiagnostics()
+        var snapshot = await node.queueDiagnostics()
+        // The closure-memo stats are process-wide, so earlier tests in this process leave them non-nil.
+        snapshot.closureMemo = nil
         #expect(snapshot == HydrangeaQueueDiagnostics())
         #expect(snapshot.totalQueuedBytes == 0)
     }

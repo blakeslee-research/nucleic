@@ -183,6 +183,19 @@ public actor HydrangeaLockLedger {
     private let store: HydrangeaShardStore
     private let keyProvider: HydrangeaShardStore.KeyProvider
 
+    /// The last fold per project, keyed by the chain head's manifest id. A manifest id is a
+    /// content hash committing to the whole `parentManifest` ancestry, so "same head id" is a
+    /// proof the chain is unchanged and "cached head id found while walking back from the new
+    /// head" is a proof the new chain strictly extends the cached one. Anything else — a
+    /// truncated head, a replaced or forked chain — never meets the cached id and refolds from
+    /// scratch. The §17.2 fold is a left fold, so continuing it over the appended tail equals
+    /// folding the whole chain.
+    private var foldCache: [UUID: (headID: String, fold: HydrangeaLockFold)] = [:]
+
+    /// Manifests decoded by `fold(projectUUID:)` over this ledger's lifetime. A cache hit on an
+    /// unchanged head adds none; an appended tail adds only the tail's length.
+    internal private(set) var foldManifestReads = 0
+
     public init(store: HydrangeaShardStore, keyProvider: @escaping HydrangeaShardStore.KeyProvider) {
         self.store = store
         self.keyProvider = keyProvider
@@ -277,26 +290,48 @@ public actor HydrangeaLockLedger {
         }
         let crypto = HydrangeaCrypto(projectKey: key)
 
+        let cached = foldCache[projectUUID]
+        if let cached, cached.headID == head.manifestID { return cached.fold }
+
         var entries: [HydrangeaLockLedgerEntry] = []
         var cursor: String? = head.manifestID
+        var meetsCache = false
         while let id = cursor {
+            if let cached, id == cached.headID {  // everything from here down is already folded
+                meetsCache = true
+                break
+            }
             guard let manifest = try await store.manifest(id: id, projectUUID: projectUUID)
             else { throw HydrangeaRestoreError.missingManifest(id) }
             let payload = try await HydrangeaPayload.assemble(
                 manifest.shards, projectUUID: projectUUID, crypto: crypto, store: store)
             let event = try CBORDecoder().decode(HydrangeaLockEvent.self, from: payload)
+            foldManifestReads += 1
             entries.append(.init(generation: manifest.ownerGeneration, event: event))
             if event.kind == .snapshot { break }  // compaction bound — replay starts here
             cursor = manifest.parentManifest
         }
-        return Self.fold(entries.reversed())
+        // A tail that reached its own snapshot (or the chain start) before the cached head
+        // replays from empty exactly as an uncached fold does; only a pure append continues.
+        let base = meetsCache ? cached?.fold ?? HydrangeaLockFold() : HydrangeaLockFold()
+        let result = Self.fold(entries.reversed(), from: base)
+        foldCache[projectUUID] = (head.manifestID, result)
+        return result
     }
 
     /// The pure fold (§17.2): oldest → newest, deterministic, stale-generation events ignored
     /// (§10 — an event fenced below the highest generation already applied never mutates the
     /// table). Same entries ⇒ same table, on every member.
     public static func fold(_ entries: [HydrangeaLockLedgerEntry]) -> HydrangeaLockFold {
-        var state = HydrangeaLockFold()
+        fold(entries, from: HydrangeaLockFold())
+    }
+
+    /// The same fold continued from an already-folded `state`: `fold(a + b)` equals
+    /// `fold(b, from: fold(a))`, which is what lets an appended tail fold alone.
+    static func fold(
+        _ entries: [HydrangeaLockLedgerEntry], from initial: HydrangeaLockFold
+    ) -> HydrangeaLockFold {
+        var state = initial
         for entry in entries {
             // §10 fencing: never fold a stale authority's events.
             guard entry.generation >= state.generation else { continue }

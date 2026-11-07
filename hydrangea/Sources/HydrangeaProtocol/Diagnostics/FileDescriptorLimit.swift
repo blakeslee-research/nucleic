@@ -42,6 +42,99 @@ public enum FileDescriptorLimit {
     /// The soft limit a long-running host asks for by default.
     public static let defaultDesiredLimit: UInt64 = 65_536
 
+    /// What kind of object a descriptor names.
+    public enum DescriptorKind: Sendable, Equatable {
+        case vnode, socket, pipe, kqueue, other
+    }
+
+    /// The vnode descriptors a breakdown resolves to a path. A path lookup costs far more than the
+    /// type listing, so a burst of a thousand descriptors is sampled, not looked up in full.
+    public static let breakdownVnodeSampleLimit = 64
+
+    /// The path prefixes a breakdown names.
+    public static let breakdownTopPrefixes = 3
+
+    /// The components of a path a breakdown keeps: `/Users/me` of `/Users/me/Library/x/file`. Never
+    /// a file name.
+    public static let breakdownPrefixComponents = 2
+
+    /// How many descriptors are open, by kind, and where the sampled vnodes live: what to read when
+    /// the count is high (canary 1032 saw 1,145 one minute after launch) and the footprint says
+    /// nothing about what holds them.
+    public struct DescriptorBreakdown: Sendable, Equatable {
+        public struct PathCount: Sendable, Equatable {
+            public var prefix: String
+            public var count: Int
+
+            public init(prefix: String, count: Int) {
+                self.prefix = prefix
+                self.count = count
+            }
+        }
+
+        public var vnodes = 0
+        public var sockets = 0
+        public var pipes = 0
+        public var kqueues = 0
+        public var other = 0
+        /// The vnodes whose paths were looked up, and the prefixes among them, most frequent
+        /// first (ties by prefix).
+        public var sampledVnodes = 0
+        public var vnodePrefixes: [PathCount] = []
+
+        public init() {}
+
+        public var total: Int { vnodes + sockets + pipes + kqueues + other }
+
+        /// `fdKinds=[vnode=900 socket=40 pipe=180 kqueue=20 other=5] vnodeSampled=64
+        /// vnodeTop=[/Users/me:50, /private/var:10]`.
+        public var summary: String {
+            let top = vnodePrefixes.map { "\($0.prefix):\($0.count)" }.joined(separator: ", ")
+            return "fdKinds=[vnode=\(vnodes) socket=\(sockets) pipe=\(pipes) kqueue=\(kqueues)"
+                + " other=\(other)] vnodeSampled=\(sampledVnodes) vnodeTop=[\(top)]"
+        }
+
+        /// The breakdown of `kinds` (one per descriptor) with `vnodePaths` (the sampled vnodes'
+        /// paths) folded into the top prefixes.
+        public static func make(kinds: [DescriptorKind], vnodePaths: [String]) -> DescriptorBreakdown {
+            var result = DescriptorBreakdown()
+            for kind in kinds {
+                switch kind {
+                case .vnode: result.vnodes += 1
+                case .socket: result.sockets += 1
+                case .pipe: result.pipes += 1
+                case .kqueue: result.kqueues += 1
+                case .other: result.other += 1
+                }
+            }
+            var counts: [String: Int] = [:]
+            for path in vnodePaths { counts[FileDescriptorLimit.pathPrefix(path), default: 0] += 1 }
+            result.sampledVnodes = vnodePaths.count
+            result.vnodePrefixes = counts
+                .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+                .prefix(FileDescriptorLimit.breakdownTopPrefixes)
+                .map { PathCount(prefix: $0.key, count: $0.value) }
+            return result
+        }
+    }
+
+    /// The first ``breakdownPrefixComponents`` components of an absolute `path`; a shorter path is
+    /// returned as is, and a path that is not absolute is `(relative)`.
+    public static func pathPrefix(_ path: String) -> String {
+        guard path.hasPrefix("/") else { return "(relative)" }
+        let components = path.split(separator: "/", omittingEmptySubsequences: true)
+        guard !components.isEmpty else { return "/" }
+        return "/" + components.prefix(breakdownPrefixComponents).joined(separator: "/")
+    }
+
+    /// At most `limit` of `items`, evenly spaced through them and in order, so the sample is not
+    /// just the lowest descriptor numbers.
+    public static func spacedSample<T>(_ items: [T], limit: Int) -> [T] {
+        guard limit > 0 else { return [] }
+        guard items.count > limit else { return items }
+        return (0..<limit).map { items[$0 * items.count / limit] }
+    }
+
     #if canImport(Darwin) || canImport(Glibc)
 
     /// Raises the soft `RLIMIT_NOFILE` toward `desired`, clamped to what the system accepts, and
@@ -87,6 +180,99 @@ public enum FileDescriptorLimit {
         }
         // The listing includes `dir`'s own descriptor.
         return max(count - 1, 0)
+    }
+
+    /// The kind of descriptor a `/proc/self/fd` link names: `socket:[…]`, `pipe:[…]`,
+    /// `anon_inode:[eventpoll]` (the epoll instance, this platform's `kqueue`), a path for a file
+    /// or directory (a deleted file's `… (deleted)` is still one). Anything else, such as
+    /// `anon_inode:[eventfd]`, is `other`.
+    public static func descriptorKind(ofLinkTarget target: String) -> DescriptorKind {
+        if target.hasPrefix("/") { return .vnode }
+        if target.hasPrefix("socket:") { return .socket }
+        if target.hasPrefix("pipe:") { return .pipe }
+        if target.hasPrefix("anon_inode:[eventpoll]") { return .kqueue }
+        return .other
+    }
+
+    /// The process's open descriptors by kind, with the paths of at most
+    /// ``breakdownVnodeSampleLimit`` vnodes folded into ``breakdownPrefixComponents``-component
+    /// prefixes (never file names). The type listing costs one call; only the sampled vnodes pay a
+    /// path lookup, so a burst of a thousand descriptors costs about a thousand cheap calls and
+    /// 64 lookups. `nil` when the platform exposes no listing.
+    ///
+    /// For a diagnostic line, taken at most once a minute and only above a threshold; not a probe
+    /// to call on a hot path.
+    public static func descriptorBreakdown() -> DescriptorBreakdown? {
+        #if canImport(Darwin)
+        let pid = getpid()
+        let needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+        guard needed > 0 else { return nil }
+        let stride = MemoryLayout<proc_fdinfo>.stride
+        // Room for descriptors opened between the size query and the listing.
+        var infos = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(needed) / stride + 64)
+        let written = infos.withUnsafeMutableBytes {
+            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
+        }
+        guard written > 0 else { return nil }
+        infos = Array(infos.prefix(Int(written) / stride))
+        var kinds: [DescriptorKind] = []
+        var vnodeDescriptors: [Int32] = []
+        kinds.reserveCapacity(infos.count)
+        for info in infos {
+            switch Int32(bitPattern: info.proc_fdtype) {
+            case PROX_FDTYPE_VNODE:
+                kinds.append(.vnode)
+                vnodeDescriptors.append(info.proc_fd)
+            case PROX_FDTYPE_SOCKET: kinds.append(.socket)
+            case PROX_FDTYPE_PIPE: kinds.append(.pipe)
+            case PROX_FDTYPE_KQUEUE: kinds.append(.kqueue)
+            default: kinds.append(.other)
+            }
+        }
+        var paths: [String] = []
+        for descriptor in spacedSample(vnodeDescriptors, limit: breakdownVnodeSampleLimit) {
+            var info = vnode_fdinfowithpath()
+            let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
+            // A descriptor closed since the listing, or a vnode with no path, is skipped.
+            guard proc_pidfdinfo(pid, descriptor, PROC_PIDFDVNODEPATHINFO, &info, size) == size
+            else { continue }
+            let path = withUnsafePointer(to: &info.pvip.vip_path) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) {
+                    String(cString: $0)
+                }
+            }
+            if !path.isEmpty { paths.append(path) }
+        }
+        return DescriptorBreakdown.make(kinds: kinds, vnodePaths: paths)
+        #else
+        guard let dir = opendir("/proc/self/fd") else { return nil }
+        let own = dirfd(dir)
+        var names: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(NAME_MAX) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name != "." && name != "..", Int32(name) != own { names.append(name) }
+        }
+        closedir(dir)
+        var kinds: [DescriptorKind] = []
+        var vnodePaths: [String] = []
+        for name in names {
+            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+            let length = readlink("/proc/self/fd/\(name)", &buffer, Int(PATH_MAX))
+            // Closed since the listing.
+            guard length > 0 else { continue }
+            let target = String(cString: buffer)
+            let kind = descriptorKind(ofLinkTarget: target)
+            kinds.append(kind)
+            if kind == .vnode { vnodePaths.append(target) }
+        }
+        return DescriptorBreakdown.make(
+            kinds: kinds,
+            vnodePaths: spacedSample(vnodePaths, limit: breakdownVnodeSampleLimit))
+        #endif
     }
 
     // MARK: - Implementation
@@ -171,6 +357,8 @@ public enum FileDescriptorLimit {
     }
 
     public static func openDescriptorCount() -> Int? { nil }
+
+    public static func descriptorBreakdown() -> DescriptorBreakdown? { nil }
 
     #endif
 }
