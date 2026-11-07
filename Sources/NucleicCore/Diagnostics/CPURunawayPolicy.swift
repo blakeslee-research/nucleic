@@ -204,3 +204,64 @@ public enum ProcStat {
         return (name, (utime + stime) / clockTicksPerSecond)
     }
 }
+
+/// The low tier beside ``CPURunawayPolicy``: a modest, *permanent* burn while the mesh has nothing
+/// to do. The high tier needs more than 4 cores for a minute, so a process pinned at ~0.9 core for
+/// 17 hours (canary 1032: a 3 s lock-ledger refold plus git probes) never reported. This tier
+/// asks for more than 0.5 core, unbroken for 10 minutes, with an idle mesh, and then speaks
+/// **once per process run** — a notice, never a capture, so it costs nothing to leave armed.
+///
+/// Pure and clock-free like its sibling, so the threshold, duration and once-only rule are testable
+/// on a virtual clock.
+public struct CPUSustainedIdleNoticePolicy: Sendable, Equatable {
+    /// Cores in use the process must stay above (exclusive).
+    public var thresholdCores: Double
+    /// Seconds the process must stay above the threshold, unbroken, with the mesh idle.
+    public var sustainedSeconds: TimeInterval
+
+    public init(thresholdCores: Double = 0.5, sustainedSeconds: TimeInterval = 600) {
+        self.thresholdCores = thresholdCores
+        self.sustainedSeconds = sustainedSeconds
+    }
+
+    private var aboveSince: TimeInterval?
+    /// True once the notice has fired; it never fires again this run.
+    public private(set) var hasFired = false
+
+    /// Feeds one measurement. Returns true exactly once: the first tick at which the process has
+    /// stayed above the threshold, with the mesh idle at every tick, for `sustainedSeconds`. A dip
+    /// to or below the threshold, or any tick with mesh traffic, restarts the streak.
+    public mutating func observe(cores: Double, at now: TimeInterval, meshIdle: Bool) -> Bool {
+        guard !hasFired else { return false }
+        guard meshIdle, cores > thresholdCores else {
+            aboveSince = nil
+            return false
+        }
+        let since = aboveSince ?? now
+        aboveSince = since
+        guard now - since >= sustainedSeconds else { return false }
+        hasFired = true
+        return true
+    }
+
+    /// Seconds the current streak has lasted, or nil when not in one.
+    public func streak(at now: TimeInterval) -> TimeInterval? {
+        aboveSince.map { now - $0 }
+    }
+}
+
+public enum CPUSustainedIdleNoticeFormat {
+    /// The one log line: the cores figure (one decimal), the sustained seconds, the threshold and
+    /// the busiest thread groups by name — `name×count:cores` — so a fan-out reads as one entry.
+    public static func line(
+        cores: Double, sustainedFor: TimeInterval, thresholdCores: Double,
+        threads: [CPUThreadSample], topGroups: Int = 5
+    ) -> String {
+        let top = CPURunawayReportFormat.groups(threads).prefix(topGroups)
+            .map { "\($0.name)×\($0.count):\(String(format: "%.2f", $0.cores))" }
+            .joined(separator: ", ")
+        return "CPU sustained: \(String(format: "%.1f", cores)) cores for \(Int(sustainedFor))s "
+            + "with idle mesh (threshold \(String(format: "%.1f", thresholdCores))) "
+            + "top threads=[\(top)]"
+    }
+}

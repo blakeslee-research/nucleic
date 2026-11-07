@@ -23,7 +23,9 @@ enum AppBootstrap {
         FileDescriptorLimit.raiseSoftLimit(log: { line in
             Logger(subsystem: "com.nucleic", category: "fd-limit").notice("\(line, privacy: .public)")
         })
-        CPURunawayReporter.shared.start(watcherCounts: { AppStore.treeWatchDiagnosticsLine() })
+        CPURunawayReporter.shared.start(
+            watcherCounts: { AppStore.treeWatchDiagnosticsLine() },
+            meshIdle: { ProcessFootprintReporter.shared.meshIsIdle })
         MainThreadSaturationReporter.shared.start()
         UIUpdateCounters.start { store.uiCounterPublishState }
         ProcessFootprintReporter.shared.start(queues: { await store.hydrangeaQueueDiagnostics() })
@@ -74,6 +76,14 @@ enum AppBootstrap {
             store.seedActivityFeed()
         async let todosLoaded: Void = store.loadTodos()
         async let defaultModelReconciled: Void = reconcileDefaultModel(store: store)
+        // Start Hydrangea remote access here, beside that hydration rather than behind it: it is
+        // mandatory and always-on, the sync server's running state is in-memory only, so it must
+        // start on every launch (an update relaunches the process) for paired devices to
+        // reconnect. Nothing below it needs the provider probe, which the comment above says can
+        // dominate; behind it the mesh waited on the slowest of the three (canary 1032: install at
+        // +6 s, mesh at +29 s). Off the startup path — a tailnet start can block on a browser
+        // login for minutes.
+        Task { await store.resumeRemoteAccess() }
         _ = await (activityFeedSeeded, todosLoaded, defaultModelReconciled)
         StartupSignposts.end(.hydration)
         store.startQuotaPolling()
@@ -86,19 +96,23 @@ enum AppBootstrap {
         // the project list to fan out over.
         store.startGitHubPolling()
         store.startAutoArchivePolling()
-        // Start Hydrangea remote access. It's a mandatory, always-on feature, and the
-        // sync server's running state is in-memory only, so it must start on every
-        // launch (an update relaunches the process) for paired devices to reconnect. Off
-        // the startup path — a tailnet start can block on a browser login for minutes.
-        Task { await store.resumeRemoteAccess() }
         // Anonymous, opt-out, once-a-day DAI heartbeat (docs/CLOUD_INFRA.md §4).
         Task { await HeartbeatReporter.reportIfDue() }
         // Deferred startup maintenance (plan item 6), now that the first paint and
         // hydration are behind us: mesh-transfer crash recovery, orphaned
         // Orchestra-worker + scratch-dir cleanup, concurrent container/VM-disk GC,
         // the keyword backfill, and the stale-base re-provision check (formerly all
-        // inline on the launch path). Runs exactly once, on a store-owned task.
-        store.runDeferredStartupMaintenanceOnce()
+        // inline on the launch path). Runs exactly once, on a store-owned task — and after
+        // the mesh is up, or 30 s after hydration, whichever comes first: it reads every
+        // session and the database the mesh start's own reads queue behind, so it must not
+        // contend with them (canary 1032: node start +29 s on the Mac with the most data).
+        Task {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+            while !store.syncRunning, ContinuousClock.now < deadline {
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            store.runDeferredStartupMaintenanceOnce()
+        }
         // Task.sleep does not itself wake a sleeping Mac. When Dark Wake gives this
         // process CPU time, the overdue timer resumes and pulls every durable mesh gap.
         Task {

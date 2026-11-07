@@ -32,8 +32,10 @@ public final class CPURunawayReporter: @unchecked Sendable {
     #if canImport(os)
     private let osLog = Logger(subsystem: "com.nucleic", category: "cpu-runaway")
     private func logError(_ m: String) { osLog.error("\(m, privacy: .public)") }
+    private func logNotice(_ m: String) { osLog.notice("\(m, privacy: .public)") }
     #else
     private func logError(_ m: String) { FileHandle.standardError.write(Data((m + "\n").utf8)) }
+    private func logNotice(_ m: String) { logError(m) }
     #endif
     private let queue = DispatchQueue(label: "nucleic.cpu-runaway", qos: .utility)
     private var timer: DispatchSourceTimer?
@@ -48,16 +50,44 @@ public final class CPURunawayReporter: @unchecked Sendable {
     private var activitySummary: (@Sendable () -> String?)?
     private var pongAt = Date()
     private var pingInFlight = false
+    /// The low tier (see ``CPUSustainedIdleNoticePolicy``): a once-per-run notice for a modest burn
+    /// that never breaches the high tier's threshold. Never captures, never writes a file.
+    private var idlePolicy = CPUSustainedIdleNoticePolicy()
+    private var meshIdle: (@Sendable () -> Bool)?
+    /// Replaced by tests with a fake process; the system sampler otherwise.
+    private var snapshotProvider: () -> CPUSnapshot? = { CPUSampler.snapshot() }
+    /// Receives the low tier's notice line instead of the log (tests).
+    private var noticeSink: (@Sendable (String) -> Void)?
 
     public init() {}
 
-    /// Starts sampling; idempotent. `watcherCounts` / `activitySummary` are optional, called off
-    /// the main thread, and must not block.
+    /// A reporter driven by `tickForTesting` over a fake sampler, with the notice captured.
+    init(
+        policy: CPURunawayPolicy = CPURunawayPolicy(),
+        idlePolicy: CPUSustainedIdleNoticePolicy = CPUSustainedIdleNoticePolicy(),
+        interval: TimeInterval = 5, directory: URL? = nil,
+        meshIdle: (@Sendable () -> Bool)? = nil,
+        snapshotProvider: @escaping () -> CPUSnapshot?,
+        noticeSink: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.policy = policy
+        self.idlePolicy = idlePolicy
+        self.interval = interval
+        self.directory = directory
+        self.meshIdle = meshIdle
+        self.snapshotProvider = snapshotProvider
+        self.noticeSink = noticeSink
+    }
+
+    /// Starts sampling; idempotent. `watcherCounts` / `activitySummary` / `meshIdle` are optional,
+    /// called off the main thread, and must not block. `meshIdle` feeds the low tier: true when
+    /// the mesh has no traffic (nil is read as idle, so the tier then judges CPU alone).
     public func start(
         policy: CPURunawayPolicy = CPURunawayPolicy(), interval: TimeInterval = 5,
         directory: URL? = nil,
         watcherCounts: (@Sendable () -> String?)? = nil,
-        activitySummary: (@Sendable () -> String?)? = nil
+        activitySummary: (@Sendable () -> String?)? = nil,
+        meshIdle: (@Sendable () -> Bool)? = nil
     ) {
         queue.async { [self] in
             guard timer == nil else { return }
@@ -66,6 +96,7 @@ public final class CPURunawayReporter: @unchecked Sendable {
             self.directory = directory
             self.watcherCounts = watcherCounts
             self.activitySummary = activitySummary
+            self.meshIdle = meshIdle
             pongAt = Date()
             let source = DispatchSource.makeTimerSource(queue: queue)
             source.schedule(deadline: .now() + interval, repeating: interval)
@@ -91,26 +122,36 @@ public final class CPURunawayReporter: @unchecked Sendable {
         return Date().timeIntervalSince(pongAt) <= max(interval * 2, 2)
     }
 
-    private func tick() {
-        guard let snapshot = CPUSampler.snapshot() else { return }
-        let now = Date()
-        let wall = ProcessInfo.processInfo.systemUptime
+    /// One sampling pass on `queue`. `wall` and `now` are parameters so a test drives it on a
+    /// virtual clock.
+    private func tick(
+        wall: TimeInterval = ProcessInfo.processInfo.systemUptime, now: Date = Date()
+    ) {
+        guard let snapshot = snapshotProvider() else { return }
+        defer {
+            previousThreadCPU = Dictionary(
+                snapshot.threads.map { ($0.id, $0.cpuSeconds) }, uniquingKeysWith: { $1 })
+        }
         guard let cores = meter.cores(cpuSeconds: snapshot.processCPUSeconds, at: wall) else {
-            previousThreadCPU = Dictionary(
-                snapshot.threads.map { ($0.id, $0.cpuSeconds) }, uniquingKeysWith: { $1 })
             return
         }
-        guard policy.observe(cores: cores, at: wall, mainResponsive: mainResponsive) else {
-            previousThreadCPU = Dictionary(
-                snapshot.threads.map { ($0.id, $0.cpuSeconds) }, uniquingKeysWith: { $1 })
-            return
-        }
+        // Both tiers see every reading: neither's quota or streak may starve the other.
+        let highFires = policy.observe(cores: cores, at: wall, mainResponsive: mainResponsive)
+        let idleFires = idlePolicy.observe(cores: cores, at: wall, meshIdle: meshIdle?() ?? true)
+        guard highFires || idleFires else { return }
         // Per-thread cores over the last interval, then backtraces for the hottest.
         var threads = snapshot.threads.map { t -> CPUThreadSample in
             var t = t
             t.cores = max(0, (t.cpuSeconds - (previousThreadCPU[t.id] ?? t.cpuSeconds)) / interval)
             return t
         }
+        if idleFires {
+            let line = CPUSustainedIdleNoticeFormat.line(
+                cores: cores, sustainedFor: idlePolicy.streak(at: wall) ?? idlePolicy.sustainedSeconds,
+                thresholdCores: idlePolicy.thresholdCores, threads: threads)
+            if let noticeSink { noticeSink(line) } else { logNotice(line) }
+        }
+        guard highFires else { return }
         let hot = Set(threads.sorted { $0.cores > $1.cores }.prefix(Self.backtraceThreads).map(\.id))
         let traces = CPUSampler.backtraces(of: hot)
         for i in threads.indices { threads[i].backtrace = traces[threads[i].id] ?? [] }
@@ -121,8 +162,12 @@ public final class CPURunawayReporter: @unchecked Sendable {
             thresholdCores: policy.thresholdCores, threads: threads,
             watcherCounts: watcherCounts?(), activitySummary: activitySummary?())
         write(input)
-        previousThreadCPU = Dictionary(
-            snapshot.threads.map { ($0.id, $0.cpuSeconds) }, uniquingKeysWith: { $1 })
+    }
+
+    /// Runs one sampling pass at the virtual time `wall`, synchronously on the reporter's queue.
+    /// Internal so tests drive a fake sampler instead of a timer.
+    func tickForTesting(at wall: TimeInterval) {
+        queue.sync { tick(wall: wall) }
     }
 
     private func write(_ input: CPURunawayReportInput) {

@@ -2086,14 +2086,14 @@ private final class FlakyPeerDialer: PeerDialer, @unchecked Sendable {
         #expect(!PeerRedialDamping.isShortSession(.seconds(60)))
     }
 
-    @Test func theDampedDelayIsLinearAndCapped() {
+    @Test func theDampedDelayDoublesAndIsCapped() {
         let cap = Duration.seconds(30)
         #expect(PeerRedialDamping.delay(consecutiveFailures: 0, cap: cap) == .seconds(1.5))
         #expect(PeerRedialDamping.delay(consecutiveFailures: 1, cap: cap) == .seconds(1.5))
         #expect(PeerRedialDamping.delay(consecutiveFailures: 2, cap: cap) == .seconds(3))
-        #expect(PeerRedialDamping.delay(consecutiveFailures: 3, cap: cap) == .seconds(4.5))
+        #expect(PeerRedialDamping.delay(consecutiveFailures: 3, cap: cap) == .seconds(6))
         #expect(PeerRedialDamping.delay(consecutiveFailures: 40, cap: cap) == cap)
-        // The 1025 loop: five sessions of ~5 s each now wait 1.5, 3, 4.5, 6, 7.5 s, not 1.5 s each.
+        // The 1025 loop: five sessions of ~5 s each now wait 1.5, 3, 6, 12, 24 s, not 1.5 s each.
         var failures = 0
         var delays: [Duration] = []
         for _ in 0..<5 {
@@ -2101,7 +2101,7 @@ private final class FlakyPeerDialer: PeerDialer, @unchecked Sendable {
                 after: failures, sessionLived: .seconds(5))
             delays.append(PeerRedialDamping.delay(consecutiveFailures: failures, cap: cap))
         }
-        #expect(delays == [.seconds(1.5), .seconds(3), .seconds(4.5), .seconds(6), .seconds(7.5)])
+        #expect(delays == [.seconds(1.5), .seconds(3), .seconds(6), .seconds(12), .seconds(24)])
     }
 
     /// The damping is logged once per run of short sessions, in `mesh-dial`, not once per redial.

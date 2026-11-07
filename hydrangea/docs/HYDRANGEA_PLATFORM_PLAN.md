@@ -2391,6 +2391,159 @@ What to watch in the 1032 soak:
 - A held entry in the Mesh Viewer's Shared state section when autoship is turned on on one Mac.
 - No mirror lines while the switch is off, and the Mirrors section showing 'off'.
 
+**2026-11-06 Canary 1032 soak, 1033 slices (uncommitted on the branch).** What 1032 showed against its watch list
+(both Macs ran it on 2026-11-05; host launches PID 80781 at 21:06:00.8 and 88187 at 21:14:45.6, atlas PID 1390 at
+21:06:37):
+
+- `usage account: ... restored` per project on both launches (host 9 projects, atlas 5), and no `usage walk` before
+  the deferred one: pass. There is no `Hydrangea durability started` line in com.nucleic; the `durability-install`
+  footprint tag at +6.0/+8.0 s was the proxy.
+- Install-to-mesh under 10 s: fail as an upper bound. Install is cheap (+6-8 s, accounts restored by +6.4 s,
+  warm-owner-index under 1 s) but `node-start` appears at +29 s on the host (+1 s on atlas). The gap falls after
+  install ends and before `node.start()` and is unexplained by the logs. Suspects: `database` actor contention with
+  `runDeferredStartupMaintenanceOnce` started at the same instant, the node actor being busy, the 20 s usage-verify
+  timer; `finishProjectKeyLifecycleTransactionAndRecompute` also sits in that path.
+- Deferred walk about 20 s after launch: pass on timing, fail on duration. The nucleic walk (39E59D6F, ~540k files)
+  took 87.8/84.7 s against 37 s in 1031 and 28.5 s for a periodic walk at 15:34; every project was about 3x slower
+  with nothing else active. Best-supported cause, not proven: the deferred pass ran as `Task(priority: .utility)`
+  while the periodic and first-launch walks ran synchronously at the caller's priority (the log cannot separate QoS
+  from machine load).
+- `usage flush: done in 298 ms` on quit: pass (host; atlas not observable, still running).
+- `shared-state: preference` lines and held entries: not observable (no preference was changed; held entries are
+  UI, owner). No mirror lines: pass.
+
+Other observations:
+
+- Host 88187 reached 1,145 fds and 193 threads at +60 s (139 a minute later; 1031 sat near 480). The walk is not
+  the source (one enumerator at a time, fds=79 mid-walk). Unattributed.
+- atlas logged `not restored reason=missing` for four projects right after each GC pass: a misread. The lines come
+  from the trace root's separate `HydrangeaShardStore` (`HydrangeaTraceStore`) making its first usage query of a
+  project it holds no directory for (`HydrangeaReplicationProducer` -> `accountedUsage` -> `restoreUsageAccount` ->
+  `decline("missing")`). The main store's account survives GC (`forgetUsage` is reached only from eviction and
+  `sweepStaleTemps`; GC deltas mark the account dirty for the debounced flush) and no re-walk followed.
+- After the host quit, atlas dialed it 70 times over 271 s. `attempts` counts endpoints; each cycle was 16 stale LAN
+  addresses at 4 s timeouts plus the relay (~62 s), and the inter-cycle delay stayed 1.5 s because the linear
+  damping's failure count was zeroed each cycle (the only resetters are `networkPathChanged` and
+  `refreshAfterWake`). That is about 4 cycles; worst-case reconnect was one cycle.
+- Footprint peaks: host 2,474 MB phys at the 88187 peak line; atlas 1,660 MB during the 39E59D6F GC (98 s,
+  `peakFootprintDeltaBytes` 1.09 GB). shed, forcedGrowth, pending-reconcile and pressure_critical all 0; no crash,
+  EXC_ or jetsam lines.
+- `peer: device disconnected: water animal (iPhone)` 94 (host) / 151 (atlas) times; the sessionList frame to the
+  iPhone is repeatedly ~2.7 MB. Main-thread hangs of 1.5 s (host 18:57) and 12.7 s (atlas 21:06:22, during the
+  1031 -> 1032 handover).
+
+What landed (uncommitted on the branch today):
+
+- A: `accountedUsage` short-circuits the restore when the store has no directory for the project;
+  `restoreUsageAccount` records "no project directory" without logging. Two usage-walk tests: a GC pass keeps a
+  restored account at the post-GC figures, and a store holding nothing of the project reports nothing.
+- B: the scheduled verification pass waits for a launch-quiet window (`HydrangeaActiveTasks.isLaunchWindowQuiet`
+  over durability-install, node-start, durability-pass, durability-gc, `gc project=`, transcript-fetch, lane-seed,
+  lane-git-seed, lane-capture, settled-backfill, render-index, sidebar-index), capped at
+  `defaultUsageVerificationQuietCap` 120 s. It runs at `.medium` and pauses between directories when a heavy task
+  starts; the periodic walk, `measureUsage` and a direct `verifyRestoredUsage` are never gated. `UsageWalk` creates
+  each enumerator in its own autorelease pool so a directory's descriptor closes when it finishes (the synchronous
+  launch walk could otherwise hold ~515 per project) and exposes `usageWalkOpenHandlePeak`.
+  `FileDescriptorLimit.descriptorBreakdown()` (Darwin `proc_pidinfo` PROC_PIDLISTFDS, Linux `/proc/self/fd`; 64
+  sampled vnode paths cut to two components) adds ` | fdBreakdown fdKinds=[vnode= socket= pipe= kqueue= other=]
+  vnodeSampled= vnodeTop=[...]` to the footprint minute line only at or above 600 descriptors.
+- C: `PeerClient` redial delay doubles from 1.5 s to a 30 s ceiling with ±20% jitter and is reset only by a session
+  that lived 30 s or more (a wake always resets; a path change within 30 s of a reset is ignored). After the first
+  failed cycle a cycle dials at most 6 endpoints (3 after four failed cycles): the last-welcomed endpoint first,
+  then tailnet/relay/DNS-SD, and one rotating LAN slot so every stale address still gets a turn. Simulated: a down
+  peer is dialed 47 times in 271 s instead of 70; worst reconnect 51.9 s after the host returns at 4 s per dead LAN
+  dial, 27.8 s relay-only; the 8 s production connect deadline could push the worst case past 60 s.
+  `AppStore.startSyncServer` logs `startSyncServer phases: prepare= install= quarantine= recompute= nodeStart=
+  presence= settle= sinceLaunch=` (mesh-lifecycle) and `install done in <n> ms` (durability). The startup
+  quarantine pass defers its presence publish to one publish after `node.start()`. `AppBootstrap` starts
+  `resumeRemoteAccess` beside the provider-probe trio and `runDeferredStartupMaintenanceOnce` after
+  `store.syncRunning` or 30 s. `LaunchClock` logs `Hydrangea durability started in <n> ms since launch`
+  (durability) and `mesh started in <n> ms since launch` (mesh) once per process.
+- Tests: `PeerRedialScheduleTests`, `AppStoreStartOrderTests` (3), `LaunchClockTests` (6), `FileDescriptorLimitTests`
+  additions, and `PeerClientTests.theDampedDelayDoublesAndIsCapped` (renamed, expects 1.5/3/6/12/24).
+- D (new finding): a 5 s `sample` of Canary 1032 after 17 h idle on the mesh showed ~0.9 cores busy forever, below
+  the 4-core CPU-runaway threshold so never reported. `HydrangeaRestore.chain` under the 2 s convergence follower
+  (`followablePins` -> `foreignProjectPin` -> `validatedHistoryClosure`) and under the 10 s durability producer
+  (`classifyProjectLane` probe + `validatedProjectPin` twice per turn) re-walked immutable manifest chains (272,919
+  manifests for the nucleic project) with no memo, each manifest read also taking the key-custody directory lock.
+  `HydrangeaLockLedger.fold` re-walked the lock chain every 3 s. Lanes `serveTick`, `captureProjectContent` and
+  `observeRootState` spawned ~15 git processes a second (77 in 5 s), and the first producer pass spawned ~60 at once
+  (the 193-thread / 1,145-fd burst). Landed:
+  - `HydrangeaValidatedClosureMemo` (service-owned): closures LRU 256 keyed by project/writer/ownerGeneration/
+    historyHead/keyGeneration, plus a chain table of 131,072 entries / 16 chains keyed by head manifest ID that
+    `chain()` splices. Every hit still reads the head manifests fresh and compares positions. Invalidated by the
+    store's per-project removal generation (GC, quarantine, eviction, `forgetUsage`), key purge/reconcile/
+    activation, a GC pass that ran, and any mismatch. Counters `closureMemoHits`/`Misses`/`chainStepsSaved`/... on
+    the footprint line and an hourly `HYDRANGEA closure memo:` notice, first at the first hit.
+  - `HydrangeaLockLedger` fold cached by head manifest ID with an incremental tail fold.
+  - `GitRunner.GitSpawnGate`: `maxConcurrentSpawns` 6, FIFO, cancellation-aware. Explicit timeouts over 120 s or
+    <= 0 take no slot; the 600 s default does; queue wait is excluded from the timeout.
+  - `CPUSustainedIdleNoticePolicy`: > 0.5 cores for 600 s with the mesh idle, reported once per run as
+    `CPU sustained: <n> cores for 600s with idle mesh ... top threads=[...]`, category cpu-runaway, no capture. Fed
+    by `ProcessFootprintReporter.meshIsIdle`.
+  - Tests: `HydrangeaValidatedClosureMemoTests` (15), `HydrangeaLockLedgerFoldCacheTests`, `GitSpawnGateTests`,
+    `CPUSustainedIdleNoticeTests`.
+- Also: `HydrangeaShardStoreTests.usageAccountFollowsEveryMutationWithoutRewalking` failed at HEAD (before this
+  slice) on Linux and Darwin. After a GC pass removed files inside a fan-out directory, the persisted
+  `usage-account.json` stayed stale until the debounced flush, and the shallow fingerprint (top-level mtimes/entry
+  counts) could not tell, so a fresh store restored 470 B instead of 39 B. `collectGarbage` now persists the
+  account synchronously when a pass removed anything (`persistUsageAfterRemoval`). Residual risk (see follow-ups):
+  puts and head writes inside the debounce window are equally invisible to the fingerprint.
+
+Verification:
+
+- Linux: the whole hydrangea package builds; the 1033 filters pass (157 + 235 tests), HydrangeaCoreTests 925 with
+  the 16 known Linux-as-root issues, HydrangeaMesh 433. Purity 180/8, convergence 549/0, abi 541/541.
+- Darwin (owner's Mac, host_exec, `--build-system native`): the root package's full suite passes serially, 4,531
+  tests in 421 suites (1 known issue), 848 s. The touched root suites (CPUSustainedIdleNotice,
+  CPURunawayReporter, ProcessFootprint*, AppStoreStartOrder, LaunchClock, AppStoreHydrangeaNodeLifecycle,
+  MainThreadSaturationReporter) pass; `make dev` builds. The SDK core/node/mesh serial run passes 2,479 tests in 226
+  suites except `usageAccountFollowsEveryMutationWithoutRewalking` (fixed under D, after which the shard suites
+  pass 202 tests). Two Darwin-only compile fixes were needed in new tests: a FileManager enumerator iterated in an
+  async context, and a main-actor `snapshot()` read inside a nonisolated closure.
+- Parallel in-shell runs on this Mac stalled (120 s node-override-slot waits, trivial suites taking 200 s+)
+  because the host sat at load 5-6.5 with Preview.app at 90% CPU and the Canary app at 86-98% (the finding under D);
+  serial runs were used instead.
+
+Follow-ups:
+
+- Find what holds `node-start` back to +29 s on the host if `startSyncServer phases:` still shows it. S.
+- Attribute the 1,145-fd spike on the host via `fdBreakdown` if it recurs. S.
+- Size the 2.7 MB sessionList frame to the iPhone and the iPhone disconnect churn. M.
+- Restore the S3 gate in the build after next (1034), per the 2026-11-05 entry, unchanged. S.
+- Close the residual usage-account staleness: puts and head writes inside the flush debounce window are equally
+  invisible to the shallow fingerprint, so a crash there restores a slightly stale account until the ~20 s
+  verification. Needs a mutation stamp or fan-out mtimes in the fingerprint. S.
+- Preview.app on the owner's Mac has sat at 90% CPU for 8 days (not ours, but it skews soak timings). Owner.
+
+What to watch in the 1033 soak:
+
+- `Hydrangea durability started in <n> ms since launch` and `mesh started in <n> ms since launch` present once each
+  on both Macs, mesh under 10,000 ms.
+- `startSyncServer phases:` shows which phase carried the ~20 s (target: `nodeStart` within 10 s of launch), and
+  `install done in <n> ms`.
+- `usage account: ... restored` per project on every launch, `verified` lines after the deferred walk, and no
+  `not restored` or `usage walk:` line after a `gc pass ... outcome=completed`.
+- The nucleic walk under 40 s on the host, its `usage walk` line landing after durability-pass/transcript-fetch
+  leave `active=`, and 8F6E64AE/3E0B091D back near 0.1-0.2 s.
+- Fds under ~600 at launch. If a minute line goes to 600 or more, read its `fdBreakdown`: pipes plus threads is
+  subprocess fan-out, sockets are mesh/control sockets, vnodes with a prefix are file handles.
+- `usage flush: done in <n> ms` on both Macs.
+- After the host relaunches, atlas's `dial failed via` gaps of ~3/6/12/24/30 s, not a flat 1.5 s, and
+  `peer ... reconnected after <n> attempts` within 60 s.
+- A `shared-state: preference <key> <- ...` line on the receiving Mac within a minute of changing one on the other
+  (the owner must change one), and a held entry after autoship is turned on (UI).
+- No mirror lines while the switch is off.
+- The 2.7 MB sessionList frame to the iPhone and the iPhone disconnect churn, as items to size next.
+- With the app idle on the mesh (conns=1), `ps -o %cpu` under ~10% over 30 minutes.
+- A fresh 5 s `sample` with near-zero `HydrangeaRestore.chain` / `HydrangeaShardStore.manifest` /
+  `HydrangeaLockLedger.fold` frames and at most 6 `hydrangea.gitrunner.waitpid` threads.
+- The footprint line's `closureMemoHits` climbing (about one per foreign writer per 2 s plus two per producer
+  turn), `closureMemoMisses` moving only on head advances or GC passes, `closureMemoMismatches` 0, and
+  `closureMemoChains` > 0 (0 with recurring misses means the nucleic closure exceeds the chain budget).
+- `CPU sustained:` absent (a fire names the burn in `top threads=[...]`).
+- The launch footprint line's fds well under 600 and threads far below 193.
+
 ---
 
 ## Order and milestones

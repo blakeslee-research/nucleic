@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaProtocol
 
@@ -92,6 +93,9 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// healthy node, and the summary leaves them out then.
     public var listenerRestarts = 0
     public var listenerDown = 0
+    /// The validated-closure memo's counters (`HydrangeaValidatedClosureMemo.processStats`), when
+    /// the caller supplied them. Only the node does; the line leaves them out otherwise.
+    public var closureMemo: HydrangeaValidatedClosureMemo.Stats?
 
     /// The no-progress deadline (`SyncHost.defaultBulkNoProgressDeadline`, 120 s): a queue that old
     /// has stopped moving, and a stuck connection is closed about then.
@@ -139,9 +143,11 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
 
     public static func make(
         outboxes: [HydrangeaLaneOutboxSnapshot], connections: [ConnectionBacklogSnapshot],
-        topCount: Int = defaultTopCount, listener: SyncListenerSupervisionSnapshot? = nil
+        topCount: Int = defaultTopCount, listener: SyncListenerSupervisionSnapshot? = nil,
+        closureMemo: HydrangeaValidatedClosureMemo.Stats? = nil
     ) -> HydrangeaQueueDiagnostics {
         var result = HydrangeaQueueDiagnostics()
+        result.closureMemo = closureMemo
         if let listener {
             result.listenerRestarts = listener.restarts
             result.listenerDown = listener.recovering + (listener.acceptStreamDead ? 1 : 0)
@@ -229,6 +235,7 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
         if listenerRestarts != 0 || listenerDown != 0 {
             line += " listenerRestarts=\(listenerRestarts) listenerDown=\(listenerDown)"
         }
+        if let closureMemo { line += " \(closureMemo.summary)" }
         return line
     }
 
@@ -259,6 +266,7 @@ extension HydrangeaNode {
         let connections = await committedServer?.host.connectionBacklogDiagnostics() ?? []
         let listener = await committedServer?.host.listenerSupervisionDiagnostics()
         return HydrangeaQueueDiagnostics.make(
-            outboxes: outboxes, connections: connections, listener: listener)
+            outboxes: outboxes, connections: connections, listener: listener,
+            closureMemo: HydrangeaValidatedClosureMemo.processStats)
     }
 }

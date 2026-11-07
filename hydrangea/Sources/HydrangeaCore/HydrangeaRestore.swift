@@ -12,6 +12,9 @@ public struct HydrangeaRestore: Sendable {
     private let git: GitRunner
     private let store: HydrangeaShardStore
     private let keyProvider: HydrangeaShardStore.KeyProvider
+    /// Validated chains ``chain(from:projectUUID:)`` may splice instead of re-reading. Only the
+    /// service's closure validation passes one; every restore and the lock fence walk the store.
+    private let chainMemo: HydrangeaValidatedClosureMemo?
 
     public init(
         git: GitRunner = GitRunner(), store: HydrangeaShardStore,
@@ -20,6 +23,18 @@ public struct HydrangeaRestore: Sendable {
         self.git = git
         self.store = store
         self.keyProvider = keyProvider
+        self.chainMemo = nil
+    }
+
+    init(
+        git: GitRunner, store: HydrangeaShardStore,
+        keyProvider: @escaping HydrangeaShardStore.KeyProvider,
+        chainMemo: HydrangeaValidatedClosureMemo?
+    ) {
+        self.git = git
+        self.store = store
+        self.keyProvider = keyProvider
+        self.chainMemo = chainMemo
     }
 
     /// What a completed worktree restore hands back to session reconstruction.
@@ -901,12 +916,28 @@ public struct HydrangeaRestore: Sendable {
     /// Walk `parentManifest` links from a head to the chain start; returns oldest → newest.
     /// A missing link throws — chain integrity is a precondition (§9.1 step 2). Internal so
     /// the release fence (`HydrangeaLockFence`) reuses the exact same chain/apply plumbing.
+    ///
+    /// With a ``chainMemo``, the walk stops at the first manifest that heads an already validated
+    /// chain and splices that chain in. Manifests are content-addressed and immutable, so the result
+    /// is the one a full walk would read — as long as nothing was removed and nothing invalidated
+    /// since, which the token taken before the walk proves.
     func chain(
         from headID: String, projectUUID: UUID
     ) async throws -> [(id: String, manifest: HydrangeaManifest)] {
+        var token: HydrangeaValidatedClosureMemo.Token?
+        if let chainMemo {
+            token = chainMemo.token(
+                projectUUID: projectUUID,
+                removalGeneration: await store.contentRemovalGeneration(projectUUID: projectUUID))
+        }
         var entries: [(id: String, manifest: HydrangeaManifest)] = []
         var cursor: String? = headID
         while let id = cursor {
+            if let chainMemo, let token,
+                let prefix = chainMemo.chain(projectUUID: projectUUID, headID: id, token: token)
+            {
+                return prefix + entries.reversed()
+            }
             guard let manifest = try await store.manifest(id: id, projectUUID: projectUUID)
             else { throw HydrangeaRestoreError.missingManifest(id) }
             entries.append((id, manifest))

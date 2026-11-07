@@ -610,6 +610,8 @@ extension AppStore {
                 syncPairedStore = nil
             }
             if !wasRunning, snapshot.state == .running {
+                // The soak's install-to-mesh figure: once per process, not once per restart.
+                LaunchClock.shared.noteOnce(.meshStarted)
                 noteNetworkActivity(kind: .link, direction: .both, summary: "Mesh service started")
                 meshDiag(.peer, "mesh service started",
                     detail: syncActiveTransports.map(\.label).sorted().joined(separator: ", "))
@@ -1365,6 +1367,7 @@ extension AppStore {
         if previousState != diagnostics.state {
             switch diagnostics.state {
             case .running:
+                LaunchClock.shared.noteOnce(.durabilityStarted)
                 noteNetworkActivity(kind: .durability, direction: .both, summary: "Durability started")
                 meshDiag(.peer, "Hydrangea durability started",
                     detail: diagnostics.producerGenerationID.map(String.init))

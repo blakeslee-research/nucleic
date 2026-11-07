@@ -978,4 +978,276 @@ struct HydrangeaShardStoreUsageWalkTests {
                 project: project, reason: "boom", retryInSeconds: 60)
                 == "usage account: project=6F2A91C4 verification deferred reason=boom retryInSeconds=60")
     }
+
+    // MARK: - A GC pass and the persisted account (canary 1032)
+
+    private let gcKey = try! HydrangeaCrypto.ProjectKey(bytes: Data((0..<32).map { UInt8($0) }))
+
+    private func makeKeyedStore(root: URL) -> HydrangeaShardStore {
+        let held = gcKey
+        return HydrangeaShardStore(root: root, keyProvider: { _ in held })
+    }
+
+    /// A project holding one headed history manifest with its shard, and an orphan manifest with
+    /// two orphan shards between them, every blob old enough for an orphan pass to take. Returns
+    /// how many files the orphans are.
+    private func populateGCProject(root: URL) async throws -> Int {
+        let crypto = HydrangeaCrypto(projectKey: gcKey)
+        let store = makeKeyedStore(root: root)
+        let project = project
+        func shard(_ payload: String) async throws -> HydrangeaManifest.ShardRef {
+            let sealed = try crypto.seal(Data(payload.utf8))
+            try await store.putShard(
+                ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: project)
+            return .init(id: sealed.id, byteCount: UInt64(sealed.ciphertext.count))
+        }
+        func manifest(
+            sessionID: String, seq: UInt64, shards: [HydrangeaManifest.ShardRef]
+        ) async throws -> (id: String, manifest: HydrangeaManifest) {
+            let manifest = HydrangeaManifest(
+                project: .init(uuid: project), stream: .history, sessionID: sessionID,
+                ownerDeviceID: "host-A", ownerGeneration: 1, snapshotSeq: seq,
+                parentManifest: nil, payloadKind: .gitPack, shards: shards,
+                createdAtMs: 1_752_000_000_000 + seq)
+            let sealed = try manifest.sealed(with: crypto)
+            try await store.putManifest(
+                ciphertext: sealed.ciphertext, expectedID: sealed.id, projectUUID: project)
+            return (sealed.id, manifest)
+        }
+        let kept = try await shard("kept shard")
+        let headed = try await manifest(sessionID: "headed", seq: 1, shards: [kept])
+        try await store.advanceHead(headed.manifest.head(manifestID: headed.id))
+        let orphanShardA = try await shard("orphan shard a")
+        let orphanShardB = try await shard("orphan shard b")
+        _ = try await manifest(sessionID: "orphan", seq: 1, shards: [orphanShardA, orphanShardB])
+
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        let old = Date(timeIntervalSinceNow: -7 * 24 * 3600)
+        let walker = try #require(FileManager.default.enumerator(
+            at: projectDir, includingPropertiesForKeys: [.isRegularFileKey]))
+        while let url = walker.nextObject() as? URL {
+            guard (try url.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true,
+                  url.pathExtension != "json"
+            else { continue }
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: url.path)
+        }
+        return 3
+    }
+
+    /// The streaming GC changes what the account measures, so the account must follow: the
+    /// restored account keeps serving across the pass, now at the post-GC figures, with no walk
+    /// and no second restore; the strict measure that settles it agrees; and the account the
+    /// next launch finds describes the project as the pass left it.
+    @Test func aGCPassOverARestoredProjectKeepsItsAccountAtThePostGCFigures() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let removable = try await populateGCProject(root: root)
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        let measuring = makeKeyedStore(root: root)
+        let measured = await measuring.usage(project: project)
+        #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+
+        let store = makeKeyedStore(root: root)
+        await store.setUsageVerificationDelay(.seconds(3600))
+        let restored = await store.usage(project: project)
+        #expect(restored.shardCount == measured.shardCount)
+        #expect(restored.bytes == measured.bytes)
+        #expect(await store.usageRestoreCount == 1)
+        let restoredLine = try #require(await store.usageRestoreOutcomes[project])
+        #expect(restoredLine.hasPrefix("usage account: project=6F2A91C4 restored files="))
+
+        let report = await store.collectGarbage(
+            project: project, policy: HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600),
+            mode: .orphanOnly, now: Date())
+        #expect(report.outcome == .completed)
+        #expect(report.manifestFilesRemoved + report.shardFilesRemoved == removable)
+
+        // Still served from the account, moved by what the pass removed: no walk, no second
+        // look at the file, and the outcome still says restored.
+        let reference = try referenceAccount(projectDir)
+        let after = await store.usage(project: project)
+        #expect(after.shardCount == reference.shardCount)
+        #expect(after.manifestCount == reference.manifestCount)
+        #expect(after.bytes == reference.blobBytes)
+        #expect(after.shardCount < restored.shardCount)
+        #expect(await store.usageMeasurementCount == 0)
+        #expect(await store.usageRestoreCount == 1)
+        #expect(await store.usageRestoreOutcomes[project] == restoredLine)
+
+        // The strict measure that settles the restored account sees the post-GC project.
+        #expect(await store.verifyRestoredUsage() == [project])
+        let totals = try referenceTotals(projectDir)
+        let settled = try await store.strictTotalUsage()
+        #expect(settled.bytesTotal == totals.bytes)
+        await store.flushUsageAccounts()
+        let persisted = try readPersisted(projectDir)
+        #expect(persisted.totalBytes == totals.bytes)
+        #expect(persisted.files == totals.files)
+        #expect(persisted.shardCount == reference.shardCount)
+        #expect(persisted.manifestCount == reference.manifestCount)
+
+        // And the next launch restores that, not a walk.
+        let next = makeKeyedStore(root: root)
+        await next.setUsageVerificationDelay(.seconds(3600))
+        let relaunched = await next.usage(project: project)
+        #expect(relaunched.shardCount == reference.shardCount)
+        #expect(relaunched.bytes == reference.blobBytes)
+        #expect(await next.usageRestoreCount == 1)
+        #expect(await next.usageMeasurementCount == 0)
+    }
+
+    /// A store that holds nothing of a project — the trace root's, which the producer asks about
+    /// every project right after the main store's pass over it — has no account to restore. It
+    /// answers empty, without walking and without a `not restored` outcome or line (1032 read
+    /// four of those as the main account being lost to the pass).
+    @Test func aStoreHoldingNothingOfTheProjectDoesNotReportAMissedRestore() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeKeyedStore(root: root)
+        let usage = await store.usage(project: project)
+        #expect(usage.isEmpty)
+        #expect(await store.usageRestoreCount == 0)
+        #expect(await store.usageRestoreOutcomes[project] == nil)
+    }
+
+    // MARK: - Launch-window quiet and handle bound (canary 1032)
+
+    /// The launch window as a test drives it: busy until told otherwise.
+    private final class QuietGate: @unchecked Sendable {
+        private let lock = NSLock()
+        private var quiet: Bool
+        init(quiet: Bool = false) { self.quiet = quiet }
+        var isQuiet: Bool { lock.withLock { quiet } }
+        func set(quiet value: Bool) { lock.withLock { quiet = value } }
+    }
+
+    /// A store whose restored account is awaiting a scheduled strict measure, gated by `gate`.
+    private func gatedStore(root: URL, gate: QuietGate) async -> HydrangeaShardStore {
+        let store = makeStore(root: root)
+        await store.setUsageVerificationDelay(.milliseconds(20))
+        await store.setUsageVerificationQuietPoll(.milliseconds(20))
+        await store.setUsageVerificationQuietGate { gate.isQuiet }
+        return store
+    }
+
+    @Test func theScheduledStrictMeasureDoesNotStartWhileTheLaunchWindowIsBusy() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = QuietGate()
+        let store = await gatedStore(root: root, gate: gate)
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+        #expect(await store.usageRestoreCount == 1)
+
+        // Far past the delay: with the window busy the pass is waiting, not walking.
+        try await Task.sleep(for: .milliseconds(500))
+        #expect(await store.usageMeasurementCount == 0, "a walk began while the window was busy")
+        #expect(await store.usageWalkInFlight == false)
+        #expect(await store.usageVerificationScheduled)
+        #expect(landed.count == 0)
+
+        gate.set(quiet: true)
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1)
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
+    @Test func aScheduledPassWalksAfterTheQuietCapEvenIfTheWindowNeverGoesQuiet() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        #expect(HydrangeaShardStore.defaultUsageVerificationQuietCap == .seconds(120))
+        let store = await gatedStore(root: root, gate: QuietGate())
+        await store.setUsageVerificationQuietCap(.milliseconds(200))
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1, "a window that never went quiet kept the account unverified")
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
+    @Test func aHeavyTaskThatStartsMidWalkPausesTheScheduledWalk() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let gate = QuietGate(quiet: true)
+        let store = await gatedStore(root: root, gate: gate)
+        let listed = Counter()
+        await store.setUsageWalkStepHook { _, _ in
+            listed.bump()
+            // The durability pass starts after the first directory.
+            if listed.count == 1 { gate.set(quiet: false) }
+        }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        for _ in 0..<200 where listed.count == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(300))
+        let pausedAt = listed.count
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pausedAt == 1)
+        #expect(listed.count == pausedAt, "the walk kept listing directories through the busy window")
+        #expect(landed.count == 0)
+
+        gate.set(quiet: true)
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1)
+        #expect(listed.count > pausedAt)
+    }
+
+    /// The quiet is the scheduled pass's alone: an explicit call measures at once.
+    @Test func aDirectStrictMeasureIsNeverHeldBackByTheGate() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate())
+        await store.setUsageVerificationDelay(.seconds(3600))
+        _ = try await store.strictTotalUsage()
+        #expect(await store.projectsAwaitingStrictUsage() == [project])
+        #expect(await store.verifyRestoredUsage() == [project])
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
+    @Test func theLaunchWindowIsQuietExactlyWhenNoLaunchTaskIsRunning() {
+        let tasks = HydrangeaActiveTasks()
+        #expect(tasks.isLaunchWindowQuiet)
+        // The walk is not part of the window it waits out.
+        let walk = tasks.begin("usage-walk project=6F2A91C4")
+        let hydration = tasks.begin("hydration chats=17")
+        #expect(tasks.isLaunchWindowQuiet)
+        for name in [
+            "durability-pass", "durability-install", "node-start", "transcript-fetch session=CAAF084B",
+            "lane-seed session:CAAF084B", "gc project=39E59D6F", "settled-backfill session=3D04C537",
+        ] {
+            let busy = tasks.begin(name)
+            #expect(!tasks.isLaunchWindowQuiet, "\(name) did not hold the window busy")
+            tasks.end(busy)
+            #expect(tasks.isLaunchWindowQuiet)
+        }
+        tasks.end(walk)
+        tasks.end(hydration)
+        #expect(!tasks.hasActive(prefixes: ["durability-pass"]))
+    }
+
+    /// A walk lists one directory at a time, so it holds one enumerator, hence one descriptor,
+    /// however many directories the project has.
+    @Test func aDeferredWalkNeverHoldsMoreThanOneDirectoryHandle() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        for fanout in 0..<64 {
+            let hex = String(format: "%02x", fanout)
+            try write(3, to: "objects/\(hex)/nested/deeper/s", in: projectDir)
+            try write(3, to: "manifests/\(hex)/m", in: projectDir)
+        }
+        let first = makeStore(root: root)
+        _ = await first.usage(project: project)
+        let store = await restoringStore(root: root)
+        _ = await store.usage(project: project)
+        #expect(await store.usageWalkOpenHandlePeak == 0)
+
+        #expect(await store.verifyRestoredUsage() == [project])
+        #expect(await store.usageWalkOpenHandlePeak == 1)
+    }
 }

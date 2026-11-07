@@ -393,6 +393,9 @@ public final class HydrangeaService {
         store: store, keyProvider: { [custody] in
             custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
         })
+    /// Project-history closures this service has already validated, shared by the producer's
+    /// classifier and pin proof and the follower's foreign pins (``validatedHistoryClosure(pin:requireShards:)``).
+    public nonisolated let validatedClosureMemo = HydrangeaValidatedClosureMemo()
     /// The lock authority's fence stamp, per project (§17.3), resolved once per launch by
     /// `claimLockAuthority`. `1` for a chain this host opens or already owns; one above the
     /// incumbent's when this host succeeds a prior authority, which is what makes the claim win
@@ -1738,16 +1741,66 @@ public final class HydrangeaService {
     /// Deliberately the *receiver's* validator rather than a producer-side approximation of it:
     /// the only proof worth having is that the code which will refuse this closure on some other
     /// device accepts it here first.
+    ///
+    /// Memoized (``validatedClosureMemo``): a closure this service already validated at an
+    /// unchanged removal generation and memo epoch answers without a walk, and a head that moved
+    /// is walked only back to the last validated one. `requireShards` misses an entry whose closure
+    /// shards were never seen present, so the caller's shard loop runs on what a walk returns and
+    /// is skipped only when the memo has already watched it pass. Failures are never remembered.
     private func validatedHistoryClosure(
-        pin: HydrangeaMaterializationPin
-    ) async throws -> [[HydrangeaRestore.HistorySegmentEntry]] {
+        pin: HydrangeaMaterializationPin, requireShards: Bool
+    ) async throws -> ValidatedHistoryClosure {
+        let memo = validatedClosureMemo
+        defer {
+            if let report = memo.takeReport() {
+                compactionLog.notice("\(report, privacy: .public)")
+            }
+        }
+        let key = HydrangeaValidatedClosureMemo.ClosureKey(pin: pin)
+        // Taken before anything is read, so a removal or invalidation during the walk leaves the
+        // result stamped stale.
+        let token = memo.token(
+            projectUUID: pin.projectUUID,
+            removalGeneration: await store.contentRemovalGeneration(projectUUID: pin.projectUUID))
+        if let proven = memo.closure(
+            key, headSnapshotSeq: pin.history.snapshotSeq, token: token,
+            requireShards: requireShards)
+        {
+            return ValidatedHistoryClosure(proven: proven, groups: nil, key: key, token: token)
+        }
         let restore = HydrangeaRestore(
             git: git, store: store, keyProvider: { [custody] in
                 custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
-            })
+            }, chainMemo: memo)
         let entries = try await restore.chain(
             from: pin.history.manifestID, projectUUID: pin.projectUUID)
-        return try HydrangeaRestore.validateHistorySegments(entries, pin: pin)
+        let groups = try HydrangeaRestore.validateHistorySegments(entries, pin: pin)
+        // The latest group naming a ref is the one that promises its tip. An earlier group's tip
+        // for the same ref is still contained in the closure, so nothing is lost by preferring the
+        // newest — and the newest is the only one that can equal the repository's current tip.
+        var proven: [String: String] = [:]
+        for group in groups {
+            guard let ref = group[0].manifest.branch,
+                let tip = group[0].manifest.branchTipSHA
+            else { continue }
+            proven[ref] = tip
+        }
+        memo.storeChain(entries, projectUUID: pin.projectUUID, token: token)
+        if let head = entries.last {
+            memo.storeClosure(
+                key, proven: proven, closureLength: entries.count,
+                headSnapshotSeq: head.manifest.snapshotSeq, shardsVerified: false, token: token)
+        }
+        return ValidatedHistoryClosure(proven: proven, groups: groups, key: key, token: token)
+    }
+
+    /// A validated history closure: the refs it proves, and — from a walk — the groups whose shards
+    /// the caller still checks. `groups` is nil on a memo hit that already watched them pass.
+    private struct ValidatedHistoryClosure {
+        let proven: [String: String]
+        let groups: [[HydrangeaRestore.HistorySegmentEntry]]?
+        let key: HydrangeaValidatedClosureMemo.ClosureKey
+        let token: HydrangeaValidatedClosureMemo.Token?
     }
 
     /// Classify only this device's exact project-content lane. Absence authorizes a new paired
@@ -1802,7 +1855,7 @@ public final class HydrangeaService {
                     sourceDeviceID: owner, projectUUID: project.uuid, history: probe,
                     rootCheckout: probe, branches: [], headBranch: "", headTipSHA: "")
                 do {
-                    _ = try await validatedHistoryClosure(pin: probePin)
+                    _ = try await validatedHistoryClosure(pin: probePin, requireShards: false)
                 } catch HydrangeaRestoreError.incompleteHistoryBase {
                     try await verifyReadablePartialHistory(
                         from: history, projectUUID: project.uuid,
@@ -1980,22 +2033,15 @@ public final class HydrangeaService {
             snapshotSeq: rootManifest.snapshotSeq, keyGeneration: rootManifest.keyGeneration)
         // Validated before `branches` is known, which is sound because the closure validator reads
         // only the pinned history lane; the branches it proves are then read back out of it.
-        let groups = try await validatedHistoryClosure(
+        let closure = try await validatedHistoryClosure(
             pin: HydrangeaMaterializationPin(
                 sourceDeviceID: owner, projectUUID: project.uuid, history: pinnedHistory,
                 rootCheckout: pinnedRoot, branches: [], headBranch: root.branch,
-                headTipSHA: root.tipSHA))
+                headTipSHA: root.tipSHA),
+            requireShards: true)
 
-        // The latest group naming a ref is the one that promises its tip. An earlier group's tip
-        // for the same ref is still contained in the closure, so nothing is lost by preferring the
-        // newest — and the newest is the only one that can equal the repository's current tip.
-        var proven: [String: String] = [:]
-        for group in groups {
-            guard let ref = group[0].manifest.branch,
-                let tip = group[0].manifest.branchTipSHA
-            else { continue }
-            proven[ref] = tip
-        }
+        // The newest group naming each ref (see `validatedHistoryClosure`).
+        let proven = closure.proven
         var branches: [HydrangeaPinnedBranch] = []
         var seenRefs = Set<String>()
         for ref in [
@@ -2012,14 +2058,19 @@ public final class HydrangeaService {
             throw HydrangeaRestoreError.promisedTipMissing(root.tipSHA)
         }
 
-        for group in groups {
-            for entry in group {
-                let missing = await store.missingShards(for: entry.manifest)
-                guard missing.isEmpty else {
-                    throw HydrangeaRestoreError.invalidHistorySegments(
-                        "manifest \(entry.id) references \(missing.count) missing shard(s)")
+        // A memo hit carries no groups: it already watched this loop pass at an unchanged removal
+        // generation, and shards only ever disappear through a removal.
+        if let groups = closure.groups {
+            for group in groups {
+                for entry in group {
+                    let missing = await store.missingShards(for: entry.manifest)
+                    guard missing.isEmpty else {
+                        throw HydrangeaRestoreError.invalidHistorySegments(
+                            "manifest \(entry.id) references \(missing.count) missing shard(s)")
+                    }
                 }
             }
+            validatedClosureMemo.markShardsVerified(closure.key, token: closure.token)
         }
         let missingRootShards = await store.missingShards(for: rootManifest)
         guard missingRootShards.isEmpty else {
@@ -2108,19 +2159,14 @@ public final class HydrangeaService {
             projectUUID: projectUUID, stream: .worktreeSnapshot, writerDeviceID: writer,
             manifestID: rootHead.manifestID, ownerGeneration: generation,
             snapshotSeq: rootManifest.snapshotSeq, keyGeneration: rootManifest.keyGeneration)
-        let groups = try await validatedHistoryClosure(
+        let closure = try await validatedHistoryClosure(
             pin: HydrangeaMaterializationPin(
                 sourceDeviceID: writer, projectUUID: projectUUID, history: pinnedHistory,
                 rootCheckout: pinnedRoot, branches: [], headBranch: headBranch,
-                headTipSHA: headTip))
+                headTipSHA: headTip),
+            requireShards: true)
 
-        var proven: [String: String] = [:]
-        for group in groups {
-            guard let ref = group[0].manifest.branch,
-                let tip = group[0].manifest.branchTipSHA
-            else { continue }
-            proven[ref] = tip
-        }
+        let proven = closure.proven
         // Unlike a dispatch pin, the history lane may be *ahead* of the root lane here: a landed
         // merge produces base history at once (the fenced lock release) while the root checkout is
         // recaptured on its own cadence. Refs follow the newest proven tips; the root replay is
@@ -2134,13 +2180,16 @@ public final class HydrangeaService {
             + proven.filter { $0.key != headRef }.sorted { $0.key < $1.key }
                 .map { HydrangeaPinnedBranch(ref: $0.key, tipSHA: $0.value) }
 
-        for group in groups {
-            for entry in group {
-                guard (await store.missingShards(for: entry.manifest)).isEmpty else {
-                    throw HydrangeaRestoreError.invalidHistorySegments(
-                        "manifest \(entry.id) has shards still in flight")
+        if let groups = closure.groups {
+            for group in groups {
+                for entry in group {
+                    guard (await store.missingShards(for: entry.manifest)).isEmpty else {
+                        throw HydrangeaRestoreError.invalidHistorySegments(
+                            "manifest \(entry.id) has shards still in flight")
+                    }
                 }
             }
+            validatedClosureMemo.markShardsVerified(closure.key, token: closure.token)
         }
         guard (await store.missingShards(for: rootManifest)).isEmpty else {
             throw HydrangeaRestoreError.invalidHistorySegments(
@@ -2827,6 +2876,9 @@ public final class HydrangeaService {
         projectUUID: UUID, throughGeneration: UInt64
     ) async throws {
         guard let inventory = projectKeyInventory else { return }
+        // On every exit, a partial purge included: nothing validated with a key that may now be
+        // gone is served again.
+        defer { validatedClosureMemo.invalidate(projectUUID: projectUUID) }
         var changed = false
         do {
             changed = try reconcilePendingProjectKeyRevocations(inventory)
@@ -2863,6 +2915,7 @@ public final class HydrangeaService {
     ) throws -> Bool {
         var changed = false
         for obligation in try inventory.pendingRevocations() {
+            defer { validatedClosureMemo.invalidate(projectUUID: obligation.projectUUID) }
             changed = try inventory.recordRevoked(
                 projectUUID: obligation.projectUUID,
                 throughGeneration: obligation.throughGeneration,
@@ -2916,6 +2969,7 @@ public final class HydrangeaService {
         do {
             guard try inventory.markActive(projectUUID: projectUUID, generation: generation)
             else { return false }
+            validatedClosureMemo.invalidate(projectUUID: projectUUID)
             noteProjectKeyInventoryChanged()
             return true
         } catch {
@@ -4072,6 +4126,12 @@ public final class HydrangeaService {
         // probe can repopulate the cache while collection is still running and leave that pass
         // live after the objects it proved have been retired (§7.1).
         await invalidateAppliedPinProofs(projectUUID: projectUUID)
+        // Every deletion already bumped the store's removal generation; a pass that ran drops the
+        // project's validated closures as well. Skipped and report-only passes deleted nothing.
+        switch report.outcome {
+        case .skippedBusy, .skippedKeyMissing, .reportOnly: break
+        default: validatedClosureMemo.invalidate(projectUUID: projectUUID)
+        }
         return report
     }
 
