@@ -757,17 +757,10 @@ public enum ContainerServiceSettings {
         serviceEnabled && (defaults.object(forKey: hostExecEnabledKey) as? Bool ?? true)
     }
 
-    /// Whether **Auto** (auto-approve mode) extends to `host_exec`. OFF by default: host execution
-    /// escapes the sandbox onto the user's real Mac, so historically it was the one tool Auto never
-    /// covered — every call surfaced an approval, and only an explicit "Allow for this session" could
-    /// blanket further ones. Turning this on lets an Auto chat run host commands unattended, which is
-    /// what a long Swift/Xcode build loop wants and what an unwatched chat needs in order not to stall.
-    ///
-    /// It widens *approval* only. The hard gates in ``HostExecPolicy`` are untouched and still apply
-    /// to every call: a `.env` read is refused outright, a clearly container-runnable command
-    /// (`npm`, `python3`, `cargo`, `git`, …) is bounced back to the container, and a call with no
-    /// substantive `reason` is rejected. A chat that is NOT in Auto is unaffected — this only says
-    /// what Auto covers, never that a non-Auto chat stops asking.
+    /// **Retired.** Formerly an opt-in that extended Auto over `host_exec`. Auto now allows
+    /// everything, `host_exec` included, so the approval gate no longer reads this, and Settings no
+    /// longer shows it. The key stays registered as a shared preference so that older Macs on the
+    /// mesh, which still read it, keep syncing.
     public static let hostExecAutoApproveKey = "nucleic.container.hostExecAutoApprove"
 
     /// Whether Auto chats may run `host_exec` without an approval prompt (defaults to `false`).

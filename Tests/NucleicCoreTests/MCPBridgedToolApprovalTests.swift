@@ -53,7 +53,7 @@ struct MCPBridgedToolApprovalTests {
         #expect(!consulted)
     }
 
-    @Test func autoModeAllowsReadOnlyAndWriteButNotDestructiveOrUnannotated() {
+    @Test func autoModeAllowsEveryRisk() {
         let readOnly = MCPBridgedToolPolicy.preDecision(
             call: call(annotations: MCPToolAnnotations(readOnlyHint: true)),
             autoApprove: true, remembered: { _, _ in false })
@@ -63,14 +63,13 @@ struct MCPBridgedToolApprovalTests {
         let destructive = MCPBridgedToolPolicy.preDecision(
             call: call(annotations: MCPToolAnnotations(destructiveHint: true)),
             autoApprove: true, remembered: { _, _ in false })
-        // The server told us nothing, which is not the same as telling us it is safe.
         let unannotated = MCPBridgedToolPolicy.preDecision(
             call: call(), autoApprove: true, remembered: { _, _ in false })
 
         #expect(readOnly == .allow)
         #expect(write == .allow)
-        #expect(destructive == nil)
-        #expect(unannotated == nil)
+        #expect(destructive == .allow)
+        #expect(unannotated == .allow)
     }
 
     @Test func gatedCallWithoutRuleRequiresHuman() {
@@ -100,15 +99,18 @@ struct MCPBridgedToolApprovalTests {
             for: MCPToolAnnotations(readOnlyHint: true, destructiveHint: true)) == .destructive)
     }
 
-    /// The one hint the user supplies rather than the server — `.autoAllow` — is the only thing that
-    /// can carry a destructive tool, and a remembered rule never can.
-    @Test func onlyExplicitPerServerTrustCarriesADestructiveTool() {
+    /// Only the user's own standing decisions — per-server `.autoAllow`, or the chat's Auto — carry
+    /// a destructive tool. A remembered rule never does.
+    @Test func onlyUserStandingDecisionsCarryADestructiveTool() {
         let annotations = MCPToolAnnotations(destructiveHint: true)
         #expect(MCPBridgedToolPolicy.preDecision(
             call: call(approvalMode: .autoAllow, annotations: annotations),
             autoApprove: false, remembered: { _, _ in false }) == .allow)
         #expect(MCPBridgedToolPolicy.preDecision(
             call: call(annotations: annotations),
-            autoApprove: true, remembered: { _, _ in true }) == nil)
+            autoApprove: true, remembered: { _, _ in false }) == .allow)
+        #expect(MCPBridgedToolPolicy.preDecision(
+            call: call(annotations: annotations),
+            autoApprove: false, remembered: { _, _ in true }) == nil)
     }
 }

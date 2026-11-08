@@ -115,20 +115,17 @@ public enum HostExecPolicy {
 
     /// Whether this call may skip the approval prompt entirely under **Auto**.
     ///
-    /// Auto historically stopped at `host_exec`: it is the one tool that leaves the sandbox for the
-    /// user's real Mac, so every call surfaced. ``ContainerServiceSettings/hostExecAutoApprove`` is
-    /// the user's explicit, app-wide decision to extend Auto over it too — so when both that setting
-    /// and the chat's Auto mode are on, an approvable command runs unprompted.
+    /// Auto allows everything, so in an Auto chat an approvable command runs unprompted. Host
+    /// execution itself still has to be enabled (``ContainerServiceSettings/hostExecEnabled``), or
+    /// the tool is never offered.
     ///
     /// The two *denied* classifications are listed explicitly rather than defaulted, so a future
     /// decision case can't fall into the auto-approved side by accident: `handleHostExecCall` already
     /// refuses them before reaching here, and they stay refused if it ever doesn't. The reason gate
     /// (``isAcceptableReason(_:)``) is likewise independent — this widens *who says yes*, not *what
     /// is allowed to be asked*.
-    public static func autoApproves(
-        _ decision: Decision, chatIsAuto: Bool, settingEnabled: Bool
-    ) -> Bool {
-        guard chatIsAuto, settingEnabled else { return false }
+    public static func autoApproves(_ decision: Decision, chatIsAuto: Bool) -> Bool {
+        guard chatIsAuto else { return false }
         switch decision {
         case .hostOnly, .readOnly, .ambiguous:
             return true

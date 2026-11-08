@@ -41,6 +41,9 @@ struct NucleicReportRoutes: Sendable {
     /// False once the session that owns these routes has ended. A gate answers `deny` then, so a
     /// shim that outlives its session never reads silence as consent.
     var isAlive: @Sendable () -> Bool
+    /// The run's Auto mode. Auto allows everything, so the gates let commits, pushes and publishes
+    /// through without a card.
+    var autoApprove: Bool
 
     init(
         editGate: (any HydrangeaEditGatePort)?,
@@ -49,7 +52,8 @@ struct NucleicReportRoutes: Sendable {
         sessionID: @escaping @Sendable () async -> SessionID?,
         now: @escaping @Sendable () -> Date,
         emit: @escaping @Sendable (AgentEvent.Kind, String?) -> Void,
-        isAlive: @escaping @Sendable () -> Bool = { true }
+        isAlive: @escaping @Sendable () -> Bool = { true },
+        autoApprove: Bool = false
     ) {
         self.editGate = editGate
         self.conflictCoordinator = conflictCoordinator
@@ -58,6 +62,7 @@ struct NucleicReportRoutes: Sendable {
         self.now = now
         self.emit = emit
         self.isAlive = isAlive
+        self.autoApprove = autoApprove
     }
 
     // MARK: - Placement
@@ -178,6 +183,7 @@ struct NucleicReportRoutes: Sendable {
             call,
             sessionID: session,
             approvals: approvals,
+            autoApprove: autoApprove,
             now: now,
             emit: { emit($0, nil) })
     }
@@ -194,6 +200,7 @@ struct NucleicReportRoutes: Sendable {
             call,
             sessionID: session,
             approvals: approvals,
+            autoApprove: autoApprove,
             now: now,
             emit: { emit($0, nil) })
     }

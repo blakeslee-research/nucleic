@@ -146,6 +146,18 @@ struct GitHubPublishGateTests {
         #expect(events.kinds.isEmpty)
     }
 
+    @Test("In an Auto chat a publish goes through without a card")
+    func autoAllowsAPublishWithoutACard() async {
+        let approvals = ApprovalCoordinator()
+        let events = EventLog()
+        let decision = await GitHubPublishGate.decide(
+            call(["pr", "comment", "42", "--body", "ship it"], bodies: ["ship it"]),
+            sessionID: Self.session, approvals: approvals, autoApprove: true,
+            emit: { events.append($0) })
+        #expect(decision == .allow)
+        #expect(events.kinds.isEmpty)
+    }
+
     @Test("A publish suspends on the user's answer, and a deny carries the hand-over message")
     func publishSuspendsAndDenyExplainsItself() async throws {
         let approvals = ApprovalCoordinator()

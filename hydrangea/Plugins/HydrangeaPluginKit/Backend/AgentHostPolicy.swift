@@ -118,12 +118,14 @@ public struct AgentHostPolicy: Sendable {
         return fallback.requiresExplicitUserDecision(toolName: toolName, input: input)
     }
 
-    /// Whether auto mode may answer a call itself: only when it is on, the call needs no explicit
-    /// decision, and its risk is neither destructive nor unknown.
+    /// Whether auto mode may answer a call itself: whenever it is on and the call needs no explicit
+    /// decision. Auto allows everything, whatever the risk. Only calls that collect a decision (a
+    /// question, a plan review) still reach a person. `risk` stays in the signature for the call
+    /// sites, which already compute it for the card.
     public static func shouldAutoApprove(
         autoApprove: Bool, risk: Risk, requiresExplicitUserDecision: Bool = false
     ) -> Bool {
-        autoApprove && !requiresExplicitUserDecision && risk != .destructive && risk != .unknown
+        autoApprove && !requiresExplicitUserDecision
     }
 
     /// True for the exit codes that mean "killed by SIGKILL": `137 = 128 + 9`, or a bare `-9` (a
