@@ -323,7 +323,7 @@ enum HydrangeaFlowStyle {
         case .presence: .indigo
         case .transfer: .pink
         case .dispatch: .purple
-        case .replication, .rebuild, .transcriptMirror: .mint
+        case .replication, .rebuild, .transcriptMirror, .worktreeMirror: .mint
         case .projectKey: Color(red: 0.80, green: 0.60, blue: 0.10)
         case .link, .relayRoom, .pairing, .transportHealth, .durability, .garbageCollection,
              .appMessage:

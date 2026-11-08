@@ -1449,4 +1449,126 @@ extension SyncHostBudgetTests {
         await handler.close()
         await host.stop()
     }
+
+    /// The 1035 soak's five lanes re-attaching together every 12 minutes: another lane's reset
+    /// burst took the connection over its bulk high-water mark, and every lane's frame, a
+    /// ~100-byte keepalive included, waited behind the gate; their followers heard nothing for
+    /// their whole stall allowance. A header-only frame goes through while the gate is paused,
+    /// and a frame with ops still waits for it.
+    @Test func aHeaderOnlyLaneFrameIsSentWhileTheBulkGateIsPaused() async throws {
+        let budget = OutboundByteBudget(
+            processLimit: 64 * Self.mebibyte, peerLimit: 32 * Self.mebibyte,
+            processHeadroom: 0, peerHeadroom: 0)
+        let identity = DeviceIdentity()
+        let store = InMemoryPairedDeviceStore()
+        let bridge = LaneSinkBridge()
+        let host = try await makeHost(bridge: bridge, identity: identity, store: store, budget: budget)
+        let clock = ManualClock()
+        let peer = await connectPausable(
+            host: host, bridge: bridge, identity: identity, store: store, budget: budget,
+            deviceID: "atlas", clock: clock)
+        let received = ReceivedLaneFrames()
+        await peer.client.setLaneFrameSink { await received.append($0) }
+
+        let subject = LaneSubject.session(sessionID: SessionID(rawValue: "quiet-lane"))
+        await peer.client.send(.laneFollow(LaneFollowRequest(subject: subject, role: .standby)))
+        let sinks = await poll { await bridge.sink(for: subject).map { [$0] } ?? [] }
+        let sink = try #require(sinks.first)
+
+        // The peer stops reading: 200 KiB queue past the 64 KiB mark and bulk streams pause.
+        peer.channel.holdsWrites(true)
+        await bridge.push(.sessionUpdated(summary("u0", titleBytes: 200 * 1024)))
+        _ = await peer.recorder.waitFor(Self.isUpdate("u0"))
+        let paused = await poll { await peer.handler.backlogDiagnostics().bulkPaused ? [true] : [] }
+        #expect(paused.first == true)
+
+        // A keepalive: header only. It is sent at once.
+        let keepalive = LaneFrame(subject: subject, epoch: 1, frameSeq: 1)
+        #expect(keepalive.isHeaderOnly)
+        let keepaliveSent = Task { await sink(keepalive) }
+        let arrived = await poll { await received.seqs.contains(1) ? [true] : [] }
+        #expect(arrived.first == true)
+        #expect(await keepaliveSent.value == true)
+
+        // Ops are bulk: held behind the gate until the backlog is back at the low-water mark.
+        let ops = LaneFrame(
+            subject: subject, epoch: 1, frameSeq: 2, sealedOps: Data(repeating: 7, count: 64),
+            opSeqRange: 1...1)
+        #expect(!ops.isHeaderOnly)
+        let opsSent = Task { await sink(ops) }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await received.seqs == [1])
+        peer.channel.settleWrites()
+        let released = await poll { await received.seqs.contains(2) ? [true] : [] }
+        #expect(released.first == true)
+        #expect(await opsSent.value == true)
+
+        await peer.client.disconnect()
+        await host.stop()
+    }
+
+    private actor ReceivedLaneFrames {
+        private(set) var seqs: [UInt64] = []
+        func append(_ frame: LaneFrame) { seqs.append(frame.frameSeq) }
+    }
+
+    /// A bridge that hands the test each lane's sink, as a node's per-follower outbox holds it.
+    private actor LaneSinkBridge: SyncHostBridge {
+        let hostInfo = HostInfo(hostID: "lane-sink-host", hostName: "Lane Sink Mac")
+        let capabilities = WireCapabilities(
+            canModifyToolInput: true, allowAlwaysScopes: [], canSyncTranscripts: true,
+            canFollowLanes: true)
+        let modelCatalog = WireModelCatalog.empty
+        private var sinks: [LaneSubject: @Sendable (LaneFrame) async -> Bool] = [:]
+        private var continuation: AsyncStream<HostBroadcast>.Continuation?
+
+        func laneFollow(
+            _ request: LaneFollowRequest, from peer: SyncLanePeer,
+            sink: @escaping @Sendable (LaneFrame) async -> Bool
+        ) async {
+            sinks[request.subject] = sink
+        }
+        func sink(for subject: LaneSubject) -> (@Sendable (LaneFrame) async -> Bool)? {
+            sinks[subject]
+        }
+        func broadcasts() -> AsyncStream<HostBroadcast> { AsyncStream { continuation = $0 } }
+        func push(_ broadcast: HostBroadcast) { continuation?.yield(broadcast) }
+
+        func sessionSummaries() async -> [WireSessionSummary] { [] }
+        func snapshot(_ id: SessionID, sinceSeq: UInt64?) async -> SessionSnapshot? { nil }
+        func respondToApproval(_ id: ApprovalID, _ decision: Decision, by responder: String) async throws {}
+        func sendInput(_ id: SessionID, _ input: AgentInput) async throws {}
+        func interrupt(_ id: SessionID) async throws {}
+        func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {}
+        func dashboardSnapshot() async -> DashboardSnapshot { .empty }
+        func startChat(_ request: StartChatRequest) async throws {}
+        func captureTodo(_ request: CaptureTodoRequest) async throws {}
+        func dispatchTodo(_ id: TodoID, in projectID: ProjectID) async throws {}
+        func remoteSetTodoStatus(_ id: TodoID, _ status: TodoStatus) async throws {}
+        func remoteDeleteTodo(_ id: TodoID) async throws {}
+        func renameSession(_ id: SessionID, to title: String) async throws {}
+        func setFavorite(_ id: SessionID, _ favorite: Bool) async throws {}
+        func setArchived(_ id: SessionID, _ archived: Bool) async throws {}
+        func deleteSessionRemote(_ id: SessionID) async throws {}
+        func integrate(_ id: SessionID, _ mode: IntegrationMode) async throws {}
+        func discard(_ id: SessionID) async throws {}
+        func setSessionModel(_ id: SessionID, _ model: String?) async throws {}
+        func setSessionEffort(_ id: SessionID, _ effort: String?) async throws {}
+        func setSessionAuto(_ id: SessionID, _ auto: Bool) async throws {}
+        func setSessionAutoShip(_ id: SessionID, _ autoShip: Bool) async throws {}
+        func setSessionShipBranch(_ id: SessionID, _ branch: String?) async throws {}
+        func hydrangeaHeads(projectUUID: UUID?) async -> [HydrangeaHead] { [] }
+        func hydrangeaManifestBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+        func hydrangeaShardBlob(id: String, projectUUID: UUID) async -> Data? { nil }
+        func credentialTombstones() async -> [CredentialTombstone]? { [] }
+        func hydrangeaLockWouldBlock(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async -> Bool { false }
+        func hydrangeaLockAcquire(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async -> HydrangeaLockDecisionMsg.Outcome { .cancelled }
+        func hydrangeaLockRelease(
+            _ request: HydrangeaLockRequest, from deviceID: String
+        ) async -> Bool { false }
+    }
 }

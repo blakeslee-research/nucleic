@@ -34,6 +34,13 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     /// The owner's standby election (B6): what one pass reads, or nil when it cannot run (no
     /// identity yet). Nil by default: no election runs.
     var electionInputs: @Sendable () async -> HydrangeaStandbyElectionInputs? = { nil }
+    /// The owner's served lanes, per session and standby peer: when a frame of that peer's reset
+    /// last left the lane (empty when none is going out). Read by every election pass, so a
+    /// standby whose reset is still on its way is not set aside for being slow.
+    var servedResetProgress: @Sendable () async -> [SessionID: [String: Date]] = { [:] }
+    /// B9 W4: the owner's served lanes, per session: the peers following it as a mirror, for the
+    /// election's tie-break (`HydrangeaStandbyElectionInputs.mirroring`). Empty by default.
+    var servedMirrorHolders: @Sendable () async -> [SessionID: Set<String>] = { [:] }
     /// Where the election's answers go, for the host to read synchronously.
     var assignments: HydrangeaStandbyAssignments?
 }
@@ -592,6 +599,14 @@ actor HydrangeaNodeConvergence {
         await environment.coverageChanged()
     }
 
+    /// When each election notice (`HydrangeaStandbyElector.Notice.key`) was last logged.
+    private var noticeLoggedAt: [String: Date] = [:]
+    static let noticeInterval: TimeInterval = 60
+    private static let maxNoticeKeys = 256
+    /// Times a standby's grace was restarted for a reset still going out. Read by tests and the
+    /// footprint capture.
+    var standbyGraceExtensions: Int { elector.graceExtensions }
+
     /// The no-standby lines last logged, one per group of sessions with the same misses (B9 W0):
     /// a line logs once per change, and a group that gains a standby (or goes away) forgets it,
     /// so a later loss logs.
@@ -615,12 +630,14 @@ actor HydrangeaNodeConvergence {
     /// whose answer moved.
     private func elect(now: Date) async {
         guard let box = environment.assignments else { return }
-        guard let inputs = await environment.electionInputs() else {
+        guard var inputs = await environment.electionInputs() else {
             // No election ran: the last misses are stale, and so is what was logged.
             box.setMisses([:])
             loggedNoStandby = []
             return
         }
+        inputs.resetProgress = await environment.servedResetProgress()
+        inputs.mirroring = await environment.servedMirrorHolders()
         box.setPin(inputs.pin)
         let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []
         // One lane per worktree: the election runs for each worktree's lane owner, and a session
@@ -632,6 +649,18 @@ actor HydrangeaNodeConvergence {
         let next = elector.run(
             sessions: sessions.filter { laneOwners[$0.sessionID] == $0.sessionID },
             inputs: inputs, now: now)
+        // Grace extensions and set-asides, each line once per `noticeInterval` per session and
+        // peer: an extension repeats every grace at most, a set-aside once per assignment.
+        for notice in elector.notices {
+            if let last = noticeLoggedAt[notice.key], now.timeIntervalSince(last) < Self.noticeInterval {
+                continue
+            }
+            noticeLoggedAt[notice.key] = now
+            await environment.log(notice.line)
+        }
+        if noticeLoggedAt.count > Self.maxNoticeKeys {
+            noticeLoggedAt = noticeLoggedAt.filter { now.timeIntervalSince($0.value) < Self.noticeInterval }
+        }
         var misses = elector.noStandbyMisses
         var shared: [SessionID: SharedStandby] = [:]
         for session in sessions {

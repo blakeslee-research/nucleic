@@ -3115,6 +3115,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     private func sessionIsTransferClaimed(_ id: SessionID) -> Bool {
         transferClaimSnapshot.sessionIDs.contains(id)
     }
+    /// Read-only accessors for the extensions in other files (the stores themselves stay private):
+    /// the live controller of `id`, whether a transfer claims it, and its fence generation.
+    func hydrangeaController(for id: SessionID) -> SessionController? {
+        controllers[id]
+    }
+    func hydrangeaSessionIsTransferClaimed(_ id: SessionID) -> Bool {
+        sessionIsTransferClaimed(id)
+    }
+    func hydrangeaSessionOwnerGeneration(_ id: SessionID) -> UInt64? {
+        sessionOwnerGenerations[id]
+    }
     /// Sessions with a delete in progress (mesh P5) — a synchronous claim so a concurrent
     /// `moveSession` can't grab a session that's about to be deleted (and vice versa).
     private var deletingSessions: Set<SessionID> = []
@@ -14919,10 +14930,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
         let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
-        // Auto is locked on for every Nucleic Control chat — they run autonomously by design and
-        // nvrsion can't function without it — so force it on there regardless of the app default.
-        // Off-control it follows the per-call value / app default, or rides along with autoship.
-        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip || project.isNucleicControlled
+        // Auto follows the per-call value when one is given. Otherwise a Nucleic Control chat
+        // starts with it on (they're built to run autonomously) and any other chat follows the app
+        // default. It also rides along with autoship.
+        let resolvedAuto =
+            (auto ?? (defaultAuto || project.isNucleicControlled)) || resolvedAutoShip
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else
@@ -18595,9 +18607,15 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// background sweep used to start a batch at one of those awaits — two compactions of one chain
     /// at once, the loser's multi-GB pack written only to be refused as a stale head.
     private var hydrangeaCompactionExclusive = false
-    /// Each compaction can repack a whole repository's history, so a pass takes a few chats and
-    /// runs them one after another, off the sweep loop.
-    private static let hydrangeaCompactionsPerPass = 4
+    /// A judgement costs a manifest walk (nothing, with a ledger hit) and only a real pass can
+    /// repack a repository's history, so a pass takes `HydrangeaCompactionPacing.candidatesPerPass`
+    /// chats, judges them one after another off the sweep loop, and lets at most
+    /// `realPassesPerSweep` of them stage (canary 1034).
+    private static let hydrangeaCompactionsPerPass = HydrangeaCompactionPacing.candidatesPerPass
+    /// Chats whose staging was held off by the footprint gate: offered, but judged again once a pass
+    /// may stage (re-offered then, so the first candidates of the list cannot starve the rest).
+    private var hydrangeaCompactionDeferredSessions: Set<SessionID> = []
+    private static let compactionSweepLog = Logger(subsystem: "com.nucleic", category: "storage")
 
     /// A chat whose Hydrangea data the storage sweep will shrink: re-cut an archived chat's
     /// history, or delete the streams of a chat whose row is gone.
@@ -18630,9 +18648,25 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive,
             let node = hydrangeaNode
         else { return }
+        // Paced (canary 1034): not while the launch window is busy, and not staging above the
+        // footprint ceiling. Retiring deleted chats is cheap and the user's own action, so it is
+        // never held back.
+        let gate = HydrangeaCompactionPacing.gate(
+            launchWindowQuiet: HydrangeaActiveTasks.shared.isLaunchWindowQuiet,
+            footprintBytes: HydrangeaProcessMemory.current()?.physFootprintBytes)
         let pendingRetirements = (try? await database.pendingHydrangeaRetirements()) ?? []
-        let batch = await hydrangeaCompactionCandidates(
-            node: node, limit: Self.hydrangeaCompactionsPerPass)
+        if gate == .full, !hydrangeaCompactionDeferredSessions.isEmpty {
+            hydrangeaCompactionOfferedSessions.subtract(hydrangeaCompactionDeferredSessions)
+            hydrangeaCompactionDeferredSessions.removeAll()
+        }
+        // A statement, not a ternary: `await` to the right of an operator is not allowed.
+        let batch: [HydrangeaStorageCandidate]
+        if gate == .deferPass {
+            batch = []
+        } else {
+            batch = await hydrangeaCompactionCandidates(
+                node: node, limit: Self.hydrangeaCompactionsPerPass)
+        }
         // Re-checked: Clean Up may have started while the candidates were being listed.
         guard !batch.isEmpty || !pendingRetirements.isEmpty, hydrangeaCompactionTask == nil,
             !hydrangeaCompactionExclusive
@@ -18642,11 +18676,37 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if !pendingRetirements.isEmpty {
                 await self?.drainHydrangeaRetirements(node: node)
             }
+            var budget = HydrangeaCompactionPassBudget(gate: gate)
+            var untouched: [SessionID] = []
+            var deferred: [SessionID] = []
             for entry in batch {
-                guard !Task.isCancelled else { break }
-                _ = await Self.shrinkHydrangeaSession(entry, node: node)
+                if entry.kind == .deleted {
+                    guard !Task.isCancelled else { continue }
+                    _ = await Self.shrinkHydrangeaSession(entry, node: node)
+                    continue
+                }
+                // Cancelled, or the pass's one real pass is spent: not looked at, so offered again
+                // by the next pass rather than waiting for the next launch.
+                guard !Task.isCancelled, !budget.exhausted else {
+                    untouched.append(entry.sessionID)
+                    continue
+                }
+                let judgement = await node.judgeDurabilityCompaction(
+                    entry.sessionID.rawValue, project: entry.project, repoPath: entry.repoPath,
+                    allowStaging: budget.allowsStaging)
+                budget.note(judgement)
+                if judgement.deferred { deferred.append(entry.sessionID) }
             }
-            self?.hydrangeaCompactionTask = nil
+            if let self {
+                self.hydrangeaCompactionOfferedSessions.subtract(untouched)
+                self.hydrangeaCompactionDeferredSessions.formUnion(deferred)
+                // One line a pass, not one per session; those stay at debug in the service.
+                if budget.tally.judged > 0 {
+                    Self.compactionSweepLog.notice(
+                        "\(budget.tally.line, privacy: .public)")
+                }
+                self.hydrangeaCompactionTask = nil
+            }
         }
     }
 
@@ -31071,19 +31131,35 @@ extension AppStore: SyncHostBridge {
     nonisolated static func nodeRunnerPresenceSnapshot(
         castStore: (any CastPersisting)?
     ) async -> [String: RunnerPresence] {
-        guard let castStore else { return [:] }
+        await nodeRunnerPresenceSnapshotTimed(castStore: castStore).presence
+    }
+
+    /// `nodeRunnerPresenceSnapshot` plus the store's own read time (the SQL inside its read
+    /// closure, `CastPersisting.castStateSnapshotTimed`), so the launch laps can tell the store
+    /// from the wait for its executor. `sqlMilliseconds` is nil without a store or when the read
+    /// failed.
+    nonisolated static func nodeRunnerPresenceSnapshotTimed(
+        castStore: (any CastPersisting)?
+    ) async -> (presence: [String: RunnerPresence], sqlMilliseconds: Int?) {
+        guard let castStore else { return ([:], nil) }
         var result: [String: RunnerPresence] = [:]
         // One bounded read of the runner-presence channel only (never the table-wide `castTips()`
         // scan the 1034 launch paid ~3 s for), in (origin, seq) order so a later seq wins.
-        let casts = (try? await castStore.castStateSnapshot(
-            channel: MeshCastChannel.runnerPresence)) ?? []
+        var casts: [WireCast] = []
+        var sqlMilliseconds: Int?
+        if let read = try? await castStore.castStateSnapshotTimed(
+            channel: MeshCastChannel.runnerPresence)
+        {
+            casts = read.casts
+            sqlMilliseconds = read.readMilliseconds
+        }
         for cast in casts where !cast.deleted {
             guard let hostID = cast.key, let presence = RunnerPresence.decode(cast) else {
                 continue
             }
             result[hostID] = presence
         }
-        return result
+        return (result, sqlMilliseconds)
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)
@@ -33332,5 +33408,14 @@ extension AppStore {
             parts.append(report.errors.count == 1 ? error : "\(error) (+\(report.errors.count - 1) more)")
         }
         return parts.joined(separator: " · ")
+    }
+}
+
+extension AppStore {
+    /// The Mesh Viewer's owner-backup review source (B9 W4): the live node's former-owner backups
+    /// while it runs, an empty list before it does.
+    public var hydrangeaOwnerBackupSource: any HydrangeaOwnerBackupSource {
+        guard let node = hydrangeaNode else { return HydrangeaNoOwnerBackups() }
+        return HydrangeaNodeOwnerBackupSource(node: node)
     }
 }

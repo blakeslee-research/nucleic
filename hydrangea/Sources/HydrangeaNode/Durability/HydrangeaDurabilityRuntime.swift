@@ -248,6 +248,14 @@ public protocol HydrangeaDurabilityRuntime: AnyObject, Sendable {
     func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64?
+    /// ``compactSessionHistory(_:project:repoPath:)`` that reports what happened (compacted,
+    /// declined, estimated, skipped, whether a real pass ran) for the sweep's pacing and summary
+    /// line. `allowStaging: false` judges from the ledger, the size floor and the estimate only.
+    /// Defaulted for test doubles to the plain method with the verdict read off its answer.
+    func judgeSessionHistoryCompaction(
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String,
+        allowStaging: Bool
+    ) async -> HydrangeaCompactionJudgement
     /// Delete a session's streams this device heads, as tombstone heads; the number of streams
     /// retired, or nil when refused.
     func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
@@ -373,6 +381,16 @@ extension HydrangeaDurabilityRuntime {
     public func compactSessionHistory(
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String
     ) async -> UInt64? { nil }
+    public func judgeSessionHistoryCompaction(
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String,
+        allowStaging: Bool
+    ) async -> HydrangeaCompactionJudgement {
+        guard let superseded = await compactSessionHistory(
+            sessionID, project: project, repoPath: repoPath)
+        else { return .skipped }
+        return HydrangeaCompactionJudgement(
+            verdict: .compacted(supersededBytes: superseded), ranRealPass: true)
+    }
     public func deleteSessionStreams(_ sessionID: String, project: HydrangeaService.ProjectInput) async
         -> Int? { nil }
     public func ownedSessionIDs(projectUUID: UUID) async -> [String] { [] }

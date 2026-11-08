@@ -412,9 +412,10 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             activeSessionCount: 0, backends: [], projects: [], canCreateProjects: true,
             updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
         // Placement is the node's, and the node's runner table is fed by casts: it seeds from the
-        // cast store when the client generation starts (`HydrangeaClientLifecycle.seedRunnerPresence`),
-        // so the card must be published before the node comes up. `runnerPresenceByHost` is now only
-        // the app's rendering mirror — writing it would tell the placer nothing.
+        // cast store when the client generation starts (`HydrangeaClientLifecycle.applyPresenceSeed`,
+        // merged when the detached read lands), so the card must be published before the node comes
+        // up. `runnerPresenceByHost` is now only the app's rendering mirror — writing it would tell
+        // the placer nothing.
         _ = try await fixture.database.ingestCasts([WireCast(
             originHostID: peerID,
             channel: MeshCastChannel.runnerPresence,
@@ -433,6 +434,11 @@ struct AppStoreHydrangeaNodeLifecycleTests {
         client.emitPresence([peerPresence(peerID, label: "Runner")])
         #expect(await hydrangeaEventually {
             await MainActor.run { fixture.store.meshPeers.contains { $0.deviceID == peerID } }
+        })
+        // The durable seed no longer gates the node's start: it lands beside it, and the node's
+        // `.runnerPresenceChanged` reaches the app's mirror when it does. Dispatch waits for it.
+        #expect(await hydrangeaEventually {
+            await MainActor.run { fixture.store.runnerPresenceByHost[peerID] != nil }
         })
 
         let clonedProject = ProjectID.generate()

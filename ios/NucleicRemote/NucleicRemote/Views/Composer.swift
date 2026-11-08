@@ -81,11 +81,9 @@ struct StartChatComposer: View {
         guard let id = selected?.id else { return false }
         return store.meshDispatchAvailable(forProject: id)
     }
-    /// Auto-approve for the chat about to start: the user's choice off-control, but forced on for a
-    /// Nucleic Control project. The host locks Auto on for those chats regardless of what the phone
-    /// sends (they run autonomously — nvrsion needs it: see `AppStore.createSession`), so the
-    /// composer shows it locked on to match the Mac rather than offering a toggle that wouldn't take.
-    private var effectiveAuto: Bool { controlled || (autoOverride ?? false) }
+    /// Auto-approve for the chat about to start: the user's choice, defaulting to on for a Nucleic
+    /// Control project (matching the Mac's default) and off elsewhere.
+    private var effectiveAuto: Bool { autoOverride ?? controlled }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -183,11 +181,7 @@ struct StartChatComposer: View {
             .toggleStyle(.button)
             .tint(Palette.accent)
             .font(.caption)
-            // Locked on for a Nucleic Control project — those chats always run autonomously.
-            .disabled(controlled)
-            .accessibilityHint(controlled
-                ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
-                : "Auto-approve safe actions; destructive ones still ask.")
+            .accessibilityHint("Approve every action without asking. Questions and plan reviews still wait for you.")
             optionsMenu
         }
     }

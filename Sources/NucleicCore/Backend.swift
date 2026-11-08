@@ -915,18 +915,23 @@ enum NucleicApprovalPolicy {
         toolName == AskUserQuestion.toolName || PlanReview.isPlanTool(toolName)
     }
 
-    /// As ``requiresExplicitUserDecision(toolName:)``, plus the calls whose *content* — not the tool
-    /// they arrive on — is what has to be seen once, individually: a shell command that commits,
-    /// pushes, or posts to GitHub.
+    /// The calls that bypass remembered allows *and* Auto: only the deliberate-decision tools
+    /// (``requiresExplicitUserDecision(toolName:)``). Auto allows everything else, including the
+    /// publishes and Obsidian actions ``mustBeSeenIndividually(toolName:input:)`` names. Those are
+    /// still never answered from a remembered allow (``ApprovalCoordinator/forbidsRememberedAllow(toolName:input:)``).
+    static func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
+        requiresExplicitUserDecision(toolName: toolName)
+    }
+
+    /// The calls whose *content*, not the tool they arrive on, has to be seen once and individually
+    /// whenever a person is answering: a shell command that commits, pushes, or posts to GitHub, and
+    /// the irreversible Obsidian actions.
     ///
     /// The tool is Bash either way, so nothing about the name distinguishes `git status` from
-    /// `git push`. Without this, a "Allow Always" remembered from any harmless Bash call, or Auto
-    /// mode's blanket allow of `.execute`/`.network`, would put the user's name on a commit they
-    /// never saw. ``GitPublishGate`` and ``GitHubPublishGate`` still gate the write itself inside
-    /// the container; this keeps the *outer* permission request honest too, so the two layers fail
-    /// independently.
-    static func requiresExplicitUserDecision(toolName: String, input: JSONValue) -> Bool {
-        if requiresExplicitUserDecision(toolName: toolName) { return true }
+    /// `git push`. Without this, an "Allow Always" remembered from any harmless Bash call would put
+    /// the user's name on a commit they never saw. Auto is the user's standing decision to allow
+    /// everything, so it does not consult this.
+    static func mustBeSeenIndividually(toolName: String, input: JSONValue) -> Bool {
         if toolName == MCPApprovalServer.obsidianCommandToolName
             || toolName == MCPApprovalServer.qualifiedObsidianCommandToolName
         {
@@ -952,10 +957,11 @@ enum NucleicApprovalPolicy {
             || GitHubPublishGate.commandPublishes(command)
     }
 
+    /// Auto allows everything, whatever the risk. Only deliberate-decision calls still reach a person.
     static func shouldAutoApprove(
         autoApprove: Bool, risk: Risk, requiresExplicitUserDecision: Bool = false
     ) -> Bool {
-        autoApprove && !requiresExplicitUserDecision && risk != .destructive && risk != .unknown
+        autoApprove && !requiresExplicitUserDecision
     }
 }
 

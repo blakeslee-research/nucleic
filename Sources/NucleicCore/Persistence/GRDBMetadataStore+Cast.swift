@@ -94,11 +94,31 @@ extension GRDBMetadataStore: CastPersisting {
     /// table-wide scan `castTips()` does.
     public func castStateSnapshot(channel: String) async throws -> [WireCast] {
         try await writer.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT * FROM cast_event
-                WHERE channel = ?
-                ORDER BY origin_host_id ASC, cast_seq ASC
-                """, arguments: [channel]).map(Self.cast(from:))
+            try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
+                .map(Self.cast(from:))
+        }
+    }
+
+    /// The one statement behind both channel reads; the tests run `EXPLAIN QUERY PLAN` over it.
+    static let channelSnapshotSQL = """
+        SELECT * FROM cast_event
+        WHERE channel = ?
+        ORDER BY origin_host_id ASC, cast_seq ASC
+        """
+
+    /// `castStateSnapshot(channel:)` with the SQL timed inside the read closure, which runs on the
+    /// reader's own queue: `readMilliseconds` is the query and row decode only, never the time the
+    /// caller spent waiting for a reader or for the cooperative pool.
+    public func castStateSnapshotTimed(
+        channel: String
+    ) async throws -> (casts: [WireCast], readMilliseconds: Int) {
+        try await writer.read { db in
+            let clock = ContinuousClock()
+            let began = clock.now
+            let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
+                .map(Self.cast(from:))
+            let parts = began.duration(to: clock.now).components
+            return (casts, Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000))
         }
     }
 

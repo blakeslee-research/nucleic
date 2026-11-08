@@ -1048,6 +1048,202 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(try await f.fingerprint(of: f.restoredWT, branch: ctx.branch) == before)
     }
 
+    // MARK: - Compaction judgements (canary 1034)
+
+    private func compactionLedgerURL(_ f: Fixture) -> URL {
+        f.root.appendingPathComponent(HydrangeaCompactionLedger.fileName)
+    }
+
+    private func compactionSnapshotter(
+        _ f: Fixture, store: HydrangeaShardStore
+    ) -> HydrangeaSnapshotter {
+        HydrangeaSnapshotter(
+            store: store, keyProvider: { [key] _ in key },
+            compactionLedgerURL: compactionLedgerURL(f))
+    }
+
+    /// A chain the lane-pack test above compacts (more than 200 kB of whole-repository history) is
+    /// declined *before anything is staged* once the project has eight real passes that netted
+    /// nothing: the outcome is `.estimated`, not `.deferred` with staging held off.
+    @Test func theEstimatorDeclinesAnUnprofitableChainWithoutStagingIt() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        // Eight real passes that freed nothing, in both chain shapes, as a prior launch left them.
+        var seeded = HydrangeaCompactionLedger()
+        for shape in HydrangeaCompactionShape.allCases {
+            for _ in 0..<HydrangeaCompactionEstimator.minimumSamples {
+                seeded.recordSample(
+                    projectUUID: projectUUID, shape: shape, chainDistinctBytes: 300_000,
+                    freedBytes: 2_707_809, addedBytes: 2_707_811)
+            }
+        }
+        #expect(seeded.save(to: compactionLedgerURL(f)))
+        let snapshotter = compactionSnapshotter(f, store: store)
+        let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
+        let chainKey = HydrangeaStreamKey(
+            projectUUID: projectUUID, stream: .history, sessionID: ctx.sessionID)
+        let head = try #require(await store.heads(projectUUID: projectUUID)[chainKey])
+        let packDir = f.repoA + "/.git/objects/pack"
+        let packsBefore = try FileManager.default.contentsOfDirectory(atPath: packDir).sorted()
+
+        // Staging allowed, and it would pay on a fresh project (the test below): yet it is declined
+        // by estimate, with the repository and the chain exactly as they were.
+        let outcome = try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000)
+        guard case .declined(.estimated(let expected, let chainBytes)) = outcome else {
+            Issue.record("expected an estimated decline, got \(outcome)")
+            return
+        }
+        #expect(chainBytes > 200_000 && expected < 100_000)
+        #expect(await store.heads(projectUUID: projectUUID)[chainKey]?.manifestID == head.manifestID)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: packDir).sorted() == packsBefore)
+
+        // Remembered at this head, durably.
+        let ledger = HydrangeaCompactionLedger.load(from: compactionLedgerURL(f))
+        #expect(ledger.entries[
+            HydrangeaCompactionLedger.entryKey(projectUUID: projectUUID, sessionID: ctx.sessionID)
+        ]?.reason == .estimated)
+    }
+
+    /// The same chain on a project with no history of real passes is not estimated away: the real
+    /// pass decides, and it accepts.
+    @Test func theEstimatorLeavesAProfitableChainToTheRealPass() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = compactionSnapshotter(f, store: store)
+        let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
+
+        // With staging held off, a chain that needs the real pass says so (and is not remembered)...
+        let held = try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000, allowStaging: false)
+        #expect(held == .declined(.deferred))
+        // ...and once staging is allowed it runs and compacts.
+        let compaction = try #require(try await snapshotter.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000).compaction)
+        #expect(compaction.supersededBytes > 200_000)
+
+        // Its sample taught the project's bucket what a real pass nets.
+        let ledger = HydrangeaCompactionLedger.load(from: compactionLedgerURL(f))
+        let samples = HydrangeaCompactionShape.allCases.compactMap {
+            ledger.buckets[HydrangeaCompactionLedger.bucketKey(projectUUID: projectUUID, shape: $0)]
+        }
+        #expect(samples.map(\.samples).reduce(0, +) == 1)
+        #expect(samples.map(\.maxNetRatio).max() ?? 0 > 0.5)
+    }
+
+    /// What this device compacted is thin against the lane by construction; the next launch must
+    /// not stage and re-pack it again (most of canary 1034's 58 real passes).
+    @Test func aCompactedHeadIsRememberedAcrossLaunches() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let first = compactionSnapshotter(f, store: store)
+        let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: first)
+        let compaction = try #require(try await first.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 100_000).compaction)
+
+        let relaunched = compactionSnapshotter(f, store: store)
+        #expect(try await relaunched.compactSessionHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+            minimumSavings: 1) == .declined(.alreadyDeclined))
+        let entry = try #require(HydrangeaCompactionLedger.load(from: compactionLedgerURL(f)).entries[
+            HydrangeaCompactionLedger.entryKey(projectUUID: projectUUID, sessionID: ctx.sessionID)])
+        #expect(entry.reason == .compacted && entry.head == compaction.manifestID)
+    }
+
+    /// A decline is honoured by a later launch for as long as the chain's head is the one judged,
+    /// and not a head longer.
+    @Test func aPersistedDeclineHoldsAtTheNextLaunchUntilTheChainAdvances() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let first = compactionSnapshotter(f, store: store)
+        let (_, session, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: first)
+        func compact(_ snapshotter: HydrangeaSnapshotter) async throws
+            -> HydrangeaSnapshotter.HistoryCompactionOutcome
+        {
+            try await snapshotter.compactSessionHistory(
+                project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+                originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1)
+        }
+
+        // The chain is far under the 64 MiB floor: judged once, recorded at its head.
+        guard case .declined(.belowMinimum) = try await compact(first) else {
+            Issue.record("expected the chain to be below the minimum")
+            return
+        }
+        let entryKey = HydrangeaCompactionLedger.entryKey(
+            projectUUID: projectUUID, sessionID: ctx.sessionID)
+        let recorded = try #require(
+            HydrangeaCompactionLedger.load(from: compactionLedgerURL(f)).entries[entryKey])
+        #expect(recorded.head == session && recorded.reason == .belowMinimum)
+
+        // A launch later (a new snapshotter over the same file) does not judge it again...
+        #expect(try await compact(compactionSnapshotter(f, store: store))
+            == .declined(.alreadyDeclined))
+
+        // ...until the chain advances past the judged head, which is judged afresh.
+        try f.write("later.txt", "more work after the decline\n", in: f.sessionWT)
+        try await f.sh(["add", "later.txt"], in: f.sessionWT)
+        try await f.sh(["commit", "-m", "later"], in: f.sessionWT)
+        let advanced = try #require(try await first.snapshotHistory(
+            project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+            ref: "refs/heads/\(ctx.branch)", baseSHA: try await f.sh(["rev-parse", "main"], in: f.repoA),
+            originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1))
+        #expect(advanced != session)
+        guard case .declined(.belowMinimum) = try await compact(compactionSnapshotter(f, store: store))
+        else {
+            Issue.record("an advanced chain must be judged again, not honoured")
+            return
+        }
+        #expect(HydrangeaCompactionLedger.load(from: compactionLedgerURL(f)).entries[entryKey]?.head
+            == advanced)
+    }
+
+    /// A verdict that depends on the lane lapses after seven days even with the head unchanged: the
+    /// lane may by then hold what the chain carries.
+    @Test func aLaneDependentDeclineLapsesAfterSevenDaysAtTheSameHead() async throws {
+        let f = try await makeFixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let store = makeStore(f)
+        let snapshotter = compactionSnapshotter(f, store: store)
+        let (_, _, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: snapshotter)
+        let day: UInt64 = 24 * 3600 * 1000
+        let judgedAt: UInt64 = 1_700_000_000_000
+        func compact(at nowMs: UInt64) async throws
+            -> HydrangeaSnapshotter.HistoryCompactionOutcome
+        {
+            try await snapshotter.compactSessionHistory(
+                project: projectRef(), sessionID: ctx.sessionID, repoPath: f.sessionWT,
+                originSafeSHA: nil, ownerDeviceID: "host-A", ownerGeneration: 1,
+                minimumSavings: 1, nowMs: nowMs)
+        }
+
+        // Already thin against the lane: a real pass finds nothing worth it.
+        let first = try await compact(at: judgedAt)
+        guard case .declined = first, first != .declined(.alreadyDeclined) else {
+            Issue.record("expected a first, real decline, got \(first)")
+            return
+        }
+        let entry = try #require(HydrangeaCompactionLedger.load(from: compactionLedgerURL(f)).entries[
+            HydrangeaCompactionLedger.entryKey(projectUUID: projectUUID, sessionID: ctx.sessionID)])
+        #expect(entry.reason.isLaneDependent)
+
+        #expect(try await compact(at: judgedAt + 6 * day) == .declined(.alreadyDeclined))
+        #expect(try await compact(at: judgedAt + 8 * day) != .declined(.alreadyDeclined))
+    }
+
     // MARK: - Session fence generation (AGENT_RESUSCITATION §4.3)
 
     @Test func aResuscitatorsNewerGenerationChainTakesTheHeadFromALongerOldOne() async throws {

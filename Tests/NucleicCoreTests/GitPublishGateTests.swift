@@ -215,13 +215,14 @@ struct GitPublishGateTests {
             #expect(
                 await approvals.cachedDecision(toolName: "Bash", input: input) == nil,
                 "remembered allow must not cover: \(command)")
+            // Auto is the user's standing decision to allow everything, so it does cover them.
             #expect(
-                !NucleicApprovalPolicy.shouldAutoApprove(
+                NucleicApprovalPolicy.shouldAutoApprove(
                     autoApprove: true,
                     risk: RiskClassifier.classify(toolName: "Bash", input: input),
                     requiresExplicitUserDecision: NucleicApprovalPolicy
                         .requiresExplicitUserDecision(toolName: "Bash", input: input)),
-                "auto mode must not cover: \(command)")
+                "auto mode covers: \(command)")
             #expect(
                 ApprovalCoordinator.forbidsRememberedAllow(toolName: "Bash", input: input),
                 "the card must not offer a remembered allow for: \(command)")
@@ -284,6 +285,19 @@ struct GitPublishGateTests {
             call(["status"]), sessionID: Self.session, approvals: approvals,
             emit: { events.append($0) })
         #expect(decision == .allow)
+        #expect(events.kinds.isEmpty)
+    }
+
+    @Test("In an Auto chat a commit or push goes through without a card")
+    func autoAllowsCommitAndPushWithoutACard() async {
+        let approvals = ApprovalCoordinator()
+        let events = EventLog()
+        for argv in [["commit", "-m", "x"], ["push", "--force", "origin", "main"]] {
+            let decision = await GitPublishGate.decide(
+                call(argv), sessionID: Self.session, approvals: approvals, autoApprove: true,
+                emit: { events.append($0) })
+            #expect(decision == .allow)
+        }
         #expect(events.kinds.isEmpty)
     }
 

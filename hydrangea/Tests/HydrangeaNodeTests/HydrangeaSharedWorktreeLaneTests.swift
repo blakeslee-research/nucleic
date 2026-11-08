@@ -1456,8 +1456,8 @@ actor SharedLaneMirrorGate {
         #expect(await upgraded.standby.replica(lane("supervisor"))?.cursor != nil)
         #expect(FileManager.default.contents(atPath: final + "/README.md") == Data("# group\n".utf8))
         // Nothing of the worker's own is left, staged or not.
-        #expect(!FileManager.default.fileExists(
-            atPath: upgraded.standbyRoot.appendingPathComponent("staged/worker-1").path))
+        #expect(!FileManager.default.fileExists(atPath: HydrangeaLaneSessionDirectories(
+            root: upgraded.standbyRoot).state(named: "worker-1").path))
         #expect(upgraded.laneDirectories().isEmpty)
     }
 
@@ -1483,8 +1483,8 @@ actor SharedLaneMirrorGate {
         #expect(FileManager.default.contents(atPath: final + "/chat.txt") == Data("the chat's\n".utf8))
         #expect(try await GitRunner().checked(["symbolic-ref", "HEAD"], in: final)
             .trimmingCharacters(in: .whitespacesAndNewlines) == "refs/heads/nucleic/group")
-        #expect(!FileManager.default.fileExists(
-            atPath: upgraded.standbyRoot.appendingPathComponent("staged/worker-1").path))
+        #expect(!FileManager.default.fileExists(atPath: HydrangeaLaneSessionDirectories(
+            root: upgraded.standbyRoot).state(named: "worker-1").path))
         #expect(!upgraded.standbyLog.all.contains { $0.contains("moved to session supervisor") })
         #expect(upgraded.standbyLog.all.contains {
             $0.hasPrefix("lanes: session supervisor's final path ") && $0.hasSuffix("is taken; following it unstaged")

@@ -402,6 +402,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// S3 consumer does not gate on it yet (a build that has S3 but predates the bit does not
     /// advertise it). Omitted ⇒ `false`.
     public let canShareState: Bool
+    /// B9 W4: whether this host takes `ClientMsg.laneRoleSwitch`, a follower's in-place switch
+    /// between `.mirror` and `.standby` on a session lane it serves, keeping the follower's
+    /// cursor across it. A follower announces a switch only to a host advertising it, and drops
+    /// and reopens its lane toward any other (an older host throws on the unknown tag). Implies
+    /// `canServeLaneMirrors` on the same build. Omitted ⇒ `false`.
+    public let canSwitchLaneRoles: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -441,7 +447,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canFollowLanes: Bool = false,
         canServeWorkspaceLeases: Bool = false,
         canServeLaneMirrors: Bool = false,
-        canShareState: Bool = false
+        canShareState: Bool = false,
+        canSwitchLaneRoles: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -489,6 +496,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeWorkspaceLeases = canServeWorkspaceLeases
         self.canServeLaneMirrors = canServeLaneMirrors
         self.canShareState = canShareState
+        self.canSwitchLaneRoles = canSwitchLaneRoles
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -523,6 +531,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canServeWorkspaceLeases
         case canServeLaneMirrors
         case canShareState
+        case canSwitchLaneRoles
     }
 
     public init(from decoder: Decoder) throws {
@@ -611,6 +620,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeLaneMirrors =
             try c.decodeIfPresent(Bool.self, forKey: .canServeLaneMirrors) ?? false
         self.canShareState = try c.decodeIfPresent(Bool.self, forKey: .canShareState) ?? false
+        self.canSwitchLaneRoles =
+            try c.decodeIfPresent(Bool.self, forKey: .canSwitchLaneRoles) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -678,6 +689,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         }
         if canShareState {
             try c.encode(true, forKey: .canShareState)
+        }
+        if canSwitchLaneRoles {
+            try c.encode(true, forKey: .canSwitchLaneRoles)
         }
     }
 }

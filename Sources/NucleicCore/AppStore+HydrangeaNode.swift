@@ -2231,6 +2231,12 @@ struct HydrangeaAppStoreCastMigrationPort: HydrangeaNodeCastMigrationPort {
         await AppStore.nodeRunnerPresenceSnapshot(castStore: castStore)
     }
 
+    func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead {
+        let read = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: castStore)
+        return HydrangeaRunnerPresenceSeedRead(
+            presence: read.presence, sqlMilliseconds: read.sqlMilliseconds)
+    }
+
     func publishRunnerPresence(_ presence: RunnerPresence) async {
         await store?.publishNodeRunnerPresence(presence)
     }
@@ -2803,5 +2809,50 @@ extension AppStore {
             await provider.release(lease)
             throw error
         }
+    }
+}
+
+// MARK: - Owner backup review (B9 W4)
+
+/// The node's former-owner backup calls (`HydrangeaNode+Lanes`), as a seam so the adapter below is
+/// testable without a node.
+protocol HydrangeaFormerOwnerBackupNode: Sendable {
+    func formerOwnerBackups() async -> [HydrangeaFormerOwnerBackup]
+    func acknowledgeFormerOwnerBackups(sessionID: SessionID) async -> Bool
+    func discardFormerOwnerBackups(sessionID: SessionID) async -> Bool
+    func noteFormerOwnerReturned(sessionID: SessionID) async
+}
+
+extension HydrangeaNode: HydrangeaFormerOwnerBackupNode {}
+
+/// The Mesh Viewer's owner-backup review (`HydrangeaOwnerBackupSource`) over the live node: one
+/// backup per session, keyed by the session's raw ID. A hold with no backup taken yet is not
+/// listed: there is nothing for the user to decide until the mirror's first reset has run.
+struct HydrangeaNodeOwnerBackupSource: HydrangeaOwnerBackupSource {
+    let node: any HydrangeaFormerOwnerBackupNode
+
+    init(node: any HydrangeaFormerOwnerBackupNode) { self.node = node }
+
+    func ownerBackups() async -> [HydrangeaOwnerBackup] {
+        await node.formerOwnerBackups()
+            .filter { !$0.calls.isEmpty }
+            .map(Self.backup(from:))
+    }
+
+    func acknowledgeOwnerBackup(id: String) async -> Bool {
+        await node.acknowledgeFormerOwnerBackups(sessionID: SessionID(rawValue: id))
+    }
+
+    func discardOwnerBackup(id: String) async -> Bool {
+        await node.discardFormerOwnerBackups(sessionID: SessionID(rawValue: id))
+    }
+
+    /// `id` is the session; `createdAt` is when the newest held backup was taken, else when the
+    /// hold was placed.
+    static func backup(from held: HydrangeaFormerOwnerBackup) -> HydrangeaOwnerBackup {
+        HydrangeaOwnerBackup(
+            id: held.sessionID.rawValue, sessionID: held.sessionID, path: held.path,
+            pathCount: held.pathCount, bytes: held.bytes,
+            createdAt: held.newestBackupAt ?? held.since)
     }
 }

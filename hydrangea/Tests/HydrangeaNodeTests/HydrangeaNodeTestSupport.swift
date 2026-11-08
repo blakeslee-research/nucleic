@@ -397,6 +397,7 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
     private var ingestedEvents = 0
     private var snapshotGate: NodeTestSuspensionGate?
     private var snapshotReads = 0
+    private var reportedSQLMilliseconds: Int?
 
     init(
         seededPresence: [String: RunnerPresence] = [:],
@@ -414,6 +415,14 @@ actor NodeTestCastMigrationPort: HydrangeaNodeCastMigrationPort {
         if let snapshotGate { await snapshotGate.wait() }
         return seededPresence
     }
+    /// The timed read the node's seed task calls: the same gate-parked snapshot, reporting
+    /// `reportedSQLMilliseconds` as the store's own time (nil = the port cannot tell).
+    func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead {
+        let presence = await runnerPresenceSnapshot()
+        return HydrangeaRunnerPresenceSeedRead(
+            presence: presence, sqlMilliseconds: reportedSQLMilliseconds)
+    }
+    func reportSQLMilliseconds(_ value: Int?) { reportedSQLMilliseconds = value }
     func publishRunnerPresence(_ presence: RunnerPresence) async {
         publishedPresence.append(presence)
     }

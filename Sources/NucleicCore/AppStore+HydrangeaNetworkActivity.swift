@@ -86,6 +86,11 @@ struct HydrangeaNetworkActivityPollState {
     private var pendingCasts: [HydrangeaNetworkFlowKind: CastVolume] = [:]
     private var lastCastNoteAt: [HydrangeaNetworkFlowKind: Date] = [:]
     private var rebuilds: [SessionID: (phase: String, completed: Int)] = [:]
+    /// B9: the session worktree mirrors last reported, per (peer, direction), for change
+    /// detection, and the (session, peer) pairs this Mac serves as mirrors, which attribute the
+    /// owner's per-lane reset lines (they do not say which role the follower has).
+    private var mirrorLanes: [MirrorLaneKey: MirrorLaneSample] = [:]
+    private var servedMirrorPairs: Set<String> = []
 
     static let castWindow: TimeInterval = 1
     static let replicationWindow: TimeInterval = 5
@@ -96,12 +101,24 @@ struct HydrangeaNetworkActivityPollState {
         var queue: [MeshDispatchRecord]
         var log: [HydrangeaDiagnosticsLogEntry]
         var mirrors: [MirrorSample]
+        /// B9: the session worktree mirrors this Mac keeps and serves, per peer; nil when the
+        /// round did not read the report.
+        var mirrorLanes: [MirrorLaneSample]? = nil
     }
 
-    /// One poll round's folds, in order, followed by a flush of the coalescers.
+    /// One poll round's folds, in order, followed by a flush of the coalescers. The mirror lane
+    /// report folds before the log, so a reset line of this round finds its pair.
     mutating func fold(_ inputs: PollInputs, at: Date) -> [HydrangeaNetworkActivityNote] {
-        store(inputs.snapshot) + transfer(inputs.transfers) + queue(inputs.queue)
-            + log(inputs.log) + mirrors(inputs.mirrors) + flushPending(at: at)
+        // Sequential, not one `+` chain: seven concatenations in one expression is too slow to
+        // type-check. The order is the fold order.
+        var notes: [HydrangeaNetworkActivityNote] = store(inputs.snapshot)
+        notes += transfer(inputs.transfers)
+        notes += queue(inputs.queue)
+        notes += worktreeMirrors(inputs.mirrorLanes)
+        notes += log(inputs.log)
+        notes += mirrors(inputs.mirrors)
+        notes += flushPending(at: at)
+        return notes
     }
 
     /// Clearing the display keeps every cursor, so the next poll emits nothing already seen;
@@ -196,6 +213,11 @@ struct HydrangeaNetworkActivityPollState {
                     detail: HydrangeaNetworkActivitySanitizer.detail(entry.message)))
                 continue
             }
+            // B9: the session worktree mirror lines, either side, are their own flow kind.
+            if let note = worktreeMirrorNote(entry) {
+                notes.append(note)
+                continue
+            }
             let message = entry.message.lowercased()
             let failed = message.contains("fail") || message.contains("error")
             notes.append(.init(kind: kind, summary: HydrangeaNetworkActivitySanitizer.summary(entry.message),
@@ -218,6 +240,170 @@ struct HydrangeaNetworkActivityPollState {
               let sessions = Int(words[2]), words[3].hasPrefix("sessions")
         else { return nil }
         return (String(rest[..<colon.lowerBound]), lanes, sessions)
+    }
+
+    // MARK: Session worktree mirrors (B9)
+
+    struct MirrorLaneKey: Hashable {
+        var peerID: String
+        var direction: HydrangeaNetworkFlowDirection
+    }
+
+    /// The session worktree mirrors with one peer, one direction: `.inbound` the mirrors this Mac
+    /// keeps of that Mac's worktrees, `.outbound` the ones it serves that Mac.
+    struct MirrorLaneSample: Equatable {
+        var peerID: String
+        var direction: HydrangeaNetworkFlowDirection
+        /// Every session of those mirrors (raw IDs, sorted), and how many of them are held back
+        /// (not followed now: held, waiting for disk or strain; served: parked).
+        var sessions: [String]
+        var held: Int
+
+        var active: Int { sessions.count - held }
+
+        /// The samples a mirror report folds to, one per (peer, direction). Settled (set down)
+        /// mirrors are neither followed nor served now and do not appear.
+        static func samples(from report: HydrangeaLaneMirrorReport) -> [MirrorLaneSample] {
+            var groups: [MirrorLaneKey: (sessions: [String], held: Int)] = [:]
+            func add(_ entry: HydrangeaLaneMirrorReport.Entry, _ direction: HydrangeaNetworkFlowDirection,
+                     held: Bool) {
+                let key = MirrorLaneKey(peerID: entry.peerDeviceID, direction: direction)
+                var group = groups[key] ?? ([], 0)
+                group.sessions.append(entry.sessionID.rawValue)
+                if held { group.held += 1 }
+                groups[key] = group
+            }
+            for entry in report.followed {
+                switch entry.state {
+                case .following: add(entry, .inbound, held: false)
+                case .held, .waitingForDisk, .waitingForStrain: add(entry, .inbound, held: true)
+                case .setDown, .serving, .parked: break
+                }
+            }
+            for entry in report.served {
+                switch entry.state {
+                case .serving: add(entry, .outbound, held: false)
+                case .parked: add(entry, .outbound, held: true)
+                default: break
+                }
+            }
+            return groups.map {
+                MirrorLaneSample(
+                    peerID: $0.key.peerID, direction: $0.key.direction,
+                    sessions: $0.value.sessions.sorted(), held: $0.value.held)
+            }.sorted { ($0.peerID, $0.direction.rawValue) < ($1.peerID, $1.direction.rawValue) }
+        }
+    }
+
+    /// The mirror lanes with each peer: a note when the count of mirrors followed or served, or
+    /// of those held back, changes (and one when the last one goes). Remembers which sessions this
+    /// Mac serves to whom, which `worktreeMirrorNote` needs for the owner's reset lines. A nil
+    /// report (not read this round) changes nothing.
+    mutating func worktreeMirrors(_ samples: [MirrorLaneSample]?) -> [HydrangeaNetworkActivityNote] {
+        guard let samples else { return [] }
+        var next: [MirrorLaneKey: MirrorLaneSample] = [:]
+        for sample in samples where !sample.sessions.isEmpty {
+            next[MirrorLaneKey(peerID: sample.peerID, direction: sample.direction)] = sample
+        }
+        var notes: [HydrangeaNetworkActivityNote] = []
+        let keys = Set(next.keys).union(mirrorLanes.keys)
+            .sorted { ($0.peerID, $0.direction.rawValue) < ($1.peerID, $1.direction.rawValue) }
+        for key in keys {
+            let old = mirrorLanes[key]
+            let new = next[key]
+            guard old?.active != new?.active || old?.held != new?.held else { continue }
+            let verb = key.direction == .outbound ? "Serving" : "Following"
+            let summary: String
+            if let new {
+                var text = "\(verb) \(new.sessions.count) session mirror"
+                    + (new.sessions.count == 1 ? "" : "s")
+                if new.held > 0 { text += ", \(new.held) held back" }
+                summary = text
+            } else {
+                summary = "No session mirrors \(key.direction == .outbound ? "served" : "followed")"
+            }
+            notes.append(.init(
+                kind: .worktreeMirror, peerID: key.peerID, direction: key.direction,
+                items: new?.active ?? 0, summary: summary,
+                state: (new?.active ?? 0) > 0 ? .active : .idle))
+        }
+        mirrorLanes = next
+        servedMirrorPairs = Set(samples.filter { $0.direction == .outbound }.flatMap { sample in
+            sample.sessions.map { "\($0)|\(sample.peerID)" }
+        })
+        return notes
+    }
+
+    /// The device a lane log's peer label (the first 16 characters of its ID) names: the one
+    /// known peer it prefixes, else nil.
+    private func resolvePeer(_ label: String) -> String? {
+        guard label.count >= 8 else { return nil }
+        let known = Set(peers.keys).union(mirrorLanes.keys.map(\.peerID)).filter { $0.hasPrefix(label) }
+        return known.count == 1 ? known.first : nil
+    }
+
+    /// A lane log line about session worktree mirrors, as a `.worktreeMirror` note, or nil when
+    /// it is none: the follower's own lines (`lanes: mirroring …`, `mirrors for …`, `mirror of …
+    /// ended by …`, a mirror set down, moved or made way), inbound from the peer the line names
+    /// when it is a known one; and the owner's per-lane reset line (`lanes: reset session <id>
+    /// for <peer>: reason=… parts=… bytes=…`) when the session is one this Mac serves that peer
+    /// as a mirror, outbound, carrying its bytes.
+    func worktreeMirrorNote(_ entry: HydrangeaDiagnosticsLogEntry) -> HydrangeaNetworkActivityNote? {
+        let message = entry.message
+        if let reset = Self.mirrorResetLine(message) {
+            guard let peer = resolvePeer(reset.peer),
+                servedMirrorPairs.contains("\(reset.session)|\(peer)")
+            else { return nil }
+            return .init(
+                kind: .worktreeMirror, peerID: peer, direction: .outbound, bytes: reset.bytes,
+                summary: "Mirror reset" + (reset.reason.map { " (\($0))" } ?? ""),
+                at: entry.timestamp, detail: HydrangeaNetworkActivitySanitizer.detail(message))
+        }
+        guard Self.isMirrorLaneLine(message) else { return nil }
+        let words = message.split(separator: " ").map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: ":,;"))
+        }
+        var peer: String?
+        for (index, word) in words.enumerated() where index > 0 && ["from", "for", "by"].contains(words[index - 1]) {
+            if let found = resolvePeer(word) { peer = found; break }
+        }
+        let lower = message.lowercased()
+        let failed = lower.contains("fail") || lower.contains("error")
+        return .init(
+            kind: .worktreeMirror, peerID: peer, direction: .inbound,
+            summary: HydrangeaNetworkActivitySanitizer.summary(message),
+            level: failed ? .error : .info, state: failed ? .failed : .active,
+            at: entry.timestamp, detail: HydrangeaNetworkActivitySanitizer.detail(message))
+    }
+
+    /// Whether a `lanes:` log line is about a session worktree mirror on the follower's side.
+    static func isMirrorLaneLine(_ message: String) -> Bool {
+        ["lanes: mirroring ", "lanes: mirrors for ", "lanes: mirror of ", "lanes: the mirror of ",
+         "lanes: set down the mirror ", "lanes: new mirrors ", "lanes: the mirror at "]
+            .contains { message.hasPrefix($0) }
+    }
+
+    /// The owner's `lanes: reset session <id> for <peer>: reason=<r> parts=<n> bytes=<b>` line.
+    static func mirrorResetLine(_ message: String)
+        -> (session: String, peer: String, reason: String?, bytes: Int64?)?
+    {
+        let prefix = "lanes: reset session "
+        guard message.hasPrefix(prefix) else { return nil }
+        let rest = String(message.dropFirst(prefix.count))
+        guard let forRange = rest.range(of: " for "),
+            let colon = rest.range(of: ": ", range: forRange.upperBound..<rest.endIndex)
+        else { return nil }
+        var reason: String?
+        var bytes: Int64?
+        for field in rest[colon.upperBound...].split(separator: " ") {
+            let pair = field.split(separator: "=", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            if pair[0] == "reason" { reason = String(pair[1]) }
+            if pair[0] == "bytes" { bytes = Int64(pair[1]) }
+        }
+        return (
+            String(rest[..<forRange.lowerBound]), String(rest[forRange.upperBound..<colon.lowerBound]),
+            reason, bytes)
     }
 
     struct MirrorSample {
@@ -423,8 +609,14 @@ extension AppStore {
             }
             if seen.count == 64 { break }
         }
+        // B9: the session worktree mirrors, read-only; nothing before the node exists.
+        var mirrorLanes: [HydrangeaNetworkActivityPollState.MirrorLaneSample]?
+        if hydrangeaNode != nil {
+            let report = await laneMirrorReport()
+            mirrorLanes = HydrangeaNetworkActivityPollState.MirrorLaneSample.samples(from: report)
+        }
         let notes = networkActivityPollState.fold(.init(snapshot: snapshot, transfers: transfers,
-            queue: queue, log: log, mirrors: samples), at: Date())
+            queue: queue, log: log, mirrors: samples, mirrorLanes: mirrorLanes), at: Date())
         // A clear while an actor read was suspended: the cursors above still advance, so nothing
         // replays later, but this round's changes predate the clear and are not shown.
         guard networkActivityPollState.generation == generation else { return }

@@ -1292,9 +1292,10 @@ actor NucleicPlatformTools {
         return stopped
     }
 
-    /// Review and import one host file into the agent worktree. This deliberately does not consult
-    /// Auto or remembered grants: an unrestricted source path is host access even though the write
-    /// side is confined, so the user sees the exact source and destination every time.
+    /// Review and import one host file into the agent worktree. Remembered grants are never
+    /// consulted: an unrestricted source path is host access even though the write side is
+    /// confined, so outside Auto the user sees the exact source and destination every time. An Auto
+    /// chat (which allows everything) copies without asking.
     private func handleCopyArtifactCall(
         _ call: MCPApprovalServer.CopyArtifactCall, worktree: String
     ) async -> MCPApprovalServer.CopyArtifactReply {
@@ -1308,6 +1309,43 @@ actor NucleicPlatformTools {
             return .failed(message: ArtifactCopier.CopyError.sourceMustBeAbsolute.localizedDescription)
         }
 
+        if !autoApprove {
+            if let denial = await approveCopyArtifact(call, relativeDestination: relativeDestination) {
+                return denial
+            }
+        }
+
+        if let conflictCoordinator {
+            let outcome = await conflictCoordinator.arbitrate(
+                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
+                files: [relativeDestination], toolUseID: nil)
+            switch outcome.resolution {
+            case .deferred, .cancelled:
+                return .denied(message: outcome.denialNotice
+                    ?? "This copy was not made: its destination overlaps work another active "
+                        + "Nucleic agent has in progress, and the user declined it. Leave that path "
+                        + "as it is and carry on with the rest of your task.")
+            case .proceed, .noConflict:
+                if let notice = outcome.refreshNotice { return .denied(message: notice) }
+            }
+        }
+
+        do {
+            let result = try ArtifactCopier.copy(
+                source: call.source, destination: relativeDestination, worktree: worktree)
+            return .copied(
+                source: result.source, destination: result.destination,
+                byteCount: result.byteCount)
+        } catch {
+            return .failed(message: error.localizedDescription)
+        }
+    }
+
+    /// Surface the `copy_artifact` card and wait for it: nil when the user allows the copy, else the
+    /// reply to send back.
+    private func approveCopyArtifact(
+        _ call: MCPApprovalServer.CopyArtifactCall, relativeDestination: String
+    ) async -> MCPApprovalServer.CopyArtifactReply? {
         let request = ApprovalRequest(
             id: .generate(),
             sessionID: sessionID ?? SessionID(rawValue: "unknown"),
@@ -1337,40 +1375,13 @@ actor NucleicPlatformTools {
         case .allow, .allowAlways:
             // Older clients may still offer a remembered grant. Treat it as approval for this call
             // only; current Mac/iOS surfaces suppress that option for `copy_artifact`.
-            break
-        }
-
-        if let conflictCoordinator {
-            let outcome = await conflictCoordinator.arbitrate(
-                sessionID: sessionID ?? SessionID(rawValue: "unknown"), task: "",
-                files: [relativeDestination], toolUseID: nil)
-            switch outcome.resolution {
-            case .deferred, .cancelled:
-                return .denied(message: outcome.denialNotice
-                    ?? "This copy was not made: its destination overlaps work another active "
-                        + "Nucleic agent has in progress, and the user declined it. Leave that path "
-                        + "as it is and carry on with the rest of your task.")
-            case .proceed, .noConflict:
-                if let notice = outcome.refreshNotice { return .denied(message: notice) }
-            }
-        }
-
-        do {
-            let result = try ArtifactCopier.copy(
-                source: call.source, destination: relativeDestination, worktree: worktree)
-            return .copied(
-                source: result.source, destination: result.destination,
-                byteCount: result.byteCount)
-        } catch {
-            return .failed(message: error.localizedDescription)
+            return nil
         }
     }
 
-    /// Gate + run a `host_exec` call. This path never consults the always-rule cache, and consults
-    /// Auto only when the user has explicitly extended Auto over host execution in Settings
-    /// (``ContainerServiceSettings/hostExecAutoApprove``, off by default). Otherwise it surfaces an
-    /// explicit approval every time, unless the user previously chose "Allow for this session"
-    /// (which only an explicit choice can set).
+    /// Gate + run a `host_exec` call. This path never consults the always-rule cache. In an Auto
+    /// chat it runs unprompted. Otherwise it surfaces an explicit approval every time, unless the
+    /// user previously chose "Allow for this session" (which only an explicit choice can set).
     private func handleHostExecCall(_ call: MCPApprovalServer.HostExecCall, workdir: String) async
         -> MCPApprovalServer.HostExecReply
     {
@@ -1410,14 +1421,10 @@ actor NucleicPlatformTools {
             forceFreshPrompt = false
         }
 
-        // Auto normally stops at the sandbox boundary, so host_exec asks even in an Auto chat. The
-        // user can extend Auto over it in Settings ▸ Sandbox ▸ Host access; that explicit, app-wide
-        // opt-in outranks `forceFreshPrompt` (which exists to stop a *session grant* from blanketing
-        // commands the user never saw — not to override a standing decision). The hard denials above
-        // are unaffected: they returned before this point.
-        let autoApproved = HostExecPolicy.autoApproves(
-            decision, chatIsAuto: autoApprove,
-            settingEnabled: ContainerServiceSettings.hostExecAutoApprove)
+        // Auto allows everything, host_exec included. It outranks `forceFreshPrompt`, which exists
+        // to stop a *session grant* from covering commands the user never saw, not to override a
+        // standing decision. The hard denials above are unaffected: they returned before this point.
+        let autoApproved = HostExecPolicy.autoApproves(decision, chatIsAuto: autoApprove)
 
         if !autoApproved, forceFreshPrompt || !hostExecSessionGranted {
             let request = ApprovalRequest(

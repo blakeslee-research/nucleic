@@ -62,23 +62,20 @@ public enum MCPBridgedToolPolicy {
     /// Decide the calls that do not require a human. `nil` deliberately means “ask”: callers must
     /// not interpret it as either allow or deny.
     ///
-    /// A tool whose server sent no annotations is `.unknown`, and Auto mode does not skip the
-    /// prompt for it — an absent hint is not a claim of safety. A previously remembered
-    /// "Allow always" still applies to it, because that decision was made by the user against this
-    /// exact tool and arguments. Destructive tools are never auto-allowed and are never satisfied
-    /// by a remembered decision.
+    /// Auto mode allows every call, whatever its risk: it is the user's standing decision to allow
+    /// everything. Without Auto, a previously remembered "Allow always" still applies, because the
+    /// user made that decision against this exact tool and arguments. A destructive tool is never
+    /// satisfied by a remembered decision.
     public static func preDecision(
         call: MCPBridgedToolCall,
         autoApprove: Bool,
         remembered: (_ qualifiedName: String, _ arguments: JSONValue?) -> Bool
     ) -> MCPBridgedToolDecision? {
         if call.approvalMode == .autoAllow { return .allow }
+        if autoApprove { return .allow }
 
         let risk = MCPToolRisk.risk(for: call.annotations)
         if risk != .destructive, remembered(call.qualifiedName, call.arguments) {
-            return .allow
-        }
-        if autoApprove, risk == .readOnly || risk == .write {
             return .allow
         }
         return nil

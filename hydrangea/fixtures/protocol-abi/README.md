@@ -2,7 +2,7 @@
 
 The checked-in ABI has two full-parity corpora, `v1/` and `v2/`. Each corpus contains one paired
 vector (`.json` plus matching `.cbor.hex`) for every known `ClientMsg` and `HostMsg` wire
-discriminator: `client/` has 156 files (78 pairs), and `host/` has 114 files (57 pairs). The
+discriminator: `client/` has 158 files (79 pairs), and `host/` has 114 files (57 pairs). The
 `.json` file is the exact UTF-8 document exposed by `NucleicProtocolC.dll`; the matching
 `.cbor.hex` file is the exact CBOR wire payload.
 
@@ -40,7 +40,15 @@ after the freeze (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md §4.4). Each t
 270 files: `client/` 156 (78 pairs), `host/` 114 (57 pairs). The tags have no legacy `carbon*`
 spelling, so their `v1/` and `v2/` files are byte-identical, and no existing vector changed: v1's
 existing bytes stay frozen. They are gated by `WireCapabilities.canFollowLanes`, which no host sets
-yet. The pinned total in `ProtocolABIFixtureTests` is 270.
+yet. The pinned total in `ProtocolABIFixtureTests` was 270.
+
+**Reviewed exception, 2026-11-08 (platform plan B9 W4, owner decision).** The client verb
+`laneRoleSwitch`, a follower's in-place switch between `mirror` and `standby` on a session lane with
+its cursor kept, is a new vector rather than an overloaded `laneFollow`. Each tree now holds 272
+files: `client/` 158 (79 pairs), `host/` 114 (57 pairs). Like the other lane tags it has no legacy
+spelling, so its `v1/` and `v2/` files are byte-identical, and no existing vector changed. It is
+gated by `WireCapabilities.canSwitchLaneRoles`. The pinned total in `ProtocolABIFixtureTests` is
+272.
 
 The freeze rules match v1's: bytes change only for an intentional wire change, never to make a
 failing test pass; additive optional keys pin at their memberwise defaults and fixture builders are

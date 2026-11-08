@@ -411,12 +411,16 @@ public struct SidebarSessionRowKey: Sendable, Equatable {
     public let movedToName: String?
     public let arrivedFromName: String?
     public let remoteHostName: String?
+    /// B9: where this Mac keeps a read-only mirror of the peer chat's worktree ("Mirrored
+    /// here"), or nil. Live state from the mirror report, not part of the presentation row.
+    public let mirroredHerePath: String?
 
     public init(
         row: SidebarSessionPresentation, isSelected: Bool, isWaitingForLock: Bool,
         projectName: String?, movedToName: String?, arrivedFromName: String?,
-        remoteHostName: String?
+        remoteHostName: String?, mirroredHerePath: String? = nil
     ) {
+        self.mirroredHerePath = mirroredHerePath
         self.row = row
         self.isSelected = isSelected
         self.isWaitingForLock = isWaitingForLock

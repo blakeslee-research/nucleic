@@ -375,6 +375,17 @@ public struct LaneFrame: Codable, Sendable, Equatable {
     /// last sent. A follower that cannot open it loses only the tail.
     public let traceTail: Data?
 
+    /// A frame that is only its header (a keepalive, or the header answering a cursor resume):
+    /// no ops, events, revert, fence, reset, trace tail or end. A few hundred bytes, so a
+    /// connection's bulk gate lets it through (`ConnectionHandler`'s lane sink): held behind a
+    /// reset burst on the same connection, it left every other lane's follower with no sign of
+    /// life for its whole stall allowance.
+    public var isHeaderOnly: Bool {
+        sealedOps == nil && events == nil && revert == nil && checkpoint == nil
+            && nativeCut == nil && checkpointLaneOpSeq == nil && checkpointTranscriptSeq == nil
+            && reset == nil && end == nil && traceTail == nil
+    }
+
     public init(
         subject: LaneSubject, epoch: UInt64, frameSeq: UInt64, ownerGeneration: UInt64? = nil,
         sealedOps: Data? = nil, keyGeneration: UInt64? = nil,
@@ -510,5 +521,66 @@ public struct LaneAck: Codable, Sendable, Equatable {
         try c.encodeIfPresent(transcriptSeq, forKey: .transcriptSeq)
         try c.encodeIfPresent(checkpointStepIndex, forKey: .checkpointStepIndex)
         if !missingChunks.isEmpty { try c.encode(missingChunks, forKey: .missingChunks) }
+    }
+}
+
+/// `ClientMsg.laneRoleSwitch` (B9 W4, owner decision 2026-11-08): a follower of a session's lane
+/// switched between `.mirror` and `.standby` in place, over the same tree and state, keeping its
+/// cursor. Sent to the lane's owner after the `stop` of the old role and before the attach in the
+/// new one, so the owner keeps the follower's position across the switch (the re-attach resumes
+/// from `cursor`, no reset) and, for a mirror that becomes a standby, restarts the native tail it
+/// never held. Sent only to a host advertising `WireCapabilities.canSwitchLaneRoles`; an older host
+/// throws on the unknown tag, and the follower drops and reopens its lane instead.
+public struct LaneRoleSwitch: Codable, Sendable, Equatable {
+    /// The session whose lane switched.
+    public let sessionID: SessionID
+    /// The role it followed in until now.
+    public let previousRole: LaneFollowRole
+    /// The role its next attach asks for.
+    public let role: LaneFollowRole
+    /// The cursor it kept: its next attach resumes from here. Nil: it held none (it will reset).
+    public let cursor: LaneCursor?
+    /// The switching follower, as the owner knows its device.
+    public let deviceID: String
+    /// The owner generation the follower expects.
+    public let ownerGeneration: UInt64?
+
+    public init(
+        sessionID: SessionID, previousRole: LaneFollowRole, role: LaneFollowRole,
+        cursor: LaneCursor?, deviceID: String, ownerGeneration: UInt64? = nil
+    ) {
+        self.sessionID = sessionID
+        self.previousRole = previousRole
+        self.role = role
+        self.cursor = cursor
+        self.deviceID = deviceID
+        self.ownerGeneration = ownerGeneration
+    }
+
+    /// The lane the switch is on.
+    public var subject: LaneSubject { .session(sessionID: sessionID) }
+
+    private enum CodingKeys: String, CodingKey {
+        case sessionID, previousRole, role, cursor, deviceID, ownerGeneration
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionID = try c.decode(SessionID.self, forKey: .sessionID)
+        previousRole = try c.decode(LaneFollowRole.self, forKey: .previousRole)
+        role = try c.decode(LaneFollowRole.self, forKey: .role)
+        cursor = try c.decodeIfPresent(LaneCursor.self, forKey: .cursor)
+        deviceID = try c.decode(String.self, forKey: .deviceID)
+        ownerGeneration = try c.decodeIfPresent(UInt64.self, forKey: .ownerGeneration)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(sessionID, forKey: .sessionID)
+        try c.encode(previousRole, forKey: .previousRole)
+        try c.encode(role, forKey: .role)
+        try c.encodeIfPresent(cursor, forKey: .cursor)
+        try c.encode(deviceID, forKey: .deviceID)
+        try c.encodeIfPresent(ownerGeneration, forKey: .ownerGeneration)
     }
 }

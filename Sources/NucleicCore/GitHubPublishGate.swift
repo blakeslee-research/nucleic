@@ -98,6 +98,9 @@ public enum GitHubPublishGate {
     /// Session teardown denies anything still suspended (`cancelOutstanding`), so an interrupted or
     /// cancelled run can never publish on its way out.
     ///
+    /// `autoApprove` is the chat's Auto mode: the user's standing decision to allow everything, so
+    /// a publish goes through without a card.
+    ///
     /// Runs on the *caller's* actor (`isolation:`), so the four backends — all actors — can hand it
     /// their own isolated `emit` directly instead of hopping the two events onto detached tasks,
     /// where "requested" could land after "resolved".
@@ -105,11 +108,12 @@ public enum GitHubPublishGate {
         _ call: MCPApprovalServer.GhGateCall,
         sessionID: SessionID,
         approvals: ApprovalCoordinator,
+        autoApprove: Bool = false,
         now: () -> Date = { Date() },
         isolation: isolated (any Actor)? = #isolation,
         emit: (AgentEvent.Kind) -> Void
     ) async -> MCPApprovalServer.GhGateDecision {
-        guard let op = publishingAction(argv: call.argv) else { return .allow }
+        guard !autoApprove, let op = publishingAction(argv: call.argv) else { return .allow }
 
         let request = ApprovalRequest(
             id: .generate(),

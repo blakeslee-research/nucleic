@@ -1471,6 +1471,10 @@ struct RootView: View {
         let isSelected = store.openSessionID == summary.id && store.openHostID == summary.hostID
         let isWaiting = isWaitingForLock(summary, projected: projected)
         let hostNameForRow = projectName == nil ? nil : remoteHostName
+        // B9: a peer's chat whose worktree this Mac keeps a read-only mirror of ("Mirrored
+        // here"); live state from the mirror report, so it rides the key, not the presentation.
+        let mirroredHerePath = HydrangeaMirroredHereModel.shared.index.treePath(
+            for: summary.id, hostID: summary.hostID)
         // The cell is compared on this key alone — the closures below are rebuilt every pass but
         // only read what the key already contains (the row's identity, title, favorite/archived
         // flags, origin and tombstone state), so a stale copy of them acts on the same chat.
@@ -1478,7 +1482,8 @@ struct RootView: View {
             key: SidebarSessionRowKey(
                 row: row, isSelected: isSelected, isWaitingForLock: isWaiting,
                 projectName: projectName, movedToName: movedToName,
-                arrivedFromName: arrivedFromName, remoteHostName: hostNameForRow),
+                arrivedFromName: arrivedFromName, remoteHostName: hostNameForRow,
+                mirroredHerePath: mirroredHerePath),
             content: SessionRow(summary: summary,
                    projected: projected,
                    isSelected: isSelected,
@@ -1487,10 +1492,13 @@ struct RootView: View {
                    isOrchestraActive: row.isOrchestraActive,
                    movedToName: movedToName, arrivedFromName: arrivedFromName,
                    arrivedByResuscitation: row.arrivedByResuscitation,
-                   remoteHostName: hostNameForRow))
+                   remoteHostName: hostNameForRow,
+                   mirroredHerePath: mirroredHerePath))
             .equatable()
             .contentShape(Rectangle())
             .onTapGesture { store.openSession(summary) }
+            // Starts the mirror-report poll behind `mirroredHerePath` (idempotent).
+            .task { store.startMirroredHereTracking() }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
             .contextMenu {
@@ -1939,6 +1947,9 @@ struct SessionRow: View {
     /// drives a small globe by the project subtext, the same mark the project header carries.
     /// Nil under a remote project header (the header's globe already says it) and for local rows.
     var remoteHostName: String? = nil
+    /// B9: where this Mac keeps a read-only mirror of this peer chat's worktree. Non-nil ⇒ a
+    /// "Mirrored here · read-only" line with Reveal in Finder sits under the status line.
+    var mirroredHerePath: String? = nil
 
     /// The dark selection still needs light glyphs. The much softer light selection lets each
     /// glyph keep its normal semantic color instead of turning into a low-contrast white mark.
@@ -2067,6 +2078,25 @@ struct SessionRow: View {
                             .foregroundStyle(selectionAccent)
                             .accessibilityLabel("Autoship ran")
                     }
+                }
+                if movedToName == nil, let mirroredHerePath {
+                    // B9: this chat runs on another Mac, which this Mac mirrors read-only
+                    // (edits made here are backed up, then overwritten). Reveal shows the
+                    // mirror's tree in Finder.
+                    HStack(spacing: 4) {
+                        Image(systemName: "externaldrive.badge.checkmark").font(.system(size: 8))
+                            .foregroundStyle(selectionNeutral)
+                        Text("Mirrored here · read-only")
+                            .font(.caption2).foregroundStyle(AppTheme.softText).lineLimit(1)
+                        Button("Reveal") {
+                            NSWorkspace.shared.activateFileViewerSelecting(
+                                [URL(fileURLWithPath: mirroredHerePath)])
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption2).foregroundStyle(selectionAccent)
+                        .help("Reveal the read-only mirror of this chat's worktree in Finder")
+                    }
+                    .help("This Mac keeps a read-only copy of this chat's worktree; local edits are backed up, then overwritten")
                 }
             }
             Spacer()

@@ -384,6 +384,10 @@ extension HydrangeaNode {
         standbyAssignments.stagedLaneYield.bind { [weak service] url in
             await service?.yieldStagedLane(at: url) ?? false
         }
+        // B9 W4: and a clean lane of the arriving session there is adopted in place instead.
+        standbyAssignments.stagedLaneYield.bindAdopt { [weak service] arrival in
+            await service?.adoptForTransfer(arrival) ?? false
+        }
         return service
     }
 
@@ -412,6 +416,48 @@ extension HydrangeaNode {
     /// `ClientMsg.laneAck`, from the server bridge.
     func receiveLaneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
         await laneService?.receiveAck(ack, from: peer)
+    }
+
+    /// `ClientMsg.laneRoleSwitch` (B9 W4), from the server bridge.
+    func receiveLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {
+        await laneService?.receiveRoleSwitch(roleSwitch, from: peer)
+    }
+
+    /// B9 W4: announces an in-place lane role switch to `deviceID`, the lane's owner.
+    func sendLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, to deviceID: String) async -> Bool {
+        guard let client = committedClient else { return false }
+        return await client.runtime.sendLaneRoleSwitch(roleSwitch, to: deviceID)
+    }
+
+    // MARK: - Former-owner backups (B9 W4)
+
+    /// The backups this Mac holds of its former sessions' uncommitted work (one per session, a
+    /// `HydrangeaLaneBackupHold` on its mirror backups): exempt from pruning until acknowledged.
+    /// What the app's `HydrangeaOwnerBackupSource.ownerBackups` lists. Empty before the lanes start.
+    public func formerOwnerBackups() async -> [HydrangeaFormerOwnerBackup] {
+        await laneService?.formerOwnerBackups() ?? []
+    }
+
+    /// The user has seen `sessionID`'s former-owner backups: the hold goes (`releaseBackups`), so
+    /// the ordinary 14-day / 1 GiB pruning applies to them again; no file is touched. False when
+    /// none was held.
+    @discardableResult
+    public func acknowledgeFormerOwnerBackups(sessionID: SessionID) async -> Bool {
+        await laneService?.acknowledgeFormerOwnerBackups(sessionID) ?? false
+    }
+
+    /// Deletes `sessionID`'s held former-owner backups and their hold. False when none was held,
+    /// or a backup could not be removed (the hold then stays on what is left).
+    @discardableResult
+    public func discardFormerOwnerBackups(sessionID: SessionID) async -> Bool {
+        await laneService?.discardFormerOwnerBackups(sessionID) ?? false
+    }
+
+    /// This Mac ran `sessionID` before it was superseded, and follows it as a mirror now (the
+    /// tombstoned same-session adoption, or the host's own knowledge): its backups are held, so
+    /// the uncommitted work the mirror's first reset backs up is never pruned unseen.
+    public func noteFormerOwnerReturned(sessionID: SessionID) async {
+        await laneService?.holdFormerOwnerBackups(sessionID, formerOwner: nil)
     }
 
     /// Installs the lane frame handler on the committed client runtime once per client
@@ -558,6 +604,11 @@ extension HydrangeaNode {
         }
         environment.peerServesMirrors = { [weak self] peer in
             await self?.committedClient?.runtime.peerServesLaneMirrors(peer)
+        }
+        // B9 W4: a mirror <-> standby switch is announced to the owner, and is in place only when
+        // the owner took it (`canSwitchLaneRoles`).
+        environment.sendRoleSwitch = { [weak self] roleSwitch, deviceID in
+            await self?.sendLaneRoleSwitch(roleSwitch, to: deviceID) ?? false
         }
         // B9 W2: no new mirror starts while this host shows a strain the standby election counts.
         environment.hostStrains = { [weak self] in

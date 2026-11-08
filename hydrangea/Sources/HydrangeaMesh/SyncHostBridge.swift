@@ -498,6 +498,15 @@ public protocol SyncHostBridge: Sendable {
     ) async
     /// A follower's applied cursor and missing chunks (`ClientMsg.laneAck`). Defaulted no-op.
     func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async
+    /// B9 W4: a follower switched its role on a session lane this host writes, in place, keeping
+    /// its cursor (`ClientMsg.laneRoleSwitch`). The connection has already refused relay paths
+    /// and checked scope. Defaulted no-op: a host that does not take it does not advertise
+    /// `canSwitchLaneRoles`, and the follower drops and reopens its lane instead.
+    func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async
+}
+
+extension SyncHostBridge {
+    public func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {}
 }
 
 extension SyncHostBridge {

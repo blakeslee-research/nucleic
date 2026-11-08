@@ -161,18 +161,35 @@ extension HydrangeaNode {
         startingClientGenerationID = generationID
         let diagnosticsLog = self.diagnosticsLog
         let nodeClock = serverDependencies.clock
-        // The durable runner-presence read starts now and is applied right before the runtime
-        // starts (below): it overlaps the rendezvous, discovery and runtime construction instead
-        // of queueing behind them, and nothing waits on the app's main actor for it (the port's
+        // The durable runner-presence read starts now, DETACHED from the node actor, and nothing
+        // in this start waits for it: the 1035 launch's read took 16.3 s while it queued behind
+        // the node actor and the cooperative pool, and `runtime.start()` (the dial) sat behind
+        // it. It lands through `applyPresenceSeed`, a newer-wins merge (`seedRunnerPresence`), and
+        // only the first outbound presence publish waits for it, bounded
+        // (`presenceSeedPublishBound`). Nothing waits on the app's main actor either (the port's
         // snapshot reads the cast store directly).
         let castPort = serverDependencies.clientDependencies.castMigrationPort
-        // The task times its own read (`client.presenceSeedRead`) from the moment it runs, so a
-        // slow `client.presenceSeed` lap with a small read is scheduling, and a large read is the store.
-        let presenceSeed = Task { () -> (presence: [String: RunnerPresence], readMilliseconds: Int) in
-            let clock = ContinuousClock()
-            let began = clock.now
-            let presence = await castPort.runnerPresenceSnapshot()
-            return (presence, HydrangeaNodeStartLaps.milliseconds(from: began, to: clock.now))
+        presenceLiveTouchedHosts = []
+        presencePublishedBeforeSeed = false
+        presenceSeedGenerationID = generationID
+        let laps = nodeStartLaps
+        laps?.expectPresenceSeed()
+        let spawned = ContinuousClock().now
+        presenceSeedTask = Task.detached(priority: .userInitiated) { [weak self] in
+            // `client.presenceSeedRead` is the SQL inside the store's read closure;
+            // `client.presenceSeedWait` is the rest of the time from the spawn to the read's
+            // return (queueing for the cooperative pool and the store's executor). Both are
+            // taken before the hop onto the node, so the node actor's own queue is in neither.
+            let read = await castPort.runnerPresenceSnapshotTimed()
+            let elapsed = HydrangeaNodeStartLaps.milliseconds(from: spawned, to: ContinuousClock().now)
+            let sql = min(read.sqlMilliseconds ?? elapsed, elapsed)
+            laps?.record("client.presenceSeedRead", milliseconds: sql)
+            laps?.record("client.presenceSeedWait", milliseconds: elapsed - sql)
+            if let self {
+                await self.applyPresenceSeed(read.presence, generationID: generationID, laps: laps)
+            } else {
+                laps?.presenceSeedLanded()
+            }
         }
         await server.transports.startRendezvousPublisher { message in
             diagnosticsLog.append(subsystem: .server, message: message, at: nodeClock.now())
@@ -259,14 +276,12 @@ extension HydrangeaNode {
         nodeStartLaps?.lap("client.runtimeMake")
         await installClientHandlers(runtime, generationID: generationID)
         nodeStartLaps?.lap("client.handlers")
-        // Seeded before `runtime.start()`: the seed has no staleness guard (it replaces what the
-        // node holds), so it must land before any live cast can be folded, and the first outbound
-        // traffic (the sessions publish, `nodeClientDidCommit`'s presence card) only exists once
-        // the runtime runs. The read itself began at the top of this function.
-        let seeded = await presenceSeed.value
-        seedRunnerPresence(seeded.presence)
+        // Not seeded here any more: the read (spawned at the top of this function) lands whenever
+        // the store answers, merged newer-wins by `applyPresenceSeed`, so a slow store never
+        // delays `runtime.start()`. This lap is only what remains of the seed on the critical
+        // path (near 0 whatever the load); the read's own time is `client.presenceSeedRead`
+        // (SQL) and `client.presenceSeedWait` (scheduling).
         nodeStartLaps?.lap("client.presenceSeed")
-        nodeStartLaps?.record("client.presenceSeedRead", milliseconds: seeded.readMilliseconds)
         guard clientStartIsCurrent(
             generationID: generationID,
             revision: expectedRevision)
@@ -366,12 +381,17 @@ extension HydrangeaNode {
                 await self.periodicHydrangeaReconcile(generationID: generationID)
             }
         }
+        // Carried-over storage figures, flagged stale, as the producer's own `.running` publish
+        // does: the per-project store walk behind a measured publish was 654 ms of the 1034
+        // host's node start (`client.durabilityDiagnostics`), and nothing the client serves reads
+        // it. The producer's measured follow-up and its 10 s passes publish the real figures.
         await publishDurabilityDiagnostics(
             state: .running,
             producerGenerationID: activeDurabilityProducerGenerationID,
             replicationGenerationID: generationID,
             lastTickAt: durabilityDiagnosticLastTickAt,
-            lastError: nil)
+            lastError: nil,
+            storage: .carryOver)
         nodeStartLaps?.lap("client.durabilityDiagnostics")
 
         // Transcript mirroring is generation-scoped policy over a borrowed store: constructed only
@@ -629,6 +649,48 @@ extension HydrangeaNode {
                 || expectedGenerationID == committedClient.generationID
         else { return nil }
         return committedClient
+    }
+
+    /// Lands the detached durable presence read for `generationID`. A seed for a generation that
+    /// is no longer the starting or committed one is dropped (one diagnostics line); otherwise it
+    /// is merged newer-wins (`seedRunnerPresence`). Either way the pending marker clears, parked
+    /// publishers resume, and a publish that went out before the seed is repeated once. `laps`
+    /// is told in the same actor turn (its `Read`/`Wait` were recorded before the hop), so the
+    /// start's held laps line prints as soon as the seed is in.
+    func applyPresenceSeed(
+        _ presence: [String: RunnerPresence],
+        generationID: UInt64,
+        laps: HydrangeaNodeStartLaps?
+    ) {
+        defer { laps?.presenceSeedLanded() }
+        // A newer generation's seed owns the marker; this one is superseded and just drops.
+        guard presenceSeedGenerationID == generationID else {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "presence seed for generation \(generationID) dropped: superseded",
+                at: serverDependencies.clock.now())
+            return
+        }
+        presenceSeedTask = nil
+        presenceSeedGenerationID = nil
+        let current = startingClientGenerationID == generationID
+            || committedClient?.generationID == generationID
+        if current {
+            seedRunnerPresence(presence)
+        } else {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "presence seed for generation \(generationID) dropped: generation ended",
+                at: serverDependencies.clock.now())
+        }
+        let waiters = presenceSeedWaiters
+        presenceSeedWaiters = [:]
+        for waiter in waiters.values { waiter.resume() }
+        if current, presencePublishedBeforeSeed {
+            presencePublishedBeforeSeed = false
+            // Its own task: the publish hops to the app, and the laps line must not wait on that.
+            Task { await publishPresenceNow() }
+        }
     }
 
     private func clientStartIsCurrent(generationID: UInt64, revision: UInt64) -> Bool {

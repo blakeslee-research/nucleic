@@ -32,6 +32,7 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     public struct Stats: Sendable, Equatable {
         public var memoHits = 0
         public var memoMisses = 0
+        public var missBy = MissReasons()
         public var chainStepsSaved = 0
         public var chainSplices = 0
         public var invalidations = 0
@@ -42,11 +43,65 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
         public init() {}
 
         /// `key=value` fields for the hourly notice and the footprint line.
+        /// `closureMemoMissBy=[…]` follows the misses and is omitted while every reason is zero.
         public var summary: String {
             "closureMemoHits=\(memoHits) closureMemoMisses=\(memoMisses) "
+                + (missBy.summary.map { "\($0) " } ?? "")
                 + "chainStepsSaved=\(chainStepsSaved) chainSplices=\(chainSplices) "
                 + "closureMemoInvalidations=\(invalidations) closureMemoMismatches=\(mismatches) "
                 + "closureMemoChains=\(retainedChains) closureMemoEntries=\(retainedEntries)"
+        }
+    }
+
+    /// Why ``closure(_:headSnapshotSeq:token:requireShards:)`` missed, counted once per miss, so a
+    /// soak can name the source of misses instead of guessing (1034's host missed ~7.8/min through
+    /// a stretch with no file changes). The first six sum to ``Stats/memoMisses``;
+    /// ``chainNotRetained`` is not a closure miss (a walked chain the table declined to keep), and
+    /// is listed beside them because it is what makes a later head walk the whole closure again.
+    public struct MissReasons: Sendable, Equatable {
+        /// No token: the store has an eviction pending for the project, or cannot say its
+        /// removal generation, so the memo is not consulted at all.
+        public var notEligible = 0
+        /// No entry under the closure key: a head, owner generation, writer or key generation the
+        /// memo has not proved (a head that advanced, a first sight).
+        public var keyMiss = 0
+        /// The entry's token carries an older removal generation: a manifest or shard was removed
+        /// from the project (GC, quarantine, eviction) since the proof.
+        public var removalStale = 0
+        /// The project was invalidated (key purge, key activation, GC pass, a mismatch) since the
+        /// proof: the first lookup of a key that invalidation dropped, or of an entry whose token
+        /// carries a different memo epoch than the caller's.
+        public var epochBumped = 0
+        /// The entry disagreed with the head position read fresh from the store; this also drops
+        /// everything held for the project and counts as a mismatch.
+        public var headMismatch = 0
+        /// The entry is current but its closure shards were never seen present, and the caller
+        /// (``requireShards``) needs them: the classifier's probe stores entries this way, and the
+        /// next shard-checking caller walks once to verify.
+        public var shardsUnverified = 0
+        /// Chain-budget pressure: a walked chain declined because it is longer than the whole entry
+        /// budget, or a retained chain evicted to make room for another. Chains below the minimum
+        /// length are declined by design and not counted. Not part of ``Stats/memoMisses``.
+        public var chainNotRetained = 0
+
+        public init() {}
+
+        /// The six closure-miss reasons, summed.
+        public var closureMissTotal: Int {
+            notEligible + keyMiss + removalStale + epochBumped + headMismatch + shardsUnverified
+        }
+
+        /// `closureMemoMissBy=[keyMiss=3,notEligible=2]`: non-zero reasons only, in a fixed order;
+        /// nil while all are zero.
+        public var summary: String? {
+            let fields: [(String, Int)] = [
+                ("notEligible", notEligible), ("keyMiss", keyMiss),
+                ("removalStale", removalStale), ("epochBumped", epochBumped),
+                ("headMismatch", headMismatch), ("shardsUnverified", shardsUnverified),
+                ("chainNotRetained", chainNotRetained),
+            ]
+            let present = fields.filter { $0.1 > 0 }.map { "\($0.0)=\($0.1)" }
+            return present.isEmpty ? nil : "closureMemoMissBy=[\(present.joined(separator: ","))]"
         }
     }
 
@@ -121,6 +176,9 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     private let maxChains: Int
     private let minChainEntries: Int
     private var closures: [ClosureKey: ClosureEntry] = [:]
+    /// Closure keys dropped by an invalidation and not looked up or re-stored since. Diagnostic
+    /// only: it makes the miss that follows an invalidation read `epochBumped`, not `keyMiss`.
+    private var invalidatedKeys: Set<ClosureKey> = []
     private var chains: [ChainKey: ChainEntry] = [:]
     private var epochs: [UUID: UInt64] = [:]
     private var useClock: UInt64 = 0
@@ -191,22 +249,39 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
         _ key: ClosureKey, headSnapshotSeq: UInt64, token: Token?, requireShards: Bool
     ) -> [String: String]? {
         lock.withLock {
-            guard let token, var entry = closures[key] else {
-                count { $0.memoMisses += 1 }
+            guard let token else {
+                count { $0.memoMisses += 1; $0.missBy.notEligible += 1 }
+                return nil
+            }
+            guard var entry = closures[key] else {
+                // A key an invalidation dropped is named for that (once); any other absent key is
+                // a head or lane the memo has not proved.
+                let invalidated = invalidatedKeys.remove(key) != nil
+                count {
+                    $0.memoMisses += 1
+                    if invalidated { $0.missBy.epochBumped += 1 } else { $0.missBy.keyMiss += 1 }
+                }
                 return nil
             }
             guard isCurrent(entry.token, against: token) else {
                 closures[key] = nil
-                count { $0.memoMisses += 1 }
+                // The epoch is checked first: a project invalidated since the proof is named for
+                // that even when a removal also happened.
+                let epochBumped = entry.token.epoch != token.epoch
+                    || epochs[token.projectUUID, default: 0] != entry.token.epoch
+                count {
+                    $0.memoMisses += 1
+                    if epochBumped { $0.missBy.epochBumped += 1 } else { $0.missBy.removalStale += 1 }
+                }
                 return nil
             }
             guard entry.headSnapshotSeq == headSnapshotSeq else {
-                count { $0.mismatches += 1; $0.memoMisses += 1 }
+                count { $0.mismatches += 1; $0.memoMisses += 1; $0.missBy.headMismatch += 1 }
                 invalidateLocked(key.projectUUID)
                 return nil
             }
             guard !requireShards || entry.shardsVerified else {
-                count { $0.memoMisses += 1 }
+                count { $0.memoMisses += 1; $0.missBy.shardsUnverified += 1 }
                 return nil
             }
             entry.lastUsed = nextUse()
@@ -224,6 +299,7 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     ) {
         lock.withLock {
             guard let token, epochs[token.projectUUID, default: 0] == token.epoch else { return }
+            invalidatedKeys.remove(key)
             let verified = shardsVerified
                 || (closures[key].map { $0.shardsVerified && $0.token == token } ?? false)
             closures[key] = ClosureEntry(
@@ -291,6 +367,12 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     ///    equal length the least recently used goes first (plain LRU).
     func storeChain(_ entries: ChainEntries, projectUUID: UUID, token: Token?) {
         lock.withLock {
+            if let token, epochs[token.projectUUID, default: 0] == token.epoch,
+                entries.count >= minChainEntries, entries.count > maxChainEntries, maxChains > 0
+            {
+                // Longer than the whole budget: not retained (see `defaultMaxChainEntries`).
+                count { $0.missBy.chainNotRetained += 1 }
+            }
             guard let token, epochs[token.projectUUID, default: 0] == token.epoch,
                 let head = entries.last, !entries.isEmpty,
                 entries.count >= minChainEntries,
@@ -310,6 +392,7 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
                 let victim = leastValuableChainLocked()
             {
                 removeChainLocked(victim)
+                count { $0.missBy.chainNotRetained += 1 }
             }
             chains[key] = ChainEntry(entries: entries, token: token, lastUsed: nextUse())
             let added = entries.count
@@ -359,6 +442,12 @@ public final class HydrangeaValidatedClosureMemo: @unchecked Sendable {
     /// Caller holds `lock`.
     private func invalidateLocked(_ projectUUID: UUID) {
         epochs[projectUUID, default: 0] &+= 1
+        // Remembered only to name the next miss on each dropped key (``MissReasons/epochBumped``);
+        // bounded, and never consulted for anything but that counter.
+        for dropped in closures.keys where dropped.projectUUID == projectUUID {
+            invalidatedKeys.insert(dropped)
+        }
+        if invalidatedKeys.count > 4 * maxClosures { invalidatedKeys.removeAll() }
         closures = closures.filter { $0.key.projectUUID != projectUUID }
         for key in chains.keys where key.projectUUID == projectUUID { removeChainLocked(key) }
         count { $0.invalidations += 1 }

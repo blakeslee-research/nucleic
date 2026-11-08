@@ -802,8 +802,15 @@ actor ConnectionHandler {
                 // Back-pressure: the lane's outbox calls this sink one frame at a time, so a
                 // frame held here holds every later one, and the lane resumes where it paused.
                 // An end frame never waits: it is tiny, and a refusal is sent from the message
-                // loop.
-                if frame.end == nil, !(await self.waitForOutboundCapacity()) { return false }
+                // loop. A header-only frame (a keepalive) never waits either: held behind another
+                // lane's reset burst it left every quiet lane of this connection without a sign
+                // of life for its stall allowance, and each re-attached (the 1035 soak's five
+                // lanes every 12 minutes).
+                if frame.end == nil, !frame.isHeaderOnly,
+                    !(await self.waitForOutboundCapacity())
+                {
+                    return false
+                }
                 // A frame refused (over the frame cap) is a failed delivery, never skipped
                 // silently: the lane would advance past a frame its follower never got.
                 return await self.sendIfLive(.laneFrame(frame))
@@ -812,6 +819,12 @@ actor ConnectionHandler {
             guard transport != .relay else { return }
             await bridge.laneAck(
                 ack, from: SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope))
+        case .laneRoleSwitch(let roleSwitch):
+            // B9 W4: a follower's in-place mirror <-> standby switch. Never over the relay, and a
+            // session lane needs control scope, as for `laneFollow`; nothing is answered.
+            guard transport != .relay, grantedScope >= .control else { return }
+            await bridge.laneRoleSwitch(
+                roleSwitch, from: SyncLanePeer(deviceID: deviceID, grantedScope: grantedScope))
         case .resolveProcessStall(let id, let stallID, let kill):
             // A remote surface resolved a "host command looks hung" alert — Kill (tear down the
             // command's process tree) or Keep-waiting (dismiss). Control scope, matching the Mac's

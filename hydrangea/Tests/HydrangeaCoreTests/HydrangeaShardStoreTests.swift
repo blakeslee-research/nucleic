@@ -1831,11 +1831,11 @@ struct HydrangeaShardStoreTests {
     /// Lock fences and presence cards poll `strictWriterHeads` several times a second; each call
     /// used to re-decode heads.json and re-run the retention-ledger migration, which on a project
     /// with thousands of heads pinned a core. The load is remembered only for as long as both
-    /// files it read are byte-for-byte the files it read — a store mutation of either file or of a
-    /// manifest, or any edit made behind the store's back, reloads. A committed head publication
-    /// seeds the memo itself, and a write to a file the load cannot depend on (a shard object)
-    /// leaves it alone.
-    @Test func strictHeadLoadIsMemoisedUntilAFileOrManifestItDependsOnChanges() async throws {
+    /// files it read are byte-for-byte the files it read — a store mutation of either file, a
+    /// removed or quarantined manifest, or any edit made behind the store's back, reloads. A
+    /// committed head publication seeds the memo itself, and a write the load cannot depend on (a
+    /// shard object, or a NEW immutable manifest against a load that opened none) leaves it alone.
+    @Test func strictHeadLoadIsMemoisedUntilAFileOrAnExistingManifestItDependsOnChanges() async throws {
         let root = try tempRoot()
         let store = makeStore(root: root)
         let streamKey = HydrangeaStreamKey(
@@ -1877,10 +1877,20 @@ struct HydrangeaShardStoreTests {
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
         #expect(await store.strictHeadsDecodeCount == afterAdvance)
 
-        // A manifest is: the writer-lane migration opens manifests, and no fingerprint of the two
-        // metadata files says one appeared, so a manifest put drops the memo.
-        try await putManifest(
+        // A NEW manifest is not: the memo's load opened no manifest (no keyless page or head), and
+        // manifests are immutable, so one appearing changes nothing the load read.
+        let put = try await putManifest(
             store, stream: .history, sessionID: nil, gen: 1, seq: 7, shards: [])
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == afterAdvance)
+
+        // An existing manifest that is quarantined is: the move changes what the manifests
+        // directory holds, so the memo is dropped and the next read decodes (once).
+        let blobFile = root.appendingPathComponent(projectUUID.uuidString)
+            .appendingPathComponent("manifests").appendingPathComponent(String(put.id.prefix(2)))
+            .appendingPathComponent(put.id)
+        try Data("not the manifest".utf8).write(to: blobFile, options: .atomic)
+        #expect(await store.manifestBlob(id: put.id, projectUUID: projectUUID) == nil)
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
         #expect(await store.strictHeadsDecodeCount == afterAdvance + 1)

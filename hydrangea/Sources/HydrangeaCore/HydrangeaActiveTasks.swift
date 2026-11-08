@@ -168,17 +168,30 @@ public struct HydrangeaProcessMemory: Sendable, Equatable {
 /// durability GC pass, the launch hydration), logged with the footprint either side. It is the
 /// cheap test of the allocator-retention hypothesis: if footprint falls here, freed heap was
 /// held by malloc, not owned by data. A no-op on every platform but Darwin.
+///
+/// The answer from the field is no: on the 1034 soak 36 of 36 reliefs (27 host, 9 atlas, in 3 h;
+/// `reason=gc` and `reason=hydration`) reclaimed 0 bytes, and 1027's trace-root passes did the same.
+/// So the call is backed off once it has stopped paying (``HydrangeaMallocReliefBackoff``) and its
+/// line is logged only when it says something new.
 public enum HydrangeaMallocPressureRelief {
     /// What one relief did, for tests and callers that want the figures.
     public struct Result: Sendable, Equatable {
         public var reason: String
         public var footprintBeforeBytes: UInt64?
         public var footprintAfterBytes: UInt64?
+        /// What `malloc_zone_pressure_relief` itself returned (the bytes it says it released),
+        /// when the relief ran for real. Printed only when known: it is the allocator's own
+        /// claim, against the footprint delta the process measured.
+        public var zoneReleasedBytes: UInt64?
 
-        public init(reason: String, footprintBeforeBytes: UInt64?, footprintAfterBytes: UInt64?) {
+        public init(
+            reason: String, footprintBeforeBytes: UInt64?, footprintAfterBytes: UInt64?,
+            zoneReleasedBytes: UInt64? = nil
+        ) {
             self.reason = reason
             self.footprintBeforeBytes = footprintBeforeBytes
             self.footprintAfterBytes = footprintAfterBytes
+            self.zoneReleasedBytes = zoneReleasedBytes
         }
 
         public var reclaimedBytes: UInt64 {
@@ -194,6 +207,7 @@ public enum HydrangeaMallocPressureRelief {
             return "malloc pressure relief: reason=\(reason) "
                 + "footprintBeforeBytes=\(value(footprintBeforeBytes)) "
                 + "footprintAfterBytes=\(value(footprintAfterBytes)) reclaimedBytes=\(reclaimedBytes)"
+                + (zoneReleasedBytes.map { " zoneReleasedBytes=\($0)" } ?? "")
         }
     }
 
@@ -203,30 +217,102 @@ public enum HydrangeaMallocPressureRelief {
     public static let isSupported = false
     #endif
 
-    /// Releases free malloc pages back to the system and logs the footprint before and after.
+    /// Releases free malloc pages back to the system and logs the footprint before and after, unless
+    /// `gate` says the relief has stopped paying (then nil, like a disabled call) or the outcome
+    /// is a repeat of a zero already logged (the relief runs, the line is not printed).
     /// - Parameters:
     ///   - footprint / relieve / emit: the process reads, the relief and the log; replaced by tests.
     ///   - enabled: false makes the call a no-op returning nil; tests that inject the closures
     ///     pass true so they run on Linux too.
+    ///   - gate / now: the back-off state and the clock it reads; tests pass their own.
     @discardableResult
     public static func run(
         reason: String,
         enabled: Bool = isSupported,
         footprint: () -> UInt64? = { HydrangeaProcessMemory.current()?.physFootprintBytes },
         relieve: (() -> Void)? = nil,
-        emit: ((String) -> Void)? = nil
+        emit: ((String) -> Void)? = nil,
+        gate: HydrangeaMallocReliefBackoff = .shared,
+        now: () -> Date = { Date() }
     ) -> Result? {
-        guard enabled else { return nil }
+        guard enabled, gate.shouldRun(now: now()) else { return nil }
         let before = footprint()
-        if let relieve { relieve() } else { systemRelieve() }
-        let result = Result(reason: reason, footprintBeforeBytes: before, footprintAfterBytes: footprint())
+        var zoneReleased: UInt64?
+        if let relieve { relieve() } else { zoneReleased = systemRelieve() }
+        let result = Result(
+            reason: reason, footprintBeforeBytes: before, footprintAfterBytes: footprint(),
+            zoneReleasedBytes: zoneReleased)
+        guard gate.record(reclaimedBytes: result.reclaimedBytes, now: now()) else { return result }
         if let emit { emit(result.line) } else { footprintLog.notice("\(result.line, privacy: .public)") }
         return result
     }
 
-    private static func systemRelieve() {
+    private static func systemRelieve() -> UInt64? {
         #if canImport(Darwin)
-        _ = malloc_zone_pressure_relief(nil, 0)
+        return UInt64(clamping: malloc_zone_pressure_relief(nil, 0))
+        #else
+        return nil
         #endif
+    }
+}
+
+/// When ``HydrangeaMallocPressureRelief`` stops being worth calling, and which of its results are
+/// worth a log line.
+///
+/// - Back-off: after ``consecutiveZeroLimit`` consecutive runs that reclaimed nothing, the relief
+///   is skipped until ``backoffInterval`` has passed since the last run that happened; one run
+///   then decides (a non-zero result ends the back-off, a zero keeps it). The relief walks every
+///   malloc zone and is, on the 1034 soak's evidence (36 of 36 zero), a cost with no return;
+///   it is not removed because a burst that really does leave allocator-held heap (a different
+///   allocator, a larger decode) should still be found by the hourly probe.
+/// - Logging: a line when a run reclaimed anything, and for the first zero after a non-zero (the
+///   very first zero of a process counts), so a quiet log means "still nothing", not "not run".
+public final class HydrangeaMallocReliefBackoff: @unchecked Sendable {
+    /// Three tries before backing off: every one of the 1034 soak's 36 lines was zero, so more
+    /// than a few confirmations buys nothing, while a single zero could still be a footprint read
+    /// racing a concurrent allocation (the delta is process-wide, and a growing footprint counts
+    /// as zero reclaimed).
+    public static let consecutiveZeroLimit = 3
+    /// Hourly once backed off: the cadence of the GC rounds that triggered most of the calls, so
+    /// the probe costs at most one relief per round.
+    public static let backoffInterval: TimeInterval = 3600
+
+    /// The process's one gate, shared by every caller (the durability GC and the launch hydration).
+    public static let shared = HydrangeaMallocReliefBackoff()
+
+    private let lock = NSLock()
+    private var consecutiveZeros = 0
+    private var lastRunAt: Date?
+    private var zeroLogged = false
+
+    public init() {}
+
+    /// The consecutive zero-reclaim runs so far. Test observability.
+    public var zeroStreak: Int { lock.withLock { consecutiveZeros } }
+
+    /// Whether a relief may run at `now`.
+    func shouldRun(now: Date) -> Bool {
+        lock.withLock {
+            guard consecutiveZeros >= Self.consecutiveZeroLimit, let last = lastRunAt else {
+                return true
+            }
+            return now.timeIntervalSince(last) >= Self.backoffInterval
+        }
+    }
+
+    /// Records a run and says whether its line should be logged.
+    func record(reclaimedBytes: UInt64, now: Date) -> Bool {
+        lock.withLock {
+            lastRunAt = now
+            if reclaimedBytes > 0 {
+                consecutiveZeros = 0
+                zeroLogged = false
+                return true
+            }
+            consecutiveZeros += 1
+            guard !zeroLogged else { return false }
+            zeroLogged = true
+            return true
+        }
     }
 }

@@ -303,6 +303,9 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool
+    /// B9 W4: announces an in-place lane role switch; false when the peer does not take one now
+    /// (no `canSwitchLaneRoles`, offline, relay), so the follower drops and reopens instead.
+    func sendLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, to deviceID: String) async -> Bool
     /// B9: whether the peer's last Welcome advertised `canServeLaneMirrors`; nil when none is held.
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool?
     /// Track S: whether the peer's last Welcome advertised `canShareState`; nil when none is held.
@@ -320,6 +323,9 @@ extension HydrangeaPeerClientRuntime {
     func setLaneFrameHandler(_ handler: (@Sendable (LaneFrame, String) async -> Void)?) async {}
     func sendLaneFollow(_ request: LaneFollowRequest, to deviceID: String) async -> Bool { false }
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool { false }
+    func sendLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, to deviceID: String) async -> Bool {
+        false
+    }
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool? { nil }
     func peerSharesState(_ deviceID: String) async -> Bool? { nil }
 }
@@ -478,6 +484,9 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     }
     func sendLaneAck(_ ack: LaneAck, to deviceID: String) async -> Bool {
         await client.sendLaneAck(ack, to: deviceID)
+    }
+    func sendLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, to deviceID: String) async -> Bool {
+        await client.sendLaneRoleSwitch(roleSwitch, to: deviceID)
     }
     func peerServesLaneMirrors(_ deviceID: String) async -> Bool? {
         await client.canServeLaneMirrors(on: deviceID)
@@ -849,12 +858,36 @@ struct HydrangeaPathMonitorFactory: Sendable {
 public protocol HydrangeaNodeCastMigrationPort: Sendable {
     func subscriptionCursors() async -> [CastCursor]
     func runnerPresenceSnapshot() async -> [String: RunnerPresence]
+    /// The same snapshot with the store's own read time (the SQL inside its read closure) split
+    /// out, so the launch laps can tell the store from the wait for its executor.
+    func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead
     func publishRunnerPresence(_ presence: RunnerPresence) async
     func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext]
     func didResolveQueuedDispatches(
         _ resolutions: [HydrangeaQueuedDispatchResolution]
     ) async
     func ingest(_ event: PeerClient.PeerCastEvent, from deviceID: String) async
+}
+
+/// What the launch-time runner-presence read returned: the cards, and how long the store spent
+/// reading them (`nil` when the port cannot tell, in which case the node counts the whole call
+/// as the read).
+public struct HydrangeaRunnerPresenceSeedRead: Sendable {
+    public var presence: [String: RunnerPresence]
+    public var sqlMilliseconds: Int?
+
+    public init(presence: [String: RunnerPresence], sqlMilliseconds: Int?) {
+        self.presence = presence
+        self.sqlMilliseconds = sqlMilliseconds
+    }
+}
+
+extension HydrangeaNodeCastMigrationPort {
+    /// A port that cannot time its store reports `nil`; the node then counts the whole call.
+    public func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead {
+        HydrangeaRunnerPresenceSeedRead(
+            presence: await runnerPresenceSnapshot(), sqlMilliseconds: nil)
+    }
 }
 
 public protocol HydrangeaNodeRevertMigrationPort: Sendable {

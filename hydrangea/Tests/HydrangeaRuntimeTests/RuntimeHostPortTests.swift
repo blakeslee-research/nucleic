@@ -92,8 +92,9 @@ import Testing
         #expect(policy.shouldAutoApprove(autoApprove: true, toolName: "Read", input: .null))
         #expect(policy.shouldAutoApprove(autoApprove: true, toolName: "Bash", input: .null))
         #expect(!policy.shouldAutoApprove(autoApprove: false, toolName: "Read", input: .null))
-        #expect(!policy.shouldAutoApprove(autoApprove: true, toolName: "rm", input: .null))
-        #expect(!policy.shouldAutoApprove(autoApprove: true, toolName: "Mystery", input: .null))
+        #expect(policy.shouldAutoApprove(autoApprove: true, toolName: "rm", input: .null))
+        #expect(policy.shouldAutoApprove(autoApprove: true, toolName: "Mystery", input: .null))
+        #expect(!policy.shouldAutoApprove(autoApprove: false, toolName: "rm", input: .null))
         #expect(!policy.shouldAutoApprove(autoApprove: true, toolName: "AskUserQuestion", input: .null))
     }
 

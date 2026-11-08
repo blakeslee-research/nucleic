@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import Testing
 import HydrangeaProtocol
 
@@ -138,5 +139,43 @@ struct CastStoreTests {
         #expect(rows.map(\.originHostID) == [origin, peer, peer])
         #expect(rows.map(\.castSeq) == [1, 1, 2])
         #expect(try await store.castStateSnapshot(channel: "absent").isEmpty)
+    }
+
+    /// The index is proven, not assumed: SQLite's own plan for the channel read names
+    /// `idx_cast_channel` (a SEARCH, never a SCAN of `cast_event`), and the index's
+    /// (channel, origin_host_id, cast_seq) order serves the ORDER BY without a temp b-tree.
+    @Test func channelSnapshotQueryPlanUsesTheChannelIndex() async throws {
+        let store = try makeStore()
+        let details = try await store.writer.read { db in
+            try Row.fetchAll(
+                db, sql: "EXPLAIN QUERY PLAN " + GRDBMetadataStore.channelSnapshotSQL,
+                arguments: ["runner.presence"]
+            ).map { $0["detail"] as String }
+        }
+        let plan = details.joined(separator: " | ")
+        #expect(plan.contains("idx_cast_channel"), "plan: \(plan)")
+        #expect(plan.contains("SEARCH cast_event"), "plan: \(plan)")
+        #expect(!plan.contains("SCAN cast_event"), "plan: \(plan)")
+        #expect(!plan.contains("TEMP B-TREE"), "plan: \(plan)")
+    }
+
+    /// The timed read returns exactly the plain read's rows, plus the SQL time measured inside
+    /// the read closure (whole milliseconds, never negative); the app-side wrapper reports it and
+    /// reports `nil` without a store.
+    @Test func timedChannelSnapshotMatchesThePlainReadAndReportsTheSQLTime() async throws {
+        let store = try makeStore()
+        _ = try await store.ingestCasts(
+            [streamCast(1, origin: origin, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "other")])
+        let plain = try await store.castStateSnapshot(channel: "wanted")
+        let timed = try await store.castStateSnapshotTimed(channel: "wanted")
+        #expect(timed.casts == plain)
+        #expect(timed.casts.count == 2)
+        #expect(timed.readMilliseconds >= 0)
+        let viaAppStore = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: store)
+        #expect(viaAppStore.presence.isEmpty)  // "wanted" is not the runner-presence channel
+        #expect(viaAppStore.sqlMilliseconds != nil)
+        #expect(await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: nil).sqlMilliseconds == nil)
     }
 }

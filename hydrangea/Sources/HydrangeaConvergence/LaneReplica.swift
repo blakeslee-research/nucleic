@@ -155,6 +155,53 @@ public struct LaneReceipt: Sendable, Equatable {
     public var localSeed: LaneLocalSeedRequest?
 }
 
+/// What a listing given to `LaneReplica.reseed` (or `survey`) stands for (B9 W4).
+public enum LaneReseedOrigin: Sendable, Equatable {
+    /// What the lane itself put in this tree: its own entries, or the owner's listing of the same
+    /// lane. A path whose disk version is the listing's, and which the replica already held as
+    /// its own write, stays its own.
+    case lane
+    /// What was read off the disk, or another lane's: a tree the node is adopting (a tombstoned
+    /// worktree of the same session). Every path is taken as a local version (`seededPaths`), so
+    /// the first reset backs up whatever it changes.
+    case disk
+}
+
+/// What `LaneReplica.reseed` (or `survey`, which changes nothing) found, path by path, every list
+/// sorted (B9 W4). Only paths in the listing, the replica's entries, or the `paths` asked about
+/// are looked at: the tree is never walked, so a local file the lane never knew of is not listed
+/// unless it was asked about.
+public struct LaneReseedReport: Sendable, Equatable {
+    /// The disk holds the listing's version: its entry is the listing's. A path the replica did
+    /// not write itself (unknown before, read off the disk, or `.disk` origin) is in
+    /// `seededPaths`, so a later change backs it up. Includes digest-only listing entries (D13),
+    /// whose bytes the lane never writes.
+    public var adopted: [String] = []
+    /// The disk holds something the lane did not put there (a local edit, a directory or a
+    /// special file, a file too large or unreadable to compare). Left exactly as it is, and
+    /// dropped from the entries, so no reset, op or fence takes it as the lane's: the next write
+    /// backs it up (`backupRoot`), keeps it and sets the lane's aside (`parkRoot`), or holds it as
+    /// pending (`.nonDestructive`, which also gets a pending record and marks it unwritten).
+    public var parked: [String] = []
+    /// The listing names it and nothing is on disk: dropped from the entries, so the next reset
+    /// writes it.
+    public var missing: [String] = []
+    /// The listing no longer names it, and the disk still holds the lane's own write of it: its
+    /// old entry stays, so the next reset removes it as the lane's.
+    public var stale: [String] = []
+    /// `reseed(keepingCursor: true)` kept the cursor: nothing was parked or missing.
+    public var cursorKept = false
+    /// The replica's next reset cannot overwrite a parked path without keeping it
+    /// (`backupRoot`, `parkRoot` or `.nonDestructive`). False: a caller must not reseed a tree
+    /// holding parked paths into it (the reset would replace them with no pre-image).
+    public var protected = false
+
+    public init() {}
+
+    /// Nothing parked and nothing missing: the tree holds exactly the listing's paths.
+    public var isClean: Bool { parked.isEmpty && missing.isEmpty }
+}
+
 /// What a verified reset lacks that the follower's own checkout may hold (B9 W2,
 /// `LaneReceipt.localSeed`): the listed files whose chunks the cache lacks, by path, and the
 /// commit to read them at. `token` names the reset it was asked for.
@@ -733,6 +780,180 @@ public final class LaneReplica: @unchecked Sendable {
         state.partialPaths = state.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
             .keys.sorted()
         persist()
+    }
+
+    // MARK: - Re-seed (B9 W4)
+
+    /// What `reseed` would do, changing nothing: for T3's "is this tree exactly the lane's"
+    /// (`isClean`) before a transfer lands on it.
+    public func survey(
+        _ listing: [String: LaneEntry], paths: Set<String>? = nil, origin: LaneReseedOrigin = .lane
+    ) -> LaneReseedReport {
+        reseedPlan(listing, paths: paths, origin: origin).report
+    }
+
+    /// Re-derives the lane's entries from the disk and `listing`, touching no file: a tree that was
+    /// a mirror becomes a standby's baseline (or back), or a tree the node adopts becomes a lane's,
+    /// with nothing copied (plan §3.1). Unlike `adoptBaseline(replacing:)`, which takes the listing
+    /// as the tree and so lets the next reset overwrite local versions with no pre-image, every
+    /// path whose disk version is not the lane's own is parked: left as it is and dropped from the
+    /// entries (`LaneReseedReport.parked`), so the next write keeps it by the replica's own rule.
+    /// A path the listing names and the disk lacks is dropped too (`missing`), so the next reset
+    /// writes it. `paths` limits the paths looked at (the drift sweep's, a switch's drifted ones);
+    /// nil looks at every path of `listing` and of the entries. Paths out of scope keep their
+    /// entries. `origin` says whether matching paths are the lane's own (`.lane`) or local
+    /// versions (`.disk`). The cursor goes (the next attach asks for a reset), unless
+    /// `keepingCursor` and the result is clean, when the tree is exactly what the cursor says.
+    /// A `.nonDestructive` replica records each parked path the listing names as pending
+    /// (`localEdit`) and keeps it unwritten; a destructive one keeps none (`pendingReconcile` stays
+    /// nil). `seededPaths` holds the adopted paths the replica did not write.
+    @discardableResult
+    public func reseed(
+        _ listing: [String: LaneEntry], paths: Set<String>? = nil,
+        origin: LaneReseedOrigin = .lane, keepingCursor: Bool = false
+    ) -> LaneReseedReport {
+        var plan = reseedPlan(listing, paths: paths, origin: origin)
+        for (path, entry) in plan.entries { state.entries[path] = entry }
+        for path in plan.dropped { state.entries[path] = nil }
+        var seeded = Set(state.seededPaths ?? [])
+        seeded.subtract(plan.unseeded)
+        seeded.formUnion(plan.seeded)
+        seeded = seeded.filter { state.entries[$0] != nil }
+        state.seededPaths = seeded.isEmpty ? nil : seeded.sorted()
+        for path in plan.resolved { resolvePending(path) }
+        if options.followerPolicy == .nonDestructive {
+            applyingOpSeq = state.appliedOpSeq
+            for path in plan.report.parked {
+                guard let entry = listing[path] else { continue }
+                hold(
+                    path, .overwrite, intended: entry.digest,
+                    reason: "reseed found a local version the lane did not write; local copy kept",
+                    cause: .localEdit)
+            }
+        }
+        state.partialPaths = state.entries.filter { $0.value.kind == .file && $0.value.chunks == nil }
+            .keys.sorted()
+        if keepingCursor, plan.report.isClean {
+            plan.report.cursorKept = true
+            persist()
+        } else {
+            // `dropCursor` persists.
+            dropCursor()
+        }
+        return plan.report
+    }
+
+    private struct ReseedPlan {
+        var report = LaneReseedReport()
+        var entries: [String: LaneEntry] = [:]
+        var dropped: Set<String> = []
+        var seeded: Set<String> = []
+        var unseeded: Set<String> = []
+        var resolved: Set<String> = []
+    }
+
+    /// What is at a path, as far as a re-seed compares it with an entry.
+    private enum DiskVersion: Equatable {
+        case absent
+        /// A regular file; `digest` nil when it was too large or could not be read.
+        case file(size: UInt64, executable: Bool, digest: String?)
+        case symlink(target: String)
+        /// A directory, a special file, a dataless file, or a path that could not be looked at.
+        case foreign
+
+        func matches(_ entry: LaneEntry?) -> Bool {
+            guard let entry else { return self == .absent }
+            switch self {
+            case .file(let size, let executable, let digest):
+                return entry.kind == .file && entry.size == size && entry.executable == executable
+                    && digest != nil && digest == entry.digest
+            case .symlink(let target):
+                guard entry.kind == .symlink else { return false }
+                if let known = entry.target { return known == target }
+                return HydrangeaLaneKey.digest(Data(target.utf8)) == entry.digest
+            case .absent, .foreign:
+                return false
+            }
+        }
+    }
+
+    private func diskVersion(_ path: String, comparingTo entries: [LaneEntry?]) -> DiskVersion {
+        guard let url = safeURL(path) else { return .foreign }
+        let status: LaneFileStatus
+        do {
+            status = try fileSystem.lstat(url.path)
+        } catch let failure as LaneFileError where failure.code == ENOENT || failure.code == ENOTDIR {
+            return .absent
+        } catch {
+            return .foreign
+        }
+        switch status.kind {
+        case .directory, .other: return .foreign
+        case .symlink:
+            guard let target = try? fileSystem.readlink(url.path) else { return .foreign }
+            return .symlink(target: target)
+        case .regular:
+            guard !status.dataless else { return .foreign }
+            let executable = status.permissions & 0o111 != 0
+            // Hashed only when some entry it is compared with could match it.
+            let worthHashing = entries.contains {
+                guard let entry = $0 else { return false }
+                return entry.kind == .file && entry.size == status.size
+                    && entry.executable == executable
+            }
+            guard worthHashing, status.size <= maxDigestBytes else {
+                return .file(size: status.size, executable: executable, digest: nil)
+            }
+            let digest = try? LaneBackup.digest(of: url.path, fileSystem: fileSystem)
+            return .file(size: status.size, executable: executable, digest: digest)
+        }
+    }
+
+    private func reseedPlan(
+        _ listing: [String: LaneEntry], paths: Set<String>?, origin: LaneReseedOrigin
+    ) -> ReseedPlan {
+        var plan = ReseedPlan()
+        plan.report.protected = options.backupRoot != nil || options.parkRoot != nil
+            || options.followerPolicy == .nonDestructive
+        let scope = paths ?? Set(listing.keys).union(state.entries.keys)
+        for path in scope.sorted() {
+            let listed = listing[path]
+            let known = state.entries[path]
+            if let listed, listed.kind == .file, listed.chunks == nil {
+                // Digest-only (D13): the lane never writes these bytes, whatever the disk holds.
+                plan.entries[path] = listed
+                plan.report.adopted.append(path)
+                continue
+            }
+            let disk = diskVersion(path, comparingTo: [listed, known])
+            if disk == .absent {
+                plan.dropped.insert(path)
+                plan.unseeded.insert(path)
+                plan.resolved.insert(path)
+                if listed != nil { plan.report.missing.append(path) }
+                continue
+            }
+            let ownWrite = origin == .lane && known != nil && !seededPath(path) && !isUnwritten(path)
+            if let listed, disk.matches(listed) {
+                plan.entries[path] = listed
+                if ownWrite, known?.sameContent(as: listed) == true {
+                    plan.unseeded.insert(path)
+                } else {
+                    plan.seeded.insert(path)
+                }
+                plan.resolved.insert(path)
+                plan.report.adopted.append(path)
+                continue
+            }
+            if listed == nil, ownWrite, disk.matches(known) {
+                plan.report.stale.append(path)
+                continue
+            }
+            plan.dropped.insert(path)
+            plan.unseeded.insert(path)
+            plan.report.parked.append(path)
+        }
+        return plan
     }
 
     /// The lane's copy of a native resume file, when it is held.

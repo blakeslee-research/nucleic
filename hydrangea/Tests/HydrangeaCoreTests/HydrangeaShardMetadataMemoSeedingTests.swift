@@ -101,17 +101,86 @@ struct HydrangeaShardMetadataMemoSeedingTests {
         #expect(try await store.strictWriterHeads(projectUUID: f.project)[storedKey]?.manifestID
             == b.manifestID)
         #expect(await decodes(store) == before)
-        // The same sequence through the ledger entry point the snapshotter uses first: only that
-        // call reads the ledger; the strict heads that follow it still do not.
+        // The same sequence through the ledger entry point the snapshotter uses first: it no
+        // longer decodes the ledger either (the publish seeded the memo with it), and the strict
+        // heads that follow it still do not.
         _ = try await store.ensureRetentionLedger(project: f.project)
         let afterEnsure = await decodes(store)
-        #expect(afterEnsure.heads == before.heads)
+        #expect(afterEnsure == before)
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         #expect(await decodes(store) == afterEnsure)
     }
 
-    @Test func aShardObjectPutKeepsTheMemoButAManifestPutDropsIt() async throws {
+    // MARK: ensureRetentionLedger (the snapshotter's once-per-capture call)
+
+    @Test func ensureRetentionLedgerAfterAPublishDecodesNothingAndReturnsTheDurableLedger() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        _ = try await publishedLane(f, store: store)
+        let before = await decodes(store)
+
+        let first = try await store.ensureRetentionLedger(project: f.project)
+        let second = try await store.ensureRetentionLedger(project: f.project)
+        #expect(await decodes(store) == before)
+        #expect(first == second)
+        // What the memo serves is what is durable.
+        #expect(first.normalized() == (try f.durable().ledger))
+    }
+
+    @Test func ensureRetentionLedgerDecodesWhenTheFileIsReplacedAndThenServesTheMemoAgain() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        _ = try await publishedLane(f, store: store)
+        let before = await decodes(store)
+
+        // Same bytes, new inode: only the fingerprint can tell.
+        try Data(contentsOf: f.ledgerURL).write(to: f.ledgerURL, options: .atomic)
+        let afterRewrite = try await store.ensureRetentionLedger(project: f.project)
+        #expect((await decodes(store)).ledger == before.ledger + 1)
+        #expect(afterRewrite.normalized() == (try f.durable().ledger))
+
+        // The stale entry is not patched in place (its heads were derived alongside the old
+        // fingerprint): the next strict read re-records the whole entry, ledger included, and the
+        // calls after that are hits again.
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        let recorded = await decodes(store)
+        #expect(recorded.ledger == before.ledger + 2)
+        let again = try await store.ensureRetentionLedger(project: f.project)
+        #expect(await decodes(store) == recorded)
+        #expect(again == afterRewrite)
+    }
+
+    @Test func ensureRetentionLedgerNeverServesAMemoOverACorruptOrMissingLedger() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        _ = try await publishedLane(f, store: store)
+
+        try Data("not json".utf8).write(to: f.ledgerURL, options: .atomic)
+        await #expect(throws: (any Error).self) {
+            _ = try await store.ensureRetentionLedger(project: f.project)
+        }
+        // Fails closed every time: an unreadable ledger is never recorded.
+        await #expect(throws: (any Error).self) {
+            _ = try await store.ensureRetentionLedger(project: f.project)
+        }
+    }
+
+    @Test func ensureRetentionLedgerStillWritesTheAbsentCase() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        let a = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 1)
+        try await store.advanceHeadWithRetention(f.checkpoint(a, retaining: []))
+        try? FileManager.default.removeItem(at: f.ledgerURL)
+
+        // The memo seeded by the publish held the ledger, but the file is gone: the fingerprint
+        // is `.absent`, so the call goes the adoption route and writes a ledger back.
+        _ = try await store.ensureRetentionLedger(project: f.project)
+        #expect(try f.identity(f.ledgerURL) != nil)
+    }
+
+    @Test func aShardObjectPutAndANewManifestPutKeepTheMemo() async throws {
         let f = try ShardMetadataFixture()
         let store = f.store()
         _ = try await publishedLane(f, store: store)
@@ -123,15 +192,147 @@ struct HydrangeaShardMetadataMemoSeedingTests {
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         #expect(await decodes(store) == before)
 
-        // A manifest is the migration's input: its arrival cannot be seen in either fingerprint.
+        // A new manifest is not the migration's input here: this memo's load opened no manifest
+        // (the lane is named, the ledger has no keyless page), and a manifest is immutable, so one
+        // appearing changes nothing it read. Canary 1035: every capture puts one.
         _ = try await f.put(store, stream: .nativeTranscript, sessionID: "s1", seq: 1)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        _ = try await store.ensureRetentionLedger(project: f.project)
+        #expect(await decodes(store) == before)
+        #expect(await store.metadataCounters.missBy.isEmpty)
+    }
+
+    @Test func aCaptureThatPutsAManifestWithoutPublishingStillReadsTheMemoNextTime() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        _ = try await publishedLane(f, store: store)
+        let before = await decodes(store)
+
+        // The snapshotter's sequence with no heads publish behind it: ledger and heads read, then
+        // the capture's own manifest put, then the next capture's reads.
+        for seq: UInt64 in 10...13 {
+            _ = try await store.ensureRetentionLedger(project: f.project)
+            _ = try await store.strictWriterHeads(projectUUID: f.project)
+            _ = try await f.put(store, stream: .worktreeSnapshot, sessionID: nil, seq: seq)
+        }
+        #expect(await decodes(store) == before)
+        #expect(await store.metadataCounters.missBy.isEmpty)
+    }
+
+    @Test func aQuarantinedManifestDropsTheMemoAndTheMissNamesIt() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        _ = try await publishedLane(f, store: store)
+        let put = try await f.put(store, stream: .nativeTranscript, sessionID: "s1", seq: 1)
+        let before = await decodes(store)
+
+        // Corrupt the held manifest; reading it quarantines it (a move out of manifests/).
+        let blob = f.projectDir.appendingPathComponent("manifests", isDirectory: true)
+            .appendingPathComponent(String(put.manifestID.prefix(2)), isDirectory: true)
+            .appendingPathComponent(put.manifestID)
+        try Data("not the manifest".utf8).write(to: blob, options: .atomic)
+        #expect(await store.manifestBlob(id: put.manifestID, projectUUID: f.project) == nil)
+
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         let afterMiss = await decodes(store)
         #expect(afterMiss.heads == before.heads + 1)
         #expect(afterMiss.ledger == before.ledger + 1)
+        // The move's source is the manifest leaving manifests/: that is what the drop is named for.
+        #expect(await store.metadataCounters.missBy == ["dropped:manifestRemoved": 1])
         // The miss re-recorded the memo.
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         #expect(await decodes(store) == afterMiss)
+    }
+
+    /// A ledger page with no writer lane whose stamp manifest is not held yet stays in the unknown
+    /// lane and is memoised — but that load *did* try to open a manifest, so the manifest arriving
+    /// must drop it: the next load can now prove the page's lane and has to migrate it.
+    @Test func aMemoOverAKeylessPageIsNeverServedAcrossTheArrivalOfItsManifest() async throws {
+        let f = try ShardMetadataFixture()
+        let scratch = try ShardMetadataFixture()  // same project and key, its own root
+        let scratchStore = scratch.store()
+        let root1 = try await scratch.put(
+            scratchStore, stream: .worktreeSnapshot, sessionID: nil, owner: "writer-A", seq: 1)
+        let root1Blob = try #require(
+            await scratchStore.manifestBlob(id: root1.manifestID, projectUUID: scratch.project))
+
+        let store = f.store()
+        let hist1 = try await f.put(
+            store, stream: .history, sessionID: nil, owner: "writer-A", seq: 1)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode([hist1]).write(to: f.headsURL)
+        let page = HydrangeaRetentionStreamLedger(
+            key: root1.key, head: HydrangeaRetentionHeadStamp(root1), advertisedRoots: [])
+        try encoder.encode(HydrangeaRetentionLedger(streams: [page])).write(to: f.ledgerURL)
+
+        // Unprovable for now (no manifest to open): read, memoised, and served from the memo.
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        let memoised = await decodes(store)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await decodes(store) == memoised)
+        #expect(try f.durable().ledger?.streams.first?.writerDeviceID == nil)
+
+        // The stamp manifest arrives. The memo must not answer: the load migrates the page.
+        try await store.putManifest(
+            ciphertext: root1Blob, expectedID: root1.manifestID, projectUUID: f.project)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect((await decodes(store)).heads == memoised.heads + 1)
+        #expect(try f.durable().ledger?.streams.first?.writerDeviceID == "writer-A")
+        // The load that found the page provable replaces the lookup's reason with this one.
+        #expect(await store.metadataCounters.missBy == ["noEntry": 1, "migrationNeeded": 1])
+    }
+
+    // MARK: Miss reasons
+
+    @Test func theMissReasonCountersNameTheCause() async throws {
+        let f = try ShardMetadataFixture()
+        let seed = f.store()
+        _ = try await publishedLane(f, store: seed)
+
+        // A store that never saw the files: no entry.
+        let keyBox = KeyBox(f.key)
+        let store = HydrangeaShardStore(root: f.root, keyProvider: { _ in keyBox.key })
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await store.metadataCounters.missBy == ["noEntry": 1])
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await store.metadataCounters.missBy == ["noEntry": 1])  // a hit counts nothing
+
+        try Data(contentsOf: f.headsURL).write(to: f.headsURL, options: .atomic)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        try Data(contentsOf: f.ledgerURL).write(to: f.ledgerURL, options: .atomic)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        keyBox.key = nil
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await store.metadataCounters.missBy == [
+            "noEntry": 1, "fingerprint:heads": 1, "fingerprint:ledger": 1, "key": 1,
+        ])
+        #expect(HydrangeaStrictHeadsMemoStats.processStats.summary != nil)
+    }
+
+    @Test func aLoadThatMustMigrateIsCountedAsMigrationNeededAndRecordsNoMemo() async throws {
+        let f = try ShardMetadataFixture()
+        let seed = f.store()
+        let root1 = try await f.put(
+            seed, stream: .worktreeSnapshot, sessionID: nil, owner: "writer-A", seq: 1)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try encoder.encode([root1]).write(to: f.headsURL)
+        let page = HydrangeaRetentionStreamLedger(
+            key: root1.key, head: HydrangeaRetentionHeadStamp(root1), advertisedRoots: [])
+        try encoder.encode(HydrangeaRetentionLedger(streams: [page])).write(to: f.ledgerURL)
+
+        // The manifest is held, so the keyless page migrates onto its owner: a load that decodes
+        // and then writes is never served from, or recorded in, the memo.
+        let store = f.store()
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await store.metadataCounters.missBy == ["migrationNeeded": 1])
+        #expect(try f.durable().ledger?.streams.first?.writerDeviceID == "writer-A")
+        // The next read records the migrated state, and the one after is a hit.
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        let recorded = await decodes(store)
+        _ = try await store.strictWriterHeads(projectUUID: f.project)
+        #expect(await decodes(store) == recorded)
     }
 
     // MARK: Invalidation
@@ -218,6 +419,18 @@ struct HydrangeaShardMetadataMemoSeedingTests {
         // That read re-recorded the memo.
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         #expect((await decodes(store)).heads == afterFailure.heads + 1)
+    }
+}
+
+private final class KeyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: HydrangeaCrypto.ProjectKey?
+
+    init(_ key: HydrangeaCrypto.ProjectKey?) { held = key }
+
+    var key: HydrangeaCrypto.ProjectKey? {
+        get { lock.lock(); defer { lock.unlock() }; return held }
+        set { lock.lock(); held = newValue; lock.unlock() }
     }
 }
 

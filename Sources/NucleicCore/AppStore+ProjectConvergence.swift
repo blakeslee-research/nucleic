@@ -104,6 +104,69 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         await hydrangeaNode?.laneMirrorReport() ?? HydrangeaLaneMirrorReport()
     }
 
+    /// Starts the sidebar's "Mirrored here" tracking (once): a slow poll of `laneMirrorReport`
+    /// into `HydrangeaMirroredHereModel.shared` while `nucleic.convergence.sessionMirrors` is on
+    /// (an off switch, or no node yet, clears it). Idempotent; the sidebar rows call it.
+    ///
+    /// B9 W4: the same poll is where a former owner's return is noticed durably (see
+    /// `FormerOwnerReturnTracker`): a chat this Mac follows as a mirror whose local row says it
+    /// moved away is one this Mac owned, so the node holds the backups its first reset takes.
+    public func startMirroredHereTracking() {
+        let returns = FormerOwnerReturnTracker()
+        HydrangeaMirroredHereModel.shared.start { [weak self] in
+            guard let self, self.sessionMirrorsEnabled, let node = self.hydrangeaNode else { return nil }
+            let report = await self.laneMirrorReport()
+            // Off the poll's path: the index applies now, the row reads and the hold follow.
+            let fresh = returns.claim(report)
+            if !fresh.isEmpty {
+                Task { [weak self] in
+                    await returns.note(
+                        fresh,
+                        movedAway: { id in
+                            await self?.hydrangeaRowMovedAway(id) ?? false
+                        },
+                        hold: { id in await node.noteFormerOwnerReturned(sessionID: id) })
+                }
+            }
+            return report
+        }
+    }
+
+    /// Whether this Mac's row of `id` says it was moved to another Mac: it was owned here once.
+    func hydrangeaRowMovedAway(_ id: SessionID) async -> Bool {
+        guard let row = try? await database.loadSession(id: id) else { return false }
+        return row.movedToDeviceID != nil
+    }
+
+    /// Which followed mirrors have been looked at for a former owner's return, in this launch.
+    /// A session is claimed once per stretch of being followed (a mirror that goes and comes back
+    /// is looked at again; the node's hold is idempotent), so the row read is once per mirror,
+    /// not once per poll.
+    @MainActor
+    final class FormerOwnerReturnTracker {
+        private var claimed: Set<SessionID> = []
+
+        /// The mirrors of `report` this Mac has a tree for, not yet claimed; they are claimed now.
+        func claim(_ report: HydrangeaLaneMirrorReport) -> [SessionID] {
+            let following = Set(HydrangeaMirroredHereIndex(report: report).mirrors.keys)
+            claimed.formIntersection(following)
+            let fresh = following.subtracting(claimed)
+            claimed.formUnion(fresh)
+            return fresh.sorted { $0.rawValue < $1.rawValue }
+        }
+
+        /// Holds the backups of each of `sessions` whose row moved away from here.
+        func note(
+            _ sessions: [SessionID],
+            movedAway: (SessionID) async -> Bool,
+            hold: (SessionID) async -> Void
+        ) async {
+            for id in sessions {
+                if await movedAway(id) { await hold(id) }
+            }
+        }
+    }
+
     /// Where the parked-edit panel reads from (B5 phase 4's status surface): the node's own parked
     /// state, with Retry and Discard, while this Mac runs a node. With none it is a read-only scan
     /// of the aside copies under the durability store; see `ParkedEditsDiskScanner` for what that
@@ -334,6 +397,44 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
             laneless: lanes.laneless.contains(id))
     }
 
+    /// B9 W3, settled mirroring: the worktree of a chat of this Mac that *settled* (finished,
+    /// interrupted or errored) and is otherwise still here (not archived, not moved away, not
+    /// mid-transfer, in a project that is not archived, in a worktree of its own rather than the
+    /// project's root or trunk). `sessionWorktree` answers nil for it, since a standby is never
+    /// served a finished chat, so the node asks this for a mirror follower alone, which takes the
+    /// settled state once and detaches. Nil for a live chat (`sessionWorktree` is its answer) and
+    /// for one this Mac holds no controller of.
+    public func mirrorWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
+        guard let controller = hydrangeaController(for: id),
+            !hydrangeaSessionIsTransferClaimed(id)
+        else { return nil }
+        let session = await controller.session
+        // Re-checked after the await: the chat may have been removed or claimed meanwhile.
+        guard let current = hydrangeaController(for: id), current === controller,
+            !hydrangeaSessionIsTransferClaimed(id)
+        else { return nil }
+        let settled: Bool = session.status.isTerminal && !session.archived
+            && session.movedToDeviceID == nil
+        guard settled, let path = session.worktreePath, !path.isEmpty, session.branch != nil
+        else { return nil }
+        let projectID: ProjectID = session.projectID
+        let candidates: [Project] = projects.filter { $0.id == projectID }
+        guard let project = candidates.first(where: { $0.archivedAt == nil }) else { return nil }
+        func standardized(_ path: String) -> String {
+            URL(fileURLWithPath: path).standardizedFileURL.path
+        }
+        let worktree = standardized(path)
+        guard worktree != standardized(project.rootPath),
+            worktree != standardized(project.resolvedTrunkPath)
+        else { return nil }
+        let uuid = UUID(uuidString: project.id.rawValue)
+            ?? HydrangeaService.derivedUUID(fromLegacyID: project.id.rawValue)
+        return HydrangeaSessionWorktree(
+            sessionID: id, path: path, branch: session.branch, projectUUID: uuid,
+            ownerGeneration: hydrangeaSessionOwnerGeneration(id) ?? SessionOwnership.baselineGeneration,
+            standbyDeviceID: publishedStandbyDeviceID(for: session))
+    }
+
     /// What decides a chat's standby lane (one lane per worktree, `HydrangeaSessionLaneGroups`):
     /// who spawned it and when it was created, from its row, and whether it runs in its
     /// project's root checkout or the nvrsion trunk, which have no session lane.
@@ -401,6 +502,40 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         }) else { return nil }
         return HydrangeaLanePlacement.path(
             worktreeBase: local.resolvedWorktreeBase, session: session)
+    }
+
+    /// B9 W4: the node adopted `path`, this Mac's mirror tree of `id`, as an owner-less local tree
+    /// after the session's owner tombstoned it. An archived or moved-away row of the session that
+    /// still names `path` as its worktree stops doing so (nil, not the adopted path): the
+    /// archived-worktree sweep reclaims (commits, pins refs, removes) the worktree of any such row,
+    /// and what the node's state keeps is no tombstone's to reclaim. A live row, or a row naming
+    /// another path, is left alone.
+    public func mirrorAdoptedTree(session id: SessionID, path: String) async {
+        guard var row = try? await database.loadSession(id: id),
+            row.archived || row.movedToDeviceID != nil,
+            Self.samePath(row.worktreePath, path)
+        else { return }
+        row.worktreePath = nil
+        try? await database.saveSession(row)
+        meshDiag(.transfer,
+            "lanes: session \(id.short)'s tombstone row no longer names \(path); the node keeps "
+                + "that tree")
+    }
+
+    /// B9 W4: whether this Mac holds a local row of `id` that moved away from here (a "Moved to"
+    /// tombstone) or was superseded after a failover (another device's fence claim outranked this
+    /// Mac's: `claimSession` tombstones the row in the same write, and its stored owner stays the
+    /// other device even when a late controller save rewrote the moved columns). Only then does
+    /// the node adopt its mirror tree of the session once the ledger drops it; a session that
+    /// merely left the ledger (archived or deleted by its owner) has no such row here, and its
+    /// mirror is removed.
+    public func localRowIsTombstoned(session id: SessionID) async -> Bool {
+        guard let row = try? await database.loadSession(id: id) else { return false }
+        if row.movedToDeviceID != nil { return true }
+        guard let local = hydrangeaOwnerDeviceIDProvider.value(),
+            let owner = try? await database.sessionOwnership(id: id, localDeviceID: local)
+        else { return false }
+        return owner.ownerDeviceID != local
     }
 
     /// B6 slice 2 (owner decision 2026-10-20: on by default, `nucleic.resuscitation.

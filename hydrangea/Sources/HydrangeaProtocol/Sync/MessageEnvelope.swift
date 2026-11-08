@@ -283,6 +283,10 @@ public enum ClientMsg: Sendable, Equatable {
     case laneFollow(LaneFollowRequest)
     /// What a follower has applied, and the chunks it lacks.
     case laneAck(LaneAck)
+    /// B9 W4: a follower switched its role on a session lane in place, cursor kept. Sent only to
+    /// a host advertising `WireCapabilities.canSwitchLaneRoles`; an older host throws on the
+    /// unknown tag. No legacy spelling, like the other lane tags.
+    case laneRoleSwitch(LaneRoleSwitch)
 }
 
 /// Host → Client messages (SYNC_PROTOCOL §5.2). Forward-compatible: unknown tags decode to
@@ -782,6 +786,8 @@ extension ClientMsg: Codable {
         case "viewClose": self = .viewClose(try c.decode(LiveViewClose.self, forKey: .view))
         case "laneFollow": self = .laneFollow(try c.decode(LaneFollowRequest.self, forKey: .lane))
         case "laneAck": self = .laneAck(try c.decode(LaneAck.self, forKey: .lane))
+        case "laneRoleSwitch":
+            self = .laneRoleSwitch(try c.decode(LaneRoleSwitch.self, forKey: .lane))
         case let other:
             throw DecodingError.dataCorruptedError(
                 forKey: .t, in: c, debugDescription: "Unknown ClientMsg \(other)")
@@ -1030,6 +1036,8 @@ extension ClientMsg: Codable {
             try c.encode("laneFollow", forKey: .t); try c.encode(request, forKey: .lane)
         case .laneAck(let ack):
             try c.encode("laneAck", forKey: .t); try c.encode(ack, forKey: .lane)
+        case .laneRoleSwitch(let roleSwitch):
+            try c.encode("laneRoleSwitch", forKey: .t); try c.encode(roleSwitch, forKey: .lane)
         }
     }
 }

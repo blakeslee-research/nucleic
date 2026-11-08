@@ -355,18 +355,23 @@ public actor HydrangeaProjectionStore {
     /// alone, which is what makes a revision meaningful to a consumer that diffs on it.
     private func bump(_ hostID: HydrangeaProjectionHostID, force: Bool = false) {
         guard var state = states[hostID] else { return }
-        let (projection, diagnostics) = build(hostID: hostID, state: state, revision: state.revision)
+        // One sort and one derivation per upsert: the projection that decides "differs?" and the
+        // one that is published are the same rows, differing only in the revision stamp, so the
+        // derivation is done once and assembled at each revision (cheap, copy-on-write).
+        let derived = derive(state: state)
+        let projection = assemble(
+            hostID: hostID, state: state, derived: derived, revision: state.revision)
         if !force, let previous = published[hostID], previous == projection {
-            state.diagnostics = diagnostics
+            state.diagnostics = derived.diagnostics
             states[hostID] = state
             return
         }
         state.revision &+= 1
-        state.diagnostics = diagnostics
+        state.diagnostics = derived.diagnostics
         states[hostID] = state
         globalRevision &+= 1
-        let (stamped, _) = build(hostID: hostID, state: state, revision: state.revision)
-        published[hostID] = stamped
+        published[hostID] = assemble(
+            hostID: hostID, state: state, derived: derived, revision: state.revision)
         publish()
     }
 
@@ -374,9 +379,17 @@ public actor HydrangeaProjectionStore {
         subscribers.yield(.replaced(snapshot()))
     }
 
-    private func build(
-        hostID: HydrangeaProjectionHostID, state: HostState, revision: UInt64
-    ) -> (HydrangeaHostProjection, [HydrangeaProjectionDiagnostic]) {
+    /// What the derivation yields from a host's state: everything in a projection but the
+    /// revision stamp and the fields copied verbatim from the state.
+    private struct Derived {
+        var sessions: [SessionSummary]
+        var tree: HydrangeaProjectionTree
+        var dependencies: HydrangeaDependencyTree
+        var pools: [ProjectID: [SessionSummary]]
+        var diagnostics: [HydrangeaProjectionDiagnostic]
+    }
+
+    private func derive(state: HostState) -> Derived {
         let sessions = state.sessionsByID.values.sorted(by: hydrangeaProjectionOrderPrecedes)
         let orderedIDs = sessions.map(\.sessionID)
         var diagnostics: [HydrangeaProjectionDiagnostic] = []
@@ -398,21 +411,28 @@ public actor HydrangeaProjectionStore {
             }
         }
 
-        let projection = HydrangeaHostProjection(
+        return Derived(
+            sessions: sessions, tree: tree, dependencies: dependencies, pools: pools,
+            diagnostics: diagnostics)
+    }
+
+    private func assemble(
+        hostID: HydrangeaProjectionHostID, state: HostState, derived: Derived, revision: UInt64
+    ) -> HydrangeaHostProjection {
+        HydrangeaHostProjection(
             id: hostID,
             hostLabel: state.hostLabel,
             capabilities: state.capabilities,
             projects: state.projects,
-            sessions: sessions,
+            sessions: derived.sessions,
             dashboard: state.dashboard,
             approvalsBySubscription: state.approvalsBySubscription,
             peerFacets: state.peerFacets,
             connectivity: state.connectivity,
             availability: state.availability,
             revision: revision,
-            tree: tree,
-            dependencyTree: dependencies,
-            sessionsByProject: pools)
-        return (projection, diagnostics)
+            tree: derived.tree,
+            dependencyTree: derived.dependencies,
+            sessionsByProject: derived.pools)
     }
 }

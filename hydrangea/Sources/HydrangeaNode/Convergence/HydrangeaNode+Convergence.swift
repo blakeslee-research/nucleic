@@ -198,6 +198,12 @@ extension HydrangeaNode {
         standbyAssignments.setPin(configuration.standbyDeviceID)
         environment.assignments = standbyAssignments
         environment.electionInputs = { [weak self] in await self?.standbyElectionInputs() }
+        environment.servedResetProgress = { [weak self] in
+            await self?.laneService?.servedResetProgress() ?? [:]
+        }
+        environment.servedMirrorHolders = { [weak self] in
+            await self?.laneService?.servedMirrorHolders() ?? [:]
+        }
         return environment
     }
 

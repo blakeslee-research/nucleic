@@ -66,10 +66,19 @@ public struct HydrangeaLaneResetSnapshot: Sendable, Equatable {
     public var resetsRejected: Int
     public var reattaches: Int
     public var lastReattachReason: String?
+    /// Times the stream ended for this follower (serving: the owner ended it, the follower
+    /// stopped, its sink closed; following: the owner ended it or this host stopped following) and
+    /// times it was refused at the start, with the last cause and (serving) the last attach's
+    /// outcome (`resume`, `reset:<reason>`). Kept past the lane's teardown.
+    public var ended: Int
+    public var refused: Int
+    public var lastEnd: String?
+    public var lastAttach: String?
 
     public init(
         lane: String, peer: String, serving: Bool, resetsSent: Int = 0, resetsRejected: Int = 0,
-        reattaches: Int = 0, lastReattachReason: String? = nil
+        reattaches: Int = 0, lastReattachReason: String? = nil, ended: Int = 0, refused: Int = 0,
+        lastEnd: String? = nil, lastAttach: String? = nil
     ) {
         self.lane = lane
         self.peer = peer
@@ -78,15 +87,28 @@ public struct HydrangeaLaneResetSnapshot: Sendable, Equatable {
         self.resetsRejected = resetsRejected
         self.reattaches = reattaches
         self.lastReattachReason = lastReattachReason
+        self.ended = ended
+        self.refused = refused
+        self.lastEnd = lastEnd
+        self.lastAttach = lastAttach
     }
 
+    /// How much this lane has cost, for ranking the lines (the most first).
+    var weight: Int { resetsSent + reattaches + resetsRejected + ended + refused }
+
     /// `session:CAAF084B>291d146d sent=N` (serving) or
-    /// `session:CAAF084B<291d146d rejected=N reattach=N last=stall` (following).
+    /// `session:CAAF084B<291d146d rejected=N reattach=N last=stall` (following), then, once the
+    /// stream ended or was refused, ` ended=N refused=N end=<cause> attach=<outcome>`.
     var summary: String {
-        serving
+        var line = serving
             ? "\(lane)>\(peer.prefix(8)) sent=\(resetsSent)"
             : "\(lane)<\(peer.prefix(8)) rejected=\(resetsRejected) reattach=\(reattaches) "
                 + "last=\(lastReattachReason ?? "none")"
+        if ended + refused > 0 {
+            line += " ended=\(ended) refused=\(refused) end=\(lastEnd ?? "none")"
+            if let lastAttach { line += " attach=\(lastAttach)" }
+        }
+        return line
     }
 }
 
@@ -132,6 +154,9 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// The validated-closure memo's counters (`HydrangeaValidatedClosureMemo.processStats`), when
     /// the caller supplied them. Only the node does; the line leaves them out otherwise.
     public var closureMemo: HydrangeaValidatedClosureMemo.Stats?
+    /// The strict-heads memo's miss reasons (`HydrangeaStrictHeadsMemoStats.processStats`), when the
+    /// caller supplied them; the summary adds `strictHeadsMemoMissBy=[…]` only once one is non-zero.
+    public var strictHeadsMemo: HydrangeaStrictHeadsMemoStats?
     /// The lanes whose resets or re-attaches repeat, most first (`HydrangeaLaneResetSnapshot`):
     /// at most `defaultTopCount`. Empty on a healthy node, and the summary leaves it out then.
     public var laneResets: [HydrangeaLaneResetSnapshot] = []
@@ -184,15 +209,16 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
         outboxes: [HydrangeaLaneOutboxSnapshot], connections: [ConnectionBacklogSnapshot],
         topCount: Int = defaultTopCount, listener: SyncListenerSupervisionSnapshot? = nil,
         closureMemo: HydrangeaValidatedClosureMemo.Stats? = nil,
+        strictHeadsMemo: HydrangeaStrictHeadsMemoStats? = nil,
         laneResets: [HydrangeaLaneResetSnapshot] = []
     ) -> HydrangeaQueueDiagnostics {
         var result = HydrangeaQueueDiagnostics()
         result.closureMemo = closureMemo
+        result.strictHeadsMemo = strictHeadsMemo
         // Ties break by name so the line is stable between samples.
         result.laneResets = Array(
             laneResets.sorted {
-                ($0.resetsSent + $0.reattaches + $0.resetsRejected, $1.lane, $1.peer)
-                    > ($1.resetsSent + $1.reattaches + $1.resetsRejected, $0.lane, $0.peer)
+                ($0.weight, $1.lane, $1.peer) > ($1.weight, $0.lane, $0.peer)
             }.prefix(topCount))
         if let listener {
             result.listenerRestarts = listener.restarts
@@ -287,6 +313,7 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
             line += " laneResets=[\(laneResets.map(\.summary).joined(separator: ","))]"
         }
         if let closureMemo { line += " \(closureMemo.summary)" }
+        if let missBy = strictHeadsMemo?.summary { line += " \(missBy)" }
         return line
     }
 
@@ -319,6 +346,7 @@ extension HydrangeaNode {
         let listener = await committedServer?.host.listenerSupervisionDiagnostics()
         return HydrangeaQueueDiagnostics.make(
             outboxes: outboxes, connections: connections, listener: listener,
-            closureMemo: HydrangeaValidatedClosureMemo.processStats, laneResets: laneResets)
+            closureMemo: HydrangeaValidatedClosureMemo.processStats,
+            strictHeadsMemo: HydrangeaStrictHeadsMemoStats.processStats, laneResets: laneResets)
     }
 }

@@ -1110,6 +1110,9 @@ struct HydrangeaGarbageCollectionScheduleState: Sendable {
     /// Consecutive `skippedBusy` passes per project, which pick its retry backoff
     /// (`HydrangeaNode.garbageCollectionRetryDelay(busySkips:)`); any other outcome clears it.
     var busySkipsByProject: [UUID: Int] = [:]
+    /// Projects a sync-coordinator GC window asked to have collected now: they skip the busy
+    /// backoff and the cursor, and the pass that runs for one removes it.
+    var windowRequests: Set<UUID> = []
     var lastConsideredProjectUUID: UUID?
     var reportsByProject: [UUID: HydrangeaGCProjectReport] = [:]
     var diagnosticLastAttemptAt: Date?

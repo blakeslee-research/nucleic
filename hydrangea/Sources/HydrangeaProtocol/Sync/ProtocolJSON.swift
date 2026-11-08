@@ -181,6 +181,7 @@ extension ProtocolJSON {
         case .viewClose: "viewClose"
         case .laneFollow: "laneFollow"
         case .laneAck: "laneAck"
+        case .laneRoleSwitch: "laneRoleSwitch"
         }
     }
 

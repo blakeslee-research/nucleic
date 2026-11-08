@@ -83,3 +83,67 @@ import Testing
         #expect(older.canFollowLanes && !older.canServeLaneMirrors)
     }
 }
+
+/// B9 W4 (owner decision 2026-11-08): the in-place role switch is a new client vector,
+/// `laneRoleSwitch`, gated by the additive `canSwitchLaneRoles` host bit. It round-trips in both
+/// dialects and both codecs, alone and inside `ClientMsg`, omits what is nil, and the bit is off
+/// the wire until set.
+@Suite struct LaneRoleSwitchMessageTests {
+    private static let sid = SessionID(rawValue: "session-1")
+
+    private func roundTrips<T: Codable & Equatable>(_ value: T) throws {
+        for wireDialect in HydrangeaWireDialect.allCases {
+            #expect(try ProtocolJSON.decode(
+                T.self, from: ProtocolJSON.encode(value, wireDialect: wireDialect)) == value)
+            #expect(try CBORDecoder().decode(
+                T.self, from: CBOREncoder(wireDialect: wireDialect).encode(value)) == value)
+        }
+    }
+
+    @Test func theRoleSwitchRoundTripsAloneAndAsAClientMessage() throws {
+        let full = LaneRoleSwitch(
+            sessionID: Self.sid, previousRole: .mirror, role: .standby,
+            cursor: LaneCursor(epoch: 3, opSeq: 41), deviceID: "device-1", ownerGeneration: 2)
+        try roundTrips(full)
+        try roundTrips(ClientMsg.laneRoleSwitch(full))
+        #expect(full.subject == .session(sessionID: Self.sid))
+        for wireDialect in HydrangeaWireDialect.allCases {
+            #expect(ProtocolJSON.tag(of: ClientMsg.laneRoleSwitch(full), wireDialect: wireDialect)
+                == "laneRoleSwitch")
+        }
+
+        // No cursor and no generation: both keys are left out, and it decodes back as nil.
+        let bare = LaneRoleSwitch(
+            sessionID: Self.sid, previousRole: .standby, role: .mirror, cursor: nil,
+            deviceID: "device-2")
+        try roundTrips(bare)
+        let json = String(decoding: try ProtocolJSON.encode(bare), as: UTF8.self)
+        #expect(!json.contains("cursor") && !json.contains("ownerGeneration"))
+        #expect(json.contains(#""previousRole":"standby""#) && json.contains(#""role":"mirror""#))
+
+        // A role this build does not know decodes as itself.
+        let newer = try ProtocolJSON.decode(LaneRoleSwitch.self, from: Data(#"""
+            {"sessionID":"session-1","previousRole":"mirror","role":"observer","deviceID":"d"}
+            """#.utf8))
+        #expect(newer.role.rawValue == "observer" && newer.role.effective == .follower)
+    }
+
+    @Test func theSwitchBitIsAdditiveAndOffTheWireUntilSet() throws {
+        let off = WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: [])
+        #expect(!off.canSwitchLaneRoles)
+        for wireDialect in HydrangeaWireDialect.allCases {
+            #expect(!String(decoding: try ProtocolJSON.encode(off, wireDialect: wireDialect), as: UTF8.self)
+                .contains("canSwitchLaneRoles"))
+        }
+        let on = WireCapabilities(
+            canModifyToolInput: false, allowAlwaysScopes: [], canFollowLanes: true,
+            canServeLaneMirrors: true, canSwitchLaneRoles: true)
+        try roundTrips(on)
+        #expect(try ProtocolJSON.decode(WireCapabilities.self, from: ProtocolJSON.encode(on))
+            .canSwitchLaneRoles)
+        let older = try ProtocolJSON.decode(WireCapabilities.self, from: Data(#"""
+            {"canModifyToolInput":false,"allowAlwaysScopes":[],"canFollowLanes":true,"canServeLaneMirrors":true}
+            """#.utf8))
+        #expect(older.canServeLaneMirrors && !older.canSwitchLaneRoles)
+    }
+}
