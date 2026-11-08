@@ -314,14 +314,19 @@ extension HydrangeaNode {
             await reportServerPrerequisitesUnverified()
             return
         }
+        // Each await below is its own lap: the 1034 soak's `reconcile.prereqs=23760 ms` could not
+        // say which of them held the start. `reconcile.prereqs` itself is printed as their sum.
+        nodeStartLaps?.lap("reconcile.persistenceGate")
         let notificationHold = serverRecoveryPolicy.beforeFailureHandled
         await persistenceCoordinator.setLiveFailureHandler { [weak self] source, message in
             if let notificationHold { await notificationHold() }
             await self?.persistenceServingFailed(source: source, message: message)
         }
+        nodeStartLaps?.lap("reconcile.failureHandler")
         guard desiredRunning else { return }
         do {
             _ = try await transferEngine.start()
+            nodeStartLaps?.lap("reconcile.transferEngine")
         } catch {
             await publishDurabilityDiagnostics(
                 state: .off,
@@ -340,8 +345,13 @@ extension HydrangeaNode {
         // loop loads the identity again for its own lease: one extra keychain read per
         // generation is the price of never holding a copy that an identity reset cannot reach.
         guard await resolveOwnerIdentityForDurability() else { return }
+        nodeStartLaps?.lap("reconcile.identity")
+        // The durability start laps its own awaits (`durability.*`). What it leaves for after the
+        // server serves — the lock-fence pump and the measured storage publish — runs as
+        // epoch-guarded follow-ups: a parked fence stays parked (the lock stays held) until the
+        // pump has run, and the storage figures are flagged stale until the publish lands.
         await startDurabilityProducerIfNeeded()
-        nodeStartLaps?.lap("reconcile.prereqs")
+        nodeStartLaps?.lapSum("reconcile.prereqs", of: HydrangeaNodeStartLaps.prerequisiteKeys)
         guard !serverReconcileInFlight,
               !serverTeardownInFlight,
               !serverResetInFlight

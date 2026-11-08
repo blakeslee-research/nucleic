@@ -1831,9 +1831,11 @@ struct HydrangeaShardStoreTests {
     /// Lock fences and presence cards poll `strictWriterHeads` several times a second; each call
     /// used to re-decode heads.json and re-run the retention-ledger migration, which on a project
     /// with thousands of heads pinned a core. The load is remembered only for as long as both
-    /// files it read are byte-for-byte the files it read — any store mutation, or any edit made
-    /// behind the store's back, reloads.
-    @Test func strictHeadLoadIsMemoisedUntilAFileItReadChanges() async throws {
+    /// files it read are byte-for-byte the files it read — a store mutation of either file or of a
+    /// manifest, or any edit made behind the store's back, reloads. A committed head publication
+    /// seeds the memo itself, and a write to a file the load cannot depend on (a shard object)
+    /// leaves it alone.
+    @Test func strictHeadLoadIsMemoisedUntilAFileOrManifestItDependsOnChanges() async throws {
         let root = try tempRoot()
         let store = makeStore(root: root)
         let streamKey = HydrangeaStreamKey(
@@ -1844,34 +1846,44 @@ struct HydrangeaShardStoreTests {
         try await store.advanceHead(headA)
         let keyA = HydrangeaStoredHeadKey(head: headA)
 
+        // The publication above seeded the memo: neither read decodes heads.json.
         let before = await store.strictHeadsDecodeCount
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
-        #expect(await store.strictHeadsDecodeCount == before + 1)
+        #expect(await store.strictHeadsDecodeCount == before)
 
         // Same bytes, new inode: the store cannot tell it is the same file without reading it.
         let headsFile = root.appendingPathComponent(projectUUID.uuidString)
             .appendingPathComponent("heads.json")
         try Data(contentsOf: headsFile).write(to: headsFile, options: .atomic)
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
-        #expect(await store.strictHeadsDecodeCount == before + 2)
+        #expect(await store.strictHeadsDecodeCount == before + 1)
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == before + 1)
 
         // A real edit behind the store's back is seen, not answered from memory.
         try Data("[]".utf8).write(to: headsFile, options: .atomic)
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID).isEmpty)
-        #expect(await store.strictHeadsDecodeCount == before + 3)
+        #expect(await store.strictHeadsDecodeCount == before + 2)
 
-        // The store's own head write drops the memo.
+        // The store's own head write replaces the memo with what it wrote: still no decode.
         try await store.advanceHead(headA)
         let afterAdvance = await store.strictHeadsDecodeCount
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
-        #expect(await store.strictHeadsDecodeCount == afterAdvance + 1)
+        #expect(await store.strictHeadsDecodeCount == afterAdvance)
 
-        // So does any other mutation under the project, since the migration reads manifests.
-        _ = try await putShard(store, payload: "invalidates the memo")
+        // A shard object is never read by the metadata load, so storing one leaves the memo alone.
+        _ = try await putShard(store, payload: "does not invalidate the memo")
+        #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
+        #expect(await store.strictHeadsDecodeCount == afterAdvance)
+
+        // A manifest is: the writer-lane migration opens manifests, and no fingerprint of the two
+        // metadata files says one appeared, so a manifest put drops the memo.
+        try await putManifest(
+            store, stream: .history, sessionID: nil, gen: 1, seq: 7, shards: [])
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
         #expect(try await store.strictWriterHeads(projectUUID: projectUUID) == [keyA: headA])
-        #expect(await store.strictHeadsDecodeCount == afterAdvance + 2)
+        #expect(await store.strictHeadsDecodeCount == afterAdvance + 1)
     }
 
     /// A load that fails is never remembered: every poll keeps failing closed until the file is

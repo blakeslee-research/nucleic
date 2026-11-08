@@ -82,6 +82,22 @@ public protocol CastPersisting: Sendable {
     /// the key too).
     func castStateSnapshot(origin: String, channel: String) async throws -> [WireCast]
 
+    /// The state snapshot of one channel across every origin holding it (tombstones included),
+    /// ordered by origin then seq. A bounded read for a launch-time seed: it touches only that
+    /// channel's rows, where `castTips()` scans the whole table (stream channels included).
+    func castStateSnapshot(channel: String) async throws -> [WireCast]
+
     /// Drop everything from one origin — unpair/revoke cleanup.
     func removeCasts(origin: String) async throws
+}
+
+extension CastPersisting {
+    /// Default for stores without a channel index: the tips, then each origin's snapshot.
+    public func castStateSnapshot(channel: String) async throws -> [WireCast] {
+        var result: [WireCast] = []
+        for tip in try await castTips() where tip.channel == channel {
+            result += try await castStateSnapshot(origin: tip.originHostID, channel: channel)
+        }
+        return result
+    }
 }

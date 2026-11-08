@@ -303,8 +303,8 @@ struct HydrangeaNodeStartLapsTests {
         let firstAwait = try #require(body.range(
             of: "await server.transports.startRendezvousPublisher"))
         let read = try #require(body.range(
-            of: "let presenceSeed = Task { await castPort.runnerPresenceSnapshot() }"))
-        let seed = try #require(body.range(of: "seedRunnerPresence(await presenceSeed.value)"))
+            of: "let presenceSeed = Task { () -> (presence: [String: RunnerPresence], readMilliseconds: Int) in"))
+        let seed = try #require(body.range(of: "seedRunnerPresence(seeded.presence)"))
         let runtimeStart = try #require(body.range(of: "presenceStream = try await runtime.start()"))
         let commit = try #require(body.range(of: "migrationHook.nodeClientDidCommit("))
         #expect(read.lowerBound < firstAwait.lowerBound)

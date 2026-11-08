@@ -31073,17 +31073,15 @@ extension AppStore: SyncHostBridge {
     ) async -> [String: RunnerPresence] {
         guard let castStore else { return [:] }
         var result: [String: RunnerPresence] = [:]
-        for tip in (try? await castStore.castTips()) ?? []
-        where tip.channel == MeshCastChannel.runnerPresence {
-            let casts = (try? await castStore.castStateSnapshot(
-                origin: tip.originHostID,
-                channel: tip.channel)) ?? []
-            for cast in casts where !cast.deleted {
-                guard let hostID = cast.key, let presence = RunnerPresence.decode(cast) else {
-                    continue
-                }
-                result[hostID] = presence
+        // One bounded read of the runner-presence channel only (never the table-wide `castTips()`
+        // scan the 1034 launch paid ~3 s for), in (origin, seq) order so a later seq wins.
+        let casts = (try? await castStore.castStateSnapshot(
+            channel: MeshCastChannel.runnerPresence)) ?? []
+        for cast in casts where !cast.deleted {
+            guard let hostID = cast.key, let presence = RunnerPresence.decode(cast) else {
+                continue
             }
+            result[hostID] = presence
         }
         return result
     }

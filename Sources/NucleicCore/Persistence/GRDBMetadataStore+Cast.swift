@@ -90,6 +90,18 @@ extension GRDBMetadataStore: CastPersisting {
         try await castsAfter(origin: origin, channel: channel, afterSeq: 0)
     }
 
+    /// One indexed range read over `idx_cast_channel` (v57): only this channel's rows, never the
+    /// table-wide scan `castTips()` does.
+    public func castStateSnapshot(channel: String) async throws -> [WireCast] {
+        try await writer.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT * FROM cast_event
+                WHERE channel = ?
+                ORDER BY origin_host_id ASC, cast_seq ASC
+                """, arguments: [channel]).map(Self.cast(from:))
+        }
+    }
+
     public func removeCasts(origin: String) async throws {
         try await writer.write { db in
             try db.execute(

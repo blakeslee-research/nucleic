@@ -666,6 +666,16 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
                 ADD COLUMN arrived_by_resuscitation BOOLEAN NOT NULL DEFAULT 0;
                 """)
         }
+        migrator.registerMigration("v57-cast-channel-index") { db in
+            // The launch-time runner-presence seed reads one channel across origins
+            // (`castStateSnapshot(channel:)`); the existing cast indexes all lead with
+            // origin_host_id, so that read was a table scan. Additive: an older build ignores an
+            // extra index, so no data-root format bump.
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_cast_channel
+                ON cast_event(channel, origin_host_id, cast_seq);
+                """)
+        }
         return migrator
     }
 

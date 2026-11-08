@@ -101,7 +101,22 @@ public actor HydrangeaShardStore {
     /// that fails is never remembered. Every mutation this actor makes under a project directory
     /// drops the project's entry (see ``accounted(_:body:)``), because the migration also reads
     /// manifests. Without it, every diagnostic poll re-decoded and re-migrated both files.
+    ///
+    /// A committed metadata transaction seeds it with the exact heads it wrote and the
+    /// fingerprints of the files as they stand right after the rename (``seedStrictMemo``), so the
+    /// first strict read after a publish is a hit instead of a decode of both files. Mutation
+    /// authority is unchanged: a transaction's own snapshot never consults the memo.
     private var strictHeadsMemo: [UUID: StrictHeadsMemo] = [:]
+    /// The fingerprints `loadStrictMetadata` statted before reading the snapshot of the most
+    /// recent transaction opened per project — what a commit compares the files against, so a file
+    /// it did not rewrite is only trusted if it is still exactly the one the snapshot read.
+    /// Consumed (removed) by the commit. nil/absent means "do not seed".
+    private var transactionSnapshotFingerprints: [UUID: TransactionSnapshotFingerprints] = [:]
+    /// Byte counts of the last `heads.json` / `retention-roots.json` replacement attempted, so a
+    /// commit can check the file it finds after the rename is the one it wrote (an external writer
+    /// that replaced it in the gap is not ours). Reset at the start of every commit.
+    private var lastWrittenHeadsSize: UInt64?
+    private var lastWrittenLedgerSize: UInt64?
     /// Per project, bumped by every removal of a file this actor makes under it (GC, quarantine,
     /// eviction, whole-directory drops) and by an eviction's prepare. Additions never bump it.
     /// `HydrangeaValidatedClosureMemo` stamps what it proved with this, so nothing a removal could
@@ -113,6 +128,9 @@ public actor HydrangeaShardStore {
     /// Strict head loads that actually read and decoded `heads.json`. Test observability for
     /// the memo; never consulted by production logic.
     private(set) var strictHeadsDecodeCount = 0
+    /// Strict ledger loads that actually read and decoded `retention-roots.json`. Test
+    /// observability for the memo and the seeding; never consulted by production logic.
+    private(set) var ledgerDecodeCount = 0
     /// Reads, encodes, and bytes of the two metadata files (`HydrangeaShardMetadataStore.swift`).
     /// Test and benchmark observability; never consulted by production logic.
     private(set) var metadataCounters = HydrangeaShardMetadataCounters()
@@ -3428,13 +3446,16 @@ public actor HydrangeaShardStore {
     /// Projects with no account yet are not statted at all: their first query walks anyway.
     ///
     /// This is also the one place every file mutation under a project passes through, so it
-    /// drops the project's ``strictHeadsMemo`` entry too.
+    /// drops the project's ``strictHeadsMemo`` entry too — for every path the memo's value
+    /// depends on (see ``memoDependsOn(relativePath:)``).
     @discardableResult
     private func accounted<T>(_ urls: URL..., body: () throws -> T) rethrows -> T {
         let tracked = urls.compactMap {
             url -> (url: URL, project: UUID, relativePath: [String], kind: HydrangeaUsageAccount.Kind)? in
             guard let location = usageLocation(of: url) else { return nil }
-            strictHeadsMemo[location.project] = nil
+            if Self.memoDependsOn(relativePath: location.relativePath) {
+                strictHeadsMemo[location.project] = nil
+            }
             guard usageAccounts[location.project] != nil else { return nil }
             return (
                 url, location.project, location.relativePath,
@@ -3450,6 +3471,39 @@ public actor HydrangeaShardStore {
             }
         }
         return try body()
+    }
+
+    /// Whether a mutation of the file at `relativePath` (below its project directory) can change
+    /// what ``strictHeadsMemo`` holds — and so must drop it.
+    ///
+    /// The memo is a function of `heads.json`, `retention-roots.json` (both covered by the
+    /// fingerprints it is served against, but dropped here too so a failed or interrupted write
+    /// never leaves an entry behind) and of the **manifests** the strict load's writer-lane
+    /// migration opens: a manifest that appears or is removed or corrupted can turn a load that
+    /// succeeded into one that migrates or refuses, and no fingerprint of the two metadata files
+    /// says so. So these still drop the memo:
+    ///
+    /// - `heads.json`, `retention-roots.json`, `heads.evicting.json` (the metadata and the
+    ///   eviction parking of them);
+    /// - everything under `manifests/` (incl. `quarantine/`) — the migration's input;
+    /// - any path not named below (unknown is conservative).
+    ///
+    /// These cannot change a strict load and so leave it alone: everything under `objects/` (shard
+    /// blobs, never read by the metadata load), and the top-level `writer-epochs.json`,
+    /// `history-branch-index.json`, `usage-account.json`, `holding-ledger.json`. Without this, the
+    /// epoch-floor persist and the branch index replace that follow every publish discarded the
+    /// entry the publish had just seeded, and the next capture decoded the whole ledger again.
+    private static func memoDependsOn(relativePath: [String]) -> Bool {
+        guard let first = relativePath.first else { return true }
+        if first == "objects" { return false }
+        guard relativePath.count == 1 else { return true }
+        switch first {
+        case HydrangeaWriterEpochRecord.fileName, HydrangeaHistoryBranchIndex.fileName,
+            usageAccountFileName, "holding-ledger.json":
+            return false
+        default:
+            return true
+        }
     }
 
     private func accountedAtomicWrite(
@@ -3862,6 +3916,17 @@ public actor HydrangeaShardStore {
         let projectKey = keyProvider(uuid)
         let headsFile = fileFingerprint(headsURL(uuid))
         let ledgerFile = fileFingerprint(retentionLedgerURL(uuid))
+        if !consultMemo {
+            // A transaction snapshot: remember what it was statted against, for the commit's seed.
+            // Not with a caller-supplied ledger — that read happened *before* this stat, so the
+            // fingerprint would not vouch for it.
+            if knownLedger == nil, let headsFile, let ledgerFile {
+                transactionSnapshotFingerprints[uuid] = TransactionSnapshotFingerprints(
+                    headsFile: headsFile, ledgerFile: ledgerFile)
+            } else {
+                transactionSnapshotFingerprints[uuid] = nil
+            }
+        }
         if consultMemo, prospectiveHead == nil, let memo = strictHeadsMemo[uuid],
            let headsFile, let ledgerFile,
            memo.headsFile == headsFile, memo.ledgerFile == ledgerFile,
@@ -3972,6 +4037,11 @@ public actor HydrangeaShardStore {
         var headsFile: FileFingerprint
         var ledgerFile: FileFingerprint
         var projectKey: HydrangeaCrypto.ProjectKey?
+    }
+
+    private struct TransactionSnapshotFingerprints {
+        var headsFile: FileFingerprint
+        var ledgerFile: FileFingerprint
     }
 
     /// Enough of a file's identity to tell that it changed without reading it. Every write this
@@ -4186,6 +4256,7 @@ public actor HydrangeaShardStore {
         let data = try encodedHeads(heads)
         metadataCounters.headsEncodes += 1
         metadataCounters.headsBytesWritten += UInt64(data.count)
+        lastWrittenHeadsSize = UInt64(data.count)
         try accountedWriteHeads(data, to: headsURL(projectUUID))
     }
 
@@ -4410,6 +4481,7 @@ public actor HydrangeaShardStore {
             throw error
         }
         metadataCounters.strictLedgerReads += 1
+        ledgerDecodeCount += 1
         let ledger = try JSONDecoder().decode(HydrangeaRetentionLedger.self, from: data)
         guard ledger.v == HydrangeaRetentionLedger.version else {
             throw HydrangeaStoreError.io(
@@ -4642,6 +4714,9 @@ public actor HydrangeaShardStore {
     ) throws {
         let projectUUID = transaction.projectUUID
         metadataCounters.transactions += 1
+        lastWrittenHeadsSize = nil
+        lastWrittenLedgerSize = nil
+        let snapshotFingerprints = transactionSnapshotFingerprints.removeValue(forKey: projectUUID)
         let plan: HydrangeaShardMetadataWritePlan
         do {
             plan = try transaction.writePlan()
@@ -4681,6 +4756,68 @@ public actor HydrangeaShardStore {
         }
         headsCache[projectUUID] = transaction.heads
         if let ledger = plan.committedLedger { retentionLedgerCache[projectUUID] = ledger }
+        seedStrictMemo(after: transaction, plan: plan, snapshot: snapshotFingerprints)
+    }
+
+    /// Record the state a successfully committed transaction left on disk as the project's strict
+    /// memo, so the next strict read in this process is a hit (no decode of either file).
+    ///
+    /// Reached only after every write of the commit returned normally: a throwing write —
+    /// including `publishedDurabilityUncertain`, where the rename may have landed — never gets
+    /// here, and it dropped the memo (see ``accounted(_:body:)``), so the next read decodes.
+    ///
+    /// What makes the entry safe to serve, all of which must hold or nothing is seeded:
+    /// - Each file is statted *after* the commit's last rename. A file this transaction wrote must
+    ///   be exactly the byte count it wrote (an external writer that replaced it in the gap is a
+    ///   different size or, failing that, is caught by the next fingerprint compare because the
+    ///   inode changes); a file it did not write must still be the very file the snapshot statted
+    ///   before reading. Any stat failure or a snapshot that was not statted seeds nothing.
+    ///   There is no cross-process lock on these files, so the window between our rename and our
+    ///   stat is not zero — but a replacement there is no worse than one an instant later, which
+    ///   the memo's own fingerprint check handles, and it never lets a *mutation* trust the memo.
+    /// - The result is memo-eligible, i.e. exactly what a strict load would have recorded: no
+    ///   unreadable ledger, no keyless writer-lane page or legacy head (a load would migrate and
+    ///   write, which a hit must not skip).
+    private func seedStrictMemo(
+        after transaction: HydrangeaShardMetadataTransaction,
+        plan: HydrangeaShardMetadataWritePlan,
+        snapshot: TransactionSnapshotFingerprints?
+    ) {
+        let uuid = transaction.projectUUID
+        guard let snapshot, pendingEvictions[uuid] == nil else { return }
+        switch transaction.ledger {
+        case .unreadable: return
+        case .absent, .present: break
+        }
+        guard !HydrangeaShardMetadataTransaction.requiresLegacyMigration(plan.committedLedger)
+        else { return }
+        if transaction.projectKey != nil {
+            let hasLegacyHead = transaction.heads.contains { storedKey, head in
+                HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey)
+                    && head.ownerDeviceID == nil
+            }
+            guard !hasLegacyHead else { return }
+        }
+        guard let headsFile = fileFingerprint(headsURL(uuid)),
+              let ledgerFile = fileFingerprint(retentionLedgerURL(uuid))
+        else { return }
+        if plan.writesHeads {
+            guard case .file(_, _, let size, _) = headsFile, size == lastWrittenHeadsSize else {
+                return
+            }
+        } else if headsFile != snapshot.headsFile {
+            return
+        }
+        if plan.ledgerToWrite != nil {
+            guard case .file(_, _, let size, _) = ledgerFile, size == lastWrittenLedgerSize else {
+                return
+            }
+        } else if ledgerFile != snapshot.ledgerFile {
+            return
+        }
+        strictHeadsMemo[uuid] = StrictHeadsMemo(
+            heads: transaction.heads, headsFile: headsFile, ledgerFile: ledgerFile,
+            projectKey: transaction.projectKey)
     }
 
     /// The one encoder of `retention-roots.json`. Callers pass an already-normalized ledger.
@@ -4692,6 +4829,7 @@ public actor HydrangeaShardStore {
         let data = try encoder.encode(normalized)
         metadataCounters.ledgerEncodes += 1
         metadataCounters.ledgerBytesWritten += UInt64(data.count)
+        lastWrittenLedgerSize = UInt64(data.count)
         try accountedAtomicWrite(data, to: retentionLedgerURL(projectUUID))
     }
 

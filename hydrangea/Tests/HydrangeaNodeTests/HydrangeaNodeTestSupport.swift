@@ -2319,6 +2319,12 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     private let restoreGate: NodeTestSuspensionGate?
     private let emittedHead: HydrangeaHead?
     private let garbageCollectionGate: NodeTestSuspensionGate?
+    /// Parks `lockFenceSatisfied` / `storeSnapshot`: the two walks the 1034 start no longer waits
+    /// for (`HydrangeaNodeStartPrereqLapsTests`).
+    private let lockFenceGate: NodeTestSuspensionGate?
+    private let storeSnapshotGate: NodeTestSuspensionGate?
+    let lockFenceEntered = NodeTestCounterSignal()
+    let storeSnapshotEntered = NodeTestCounterSignal()
     private var ticks = 0
     private var tickSessions: [[HydrangeaService.SessionInput]] = []
     private var tickProjects: [[HydrangeaService.ProjectInput]] = []
@@ -2371,8 +2377,12 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
         garbageCollectionGate: NodeTestSuspensionGate? = nil,
         garbageCollectionOutcomes: [HydrangeaGCOutcome] = [.reportOnly],
         storageAdvertisement: HydrangeaStorageAdvertisement? = nil,
-        emittedHead: HydrangeaHead? = nil
+        emittedHead: HydrangeaHead? = nil,
+        lockFenceGate: NodeTestSuspensionGate? = nil,
+        storeSnapshotGate: NodeTestSuspensionGate? = nil
     ) {
+        self.lockFenceGate = lockFenceGate
+        self.storeSnapshotGate = storeSnapshotGate
         self.ownerDeviceID = ownerDeviceID
         self.tickGate = tickGate
         self.observeGate = observeGate
@@ -2625,6 +2635,8 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     ) async -> Bool {
         _ = heads
         _ = projectRoots
+        await lockFenceEntered.record()
+        if let lockFenceGate { await lockFenceGate.wait() }
         return true
     }
 
@@ -2660,7 +2672,9 @@ final class NodeTestDurabilityRuntime: HydrangeaDurabilityRuntime, @unchecked Se
     }
 
     func storeSnapshot(peers: [String]) async -> HydrangeaStoreSnapshot {
-        HydrangeaStoreSnapshot(
+        await storeSnapshotEntered.record()
+        if let storeSnapshotGate { await storeSnapshotGate.wait() }
+        return HydrangeaStoreSnapshot(
             projects: [],
             blocked: [],
             peers: peers.map {
