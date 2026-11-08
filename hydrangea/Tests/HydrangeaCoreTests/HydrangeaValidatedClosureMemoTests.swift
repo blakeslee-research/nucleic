@@ -318,6 +318,121 @@ struct HydrangeaValidatedClosureMemoTests {
         #expect(memo.takeReport(now: start.addingTimeInterval(3600)) != nil)
     }
 
+    // MARK: - Miss reasons (1034 host: ~7.8 misses/min with no file changes, source unnamed)
+
+    @Test func everyClosureMissNamesItsReason() {
+        let memo = HydrangeaValidatedClosureMemo()
+        let key = HydrangeaValidatedClosureMemo.ClosureKey(pin: pin())
+        func miss(_ token: HydrangeaValidatedClosureMemo.Token?, shards: Bool = false, seq: UInt64 = 3) {
+            #expect(
+                memo.closure(key, headSnapshotSeq: seq, token: token, requireShards: shards) == nil)
+        }
+        #expect(memo.stats.missBy.summary == nil)
+        #expect(!memo.stats.summary.contains("closureMemoMissBy"))
+
+        // notEligible: no token (an eviction pending, or no removal generation to stamp with).
+        miss(nil)
+        // keyMiss: nothing proved under this key yet.
+        let first = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        miss(first)
+        // shardsUnverified: a current entry the shard-checking caller cannot use.
+        memo.storeClosure(
+            key, proven: [:], closureLength: 4, headSnapshotSeq: 3, shardsVerified: false,
+            token: first)
+        miss(first, shards: true)
+        // headMismatch: the store's head position disagrees; the project is dropped.
+        miss(first, seq: 9)
+        // keyMiss again? No: the invalidation that mismatch caused names the next miss epochBumped.
+        miss(first)
+        // removalStale: stored at one removal generation, asked at the next.
+        let epoch = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        memo.storeClosure(
+            key, proven: [:], closureLength: 4, headSnapshotSeq: 3, shardsVerified: true,
+            token: epoch)
+        let afterRemoval = memo.token(projectUUID: projectUUID, removalGeneration: 1)
+        miss(afterRemoval)
+
+        let by = memo.stats.missBy
+        #expect(by.notEligible == 1)
+        #expect(by.keyMiss == 1)
+        #expect(by.shardsUnverified == 1)
+        #expect(by.headMismatch == 1)
+        #expect(by.epochBumped == 1)
+        #expect(by.removalStale == 1)
+        // The reasons add up to the misses, and the summary prints them in a fixed order.
+        #expect(by.closureMissTotal == memo.stats.memoMisses)
+        #expect(memo.stats.memoMisses == 6)
+        #expect(
+            memo.stats.summary.contains(
+                "closureMemoMissBy=[notEligible=1,keyMiss=1,removalStale=1,epochBumped=1,"
+                    + "headMismatch=1,shardsUnverified=1]"))
+        // The aggregate the footprint line prints carries the same counters.
+        #expect(HydrangeaValidatedClosureMemo.processStats.missBy.notEligible >= 1)
+    }
+
+    @Test func aGCPassInvalidationIsNamedEpochBumpedForEachDroppedKeyOnce() {
+        let memo = HydrangeaValidatedClosureMemo()
+        let key = HydrangeaValidatedClosureMemo.ClosureKey(pin: pin())
+        let token = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        memo.storeClosure(
+            key, proven: [:], closureLength: 4, headSnapshotSeq: 3, shardsVerified: true,
+            token: token)
+        memo.invalidate(projectUUID: projectUUID)
+        let fresh = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+
+        // The first lookup after the invalidation reads epochBumped, the next keyMiss.
+        #expect(memo.closure(key, headSnapshotSeq: 3, token: fresh, requireShards: false) == nil)
+        #expect(memo.closure(key, headSnapshotSeq: 3, token: fresh, requireShards: false) == nil)
+        #expect(memo.stats.missBy.epochBumped == 1)
+        #expect(memo.stats.missBy.keyMiss == 1)
+
+        // Re-storing the key clears any pending name, and a hit counts no miss reason.
+        memo.invalidate(projectUUID: projectUUID)
+        let again = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        memo.storeClosure(
+            key, proven: [:], closureLength: 4, headSnapshotSeq: 3, shardsVerified: true,
+            token: again)
+        #expect(memo.closure(key, headSnapshotSeq: 3, token: again, requireShards: true) != nil)
+        #expect(memo.stats.missBy.closureMissTotal == 2)
+    }
+
+    @Test func aStaleEntryUnderAnOlderTokenEpochIsNamedEpochBumped() {
+        let memo = HydrangeaValidatedClosureMemo()
+        let key = HydrangeaValidatedClosureMemo.ClosureKey(pin: pin())
+        let old = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        memo.invalidate(projectUUID: projectUUID)
+        let current = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        memo.storeClosure(
+            key, proven: [:], closureLength: 4, headSnapshotSeq: 3, shardsVerified: true,
+            token: current)
+        // A walk that began before the invalidation asks with its old token.
+        #expect(memo.closure(key, headSnapshotSeq: 3, token: old, requireShards: false) == nil)
+        #expect(memo.stats.missBy.epochBumped == 1)
+        #expect(memo.stats.missBy.removalStale == 0)
+    }
+
+    @Test func chainBudgetPressureIsCountedBesideTheMissesButIsNotAMiss() {
+        let memo = HydrangeaValidatedClosureMemo(
+            maxClosures: 4, maxChainEntries: 4, maxChains: .max, minChainEntries: 1)
+        let token = memo.token(projectUUID: projectUUID, removalGeneration: 0)
+        // Longer than the whole budget: declined.
+        let long = (1...5).map {
+            (id: "x\($0)", manifest: manifest(seq: UInt64($0), parent: nil))
+        }
+        memo.storeChain(long, projectUUID: projectUUID, token: token)
+        #expect(memo.stats.missBy.chainNotRetained == 1)
+        // Two chains that fill the budget, then a third that evicts one of them.
+        for name in ["a", "b", "c"] {
+            memo.storeChain(
+                (1...2).map { (id: "\(name)\($0)", manifest: manifest(seq: UInt64($0), parent: nil)) },
+                projectUUID: projectUUID, token: token)
+        }
+        #expect(memo.stats.missBy.chainNotRetained == 2)
+        #expect(memo.stats.memoMisses == 0)
+        #expect(memo.stats.missBy.closureMissTotal == 0)
+        #expect(memo.stats.summary.contains("closureMemoMissBy=[chainNotRetained=2]"))
+    }
+
     // MARK: - Through the service (real git lanes)
 
     private final class OwnerBox: @unchecked Sendable {

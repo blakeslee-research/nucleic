@@ -455,7 +455,10 @@ public final class HydrangeaService {
         self.snapshotter = HydrangeaSnapshotter(
             git: git, store: store, keyProvider: {
                 custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
-            })
+            },
+            // Beside the store's own root-level `eviction-history.json`, outside every project
+            // directory, so no per-project file list (memo, usage walk, eviction) sees it.
+            compactionLedgerURL: root.appendingPathComponent(HydrangeaCompactionLedger.fileName))
     }
 
     /// Producing calls that arrived while the owner identity was unresolved, and were skipped
@@ -2379,7 +2382,7 @@ public final class HydrangeaService {
     }
 
     /// Re-cut an idle session's history chain as one pack thin against the project lane
-    /// (``HydrangeaSnapshotter/compactSessionHistory(project:sessionID:repoPath:originSafeSHA:ownerDeviceID:ownerGeneration:minimumSavings:)``),
+    /// (``HydrangeaSnapshotter/compactSessionHistory(project:sessionID:repoPath:originSafeSHA:ownerDeviceID:ownerGeneration:minimumSavings:allowStaging:nowMs:)``),
     /// announcing the new head so peers adopt it and their orphan GC drops the old chain too.
     ///
     /// Gated like a capture — admission, enrollment, custody key, owner — because it writes a
@@ -2391,13 +2394,30 @@ public final class HydrangeaService {
     public func compactSessionHistory(
         _ sessionID: String, project: ProjectInput, repoPath: String
     ) async -> UInt64? {
+        let judgement = await judgeSessionHistoryCompaction(
+            sessionID, project: project, repoPath: repoPath, allowStaging: true)
+        if case .compacted(let superseded) = judgement.verdict { return superseded }
+        return nil
+    }
+
+    /// ``compactSessionHistory(_:project:repoPath:)`` that says what happened, for the sweep's
+    /// summary and pacing: compacted, declined (estimated, or after a real pass), or skipped.
+    /// `allowStaging: false` judges from the ledger, the size floor and the estimate only and
+    /// reports a chain that needs staging as skipped and `deferred`.
+    ///
+    /// A decline is `.debug` here: the sweep prints one summary line per pass
+    /// (``HydrangeaCompactionSweepTally/line``), and 658 per-session lines in three hours were
+    /// what canary 1034's log held. A compaction stays a notice: it is rare and changes the store.
+    public func judgeSessionHistoryCompaction(
+        _ sessionID: String, project: ProjectInput, repoPath: String, allowStaging: Bool
+    ) async -> HydrangeaCompactionJudgement {
         guard await captureAdmission(projectUUID: project.uuid) == .admitted,
             await enrollmentState(for: project) == .enrolled,
             custodyKeyEnsured(for: project)
-        else { return nil }
+        else { return .skipped }
         guard let owner = ownerDeviceID() else {
             skipProduction("compactSessionHistory")
-            return nil
+            return .skipped
         }
         let ref = await projectRef(for: project)
         // The fork base the chain recorded, so origin-safe resolves exactly as capture did.
@@ -2406,7 +2426,7 @@ public final class HydrangeaService {
                 projectUUID: project.uuid, stream: .history, sessionID: sessionID),
             writerDeviceID: owner)
         guard let headID = await store.writerHeads(projectUUID: project.uuid)[storedKey]?.manifestID
-        else { return nil }
+        else { return .skipped }
         let baseSHA = (try? await store.manifest(id: headID, projectUUID: project.uuid))?.baseSHA
         let originSafe = await originSafeSHA(
             project: project, ref: ref, baseSHA: baseSHA, repoPath: repoPath)
@@ -2416,45 +2436,46 @@ public final class HydrangeaService {
                 project: ref, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafe, ownerDeviceID: owner,
                 ownerGeneration: await ownedSessionGeneration(
-                    sessionID, projectUUID: project.uuid, owner: owner))
+                    sessionID, projectUUID: project.uuid, owner: owner),
+                allowStaging: allowStaging)
         } catch {
             // Silent before: a chain that could never compact looked exactly like one not yet
-            // offered, which is how ~90 GB of compactable history sat unnoticed.
+            // offered, which is how ~90 GB of compactable history sat unnoticed. It may have
+            // failed after staging, so it counts against the pass's real-pass allowance.
             compactionLog.notice(
                 "HYDRANGEA compaction failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
             )
-            return nil
+            return HydrangeaCompactionJudgement(verdict: .skipped, ranRealPass: true)
         }
         switch outcome {
         case .declined(let reason):
-            // Once per head: the snapshotter remembers a chain's decline, and a repeat reports as
-            // `alreadyDeclined`, which is not noteworthy.
-            if reason.isRoutine {
-                // A chain below the savings floor declines again with every new head it grows, which
-                // is 132 notices in 45 minutes. One notice per session per hour carries the count of
-                // the ones it stood in for; the rest are debug.
-                if let suppressed = routineDeclineLog.admit(key: sessionID, now: Date()) {
-                    compactionLog.notice(
-                        "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public) suppressed=\(suppressed)"
-                    )
-                } else {
-                    compactionLog.debug(
-                        "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public)"
-                    )
-                }
-            } else if reason.isNoteworthy {
-                compactionLog.notice(
+            if reason.isNoteworthy {
+                compactionLog.debug(
                     "HYDRANGEA compaction declined session=\(sessionID, privacy: .public) reason=\(reason.description, privacy: .public)"
                 )
             }
-            return nil
+            switch reason {
+            case .deferred:
+                return HydrangeaCompactionJudgement(verdict: .skipped, deferred: true)
+            case .inFlight, .notProjectedHead, .unwalkable, .noOwnedHead:
+                // Not a property of the chain: a later pass judges it again.
+                return .skipped
+            case .estimated:
+                return HydrangeaCompactionJudgement(verdict: .declined, estimated: true)
+            case .insufficientSavings:
+                return HydrangeaCompactionJudgement(verdict: .declined, ranRealPass: true)
+            default:
+                return HydrangeaCompactionJudgement(verdict: .declined)
+            }
         case .compacted(let compaction):
             compactionLog.notice(
                 "HYDRANGEA compacted session=\(sessionID, privacy: .public) superseded=\(compaction.supersededBytes) pack=\(compaction.packBytes) added=\(compaction.addedBytes) rechunked=\(compaction.rechunked)"
             )
             await announceHead(
                 stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
-            return compaction.supersededBytes
+            return HydrangeaCompactionJudgement(
+                verdict: .compacted(supersededBytes: compaction.supersededBytes),
+                ranRealPass: true)
         }
     }
 
@@ -4133,6 +4154,13 @@ public final class HydrangeaService {
         default: validatedClosureMemo.invalidate(projectUUID: projectUUID)
         }
         return report
+    }
+
+    /// Install the callback the store fires when a sync-coordinator GC window wants the pass for a
+    /// project run now (`HydrangeaShardStore.runGCWindow`). The producer owns when and how a pass
+    /// runs; this only carries the request to it.
+    public func setGarbageCollectionWindowHandler(_ handler: (@Sendable (UUID) -> Void)?) async {
+        await store.setGCWindowHandler(handler)
     }
 
     // MARK: - Serving (the SyncHostBridge surface)

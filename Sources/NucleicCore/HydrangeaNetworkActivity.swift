@@ -6,6 +6,9 @@ import HydrangeaContinuity
 public enum HydrangeaNetworkFlowKind: String, Codable, Sendable, CaseIterable, Comparable {
     case link, cast, presence, transfer, dispatch, projectKey, replication, rebuild
     case transcriptMirror, relayRoom, pairing, transportHealth, durability, garbageCollection, appMessage
+    /// B9: session worktree mirrors (lane traffic of the `.mirror` role) between this Mac and
+    /// the Mac whose live worktree it keeps, or the Mac keeping this one's.
+    case worktreeMirror
 
     public var label: String {
         switch self {
@@ -24,6 +27,7 @@ public enum HydrangeaNetworkFlowKind: String, Codable, Sendable, CaseIterable, C
         case .durability: "Durability"
         case .garbageCollection: "Garbage collection"
         case .appMessage: "App message"
+        case .worktreeMirror: "Worktree mirror"
         }
     }
 
@@ -44,6 +48,7 @@ public enum HydrangeaNetworkFlowKind: String, Codable, Sendable, CaseIterable, C
         case .durability: "shield.checkered"
         case .garbageCollection: "trash"
         case .appMessage: "envelope"
+        case .worktreeMirror: "square.on.square"
         }
     }
 

@@ -179,6 +179,10 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
     func laneAck(_ ack: LaneAck, from peer: SyncLanePeer) async {
         await node?.receiveLaneAck(ack, from: peer)
     }
+    /// B9 W4: a follower's in-place role switch, node-owned like the other lane verbs.
+    func laneRoleSwitch(_ roleSwitch: LaneRoleSwitch, from peer: SyncLanePeer) async {
+        await node?.receiveLaneRoleSwitch(roleSwitch, from: peer)
+    }
     func cancelQueuedMessage(_ id: SessionID, _ messageID: UUID) async throws {
         try await hostBridge.cancelQueuedMessage(id, messageID)
     }
@@ -776,7 +780,10 @@ extension WireCapabilities {
             canServeLaneMirrors: lanesServed && laneMirrorsServed,
             // Forced from the node, like `canServeWorkspaceLeases`: the view is node code behind
             // the convergence delegate (see `capabilities`). False keeps the key off the Welcome.
-            canShareState: shareStateServed)
+            canShareState: shareStateServed,
+            // Forced from the node, like `canServeLaneMirrors`: the in-place role switch (B9 W4)
+            // is the node's lane server, and only a host serving mirrors has one to switch.
+            canSwitchLaneRoles: lanesServed && laneMirrorsServed)
     }
 }
 

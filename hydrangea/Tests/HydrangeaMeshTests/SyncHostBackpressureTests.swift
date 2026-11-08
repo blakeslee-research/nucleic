@@ -437,8 +437,11 @@ private actor BulkServingBridge: SyncHostBridge {
         guard count > 0 else { return }
         Task {
             for seq in 1...UInt64(count) {
+                // A payload, so the frame is not header-only: a keepalive never waits for
+                // capacity (`ConnectionHandler`'s lane sink), and these must.
                 guard await sink(LaneFrame(
-                    subject: request.subject, epoch: 1, frameSeq: seq, opSeqRange: seq...seq))
+                    subject: request.subject, epoch: 1, frameSeq: seq,
+                    sealedOps: Data([UInt8(truncatingIfNeeded: seq)]), opSeqRange: seq...seq))
                 else { return }
                 await self.handedOff()
             }

@@ -322,6 +322,24 @@ public protocol HydrangeaConvergenceHostDelegate: Sendable {
     /// The live worktree of a session this host owns, or nil (no worktree, archived, moving):
     /// what its lane serves to the standby.
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree?
+    /// B9 W3, settled mirroring: the worktree of a session this host owns that has *settled*
+    /// (finished, interrupted or errored) but is not archived, moving or in a project root, or nil.
+    /// `sessionWorktree` answers nil for it, so a standby or lease holder is never served a
+    /// finished chat; a mirror follower, though, is served it once: it takes the settled state and
+    /// detaches (`stop`) after its first completed reset. Only the mirror role reads this.
+    func mirrorWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree?
+    /// B9 W4: the node adopted `path`, this Mac's mirror tree of `session`, as an owner-less local
+    /// tree because the session was tombstoned here (`localRowIsTombstoned`: moved away, or
+    /// superseded after a failover) and its owner's ledger no longer offers it. A host row of the
+    /// session that still names `path` as its worktree stops doing so, so a sweep of the row's
+    /// worktree never reclaims what the node keeps now.
+    func mirrorAdoptedTree(session: SessionID, path: String) async
+    /// B9 W4: whether this Mac holds a local row of `session` that moved away from here or was
+    /// superseded after a failover: the one case in which the node adopts its mirror tree of the
+    /// session, once the ledger stops offering it, instead of removing it (B9 plan, "Collisions").
+    /// A session that only left the ledger (archived or deleted by its owner) answers false, and
+    /// its mirror is set down and removed. False by default.
+    func localRowIsTombstoned(session: SessionID) async -> Bool
     /// A counter that moves whenever anything ``sessionWorktree(_:)`` reads may have changed: the
     /// session set, a session's worktree or status, the projects. Synchronous and safe to read
     /// from any context, so the lane service's 2 s tick can ask whether its cached answers are
@@ -401,6 +419,9 @@ public extension HydrangeaConvergenceHostDelegate {
     func standbyAssignmentsChanged(_ sessions: [SessionID]) async {}
     func convergenceDidLog(_ line: String) async {}
     func sessionWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
+    func mirrorWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? { nil }
+    func mirrorAdoptedTree(session: SessionID, path: String) async {}
+    func localRowIsTombstoned(session: SessionID) async -> Bool { false }
     var sessionWorktreeGeneration: UInt64? { nil }
     func laneCheckoutPath(project: UUID, session: SessionID) async -> String? { nil }
     func standbyStaging(project: UUID, session: SessionID, branch: String?) async

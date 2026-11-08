@@ -920,7 +920,7 @@ final class MirrorLaneServices: @unchecked Sendable {
         ])
         #expect(!FileManager.default.fileExists(atPath: mesh.path("mirror-base/.lanes/alpha-lead")))
         #expect(!FileManager.default.fileExists(
-            atPath: mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead").path))
+            atPath: HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-lead").path))
         #expect(await mesh.mirror.replica(lane("alpha-w1"))?.treeRoot.path
             == mesh.path("mirror-base/.lanes/alpha-w1"))
         #expect(await mesh.mirror.replica(lane("alpha-w1"))?.cursor != nil)
@@ -1802,10 +1802,10 @@ final class MirrorLaneServices: @unchecked Sendable {
         #expect(FileManager.default.fileExists(atPath: alphaTree.path))
         await mesh.advance(61)
         #expect(!FileManager.default.fileExists(atPath: alphaTree.path))
-        #expect(!FileManager.default.fileExists(
-            atPath: mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead").path))
-        #expect(FileManager.default.fileExists(
-            atPath: mesh.mirrorRoot.appendingPathComponent("mirrors/beta-lead/mirror.json").path))
+        let sessions = HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot)
+        #expect(!FileManager.default.fileExists(atPath: sessions.state(named: "alpha-lead").path))
+        #expect(FileManager.default.fileExists(atPath: sessions.state(named: "beta-lead")
+            .appendingPathComponent(HydrangeaLaneSessionDirectories.mirrorRecordFile).path))
         #expect(mesh.mirrorLog.starting("lanes: removed session alpha-lead's mirror from an earlier run")
             .count == 1)
         let worktrees = try await GitRunner().run(

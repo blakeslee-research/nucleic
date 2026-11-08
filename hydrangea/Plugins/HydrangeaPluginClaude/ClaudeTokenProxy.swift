@@ -1048,6 +1048,13 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     private let queue: DispatchQueue
     /// Accessed only on `queue`; makes normal EOF and cancellation teardown idempotent.
     private var writeEndClosed = false
+    /// Set (under `abortLock`, before the producer is stopped) once the upload is being torn down
+    /// for any reason other than a clean end of body; it suppresses every clean (EOF) close.
+    private let abortLock = NSLock()
+    private var aborted = false
+    /// How long an aborted pair's write end stays open before the backstop force-closes it. The
+    /// URLSession task has been cancelled by then; this only bounds how long an unread pair lives.
+    private static let abortBackstopSeconds: Double = 3
 
     init(_ source: StreamingRequestBody, queueLabel: String) {
         queue = DispatchQueue(label: queueLabel)
@@ -1086,7 +1093,16 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
             } catch {
                 sourceFailed = true
             }
-            if sourceFailed { onSourceFailure() }
+            if sourceFailed {
+                // Ordering matters: mark aborted first so no clean close can slip in, then cancel
+                // the task, and only then arm the backstop. The write end is NOT closed here —
+                // CFNetwork would read that EOF as a complete body and frame a chunked terminator
+                // (`0\r\n\r\n`) for the truncated upload before the async cancel lands.
+                self.markAborted()
+                onSourceFailure()
+                self.scheduleBackstopClose()
+                return
+            }
             await self.closeWriteEnd()
         }
     }
@@ -1094,9 +1110,35 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
     /// Stops the NIO producer and severs the bound pair from its write end. CFNetwork exclusively
     /// owns closing `bodyStream` after request submission; closing that read end concurrently with
     /// `RequestBodyStream::cleanup()` corrupts CFStream cleanup state (canary SIGSEGV, 2026-08-08).
+    ///
+    /// The write end is deliberately not closed immediately: `URLSessionTask.cancel()` is
+    /// asynchronous (and the bridge calls this before it), and an early close hands CFNetwork a
+    /// clean EOF on a truncated body, which it frames as a well-formed chunked upload. Leaving the
+    /// pair open until the cancelled task tears the read end down means the upstream only ever sees
+    /// an aborted body; the backstop closes the write end after a bounded delay so nothing leaks.
+    /// A clean end of body still closes promptly via `closeWriteEnd()` in `start`.
     func cancel() {
+        markAborted()
         source.cancel()
-        queue.async { self.closeWriteEndOnQueue() }
+        scheduleBackstopClose()
+    }
+
+    private func markAborted() {
+        abortLock.lock()
+        aborted = true
+        abortLock.unlock()
+    }
+
+    private var abortedState: Bool {
+        abortLock.lock()
+        defer { abortLock.unlock() }
+        return aborted
+    }
+
+    private func scheduleBackstopClose() {
+        queue.asyncAfter(deadline: .now() + Self.abortBackstopSeconds) {
+            self.closeWriteEndOnQueue()
+        }
     }
 
     /// Copies `chunk` into the transfer buffer, yielding between partial writes until the reader
@@ -1138,10 +1180,12 @@ fileprivate final class BoundPairUploadPump: @unchecked Sendable {
         return true
     }
 
+    /// Clean (EOF-signalling) close at the end of the body. Skipped once aborted: `source.next()`
+    /// also returns nil after `cancel()`, which must not be mistaken for a complete body.
     private func closeWriteEnd() async {
         await withCheckedContinuation { continuation in
             queue.async {
-                self.closeWriteEndOnQueue()
+                if !self.abortedState { self.closeWriteEndOnQueue() }
                 continuation.resume()
             }
         }

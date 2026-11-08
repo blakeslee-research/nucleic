@@ -862,6 +862,32 @@ old chain everywhere (D11). A re-cut is skipped:
   savings);
 - when it would add more than it supersedes (`insufficientSavings`).
 
+**Judging a chain costs nothing the second time** *(canary 1034)*. A real pass stages every chain
+shard (`stageChainObjects`: decrypt, `git index-pack --fix-thin`) and re-packs, so the sweep must
+not run one it can already answer:
+
+- *Ledger.* Every decision about a chain head is recorded in
+  `<store root>/compaction-judgements.json` (`HydrangeaCompactionLedger`; v1, written with
+  `HydrangeaDurableFileWriter`, bounded to 8,192 entries, an unreadable or newer-version file is an
+  empty ledger) and honoured by later launches until the chain moves past that head. A head this
+  device compacted is recorded as `compacted` (it is thin against the lane by construction).
+  Verdicts that depend on the lane as well as the chain (`noNegatives`, `insufficientSavings`,
+  `estimated`) also lapse after seven days, since the lane can come to hold a merged branch.
+- *Estimate before staging.* Exact: freed bytes are a subset of the chain's distinct shards, so a
+  non-rechunk chain whose distinct shard bytes are under `minimumSavings` cannot pay; declined with
+  no error margin. Statistical: per project and chain shape (single link / multi link) the ledger
+  keeps the best net saving ratio, `(freed - added) / chain bytes`, any real pass achieved; with at
+  least 8 samples a chain is declined without staging when `chain bytes * (2 * best ratio + 0.02)`
+  is still under `minimumSavings` (a chain must beat twice the best of 8 or more real results, plus
+  2%, to be wrongly declined; with best ratio 0 that is every chain under 3.2 GiB at the 64 MiB
+  floor). Every 8th statistical decline runs the real pass anyway so the bucket re-learns, and a
+  rechunk or a bucket with fewer than 8 samples always runs. Biased to running when unsure.
+- *Pacing* (`AppStore.sweepCompactableSessionHistories`). Sixteen candidates a pass, at most one of
+  them a real pass, one task in flight; nothing while `HydrangeaActiveTasks.isLaunchWindowQuiet` is
+  false; judge-only (no staging) while the process footprint is above 2.5 GiB. Each pass prints one
+  line, `compaction sweep: judged=<n> compacted=<n> declined=<n> (estimated=<n>) skipped=<n>
+  freedBytes=<n>`; per-session declines are debug.
+
 **Residual.** Only session `history` chains are re-cut. Snapshot and transcript chains, and the
 project lane, dedup with CDC only for payloads written after D24.
 

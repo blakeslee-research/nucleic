@@ -173,4 +173,98 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         await second.done.value
         #expect(await store.oldestActivityLease(project: projectUUID) == nil)
     }
+
+    // MARK: - The GC window's signal (1036)
+
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+        /// True for the first caller only.
+        func claim() -> Bool {
+            lock.withLock {
+                defer { claimed = true }
+                return !claimed
+            }
+        }
+    }
+
+    @Test func aLeaseTurnedPassWantsAWindowAndAPassThatGetsThroughEndsIt() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        try await putManifest(store, sessionID: "wanted", seq: 1)
+        #expect(await store.gcWanted(project: projectUUID) == false)
+
+        let (release, leaseTask) = await holdLease(on: store)
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(skipped.outcome == .skippedBusy)
+        #expect(await store.gcWanted(project: projectUUID))
+
+        await release.open()
+        await leaseTask.value
+        // The lease is gone, but no pass has got through yet: still wanted.
+        #expect(await store.gcWanted(project: projectUUID))
+        let finished = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(finished.outcome == .reportOnly)
+        #expect(await store.gcWanted(project: projectUUID) == false)
+    }
+
+    @Test func aMarkedProjectIsClearedByAPassThatGetsThrough() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        try await putManifest(store, sessionID: "marked", seq: 1)
+
+        await store.markGCWanted(project: projectUUID)
+        #expect(await store.gcWanted(project: projectUUID))
+        // The want is per project.
+        #expect(await store.gcWanted(project: UUID()) == false)
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(await store.gcWanted(project: projectUUID) == false)
+    }
+
+    /// A lease that opens during the warm phase is still found at the post-warm check, as before:
+    /// the pass is skipped, what the warm phase read stays cached, and a window is wanted.
+    @Test func aLeaseOpeningMidWarmIsStillFoundPostWarmAndWantsAWindow() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        let held = key
+        await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
+        for index in 0..<6 {
+            try await putManifest(store, sessionID: "warm-\(index)", seq: 1)
+        }
+        let once = Once()
+        let acquired = Latch()
+        let release = Latch()
+        await store.setGarbageCollectionWarmHook(every: 1) { project, _ in
+            guard once.claim() else { return }
+            Task {
+                await store.withProjectActivity(project: project) {
+                    await acquired.open()
+                    await release.wait()
+                }
+            }
+            await acquired.wait()
+        }
+
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+
+        #expect(skipped.outcome == .skippedBusy)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.busy == .activityLease)
+        #expect(stats.manifests == 6)
+        #expect(stats.manifestsDecoded > 0)
+        #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 6)
+        #expect(await store.gcWanted(project: projectUUID))
+
+        await store.setGarbageCollectionWarmHook(nil)
+        await release.open()
+        while await store.oldestActivityLease(project: projectUUID) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let finished = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(finished.outcome == .reportOnly)
+        #expect(await store.gcWanted(project: projectUUID) == false)
+    }
 }

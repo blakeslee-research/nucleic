@@ -486,7 +486,15 @@ struct HydrangeaStoreSnapshotTests {
             .noOwnedHead, .alreadyDeclined, .inFlight, .retired, .notProjectedHead, .noTip,
             .foreignLink, .unwalkable, .noNegatives(supersededBytes: 1),
             .insufficientSavings(freedBytes: 1, addedBytes: 1),
+            .estimated(expectedMaxNetBytes: 1, chainBytes: 1), .deferred,
         ]
         #expect(others.allSatisfy { !$0.isRoutine })
+        // An estimate is noteworthy (a decision about the chain); a held-off pass is not (it is
+        // judged again), like a repeat.
+        #expect(Decline.estimated(expectedMaxNetBytes: 1, chainBytes: 1).isNoteworthy)
+        #expect(!Decline.deferred.isNoteworthy)
+        #expect(Decline.estimated(expectedMaxNetBytes: 7, chainBytes: 9).description
+            == "estimated expectedMaxNet=7 chain=9")
+        #expect(Decline.deferred.description == "deferred")
     }
 }

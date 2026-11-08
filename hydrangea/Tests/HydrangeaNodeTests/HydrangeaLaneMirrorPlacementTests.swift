@@ -162,7 +162,7 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         #expect(report.switchOn == true)
         #expect(report.followed == [HydrangeaLaneMirrorReport.Entry(
             sessionID: sid("alpha-lead"), worktree: "alpha", peerDeviceID: Self.ownerID,
-            state: .following, atFinalPath: true, locked: true)])
+            state: .following, atFinalPath: true, locked: true, treePath: tree.path)])
         #expect(report.served.isEmpty)
         #expect(report.counts.mirrors == 1 && report.counts.mirrorsAtFinalPath == 1)
         #expect(await mesh.mirror.laneCounts() == report.counts)
@@ -266,7 +266,8 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         await mesh.advance(1)
         #expect(await mesh.mirror.followedRole(lane("alpha-lead")) == nil)
         #expect(!Self.exists(tree.path))
-        #expect(!Self.exists(mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead").path))
+        #expect(!Self.exists(
+            HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-lead").path))
         #expect(await mesh.link.followsFrom(Self.mirrorID).last?.stop == true)
         // Nothing locked or registered is left: the path takes a worktree again.
         let list = try await Self.worktreeList(mesh.mirrorRepo)
@@ -318,7 +319,7 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         defer { mesh.cleanup() }
         let member = Member("alpha-lead", mesh.path("alpha"), created: 0)
         let tree = try await Self.mirroredAtFinalPath(mesh, [member])
-        let state = mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead")
+        let state = HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-lead")
 
         // A shell sits in the mirror as the switch goes off: the tree stays, record and all.
         inUse.set(tree.path, true)
@@ -461,8 +462,10 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         let head = try await GitRunner().run(["rev-parse", "HEAD"], in: moved.path, timeout: 30)
         #expect(head.ok)
         // Its record names the moved tree, and an owner edit reaches it there.
-        let record = try JSONSerialization.jsonObject(with: Data(contentsOf: mesh.mirrorRoot
-            .appendingPathComponent("mirrors/alpha-w1/mirror.json"))) as? [String: Any]
+        let record = try JSONSerialization.jsonObject(with: Data(contentsOf:
+            HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-w1")
+                .appendingPathComponent(HydrangeaLaneSessionDirectories.mirrorRecordFile)))
+            as? [String: Any]
         #expect(record?["treePath"] as? String == moved.standardizedFileURL.path)
         try mesh.write("alpha", "after.txt", Data("after\n".utf8))
         await Self.advance(mesh, times: 2)
@@ -599,7 +602,7 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         let lead = Member("alpha-lead", mesh.path("alpha"), created: 0)
         let worker = Member("alpha-w1", mesh.path("alpha"), parent: "alpha-lead", created: 1)
         let tree = try await Self.mirroredAtFinalPath(mesh, [lead, worker])
-        let state = mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead")
+        let state = HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-lead")
         func finished(_ member: Member) -> Member {
             var member = member
             member.status = .finished
@@ -626,7 +629,7 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         let report = await mesh.mirror.mirrorReport()
         #expect(report.followed == [HydrangeaLaneMirrorReport.Entry(
             sessionID: sid("alpha-lead"), worktree: "alpha", peerDeviceID: Self.ownerID,
-            state: .setDown, atFinalPath: true, locked: true)])
+            state: .setDown, atFinalPath: true, locked: true, treePath: tree.path)])
         #expect(report.counts.mirrorsSetDown == 1 && report.counts.mirrors == 0)
         // Set down, it is still the node's tree for the sweepers.
         #expect(await mesh.mirror.stagedTreeOwner(tree.path) == sid("alpha-lead"))
@@ -687,7 +690,8 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         await mesh.advance(61)
         await mesh.advance(1)
         #expect(!Self.exists(alphaTree.path))
-        #expect(!Self.exists(mesh.mirrorRoot.appendingPathComponent("mirrors/alpha-lead").path))
+        #expect(!Self.exists(
+            HydrangeaLaneSessionDirectories(root: mesh.mirrorRoot).state(named: "alpha-lead").path))
         #expect(mesh.mirrorLog.starting("lanes: removed session alpha-lead's set-down mirror") == [
             "lanes: removed session alpha-lead's set-down mirror: over the bound of 1 mirror lanes",
         ])
@@ -792,17 +796,18 @@ final class MirrorPlacementKnob<Value: Sendable>: @unchecked Sendable {
         #expect(await fresh.isStarted == false)
         #expect(await fresh.stagedTreeOwner(tree.path) == sid("alpha-lead"))
         // With its record gone, the mirror's lock on the tree still names it.
-        try FileManager.default.removeItem(at: root.appendingPathComponent("mirrors/alpha-lead"))
+        try FileManager.default.removeItem(
+            at: HydrangeaLaneSessionDirectories(root: root).state(named: "alpha-lead"))
         #expect(LaneWorktree.isLocked(tree))
         #expect(HydrangeaNodeLanes.recordedTreeOwner(tree.path, root: root) == sid("alpha-lead"))
         #expect(HydrangeaNode.mirrorLockOwner(tree.path) == sid("alpha-lead"))
         // A staged lane's record answers for its tree, under the session its state names.
         let staged = mesh.path("mirror-base/beta-lead")
         try FileManager.default.createDirectory(atPath: staged, withIntermediateDirectories: true)
-        let state = root.appendingPathComponent("staged/beta-lead")
+        let state = HydrangeaLaneSessionDirectories(root: root).state(named: "beta-lead")
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
         try JSONSerialization.data(withJSONObject: ["treePath": staged, "workspaceGeneration": 1])
-            .write(to: state.appendingPathComponent("staging.json"))
+            .write(to: state.appendingPathComponent(HydrangeaLaneSessionDirectories.stagingRecordFile))
         #expect(HydrangeaNodeLanes.recordedTreeOwner(staged, root: root) == sid("beta-lead"))
         // Anything else: nil.
         #expect(HydrangeaNodeLanes.recordedTreeOwner(mesh.path("mirror-base"), root: root) == nil)

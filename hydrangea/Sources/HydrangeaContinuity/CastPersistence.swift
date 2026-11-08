@@ -87,6 +87,12 @@ public protocol CastPersisting: Sendable {
     /// channel's rows, where `castTips()` scans the whole table (stream channels included).
     func castStateSnapshot(channel: String) async throws -> [WireCast]
 
+    /// `castStateSnapshot(channel:)` plus how long the read itself took, in milliseconds. A store
+    /// that reads through a serial writer reports only the time inside its read closure (the SQL),
+    /// so the caller can tell store time from the time spent waiting for the store's executor and
+    /// the cooperative pool (the 1035 launch's 16.3 s "read" was mostly the latter).
+    func castStateSnapshotTimed(channel: String) async throws -> (casts: [WireCast], readMilliseconds: Int)
+
     /// Drop everything from one origin — unpair/revoke cleanup.
     func removeCasts(origin: String) async throws
 }
@@ -99,5 +105,17 @@ extension CastPersisting {
             result += try await castStateSnapshot(origin: tip.originHostID, channel: channel)
         }
         return result
+    }
+
+    /// Default: the whole call is the read (a store with no separate executor has no wait to
+    /// separate out).
+    public func castStateSnapshotTimed(
+        channel: String
+    ) async throws -> (casts: [WireCast], readMilliseconds: Int) {
+        let clock = ContinuousClock()
+        let began = clock.now
+        let casts = try await castStateSnapshot(channel: channel)
+        let parts = began.duration(to: clock.now).components
+        return (casts, Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000))
     }
 }

@@ -123,6 +123,98 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(elector.setAsideCount == 1)
     }
 
+    private func graceInputs(
+        _ peers: [Election.Peer], progress: [String: Date] = [:]
+    ) -> HydrangeaStandbyElectionInputs {
+        HydrangeaStandbyElectionInputs(
+            policy: .init(coverageGraceSeconds: 120, setAsideSeconds: 600),
+            localDeviceID: "owner", ownerPresence: Self.card(), pin: nil, peers: peers,
+            resetProgress: progress.isEmpty ? [:] : [session.sessionID: progress])
+    }
+
+    @Test func aStandbyWhoseResetIsStillGoingOutIsNotSetAsideAfterThreeGraces() {
+        // The 1035 soak: a full reset over a slow link outlasts the 120 s grace. A frame of it
+        // leaves every few seconds, so the owner reports progress and the grace restarts.
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("a")]
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)[session.sessionID] == "a")
+        for pass in 1...3 {
+            let now = epoch + Double(pass) * 120
+            let inputs = graceInputs(peers, progress: ["a": now - 5])
+            #expect(elector.run(sessions: [session], inputs: inputs, now: now)[session.sessionID] == "a",
+                    "pass \(pass)")
+        }
+        #expect(elector.setAsideCount == 0)
+        #expect(elector.graceExtensions == 3)
+        #expect(elector.notices.first?.line.contains("grace extended for a on session chat-1: reset in flight, last frame 5 s ago") == true)
+        // The reset finished and the standby covers: the grace and the extension budget start over.
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        let covering = [peer("a", Self.card(coverage: coverage))]
+        #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: epoch + 400)[session.sessionID] == "a")
+        #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: epoch + 1000)[session.sessionID] == "a")
+        #expect(elector.setAsideCount == 0)
+    }
+
+    @Test func aStandbyWithNoResetProgressIsSetAsideAtTheGraceForTheFullHold() {
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("a")]
+        _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 119)[session.sessionID] == "a")
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 120)[session.sessionID] == nil)
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.graceExtensions == 0)
+        let line = elector.notices.first?.line ?? ""
+        #expect(line == "standby: set aside a for session chat-1 after 120 s without coverage "
+            + "(reset progress: none), held out 600 s")
+        // Held out for 600 s, then tried again from a fresh grace.
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 719)[session.sessionID] == nil)
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 721)[session.sessionID] == "a")
+    }
+
+    @Test func staleResetProgressDoesNotExtendTheGraceAndTheAsideLastsOnePass() {
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("a")]
+        _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
+        // The last frame left 110 s ago: past the 60 s window, so the reset has stopped.
+        let stale = graceInputs(peers, progress: ["a": epoch + 10])
+        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == nil)
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.graceExtensions == 0)
+        #expect(elector.notices.first?.line.contains("reset progress: stale, last frame 110 s ago") == true)
+        #expect(elector.notices.first?.line.hasSuffix("held out 0 s") == true)
+        // It had been working, so the next pass elects it again, from a fresh grace.
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 122)[session.sessionID] == "a")
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 241)[session.sessionID] == "a")
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 242)[session.sessionID] == nil)
+        #expect(elector.setAsideCount == 2)
+    }
+
+    @Test func theResetGraceExtensionIsCapped() {
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("a")]
+        _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
+        let cap = HydrangeaStandbyElector.resetExtensionCap
+        var now = epoch
+        var extensions = 0
+        // Frames keep arriving but the peer never covers: 120 s at a time until the cap is spent.
+        while Double(extensions) * 120 < cap {
+            now += 120
+            let result = elector.run(
+                sessions: [session], inputs: graceInputs(peers, progress: ["a": now - 1]), now: now)
+            #expect(result[session.sessionID] == "a", "extension \(extensions + 1)")
+            extensions += 1
+        }
+        #expect(elector.graceExtensions == extensions)
+        #expect(elector.setAsideCount == 0)
+        now += 120
+        let result = elector.run(
+            sessions: [session], inputs: graceInputs(peers, progress: ["a": now - 1]), now: now)
+        #expect(result[session.sessionID] == nil)
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.notices.first?.line.contains("reset progress: cap of 1800 s reached") == true)
+    }
+
     @Test func theAssignmentsAnswerTheElectedStandbyOrThePinAndReportChanges() {
         let box = HydrangeaStandbyAssignments(pin: "pinned")
         let one = SessionID(rawValue: "one"), two = SessionID(rawValue: "two")
@@ -164,5 +256,78 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(try JSONDecoder().decode(HydrangeaSubSecondParameters.self, from: tunedData) == tuned)
         #expect(String(decoding: try JSONEncoder().encode(HydrangeaSubSecondParameters()),
                        as: UTF8.self) == "{}")
+    }
+}
+
+/// B9 W4, the election tie-break: among peers the scorer cannot tell apart, the one already
+/// mirroring the session is elected, then the lower device ID, whatever order the peers come in
+/// and on every pass; a better-ranked peer, the pin and the incumbent still win.
+extension HydrangeaStandbyElectionTests {
+    private func tieInputs(
+        _ peers: [Election.Peer], mirroring: Set<String> = [], pin: String? = nil
+    ) -> HydrangeaStandbyElectionInputs {
+        HydrangeaStandbyElectionInputs(
+            policy: .init(coverageGraceSeconds: 120, setAsideSeconds: 600),
+            localDeviceID: "owner", ownerPresence: Self.card(), pin: pin, peers: peers,
+            mirroring: mirroring.isEmpty ? [:] : [session.sessionID: mirroring])
+    }
+
+    private func electOnce(
+        _ peers: [Election.Peer], mirroring: Set<String> = [], pin: String? = nil
+    ) -> String? {
+        var elector = HydrangeaStandbyElector()
+        return elector.run(
+            sessions: [session], inputs: tieInputs(peers, mirroring: mirroring, pin: pin),
+            now: epoch)[session.sessionID]
+    }
+
+    @Test func amongEqualPeersTheOneMirroringTheSessionIsElectedThenTheLowerDeviceID() {
+        let peers = [peer("a-mac"), peer("b-mac")]
+        #expect(electOnce(peers) == "a-mac")
+        #expect(electOnce(peers, mirroring: ["b-mac"]) == "b-mac")
+        #expect(electOnce(peers, mirroring: ["a-mac", "b-mac"]) == "a-mac")
+        // A mirroring peer that is not eligible is no candidate at all.
+        #expect(electOnce([peer("a-mac"), peer("b-mac", direct: false)], mirroring: ["b-mac"])
+            == "a-mac")
+    }
+
+    @Test func theTieBreakIsTheSameWhateverThePeerOrderAndOnEveryPass() {
+        let a = peer("a-mac"), b = peer("b-mac"), c = peer("c-mac")
+        for order in [[a, b, c], [c, b, a], [b, c, a], [c, a, b]] {
+            #expect(electOnce(order, mirroring: ["c-mac"]) == "c-mac")
+            #expect(electOnce(order) == "a-mac")
+        }
+        // Pass after pass the owner names the same standby: no flap between equal peers.
+        var elector = HydrangeaStandbyElector()
+        for pass in 0..<6 {
+            let order = pass.isMultiple(of: 2) ? [a, b, c] : [c, b, a]
+            #expect(elector.run(
+                sessions: [session], inputs: tieInputs(order, mirroring: ["b-mac"]),
+                now: epoch + TimeInterval(pass))[session.sessionID] == "b-mac")
+        }
+    }
+
+    @Test func aMirrorNeverOutranksABetterPeerThePinOrTheIncumbent() {
+        // A lower round trip (or always on, or less load) still ranks first.
+        #expect(electOnce([peer("a-near", rtt: 0.4), peer("b-mirror", rtt: 3)], mirroring: ["b-mirror"])
+            == "a-near")
+        #expect(electOnce(
+            [peer("a-always", Self.card(alwaysOn: true)), peer("b-mirror")], mirroring: ["b-mirror"])
+            == "a-always")
+        // The pin wins over a mirroring peer.
+        #expect(electOnce([peer("a-mac"), peer("b-mac")], mirroring: ["b-mac"], pin: "a-mac") == "a-mac")
+        // The incumbent keeps the role when a mirroring peer appears.
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("a-mac"), peer("b-mac")]
+        #expect(elector.run(sessions: [session], inputs: tieInputs(peers), now: epoch)[session.sessionID]
+            == "a-mac")
+        #expect(elector.run(
+            sessions: [session], inputs: tieInputs(peers, mirroring: ["b-mac"]), now: epoch + 1
+        )[session.sessionID] == "a-mac")
+        // The tie-break itself returns a pinned or incumbent choice as it is.
+        let pinned = Election.Choice(deviceID: "a-mac", reason: .pinned)
+        #expect(HydrangeaStandbyElector.breakingTie(
+            pinned, session: session, inputs: tieInputs(peers, mirroring: ["b-mac"]), setAside: [])
+            == pinned)
     }
 }

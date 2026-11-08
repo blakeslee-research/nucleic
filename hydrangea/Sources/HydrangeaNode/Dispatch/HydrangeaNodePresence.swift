@@ -22,6 +22,16 @@ public extension HydrangeaNode {
         guard let dispatch = delegates.dispatch,
               let hostID = serverDependencies.ownerDeviceIDProvider.value()
         else { return }
+        // The first outbound card should carry the durable seed, but a slow store must not hold
+        // it back: wait for a still-pending seed, bounded, then publish what the node has. A
+        // publish that outran the seed is repeated once when the seed lands
+        // (`applyPresenceSeed`), and `samePresenceContent` makes that a no-op if nothing the
+        // card reads changed. Once one such publish went out, later ones do not wait again.
+        if presenceSeedTask != nil, !presencePublishedBeforeSeed {
+            if !(await awaitPresenceSeed(upTo: Self.presenceSeedPublishBound)) {
+                presencePublishedBeforeSeed = true
+            }
+        }
         let composed = await dispatch.presenceCard()
         // The node overlays the evacuation fields itself (AGENT_EVACUATION R8), so a host cannot
         // forget them. Without a condition source the card is exactly what the delegate composed.
@@ -35,6 +45,9 @@ public extension HydrangeaNode {
         let card = coverage.isEmpty ? departing : departing.withStandbyCoverage(coverage)
         guard !Self.samePresenceContent(lastPublishedRunnerPresence, card) else { return }
         lastPublishedRunnerPresence = card
+        // The node's own freshly composed card is newer than the durable one: a seed landing
+        // after this must not put the stale self card back.
+        presenceLiveTouchedHosts.insert(hostID)
         await serverDependencies.clientDependencies.castMigrationPort.publishRunnerPresence(card)
         _ = foldRunnerPresence(
             hostID: hostID,
@@ -44,18 +57,71 @@ public extension HydrangeaNode {
 }
 
 extension HydrangeaNode {
+    /// How long the first outbound presence publish waits for a still-pending durable seed before
+    /// publishing what the node has. The seed is a single indexed read that takes milliseconds on
+    /// an idle store; 2 s is the same debounce `schedulePresencePublication` already applies to
+    /// presence, long enough to cover a loaded launch's store without delaying the card by more
+    /// than the existing debounce, and short enough that a hung store costs one repeat publish,
+    /// not a silent card.
+    static let presenceSeedPublishBound: Duration = .seconds(2)
+
+    /// How long `start()`'s laps line waits for the detached seed read before printing without
+    /// its `Read`/`Wait` keys and marked `presenceSeed=pending`. Well past the 2 s publish bound
+    /// (the 1035 launch's slow read was 16 s), yet bounded, so a hung store still yields a line.
+    static let presenceSeedLapsFallback: Duration = .seconds(5)
+
+    /// Merges the durable runner-presence snapshot into the node's scoring state. NEWER WINS:
+    /// the snapshot was read from the store before (or while) this client generation started
+    /// folding, so it is older than anything the node folded live in the generation — a cast
+    /// card, a tombstone, a catch-up reset's removal, or the node's own published card
+    /// (`presenceLiveTouchedHosts`). Such a host is skipped, whatever the snapshot says (a seeded
+    /// card never overwrites a live one, and a live tombstone is never resurrected); every other
+    /// host is applied. The seed only adds and refreshes: removal is the live path's job
+    /// (tombstone, reset), so a seed that lands late never takes away a card another source
+    /// supplied. Idempotent: applying the same snapshot again changes nothing.
+    ///
+    /// The durable read lands after `runtime.start()` (the start no longer waits for it), so this
+    /// can run at any point after live casts began folding; the rule above is what makes that safe.
     func seedRunnerPresence(_ snapshot: [String: RunnerPresence]) {
-        let removed = Set(runnerPresenceByHost.keys).subtracting(snapshot.keys)
-        for hostID in removed {
-            runnerPresenceByHost[hostID] = nil
-            runnerPresenceOriginByHost[hostID] = nil
-            eventsContinuation.yield(.runnerPresenceRemoved(hostID: hostID))
-        }
-        for (hostID, presence) in snapshot.sorted(by: { $0.key < $1.key }) {
+        for (hostID, presence) in snapshot.sorted(by: { $0.key < $1.key })
+        where !presenceLiveTouchedHosts.contains(hostID) {
             _ = foldRunnerPresence(
                 hostID: hostID,
                 originHostID: hostID,
                 presence: presence)
+        }
+    }
+
+    /// Parks until the durable seed lands or `bound` elapses; true when the seed has landed.
+    func awaitPresenceSeed(upTo bound: Duration) async -> Bool {
+        guard presenceSeedTask != nil else { return true }
+        let id = UUID()
+        let clock = serverDependencies.clock
+        let timeout = Task { [weak self] in
+            try? await clock.sleep(bound)
+            await self?.resumePresenceSeedWaiter(id)
+        }
+        // Registered before the timer's hop onto the node can run, so the timer cannot fire first.
+        await withCheckedContinuation { presenceSeedWaiters[id] = $0 }
+        timeout.cancel()
+        return presenceSeedTask == nil
+    }
+
+    func resumePresenceSeedWaiter(_ id: UUID) {
+        presenceSeedWaiters.removeValue(forKey: id)?.resume()
+    }
+
+    /// Prints the `nodeStart laps:` line once the detached seed read has recorded its `Read` and
+    /// `Wait`, or after `presenceSeedLapsFallback` marked `presenceSeed=pending`.
+    func logNodeStartLaps(_ laps: HydrangeaNodeStartLaps) {
+        laps.freeze()
+        let log = serverRecoveryPolicy.log
+        let held = laps.emitWhenSeedLands { log(.notice, $0) }
+        guard held else { return }
+        let clock = serverDependencies.clock
+        Task {
+            try? await clock.sleep(Self.presenceSeedLapsFallback)
+            laps.emitFallback()
         }
     }
 
@@ -73,6 +139,7 @@ extension HydrangeaNode {
                     origin == batch.originHostID ? hostID : nil
                 }
                 for hostID in stale {
+                    presenceLiveTouchedHosts.insert(hostID)
                     runnerPresenceByHost[hostID] = nil
                     runnerPresenceOriginByHost[hostID] = nil
                     eventsContinuation.yield(.runnerPresenceRemoved(hostID: hostID))
@@ -147,6 +214,9 @@ extension HydrangeaNode {
             let cursor = runnerPresenceCursorByOrigin[cast.originHostID] ?? 0
             guard cast.castSeq > cursor, let hostID = cast.key else { continue }
             runnerPresenceCursorByOrigin[cast.originHostID] = cast.castSeq
+            // Live and newer than the durable snapshot, card or tombstone alike: the seed skips
+            // this host (see `seedRunnerPresence`).
+            presenceLiveTouchedHosts.insert(hostID)
             if cast.deleted {
                 guard runnerPresenceByHost.removeValue(forKey: hostID) != nil else { continue }
                 runnerPresenceOriginByHost[hostID] = nil

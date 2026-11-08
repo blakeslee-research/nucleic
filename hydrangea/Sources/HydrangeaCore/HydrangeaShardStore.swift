@@ -107,6 +107,13 @@ public actor HydrangeaShardStore {
     /// first strict read after a publish is a hit instead of a decode of both files. Mutation
     /// authority is unchanged: a transaction's own snapshot never consults the memo.
     private var strictHeadsMemo: [UUID: StrictHeadsMemo] = [:]
+    /// Why a project's memo entry was last dropped (``memoDropKind(relativePath:newBlob:)``), until
+    /// the next miss reports it as `dropped:<kind>`. Written only when an entry was actually
+    /// dropped, so a miss with no entry and no record is a plain `noEntry`. Observability only.
+    private var strictHeadsMemoDropKind: [UUID: String] = [:]
+    /// When each miss reason was last logged: one `.debug` line per reason per 30 s.
+    private var strictHeadsMissLastLogged: [String: ContinuousClock.Instant] = [:]
+    private static let strictHeadsMemoLog = Logger(subsystem: "com.nucleic", category: "strict-heads")
     /// The fingerprints `loadStrictMetadata` statted before reading the snapshot of the most
     /// recent transaction opened per project — what a commit compares the files against, so a file
     /// it did not rewrite is only trusted if it is still exactly the one the snapshot read.
@@ -936,11 +943,30 @@ public actor HydrangeaShardStore {
     /// Idempotent: an existing ledger is returned untouched. Throws when the audit cannot be
     /// completed, in which case no ledger is written — an incomplete ledger would under-retain,
     /// and no ledger at all only over-retains.
+    ///
+    /// The present case is read-only, so it is served from the strict-heads memo when the memo
+    /// holds the ledger and `retention-roots.json` is still exactly the file the memo recorded
+    /// (every publish seeds it, ``seedStrictMemo(after:plan:snapshot:)``): the snapshotter calls
+    /// this once per capture, and each call used to decode the whole ledger (19 MB on the 1034
+    /// host) straight after the publish that had just written it. A miss decodes and records the
+    /// result for the next call. The absent case, which writes, is unchanged.
     @discardableResult
     public func ensureRetentionLedger(project: UUID) throws -> HydrangeaRetentionLedger {
+        // Statted before any read, so a file that changes mid-call leaves a fingerprint that no
+        // longer matches rather than one that vouches for newer bytes.
+        let ledgerFile = fileFingerprint(retentionLedgerURL(project))
+        if case .file? = ledgerFile, let memo = strictHeadsMemo[project],
+            let held = memo.ledger, memo.ledgerFile == ledgerFile
+        {
+            retentionLedgerCache[project] = held
+            return held
+        }
         switch retentionLedgerState(project) {
         case .present(let ledger):
             retentionLedgerCache[project] = ledger
+            if let ledgerFile, strictHeadsMemo[project]?.ledgerFile == ledgerFile {
+                strictHeadsMemo[project]?.ledger = ledger
+            }
             return ledger
         case .unreadable(let error):
             throw error
@@ -1042,6 +1068,140 @@ public actor HydrangeaShardStore {
         return (lease.holder, Int(max(0, ms)))
     }
 
+    // MARK: GC window (1036)
+    //
+    // Canary 1034, atlas: one project skipped by GC 12 of 12 times in three hours, because chain
+    // syncs of 1-2 minutes ran back to back under activity leases and every probe landed inside
+    // one. GC still never runs under a lease; the sync coordinator instead yields between two
+    // chain syncs (`HydrangeaSyncCoordinator.yieldToGarbageCollection`) while a pass is wanted,
+    // and this is the rendezvous it yields into.
+
+    private static let gcWindowLog = Logger(subsystem: "com.nucleic", category: "gc")
+
+    /// Projects whose last pass was turned away by an activity lease (or that a caller marked), and
+    /// that no pass has since got through for. Set and cleared only where a pass ends.
+    private var gcWantedProjects: Set<UUID> = []
+    /// Passes ended per project: the window waits for it to move, which is how it knows a pass ran
+    /// without the store having to hand the pass's result to the waiter.
+    private var gcPassSequence: [UUID: UInt64] = [:]
+    /// Asked to run the pass a window is waiting for. The producer owns when and how a pass runs
+    /// (full-mode authorization, diagnostics, the trace root), so the store only asks.
+    private var gcWindowHandler: (@Sendable (UUID) -> Void)?
+    /// Polling rather than continuations: a window lasts seconds to minutes and 100 ms is noise
+    /// beside a pass, and there is no waiter bookkeeping to leak on cancellation.
+    private var gcWindowPollInterval: Duration = .milliseconds(100)
+    /// The `gc window:` lines this store logged, newest last. Test observability.
+    private(set) var gcWindowLines: [String] = []
+
+    /// How one GC window ended.
+    public struct GCWindowResult: Sendable, Equatable {
+        public enum Ended: Sendable, Equatable {
+            /// A pass for the project ended with this outcome (`skippedBusy` when a lease turned
+            /// it away on every attempt before the deadline).
+            case pass(HydrangeaGCOutcome)
+            case timedOut
+            case cancelled
+        }
+
+        public var yieldedMs: Int
+        public var ended: Ended
+        /// The lease holder that turned a pass away during the window, when one did.
+        public var leaseHolder: String?
+
+        /// A pass got through the lease: the project no longer wants a window.
+        public var passRan: Bool {
+            if case .pass(let outcome) = ended { return outcome != .skippedBusy }
+            return false
+        }
+
+        var outcomeName: String {
+            switch ended {
+            case .pass(let outcome): return outcome.rawValue
+            case .timedOut: return "timedOut"
+            case .cancelled: return "cancelled"
+            }
+        }
+
+        func line(project: UUID) -> String {
+            "gc window: project=\(project.uuidString.prefix(8)) yielded \(yieldedMs) ms,"
+                + " pass outcome=\(outcomeName)"
+                + (leaseHolder.map { " leaseHolder=\($0)" } ?? "")
+        }
+    }
+
+    /// Whether a pass over `project` is due and was last turned away by a lease.
+    public func gcWanted(project: UUID) -> Bool { gcWantedProjects.contains(project) }
+
+    /// Whether a chain-sync boundary should yield to a pass over `project`: it is wanted *and* a
+    /// producer is installed to run one. A store nobody asks for passes (the trace root's) would
+    /// otherwise hold its syncs for the whole bound, to no end.
+    public func gcWindowWanted(project: UUID) -> Bool {
+        gcWindowHandler != nil && gcWantedProjects.contains(project)
+    }
+
+    /// Ask for a window on `project`: the next chain-sync boundary yields to a pass.
+    public func markGCWanted(project: UUID) { gcWantedProjects.insert(project) }
+
+    public func setGCWindowHandler(_ handler: (@Sendable (UUID) -> Void)?) {
+        gcWindowHandler = handler
+    }
+
+    func setGCWindowPollInterval(_ interval: Duration) { gcWindowPollInterval = interval }
+
+    /// Hold a window open on `project` for up to `maxWait`: let the leases already open on it
+    /// close (nothing is interrupted), ask the producer to run the pass, and wait for a pass to end.
+    /// A pass turned away again by a lease some other caller took in the gap is asked for again
+    /// while time remains. Takes no lease itself, and logs exactly one
+    /// `gc window: project=<id> yielded <n> ms, pass outcome=<…>` line when it ends.
+    public func runGCWindow(project: UUID, maxWait: Duration) async -> GCWindowResult {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let deadline = start + maxWait
+        var skippedHolder: String?
+
+        func finish(_ ended: GCWindowResult.Ended) -> GCWindowResult {
+            let elapsed = start.duration(to: clock.now).components
+            let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+            let result = GCWindowResult(
+                yieldedMs: Int(max(0, ms)), ended: ended, leaseHolder: skippedHolder)
+            let line = result.line(project: project)
+            gcWindowLines.append(line)
+            if gcWindowLines.count > 16 { gcWindowLines.removeFirst(gcWindowLines.count - 16) }
+            Self.gcWindowLog.notice("\(line, privacy: .public)")
+            return result
+        }
+        func pause() async {
+            let remaining = clock.now.duration(to: deadline)
+            try? await Task.sleep(for: min(gcWindowPollInterval, remaining))
+        }
+        func passEnded() -> GCWindowResult.Ended {
+            .pass(manifestGraphCache.lastPass[project]?.outcome ?? .unknown)
+        }
+
+        while true {
+            // The leases of syncs already in flight close on their own; this window never cuts one.
+            while projectActivityCounts[project, default: 0] > 0 {
+                if !gcWantedProjects.contains(project) { return finish(passEnded()) }
+                if Task.isCancelled { return finish(.cancelled) }
+                if clock.now >= deadline { return finish(.timedOut) }
+                await pause()
+            }
+            // The producer's own pass got through meanwhile: nothing left to wait for.
+            if !gcWantedProjects.contains(project) { return finish(passEnded()) }
+            let requested = gcPassSequence[project, default: 0]
+            gcWindowHandler?(project)
+            while gcPassSequence[project, default: 0] == requested {
+                if Task.isCancelled { return finish(.cancelled) }
+                if clock.now >= deadline { return finish(.timedOut) }
+                await pause()
+            }
+            guard let stats = manifestGraphCache.lastPass[project], stats.outcome == .skippedBusy
+            else { return finish(passEnded()) }
+            if let holder = stats.leaseHolder { skippedHolder = holder }
+            if clock.now >= deadline { return finish(.pass(.skippedBusy)) }
+        }
+    }
+
     /// - Parameter fullModePolicy: The capability-gated Stage-2b input. `reportOnly` and
     ///   `orphanOnly` ignore it entirely — their candidate sets are Stage 2a's, byte for byte —
     ///   and `.full` refuses to plan without it, so a caller that cannot vouch for the fleet
@@ -1111,6 +1271,15 @@ public actor HydrangeaShardStore {
             let elapsed = passStart.duration(to: passClock.now).components
             stats.elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
             manifestGraphCache.lastPass[project] = stats
+            // The GC window's signal (1036): a lease turned the pass away, so a window is wanted;
+            // any pass that got through, whatever it found, ends the want. A pass stopped for an
+            // eviction or a cancelled caller says nothing about leases and leaves it as it was.
+            gcPassSequence[project, default: 0] &+= 1
+            if report.outcome == .skippedBusy {
+                if stats.busy == .activityLease { gcWantedProjects.insert(project) }
+            } else {
+                gcWantedProjects.remove(project)
+            }
             stats.emit()
             if report.shardFilesRemoved + report.manifestFilesRemoved
                 + report.quarantineFilesRemoved > 0
@@ -2889,7 +3058,9 @@ public actor HydrangeaShardStore {
     private func forgetUsage(_ project: UUID) {
         usageAccounts[project] = nil
         usageMeasurementFailures[project] = nil
-        strictHeadsMemo[project] = nil
+        if strictHeadsMemo.removeValue(forKey: project) != nil {
+            strictHeadsMemoDropKind[project] = "wholeProject"
+        }
         noteContentRemoved(project)
         invalidatePersistedUsage(project)
     }
@@ -3448,13 +3619,26 @@ public actor HydrangeaShardStore {
     /// This is also the one place every file mutation under a project passes through, so it
     /// drops the project's ``strictHeadsMemo`` entry too — for every path the memo's value
     /// depends on (see ``memoDependsOn(relativePath:)``).
+    ///
+    /// - Parameter newBlob: The caller knows `urls` do not exist yet and are about to be created
+    ///   — ``put(_:expectedID:in:kind:)`` returns early for a blob that is already there, so it is
+    ///   the only caller that can say so without a stat. A new content-addressed manifest cannot
+    ///   change a memo that read no manifests (`StrictHeadsMemo.manifestSensitive == false`), so it
+    ///   alone leaves that entry in place; see ``memoDependsOn(relativePath:newBlob:memo:)``.
     @discardableResult
-    private func accounted<T>(_ urls: URL..., body: () throws -> T) rethrows -> T {
+    private func accounted<T>(
+        _ urls: URL..., newBlob: Bool = false, body: () throws -> T
+    ) rethrows -> T {
         let tracked = urls.compactMap {
             url -> (url: URL, project: UUID, relativePath: [String], kind: HydrangeaUsageAccount.Kind)? in
             guard let location = usageLocation(of: url) else { return nil }
-            if Self.memoDependsOn(relativePath: location.relativePath) {
-                strictHeadsMemo[location.project] = nil
+            if Self.memoDependsOn(
+                relativePath: location.relativePath, newBlob: newBlob,
+                memo: strictHeadsMemo[location.project]),
+               strictHeadsMemo.removeValue(forKey: location.project) != nil
+            {
+                strictHeadsMemoDropKind[location.project] = Self.memoDropKind(
+                    relativePath: location.relativePath, newBlob: newBlob)
             }
             guard usageAccounts[location.project] != nil else { return nil }
             return (
@@ -3478,14 +3662,15 @@ public actor HydrangeaShardStore {
     ///
     /// The memo is a function of `heads.json`, `retention-roots.json` (both covered by the
     /// fingerprints it is served against, but dropped here too so a failed or interrupted write
-    /// never leaves an entry behind) and of the **manifests** the strict load's writer-lane
-    /// migration opens: a manifest that appears or is removed or corrupted can turn a load that
-    /// succeeded into one that migrates or refuses, and no fingerprint of the two metadata files
-    /// says so. So these still drop the memo:
+    /// never leaves an entry behind) and, *only when* ``StrictHeadsMemo/manifestSensitive``, of the
+    /// **manifests** the strict load's writer-lane migration opens: a manifest that appears or is
+    /// removed or corrupted can turn a load that succeeded into one that migrates or refuses, and
+    /// no fingerprint of the two metadata files says so. So these still drop the memo:
     ///
     /// - `heads.json`, `retention-roots.json`, `heads.evicting.json` (the metadata and the
     ///   eviction parking of them);
-    /// - everything under `manifests/` (incl. `quarantine/`) — the migration's input;
+    /// - everything under `manifests/` (incl. `quarantine/`) — the migration's input — except the
+    ///   one case below;
     /// - any path not named below (unknown is conservative).
     ///
     /// These cannot change a strict load and so leave it alone: everything under `objects/` (shard
@@ -3493,9 +3678,25 @@ public actor HydrangeaShardStore {
     /// `history-branch-index.json`, `usage-account.json`, `holding-ledger.json`. Without this, the
     /// epoch-floor persist and the branch index replace that follow every publish discarded the
     /// entry the publish had just seeded, and the next capture decoded the whole ledger again.
-    private static func memoDependsOn(relativePath: [String]) -> Bool {
+    ///
+    /// And one manifest write that does not drop it: a **new** manifest (`newBlob`, a first-time
+    /// `manifests/<id>` put) against a memo whose load opened no manifest at all. Manifests are
+    /// content-addressed and immutable, so a new one modifies no manifest the load could have read,
+    /// and a load that read none cannot be changed by one appearing. Canary 1035: the snapshotter
+    /// puts a manifest on every capture, which dropped the entry the previous publish had seeded
+    /// and made the next capture's strict read decode `heads.json` and `retention-roots.json`
+    /// again (621 ticks in 5 s). A removal, a replacement of an existing file, or a `quarantine/`
+    /// move still drops it, and so does any manifest write against a `manifestSensitive` entry.
+    private static func memoDependsOn(
+        relativePath: [String], newBlob: Bool = false, memo: StrictHeadsMemo? = nil
+    ) -> Bool {
         guard let first = relativePath.first else { return true }
         if first == "objects" { return false }
+        if first == "manifests", newBlob, relativePath.count == 3, relativePath[1].count == 2,
+           let memo, !memo.manifestSensitive
+        {
+            return false
+        }
         guard relativePath.count == 1 else { return true }
         switch first {
         case HydrangeaWriterEpochRecord.fileName, HydrangeaHistoryBranchIndex.fileName,
@@ -3506,10 +3707,26 @@ public actor HydrangeaShardStore {
         }
     }
 
+    /// What to call a memo drop on the next miss's `dropped:<kind>` — the path the mutation hit.
+    private static func memoDropKind(relativePath: [String], newBlob: Bool) -> String {
+        switch relativePath.first {
+        case "heads.json": return "heads"
+        case "retention-roots.json": return "ledger"
+        case "heads.evicting.json": return "evicting"
+        case "manifests":
+            if relativePath.count > 1, relativePath[1] == "quarantine" { return "manifestQuarantine" }
+            return newBlob ? "manifestPut" : "manifestRemoved"
+        default: return "other"
+        }
+    }
+
     private func accountedAtomicWrite(
-        _ data: Data, to url: URL, kind: HydrangeaShardTempWriteKind = .metadata
+        _ data: Data, to url: URL, kind: HydrangeaShardTempWriteKind = .metadata,
+        newBlob: Bool = false
     ) throws {
-        try accounted(url) { try Self.atomicWrite(data, to: url, root: root, kind: kind) }
+        try accounted(url, newBlob: newBlob) {
+            try Self.atomicWrite(data, to: url, root: root, kind: kind)
+        }
     }
 
     private func accountedWriteHeads(_ data: Data, to url: URL) throws {
@@ -3610,7 +3827,7 @@ public actor HydrangeaShardStore {
         }
         let dst = blobURL(expectedID, in: dir)
         if FileManager.default.fileExists(atPath: dst.path) { return }  // idempotent
-        try accountedAtomicWrite(ciphertext, to: dst, kind: kind)
+        try accountedAtomicWrite(ciphertext, to: dst, kind: kind, newBlob: true)
     }
 
     private func verifiedRead(id: String, in dir: URL) -> Data? {
@@ -3927,21 +4144,44 @@ public actor HydrangeaShardStore {
                 transactionSnapshotFingerprints[uuid] = nil
             }
         }
-        if consultMemo, prospectiveHead == nil, let memo = strictHeadsMemo[uuid],
-           let headsFile, let ledgerFile,
-           memo.headsFile == headsFile, memo.ledgerFile == ledgerFile,
-           memo.projectKey == projectKey
-        {
-            return StrictMetadataRead(heads: memo.heads, ledger: nil, projectKey: projectKey)
+        // Why this memo-eligible load is not answered from the memo, counted once the load ends
+        // (`migrationNeeded` replaces the lookup's reason when the decode finds a migration, so
+        // the reasons stay one per miss). Mutating loads and prospective-head loads never count.
+        var missReason: String?
+        defer { if let missReason { noteStrictHeadsMemoMiss(project: uuid, reason: missReason) } }
+        if consultMemo, prospectiveHead == nil {
+            if let memo = strictHeadsMemo[uuid] {
+                if let headsFile, let ledgerFile,
+                   memo.headsFile == headsFile, memo.ledgerFile == ledgerFile,
+                   memo.projectKey == projectKey
+                {
+                    return StrictMetadataRead(heads: memo.heads, ledger: nil, projectKey: projectKey)
+                }
+                missReason = memo.headsFile != headsFile
+                    ? "fingerprint:heads"
+                    : memo.ledgerFile != ledgerFile ? "fingerprint:ledger" : "key"
+            } else {
+                missReason = strictHeadsMemoDropKind.removeValue(forKey: uuid)
+                    .map { "dropped:\($0)" } ?? "noEntry"
+            }
         }
         func remembered(
             _ heads: [HydrangeaStoredHeadKey: HydrangeaHead],
             ledger: RetentionLedgerState? = nil
         ) -> StrictMetadataRead {
             if prospectiveHead == nil, let headsFile, let ledgerFile {
+                // Only a ledger this load decoded itself, after the stat above: a caller-supplied
+                // one was read before it, so the fingerprint would not vouch for it.
+                var heldLedger: HydrangeaRetentionLedger?
+                if knownLedger == nil, case .present(let present)? = ledger {
+                    heldLedger = present
+                }
                 strictHeadsMemo[uuid] = StrictHeadsMemo(
                     heads: heads, headsFile: headsFile, ledgerFile: ledgerFile,
-                    projectKey: projectKey)
+                    projectKey: projectKey, ledger: heldLedger,
+                    manifestSensitive: StrictHeadsMemo.readsManifests(
+                        heads: heads, ledger: ledger?.ledger, projectKey: projectKey))
+                strictHeadsMemoDropKind[uuid] = nil
             }
             return StrictMetadataRead(heads: heads, ledger: ledger, projectKey: projectKey)
         }
@@ -3991,6 +4231,7 @@ public actor HydrangeaShardStore {
         guard decoded.needsRewrite || ledgerMigrated else {
             return remembered(decoded.heads, ledger: existingState)
         }
+        if missReason != nil { missReason = "migrationNeeded" }
         guard migrate else {
             return StrictMetadataRead(
                 heads: decoded.heads, ledger: existingState, projectKey: projectKey,
@@ -4037,6 +4278,46 @@ public actor HydrangeaShardStore {
         var headsFile: FileFingerprint
         var ledgerFile: FileFingerprint
         var projectKey: HydrangeaCrypto.ProjectKey?
+        /// The ledger `ledgerFile` stood for, when the entry's writer had it in hand (a commit's
+        /// seed, a strict load that decoded it, or an `ensureRetentionLedger` miss). Served only
+        /// to `ensureRetentionLedger`, and only while the file still fingerprints as `ledgerFile`.
+        var ledger: HydrangeaRetentionLedger?
+        /// Whether the load this entry stands for could have opened a manifest: it had the
+        /// project key and a keyless writer-discriminated ledger page or head, which is the only
+        /// thing the strict load's writer-lane migration opens manifests for. Such an entry also
+        /// depends on manifests *appearing* (a stamp manifest that was absent may now prove the
+        /// page's lane), so every manifest write drops it. An entry that read none is unaffected
+        /// by a new immutable manifest (``memoDependsOn(relativePath:newBlob:memo:)``).
+        ///
+        /// Defaults to `true`, the conservative answer: an entry built without saying keeps the
+        /// old behaviour (any `manifests/` write drops it). Only ``readsManifests`` and the
+        /// commit's seed — which refuses a keyless page or head outright — say `false`.
+        var manifestSensitive = true
+
+        static func readsManifests(
+            heads: [HydrangeaStoredHeadKey: HydrangeaHead], ledger: HydrangeaRetentionLedger?,
+            projectKey: HydrangeaCrypto.ProjectKey?
+        ) -> Bool {
+            guard projectKey != nil else { return false }
+            if HydrangeaShardMetadataTransaction.requiresLegacyMigration(ledger) { return true }
+            return heads.contains { storedKey, head in
+                HydrangeaStoredHeadKey.isWriterDiscriminated(storedKey.streamKey)
+                    && head.ownerDeviceID == nil
+            }
+        }
+    }
+
+    /// Counts one memo-eligible strict load that was not answered from the memo, and logs it at
+    /// `.debug` at most once per reason per 30 s (an idle host loads many times a minute).
+    private func noteStrictHeadsMemoMiss(project: UUID, reason: String) {
+        metadataCounters.missBy[reason, default: 0] += 1
+        HydrangeaStrictHeadsMemoStats.record(reason)
+        let now = ContinuousClock.now
+        if let last = strictHeadsMissLastLogged[reason], now - last < .seconds(30) { return }
+        strictHeadsMissLastLogged[reason] = now
+        Self.strictHeadsMemoLog.debug(
+            "strict heads memo miss: project=\(project.uuidString, privacy: .public) reason=\(reason, privacy: .public)"
+        )
     }
 
     private struct TransactionSnapshotFingerprints {
@@ -4815,9 +5096,14 @@ public actor HydrangeaShardStore {
         } else if ledgerFile != snapshot.ledgerFile {
             return
         }
+        // `committedLedger` is the canonical ledger just written, or the snapshot's when the file
+        // was left alone (its fingerprint was just compared with the snapshot's): either way the
+        // ledger `ledgerFile` stands for. Nil with no ledger.
         strictHeadsMemo[uuid] = StrictHeadsMemo(
             heads: transaction.heads, headsFile: headsFile, ledgerFile: ledgerFile,
-            projectKey: transaction.projectKey)
+            projectKey: transaction.projectKey, ledger: plan.committedLedger,
+            manifestSensitive: false)
+        strictHeadsMemoDropKind[uuid] = nil
     }
 
     /// The one encoder of `retention-roots.json`. Callers pass an already-normalized ledger.

@@ -341,7 +341,7 @@ struct HydrangeaNetworkActivityTests {
         #expect(HydrangeaNetworkFlowKind.allCases.map(\.label) == [
             "Link", "Cast", "Presence", "Transfer", "Dispatch", "Project key", "Replication",
             "Rebuild", "Transcript mirror", "Relay room", "Pairing", "Transport", "Durability",
-            "Garbage collection", "App message",
+            "Garbage collection", "App message", "Worktree mirror",
         ])
         #expect(HydrangeaNetworkFlowKind.allCases.allSatisfy { !$0.systemImage.isEmpty })
     }

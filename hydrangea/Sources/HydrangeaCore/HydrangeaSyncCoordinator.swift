@@ -855,10 +855,86 @@ public actor HydrangeaSyncCoordinator {
         defer { activeCount -= 1 }
         while !Task.isCancelled, let chain = takeRunnableChain() {
             let storedKey = HydrangeaStoredHeadKey(head: chain.target)
-            if await chainNeedsSync(chain.target) {
+            var runnable = await chainNeedsSync(chain.target)
+            // The boundary between two chain syncs: no lease of ours is open and none is taken
+            // until a wanted GC pass has had its window. Nothing in flight is ever interrupted.
+            if runnable,
+                await yieldToGarbageCollection(project: chain.target.key.projectUUID)
+            {
+                // The window held this lane for as long as a pass takes; the head may have moved.
+                runnable = false
+                if !Task.isCancelled { runnable = await chainNeedsSync(chain.target) }
+            }
+            if runnable {
                 await runChainSync(target: chain.target, holders: chain.holders)
             }
             inFlight.remove(storedKey)
+        }
+    }
+
+    /// How long a chain sync waits at the boundary for a wanted GC pass before it goes ahead
+    /// regardless. A pass over the largest project (278,967 manifests on the 1034 host) warms for
+    /// about 30 s, and the producer may be mid-pass over another project first; five minutes covers
+    /// both several times over, and a sync is never held longer than this by GC.
+    static let defaultGCWindowMaxWait: Duration = .seconds(5 * 60)
+    /// After a window that ended without a pass getting through (a lease some other caller took
+    /// in the gap, or a timeout), how long before the same project may stall a sync again. 15 min
+    /// is the producer's busy-retry cap: a project GC cannot reach costs the syncs one wait per
+    /// retry interval at most, rather than one per boundary.
+    static let defaultGCWindowCooldown: Duration = .seconds(15 * 60)
+
+    private var gcWindowMaxWait = HydrangeaSyncCoordinator.defaultGCWindowMaxWait
+    private var gcWindowCooldown = HydrangeaSyncCoordinator.defaultGCWindowCooldown
+    /// The window open per project, shared by every chain that reaches its boundary meanwhile.
+    private var gcWindows: [UUID: Task<HydrangeaShardStore.GCWindowResult, Never>] = [:]
+    private var gcWindowCooldownUntil: [UUID: ContinuousClock.Instant] = [:]
+
+    /// Test seam for the window's two bounds.
+    func configureGCWindow(maxWait: Duration, cooldown: Duration) {
+        gcWindowMaxWait = maxWait
+        gcWindowCooldown = cooldown
+    }
+
+    /// Whether this call waited out a GC window. The first chain to reach its boundary while the
+    /// store wants a pass opens the window; chains of the same project arriving meanwhile join it
+    /// rather than take a lease under it. A project the store does not want a pass over costs one
+    /// actor hop and nothing else.
+    private func yieldToGarbageCollection(project: UUID) async -> Bool {
+        if let open = gcWindows[project] {
+            _ = await awaitGCWindow(open)
+            return true
+        }
+        guard await store.gcWindowWanted(project: project) else { return false }
+        // Another chain may have opened the window while this one asked.
+        if let open = gcWindows[project] {
+            _ = await awaitGCWindow(open)
+            return true
+        }
+        if let until = gcWindowCooldownUntil[project] {
+            if ContinuousClock.now < until { return false }
+            gcWindowCooldownUntil[project] = nil
+        }
+        let store = self.store
+        let maxWait = gcWindowMaxWait
+        let window = Task { await store.runGCWindow(project: project, maxWait: maxWait) }
+        gcWindows[project] = window
+        let result = await awaitGCWindow(window)
+        if gcWindows[project] == window {
+            gcWindows[project] = nil
+            if !result.passRan && result.ended != .cancelled {
+                gcWindowCooldownUntil[project] = ContinuousClock.now + gcWindowCooldown
+            }
+        }
+        return true
+    }
+
+    private func awaitGCWindow(
+        _ window: Task<HydrangeaShardStore.GCWindowResult, Never>
+    ) async -> HydrangeaShardStore.GCWindowResult {
+        await withTaskCancellationHandler {
+            await window.value
+        } onCancel: {
+            window.cancel()
         }
     }
 

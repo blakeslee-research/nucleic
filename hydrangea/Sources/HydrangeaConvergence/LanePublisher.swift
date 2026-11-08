@@ -772,6 +772,33 @@ public struct LanePublisher: Sendable {
         return .staleCursor
     }
 
+    /// B9 W4: an attached follower switched its role in place (`LaneRoleSwitch`): its position,
+    /// chunk ledger and outstanding reset stay as they are, so nothing is listed or replayed
+    /// again; only what the role takes changes. A mirror takes no checkpoint, transcript or trace
+    /// tail, and its owed fences go; a standby takes checkpoints (its transcript comes with its
+    /// next attach, which names its position). The native file a mirror never held is not this
+    /// publisher's to restart: the node restarts the session's native tail (`LaneNativeTail`),
+    /// whose ops then reach every follower from the ring after its cursor. False when `peer` is
+    /// not attached or already holds `role`.
+    @discardableResult
+    public mutating func switchRole(peer: String, to role: LaneFollowRole, now: Date) -> Bool {
+        guard var follower = followers[peer] else { return false }
+        let effective = role.effective
+        guard follower.role != effective else { return false }
+        follower.role = effective
+        if effective == .mirror {
+            follower.wantsCheckpoints = false
+            follower.transcript = nil
+            follower.traceTail = nil
+            follower.owedFences.removeAll()
+        } else if effective == .standby {
+            follower.wantsCheckpoints = true
+        }
+        follower.lastFrameAt = now
+        followers[peer] = follower
+        return true
+    }
+
     /// Whether `attach(request)` resets the follower without a listing (B9 W2,
     /// `LaneResetSeed.tree`): it brings no cursor the ring replays, and declares the tree this
     /// lane's shadow holds now (never an empty one). Mirrors `attach`'s decision; such a reset is

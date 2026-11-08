@@ -32,7 +32,11 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
         "durability.lockAuthority", "durability.diagnostics",
         "reconcile.prereqs", "reconcile.generation", "reconcile.followUpSpawn",
         "client.rendezvous", "client.starting", "client.discovery", "client.runtimeMake",
-        "client.handlers", "client.presenceSeed", "client.presenceSeedRead", "client.observer", "client.runtimeStart",
+        // `client.presenceSeed` is only the spawn of the read now (near 0 whatever the load):
+        // `…Read` is the SQL inside the store's read closure, `…Wait` the rest of the read's
+        // elapsed time (the store's executor and the cooperative pool). Neither adds to `total`.
+        "client.handlers", "client.presenceSeed", "client.presenceSeedRead", "client.presenceSeedWait",
+        "client.observer", "client.runtimeStart",
         "client.pathMonitor", "client.transferInstall", "client.replication",
         "client.durabilityDiagnostics", "client.mirror", "client.pathMonitorStart",
         "client.running", "client.commitHook",
@@ -63,6 +67,10 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     private var mark: ContinuousClock.Instant
     private var entries: [(name: String, milliseconds: Int)] = []
     private var counters: [String: Int] = [:]
+    private var frozenTotal: Int?
+    private var seedState = SeedState.notExpected
+    private var deferredEmit: (@Sendable (String) -> Void)?
+    private var printed = false
 
     init() {
         let now = ContinuousClock().now
@@ -80,6 +88,14 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
         mark = now
         if let index = entries.firstIndex(where: { $0.name == name }) {
             entries[index].milliseconds += milliseconds
+        } else if name == "client.presenceSeed" {
+            // The detached read may have landed before this lap (even before the laps between its
+            // spawn and this one): its entries move to right after the lap, as `keys` has them.
+            let seedEntries: Set<String> = ["client.presenceSeedRead", "client.presenceSeedWait"]
+            let landed = entries.filter { seedEntries.contains($0.name) }
+            entries.removeAll { seedEntries.contains($0.name) }
+            entries.append((name, milliseconds))
+            entries.append(contentsOf: landed)
         } else {
             entries.append((name, milliseconds))
         }
@@ -108,16 +124,30 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     }
 
     /// Records a duration measured elsewhere under `name` without moving the mark: an entry that
-    /// overlaps the laps around it (`client.presenceSeedRead` is the time inside the seed task
-    /// that `client.presenceSeed` waits on), so it is not part of the figures that add to `total`.
+    /// overlaps the laps around it (`client.presenceSeedRead` and `client.presenceSeedWait` are
+    /// measured inside the detached seed read, which runs beside the laps after it), so it is not
+    /// part of the figures that add to `total`. An entry that lands after later laps (the seed
+    /// read lands whenever the store answers) is placed where `keys` puts it: right after
+    /// `client.presenceSeed` (and, for the wait, after the read), not at the end of the line.
     func record(_ name: String, milliseconds: Int) {
         lock.lock()
         defer { lock.unlock() }
         if let index = entries.firstIndex(where: { $0.name == name }) {
             entries[index].milliseconds += milliseconds
-        } else {
-            entries.append((name, milliseconds))
+            return
         }
+        let anchors: [String] = switch name {
+        case "client.presenceSeedRead": ["client.presenceSeed"]
+        case "client.presenceSeedWait": ["client.presenceSeedRead", "client.presenceSeed"]
+        default: []
+        }
+        for anchor in anchors {
+            if let at = entries.firstIndex(where: { $0.name == anchor }) {
+                entries.insert((name, milliseconds), at: at + 1)
+                return
+            }
+        }
+        entries.append((name, milliseconds))
     }
 
     /// Adds one to the counter `name` (one of `counterKeys`).
@@ -128,14 +158,79 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     }
 
     /// The whole line: each lap as `name=<n> ms`, each counter as `name=<n>`, then
-    /// `total=<n> ms` from creation to now.
-    func line() -> String {
+    /// `total=<n> ms` from creation to now (or to `freeze()`). `seedPending` adds `presenceSeed=pending`
+    /// before the total: the fallback line of a start whose seed read had not landed.
+    func line(seedPending: Bool = false) -> String {
         lock.lock()
         defer { lock.unlock() }
-        let total = Self.milliseconds(from: origin, to: clock.now)
+        let total = frozenTotal ?? Self.milliseconds(from: origin, to: clock.now)
         let laps = entries.map { "\($0.name)=\($0.milliseconds) ms" }
         let counts = Self.counterKeys.map { "\($0)=\(counters[$0, default: 0])" }
-        return ([Self.linePrefix] + laps + counts + ["total=\(total) ms"]).joined(separator: " ")
+        let pending = seedPending ? ["presenceSeed=pending"] : []
+        return ([Self.linePrefix] + laps + counts + pending + ["total=\(total) ms"])
+            .joined(separator: " ")
+    }
+
+    /// Fixes `total` at now. `start()` freezes it on its way out so a line printed later (when the
+    /// presence seed lands) still reports how long the start took, not how long the seed did.
+    func freeze() {
+        lock.lock()
+        defer { lock.unlock() }
+        if frozenTotal == nil { frozenTotal = Self.milliseconds(from: origin, to: clock.now) }
+    }
+
+    // MARK: - Deferred print (the presence seed lands after the start)
+
+    private enum SeedState { case notExpected, pending, landed }
+
+    /// The committed-client start spawned the durable presence read: the line is held back until
+    /// it lands (`emitWhenSeedLands`).
+    func expectPresenceSeed() {
+        lock.lock()
+        defer { lock.unlock() }
+        if seedState == .notExpected { seedState = .pending }
+    }
+
+    /// The read landed (its `Read`/`Wait` entries are recorded): prints the held line, if any.
+    func presenceSeedLanded() {
+        lock.lock()
+        seedState = .landed
+        let emit = takeDeferred()
+        lock.unlock()
+        if let emit { emit(line()) }
+    }
+
+    /// Prints the line through `emit` now when no seed is outstanding; otherwise holds it for
+    /// `presenceSeedLanded()` or `emitFallback()`, whichever comes first. Returns true when held.
+    @discardableResult
+    func emitWhenSeedLands(_ emit: @escaping @Sendable (String) -> Void) -> Bool {
+        lock.lock()
+        if seedState != .pending {
+            printed = true
+            lock.unlock()
+            emit(line())
+            return false
+        }
+        deferredEmit = emit
+        lock.unlock()
+        return true
+    }
+
+    /// The seed did not land inside the bound: prints the held line, marked
+    /// `presenceSeed=pending` so a hung store is visible in the line itself.
+    func emitFallback() {
+        lock.lock()
+        let emit = takeDeferred()
+        lock.unlock()
+        if let emit { emit(line(seedPending: true)) }
+    }
+
+    /// Hands out the held printer once (caller holds the lock).
+    private func takeDeferred() -> (@Sendable (String) -> Void)? {
+        guard !printed, let emit = deferredEmit else { return nil }
+        printed = true
+        deferredEmit = nil
+        return emit
     }
 
     static func milliseconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Int {

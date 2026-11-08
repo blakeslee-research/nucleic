@@ -181,6 +181,9 @@ struct HydrangeaNodeStartPrereqLapsTests {
         await f.fenceGate.release()
         await f.snapshotGate.release()
         await f.node.start()
+        // The line waits for the detached presence seed (bounded), so it may print just after
+        // `start()` returns.
+        _ = await pollUntil { !f.log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).isEmpty }
         let line = try #require(
             f.log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).first)
         await f.node.stop()

@@ -130,8 +130,10 @@ import HydrangeaProtocol
     @Test func anIdleNodeReportsEmptyTotals() async {
         let node = NodeTestRuntime().makeNode(enabled: [])
         var snapshot = await node.queueDiagnostics()
-        // The closure-memo stats are process-wide, so earlier tests in this process leave them non-nil.
+        // The closure-memo and strict-heads-memo stats are process-wide (the node always supplies
+        // them), so they are non-nil here whatever ran earlier in this process.
         snapshot.closureMemo = nil
+        snapshot.strictHeadsMemo = nil
         #expect(snapshot == HydrangeaQueueDiagnostics())
         #expect(snapshot.totalQueuedBytes == 0)
     }
@@ -259,5 +261,42 @@ import HydrangeaProtocol
         let capped = HydrangeaQueueDiagnostics.make(outboxes: [], connections: [], laneResets: many)
         #expect(capped.laneResets.count == HydrangeaQueueDiagnostics.defaultTopCount)
         #expect(capped.laneResets.first?.resetsSent == 10)
+    }
+
+    /// The 1035 soak's CAAF084B lane lived two minutes and was gone, so no follower record was
+    /// left to read: the counters of how it ended, was refused and attached outlive it, and a lane
+    /// that only ends still ranks among the few the line keeps.
+    @Test func theSummaryNamesHowALaneEndedWasRefusedAndLastAttached() {
+        let snapshot = HydrangeaQueueDiagnostics.make(
+            outboxes: [], connections: [],
+            laneResets: [
+                HydrangeaLaneResetSnapshot(
+                    lane: "session:CAAF084B", peer: "291d146de2c6b424", serving: true,
+                    resetsSent: 2, ended: 3, refused: 1, lastEnd: "sink-closed",
+                    lastAttach: "reset:first-attach"),
+                HydrangeaLaneResetSnapshot(
+                    lane: "session:20BA640D", peer: "d16b532cbe988d32", serving: false,
+                    ended: 4, lastEnd: "stop-sent:unwanted"),
+            ])
+        #expect(
+            snapshot.summary.hasSuffix(
+                " laneResets=[session:CAAF084B>291d146d sent=2 ended=3 refused=1 end=sink-closed "
+                    + "attach=reset:first-attach,"
+                    + "session:20BA640D<d16b532c rejected=0 reattach=0 last=none ended=4 refused=0 "
+                    + "end=stop-sent:unwanted]"))
+        // A lane that only ends ranks by what it cost, so five reset loops do not push it out.
+        let ending = (0..<9).map {
+            HydrangeaLaneResetSnapshot(
+                lane: "root:0000000\($0)", peer: "peer", serving: false, reattaches: 2)
+        } + [
+            HydrangeaLaneResetSnapshot(
+                lane: "session:CAAF084B", peer: "peer", serving: true, ended: 5, refused: 1)
+        ]
+        let capped = HydrangeaQueueDiagnostics.make(outboxes: [], connections: [], laneResets: ending)
+        #expect(capped.laneResets.first?.lane == "session:CAAF084B")
+        // Without ends or refusals the line is what it was.
+        #expect(
+            HydrangeaLaneResetSnapshot(lane: "session:A", peer: "peer", serving: true, resetsSent: 3)
+                .summary == "session:A>peer sent=3")
     }
 }

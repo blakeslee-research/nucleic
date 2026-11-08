@@ -155,6 +155,25 @@ public actor HydrangeaNode {
     var runnerPresenceOriginByHost: [String: String] = [:]
     var runnerPresenceCursorByOrigin: [String: UInt64] = [:]
     var lastPublishedRunnerPresence: RunnerPresence?
+    /// The launch-time durable runner-presence read in flight, nil once it has landed (or was
+    /// dropped). It is NOT awaited by the client start: `runtime.start()` runs while it is parked
+    /// and `applyPresenceSeed` merges it in when it lands (see `seedRunnerPresence`). Only the
+    /// first outbound presence publish waits for it, bounded (`presenceSeedPublishBound`).
+    var presenceSeedTask: Task<Void, Never>?
+    /// The client generation `presenceSeedTask` reads for; a seed landing for any other
+    /// generation is dropped.
+    var presenceSeedGenerationID: UInt64?
+    /// Callers of `publishPresenceNow` parked on the seed, resumed when it lands or their bound
+    /// elapses (whichever is first).
+    var presenceSeedWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    /// Set when a publish went out after its bound elapsed with the seed still pending: the seed
+    /// landing then republishes once (a no-op when nothing the card reads changed).
+    var presencePublishedBeforeSeed = false
+    /// Hosts the node folded from a LIVE source (a cast card, a tombstone, a catch-up reset's
+    /// removal, its own published card) during the current client generation. The durable seed is
+    /// older than all of them and skips every one (see `seedRunnerPresence`). Reset when a client
+    /// generation starts.
+    var presenceLiveTouchedHosts: Set<String> = []
     var presencePublishTask: Task<Void, Never>?
     /// The host's latest condition (AGENT_EVACUATION R2), nil until the source first reports.
     public internal(set) var hostCondition: HydrangeaHostCondition?
@@ -481,7 +500,9 @@ public actor HydrangeaNode {
                 nodeStartLaps = nil
                 startDetachesServerCommitFollowUp = false
             }
-            serverRecoveryPolicy.log(.notice, laps.line())
+            // The line waits for the detached presence read (bounded), so it names the read's
+            // SQL and wait; `total` is frozen here, so the wait does not inflate it.
+            logNodeStartLaps(laps)
         }
         if !desiredRunning {
             desiredRunning = true

@@ -1635,6 +1635,24 @@ public actor PeerClient {
         return true
     }
 
+    /// B9 W4: whether `deviceID` takes an in-place lane role switch now: it can serve this device
+    /// a lane (`canFollowLanes(on:)`, so never over the relay) and its last Welcome advertised
+    /// `canSwitchLaneRoles`.
+    public func canSwitchLaneRoles(on deviceID: String) -> Bool {
+        canFollowLanes(on: deviceID) && peerCapabilities[deviceID]?.canSwitchLaneRoles == true
+    }
+
+    /// B9 W4: announce an in-place role switch on a lane `deviceID` writes. False when the peer
+    /// does not take one now (`canSwitchLaneRoles(on:)`), so nothing was sent.
+    @discardableResult
+    public func sendLaneRoleSwitch(_ roleSwitch: LaneRoleSwitch, to deviceID: String) async -> Bool {
+        guard canSwitchLaneRoles(on: deviceID), let client = liveClients[deviceID] else {
+            return false
+        }
+        await client.send(.laneRoleSwitch(roleSwitch))
+        return true
+    }
+
     private func routeLaneFrame(_ frame: LaneFrame, from deviceID: String, client: SyncClient) async {
         // A frame still draining from a connection this peer already replaced is stale.
         guard liveClients[deviceID] === client else { return }

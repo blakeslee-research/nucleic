@@ -434,11 +434,16 @@ extension HydrangeaNode {
 
     func publishMeasuredDurabilityDiagnostics(epoch: UInt64) async {
         guard !Task.isCancelled, activeDurabilityProducerGenerationID == epoch else { return }
+        let measureStart = ContinuousClock.now
         let storage = await measureDurabilityStorageDiagnostics()
+        let measured = (ContinuousClock.now - measureStart).components
+        let measuredMs = Int(measured.seconds) * 1000
+            + Int(measured.attoseconds / 1_000_000_000_000_000)
         // The walk suspended: re-check the epoch, and read the tick and generation only now (no
         // suspension between these reads and the publish's snapshot), so a producer pass that
         // published meanwhile is not rolled back to the values from before the walk.
         guard !Task.isCancelled, activeDurabilityProducerGenerationID == epoch else { return }
+        let clearsStale = durabilityDiagnosticSnapshot.storageSnapshotStale
         await publishDurabilityDiagnostics(
             state: .running,
             producerGenerationID: epoch,
@@ -446,6 +451,14 @@ extension HydrangeaNode {
             lastTickAt: durabilityDiagnosticLastTickAt,
             lastError: nil,
             storage: .measured(storage))
+        // The 1035 soak could not see this publish land; one line says that the carried-over
+        // figures were replaced and what the walk cost.
+        if clearsStale {
+            diagnosticsLog.append(
+                subsystem: .durability,
+                message: "durability storage measured in \(measuredMs) ms (stale cleared)",
+                at: serverDependencies.clock.now())
+        }
     }
 
     func stopDurabilityProducer() async {
@@ -646,8 +659,32 @@ extension HydrangeaNode {
         if let handOff, handOff != epoch { scheduleGarbageCollection(epoch: handOff) }
     }
 
+    /// Carries a sync-coordinator GC window's request to this producer: the store asks, from inside
+    /// its window, for the pass over a project that chain syncs have kept turning away. Recorded
+    /// and handed to a GC turn; `runGarbageCollectionIfDue` takes a requested project ahead of the
+    /// busy backoff and the cursor, so the pass runs through the same path — full-mode
+    /// authorization, diagnostics, the trace root — as every other.
+    private func requestGarbageCollectionWindow(_ projectUUID: UUID) {
+        guard let epoch = activeDurabilityProducerGenerationID else { return }
+        garbageCollectionState.windowRequests.insert(projectUUID)
+        scheduleGarbageCollection(epoch: epoch)
+    }
+
+    /// Installed at the head of every GC turn rather than once at start: it is one actor hop,
+    /// it survives a runtime replacement, and the first window can only be asked for after a pass
+    /// from a turn has been turned away.
+    private func installGarbageCollectionWindowHandler() async {
+        let handler: @Sendable (UUID) -> Void = { [weak self] projectUUID in
+            Task { await self?.requestGarbageCollectionWindow(projectUUID) }
+        }
+        _ = await durabilityRuntimeBox.withRuntime { runtime in
+            await runtime.hydrangeaService?.setGarbageCollectionWindowHandler(handler)
+        }
+    }
+
     private func runGarbageCollectionIfDue(epoch: UInt64) async {
         resolveGarbageCollectionDeadline()
+        await installGarbageCollectionWindowHandler()
         guard activeDurabilityProducerGenerationID == epoch,
               let firstEligibleAt = garbageCollectionState.firstEligibleAt
         else { return }
@@ -692,8 +729,17 @@ extension HydrangeaNode {
                 return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionRetryDelay(
                     busySkips: garbageCollectionState.busySkipsByProject[row.projectUUID, default: 0])
             }
+        // A window a chain sync is parked in waits on this pass, so its project goes first, past
+        // the busy backoff and the cursor. A request for a project the inventory no longer lists
+        // is dropped rather than kept for ever.
+        garbageCollectionState.windowRequests.formIntersection(inventory.map(\.projectUUID))
         let due: HydrangeaRetentionProjectInventory?
-        if let cursor = garbageCollectionState.lastConsideredProjectUUID {
+        if let requested = inventory.sorted(by: {
+            $0.projectUUID.uuidString < $1.projectUUID.uuidString
+        }).first(where: { garbageCollectionState.windowRequests.contains($0.projectUUID) }) {
+            garbageCollectionState.windowRequests.remove(requested.projectUUID)
+            due = requested
+        } else if let cursor = garbageCollectionState.lastConsideredProjectUUID {
             due = dueRows.first { $0.projectUUID.uuidString > cursor.uuidString } ?? dueRows.first
         } else {
             due = dueRows.first
@@ -1220,6 +1266,20 @@ public extension HydrangeaNode {
         await withSessionStreamsClaim(sessionID, projectUUID: project.uuid) { runtime in
             await runtime.compactSessionHistory(sessionID, project: project, repoPath: repoPath)
         } ?? nil
+    }
+
+    /// ``compactDurabilitySession(_:project:repoPath:)`` that reports what happened, for the
+    /// storage sweep's pacing and its one summary line per pass: compacted, declined (estimated or
+    /// after a real pass), or skipped (a claim held, a refusal that is not the chain's, or staging
+    /// held off by `allowStaging: false`). A session a claim turns away is skipped, never waited for.
+    func judgeDurabilityCompaction(
+        _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String,
+        allowStaging: Bool
+    ) async -> HydrangeaCompactionJudgement {
+        await withSessionStreamsClaim(sessionID, projectUUID: project.uuid) { runtime in
+            await runtime.judgeSessionHistoryCompaction(
+                sessionID, project: project, repoPath: repoPath, allowStaging: allowStaging)
+        } ?? .skipped
     }
 
     /// Delete a session's Hydrangea data — its streams this device heads, advanced to tombstones

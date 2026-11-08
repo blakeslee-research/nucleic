@@ -104,6 +104,41 @@ struct HydrangeaShardMetadataCounters: Equatable, Sendable {
     /// Per-file writes a transaction skipped because that file's result equalled its snapshot.
     var skippedHeadsWrites = 0
     var skippedLedgerWrites = 0
+    /// Strict-head loads that were *eligible* for the memo and did not get it, by reason
+    /// (`noEntry`, `fingerprint:heads`, `fingerprint:ledger`, `key`, `dropped:<kind>`,
+    /// `migrationNeeded`) — see ``HydrangeaStrictHeadsMemoStats``. Mutating loads never count.
+    var missBy: [String: Int] = [:]
+}
+
+/// The strict-heads memo's miss reasons, summed over every store in the process: what
+/// `HydrangeaNode.queueDiagnostics()` puts on the footprint line as `strictHeadsMemoMissBy=[…]`.
+///
+/// Canary 1035 spent 621 ticks in one capture re-decoding `heads.json` and `retention-roots.json`
+/// behind a memo that should have held; this is what names the reason next time instead of
+/// leaving it to a hypothesis. Observability only — nothing reads it to decide anything.
+public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
+    public var missBy: [String: Int] = [:]
+
+    public init(missBy: [String: Int] = [:]) { self.missBy = missBy }
+
+    /// `strictHeadsMemoMissBy=[dropped:manifestPut=3,noEntry=1]`: non-zero reasons only, sorted by
+    /// name so the line is stable between samples; nil while there are none.
+    public var summary: String? {
+        let present = missBy.filter { $0.value > 0 }.sorted { $0.key < $1.key }
+            .map { "\($0.key)=\($0.value)" }
+        return present.isEmpty ? nil : "strictHeadsMemoMissBy=[\(present.joined(separator: ","))]"
+    }
+
+    private static let processLock = NSLock()
+    nonisolated(unsafe) private static var processCounters = HydrangeaStrictHeadsMemoStats()
+
+    public static var processStats: HydrangeaStrictHeadsMemoStats {
+        processLock.withLock { processCounters }
+    }
+
+    static func record(_ reason: String) {
+        processLock.withLock { processCounters.missBy[reason, default: 0] += 1 }
+    }
 }
 
 /// One strict snapshot of a project's metadata and the working copy a transaction mutates.

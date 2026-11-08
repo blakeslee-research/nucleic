@@ -154,6 +154,9 @@ public actor HydrangeaSnapshotter {
     private let keyProvider: HydrangeaShardStore.KeyProvider
     private let dualRefMaintenanceActivated: Bool
     private let newScratchIndexNameActivated: Bool
+    /// Where session-history compaction judgements persist (``HydrangeaCompactionLedger``); nil
+    /// keeps them in memory for this snapshotter's life only.
+    private let compactionLedgerURL: URL?
 
     /// Per-session retire counter (§7.3 rule 6). `dropAnchorRefs` bumps it; a capture that read
     /// an older value aborts rather than re-anchoring. Deliberately a counter and not a
@@ -181,13 +184,15 @@ public actor HydrangeaSnapshotter {
         git: GitRunner = GitRunner(), store: HydrangeaShardStore,
         keyProvider: @escaping HydrangeaShardStore.KeyProvider,
         dualRefMaintenanceActivated: Bool = HydrangeaSnapshotRefMigration.dualMaintenanceActivated,
-        newScratchIndexNameActivated: Bool = HydrangeaScratchIndexMigration.newNameActivated
+        newScratchIndexNameActivated: Bool = HydrangeaScratchIndexMigration.newNameActivated,
+        compactionLedgerURL: URL? = nil
     ) {
         self.git = git
         self.store = store
         self.keyProvider = keyProvider
         self.dualRefMaintenanceActivated = dualRefMaintenanceActivated
         self.newScratchIndexNameActivated = newScratchIndexNameActivated
+        self.compactionLedgerURL = compactionLedgerURL
     }
 
     // MARK: - worktreeSnapshot (§6.1)
@@ -1223,6 +1228,13 @@ public actor HydrangeaSnapshotter {
         /// The re-cut would not save enough: the shards it adds to the store come too close to
         /// the chain shards it frees — the chain's content is its own.
         case insufficientSavings(freedBytes: UInt64, addedBytes: UInt64)
+        /// ``HydrangeaCompactionEstimator`` judged, from the manifests alone and before anything was
+        /// staged, that no pass could clear the savings floor. `expectedMaxNetBytes` is the most the
+        /// chain was expected to net (its own distinct bytes under the exact rule).
+        case estimated(expectedMaxNetBytes: UInt64, chainBytes: UInt64)
+        /// The pass was asked not to stage (`allowStaging: false`, the sweep's footprint gate) and
+        /// this chain needs staging. Not remembered: it is judged when staging is allowed.
+        case deferred
 
         public var description: String {
             switch self {
@@ -1238,6 +1250,9 @@ public actor HydrangeaSnapshotter {
             case .noNegatives(let superseded): "no-negatives superseded=\(superseded)"
             case .insufficientSavings(let freed, let added):
                 "insufficient-savings freed=\(freed) added=\(added)"
+            case .estimated(let expected, let chain):
+                "estimated expectedMaxNet=\(expected) chain=\(chain)"
+            case .deferred: "deferred"
             }
         }
 
@@ -1245,7 +1260,7 @@ public actor HydrangeaSnapshotter {
         /// repeat or not our chain at all.
         public var isNoteworthy: Bool {
             switch self {
-            case .noOwnedHead, .alreadyDeclined: false
+            case .noOwnedHead, .alreadyDeclined, .deferred: false
             default: true
             }
         }
@@ -1268,9 +1283,27 @@ public actor HydrangeaSnapshotter {
         }
     }
 
-    /// Chain heads already found not worth compacting, so an idle session is packed at most once
-    /// per launch rather than once per sweep. Keyed by head: any advance makes it eligible again.
-    private var historyCompactionDeclined: Set<String> = []
+    /// What was judged about each session's chain head, and what real passes measured: an idle
+    /// session is judged at most once per head (a lane-dependent verdict also lapses after seven
+    /// days), across launches when ``compactionLedgerURL`` is set. Loaded on first use.
+    private var compactionLedger = HydrangeaCompactionLedger()
+    private var compactionLedgerLoaded = false
+
+    private func loadedCompactionLedger() -> HydrangeaCompactionLedger {
+        if !compactionLedgerLoaded {
+            compactionLedgerLoaded = true
+            if let url = compactionLedgerURL { compactionLedger = .load(from: url) }
+        }
+        return compactionLedger
+    }
+
+    /// Apply `change` to the ledger and persist it. A failed write loses only the memory of the
+    /// judgement, so it is not an error.
+    private func updateCompactionLedger(_ change: (inout HydrangeaCompactionLedger) -> Void) {
+        _ = loadedCompactionLedger()
+        change(&compactionLedger)
+        if let url = compactionLedgerURL { compactionLedger.save(to: url) }
+    }
 
     /// Sessions with a compaction or retirement running. Both write the session's next head from
     /// the one they read, across awaits on this actor, so two at once cut the same chain twice and
@@ -1302,10 +1335,17 @@ public actor HydrangeaSnapshotter {
     /// compaction or retirement of the session is running. Throws on store or git failures. A tip
     /// the repository no longer has is re-read from the chain's own packs
     /// (``stageChainObjects(_:positives:crypto:repoPath:)``) rather than failing the pack.
+    ///
+    /// Every decision about a head is recorded in the ``HydrangeaCompactionLedger`` and honoured
+    /// until the chain moves past it; before anything is staged, ``HydrangeaCompactionEstimator``
+    /// declines a chain no pass could pay for. `allowStaging: false` judges from the ledger, the
+    /// size floor and the estimate only, and answers `.declined(.deferred)` (not remembered) for a
+    /// chain that would need staging. `nowMs` is the ledger's clock (tests).
     public func compactSessionHistory(
         project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
         originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
-        minimumSavings: UInt64 = historyCompactionMinimumSavings
+        minimumSavings: UInt64 = historyCompactionMinimumSavings,
+        allowStaging: Bool = true, nowMs: UInt64? = nil
     ) async throws -> HistoryCompactionOutcome {
         let flight = Self.inFlightKey(projectUUID: project.uuid, sessionID: sessionID)
         guard sessionStreamsInFlight.insert(flight).inserted else { return .declined(.inFlight) }
@@ -1314,14 +1354,15 @@ public actor HydrangeaSnapshotter {
             try await compactSessionHistoryWithActivity(
                 project: project, sessionID: sessionID, repoPath: repoPath,
                 originSafeSHA: originSafeSHA, ownerDeviceID: ownerDeviceID,
-                ownerGeneration: ownerGeneration, minimumSavings: minimumSavings)
+                ownerGeneration: ownerGeneration, minimumSavings: minimumSavings,
+                allowStaging: allowStaging, nowMs: nowMs ?? Self.nowMs())
         }
     }
 
     private func compactSessionHistoryWithActivity(
         project: HydrangeaManifest.ProjectRef, sessionID: String, repoPath: String,
         originSafeSHA: String?, ownerDeviceID: String, ownerGeneration: UInt64,
-        minimumSavings: UInt64
+        minimumSavings: UInt64, allowStaging: Bool, nowMs: UInt64
     ) async throws -> HistoryCompactionOutcome {
         let projectUUID = project.uuid
         guard let key = keyProvider(projectUUID) else {
@@ -1333,21 +1374,35 @@ public actor HydrangeaSnapshotter {
             let head = try await latestManifest(
                 key: chainKey, writerDeviceID: ownerDeviceID, generation: ownerGeneration)
         else { return .declined(.noOwnedHead) }
-        guard !historyCompactionDeclined.contains(head.id) else {
+        guard
+            loadedCompactionLedger().standingJudgement(
+                projectUUID: projectUUID, sessionID: sessionID, head: head.id, nowMs: nowMs) == nil
+        else {
             return .declined(.alreadyDeclined)
         }
-        // Every decline below is a property of this head, so it is remembered against it.
-        func decline(_ reason: HistoryCompactionDecline) -> HistoryCompactionOutcome {
-            historyCompactionDeclined.insert(head.id)
+        // Every decline below is a property of this head (and, for the lane-dependent ones, of the
+        // lane at the time), so it is remembered against it, durably.
+        func decline(
+            _ reason: HistoryCompactionDecline, as judged: HydrangeaCompactionJudgementReason,
+            chainBytes: UInt64 = 0, freed: UInt64? = nil, added: UInt64? = nil
+        ) -> HistoryCompactionOutcome {
+            updateCompactionLedger {
+                $0.record(
+                    HydrangeaCompactionJudgementRecord(
+                        head: head.id, seq: head.manifest.snapshotSeq, reason: judged,
+                        judgedAtMs: nowMs, chainBytes: chainBytes, freedBytes: freed,
+                        addedBytes: added),
+                    projectUUID: projectUUID, sessionID: sessionID)
+            }
             return .declined(reason)
         }
-        guard !Self.isRetiredStream(head.manifest) else { return decline(.retired) }
+        guard !Self.isRetiredStream(head.manifest) else { return decline(.retired, as: .retired) }
         guard await store.heads(projectUUID: projectUUID)[chainKey]?.manifestID == head.id else {
             // Not remembered: projection can change without this owner's head moving.
             return .declined(.notProjectedHead)
         }
         guard let tip = head.manifest.branchTipSHA, Self.isObjectID(tip) else {
-            return decline(.noTip)
+            return decline(.noTip, as: .noTip)
         }
 
         var positives = [tip]
@@ -1360,13 +1415,15 @@ public actor HydrangeaSnapshotter {
         while let entry = cursor {
             guard entry.manifest.stream == .history, entry.manifest.sessionID == sessionID,
                 entry.manifest.payloadKind == .gitPack
-            else { return decline(.foreignLink) }
+            else { return decline(.foreignLink, as: .foreignLink) }
             chain.append(entry.manifest)
             supersededBytes += entry.manifest.shards.reduce(0) { $0 + $1.byteCount }
             for shard in entry.manifest.shards { chainShards[shard.id] = shard.byteCount }
             rechunk = rechunk || HydrangeaChunker.isFixedSizeCut(entry.manifest.shards)
             if let chainTip = entry.manifest.branchTipSHA, !positives.contains(chainTip) {
-                guard Self.isObjectID(chainTip) else { return decline(.foreignLink) }
+                guard Self.isObjectID(chainTip) else {
+                    return decline(.foreignLink, as: .foreignLink)
+                }
                 positives.append(chainTip)
             }
             depth += 1
@@ -1384,7 +1441,25 @@ public actor HydrangeaSnapshotter {
         // chains afterwards, not this chain's own size.
         let floor = rechunk ? min(minimumSavings, Self.historyRechunkMinimumBytes) : minimumSavings
         guard supersededBytes >= floor else {
-            return decline(.belowMinimum(supersededBytes: supersededBytes))
+            return decline(
+                .belowMinimum(supersededBytes: supersededBytes), as: .belowMinimum,
+                chainBytes: supersededBytes)
+        }
+
+        // Before anything is staged: could a pass pay at all? Exact for a chain whose distinct
+        // shards are under the floor, statistical (with a probe) otherwise; see
+        // ``HydrangeaCompactionEstimator`` for the rules and their error margin.
+        let chainDistinctBytes = chainShards.values.reduce(UInt64(0), +)
+        let shape = HydrangeaCompactionShape(depth: depth)
+        // The probe counter this advances is persisted by the next record, not by the estimate.
+        _ = loadedCompactionLedger()
+        let estimate = compactionLedger.estimate(
+            projectUUID: projectUUID, shape: shape, chainDistinctBytes: chainDistinctBytes,
+            minimumSavings: minimumSavings, rechunk: rechunk)
+        if case .decline(_, let expected) = estimate {
+            return decline(
+                .estimated(expectedMaxNetBytes: expected, chainBytes: chainDistinctBytes),
+                as: .estimated, chainBytes: chainDistinctBytes)
         }
 
         // A negative equal to a positive would drop that tip's own commit from the pack; the
@@ -1397,8 +1472,12 @@ public actor HydrangeaSnapshotter {
             negatives.append(negative)
         }
         guard !negatives.isEmpty || rechunk else {
-            return decline(.noNegatives(supersededBytes: supersededBytes))
+            return decline(
+                .noNegatives(supersededBytes: supersededBytes), as: .noNegatives,
+                chainBytes: chainDistinctBytes)
         }
+        // From here the pass stages and packs: the expensive part. Held off, not remembered.
+        guard allowStaging else { return .declined(.deferred) }
 
         let crypto = HydrangeaCrypto(projectKey: key)
         let staged = try await stageChainObjects(
@@ -1430,8 +1509,20 @@ public actor HydrangeaSnapshotter {
             rechunk
             ? freedBytes > 0 && addedBytes <= freedBytes + freedBytes / 8
             : addedBytes + minimumSavings <= freedBytes
+        // What this real pass measured teaches the estimator (a rechunk has its own test).
+        if !rechunk {
+            updateCompactionLedger {
+                $0.recordSample(
+                    projectUUID: projectUUID, shape: shape,
+                    chainDistinctBytes: chainDistinctBytes, freedBytes: freedBytes,
+                    addedBytes: addedBytes)
+            }
+        }
         guard worthIt else {
-            return decline(.insufficientSavings(freedBytes: freedBytes, addedBytes: addedBytes))
+            return decline(
+                .insufficientSavings(freedBytes: freedBytes, addedBytes: addedBytes),
+                as: .insufficientSavings, chainBytes: chainDistinctBytes, freed: freedBytes,
+                added: addedBytes)
         }
         let shards = try await HydrangeaPayload.shard(
             pack, projectUUID: projectUUID, crypto: crypto, store: store)
@@ -1443,6 +1534,18 @@ public actor HydrangeaSnapshotter {
             branchTipSHA: tip, payloadKind: .gitPack, shards: shards,
             createdAtMs: Self.nowMs())
         let id = try await persist(manifest, crypto: crypto)
+        // The head just written is thin against the lane by construction: re-packing it would
+        // yield the same shards, which is most of what canary 1034's sweep staged and declined.
+        // Remembered at the new head, so only a chain that moves past it is judged again.
+        let compactedChainBytes = shards.reduce(UInt64(0)) { $0 + $1.byteCount }
+        updateCompactionLedger {
+            $0.record(
+                HydrangeaCompactionJudgementRecord(
+                    head: id, seq: manifest.snapshotSeq, reason: .compacted, judgedAtMs: nowMs,
+                    chainBytes: compactedChainBytes,
+                    freedBytes: freedBytes, addedBytes: addedBytes),
+                projectUUID: projectUUID, sessionID: sessionID)
+        }
         return .compacted(
             HistoryCompaction(
                 manifestID: id, supersededBytes: supersededBytes, packBytes: packBytes,

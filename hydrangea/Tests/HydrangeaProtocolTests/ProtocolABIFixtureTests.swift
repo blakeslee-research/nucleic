@@ -141,8 +141,9 @@ import Testing
                 atPath: root.appendingPathComponent(directory).path).count
         }
         #expect(files == 2 * (client.count + host.count))
-        // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception).
-        #expect(files == 270)
+        // 264 at the v2 freeze; 270 with B5's three lane kinds (2026-10-14, reviewed exception);
+        // 272 with B9 W4's `laneRoleSwitch` (2026-11-08, owner decision: a new vector).
+        #expect(files == 272)
     }
 
     private static func discriminator(of json: Data) throws -> String? {
@@ -390,6 +391,10 @@ import Testing
             subject: .session(sessionID: sid), role: .standby, ownerGeneration: 2,
             cursor: LaneCursor(epoch: 1, opSeq: 7))),
         .laneAck(LaneAck(subject: .session(sessionID: sid), epoch: 1, frameSeq: 3, appliedOpSeq: 7)),
+        // B9 W4 (2026-11-08): the in-place mirror <-> standby switch, a further reviewed lane tag.
+        .laneRoleSwitch(LaneRoleSwitch(
+            sessionID: sid, previousRole: .mirror, role: .standby,
+            cursor: LaneCursor(epoch: 1, opSeq: 7), deviceID: "device-1", ownerGeneration: 2)),
     ] }
 
     private static func hostMessages(protocolVersion: Int) -> [HostMsg] { [

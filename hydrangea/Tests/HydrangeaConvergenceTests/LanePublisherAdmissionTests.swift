@@ -456,4 +456,77 @@ struct LanePublisherAdmissionTests {
         #expect(rig.publisher.stats.cursorResumes == 1)
         #expect(rig.publisher.stats.resets == 1)
     }
+
+    /// A follower that merely stalled (its keepalives sat behind another lane's reset on the one
+    /// connection) re-attaches with the cursor it holds, while the owner still has its follower
+    /// record: the ring replays it, no reset begins, and the owner counts a resume.
+    @Test func aStallReattachWithAValidCursorResumesWithoutAReset() async throws {
+        var rig = try await Self.rig { repo in try repo.write("a.txt", "0\n") }
+        defer { rig.repo.cleanup() }
+        let gate = Gate()
+        Self.pump(
+            rig.publisher.attach(
+                peer: "standby", request: Stream.request(cursor: nil), now: Stream.at,
+                admit: gate.admit),
+            &rig, gate: gate)
+        Self.expectSameTree(rig)
+        #expect(rig.publisher.stats.resets == 1)
+        #expect(rig.publisher.followers["standby"]?.resetsBegun == 1)
+
+        // The follower hears nothing for its allowance while the owner moves on a little.
+        try rig.repo.write("a.txt", "1\n")
+        _ = await Self.publish(&rig, gate: gate)
+        let cursor = try #require(rig.replicas["standby"]?.cursor)
+        let request = Stream.request(cursor: cursor)
+        #expect(rig.publisher.attachResetReason(for: request) == nil)
+
+        // The re-attach, the follower record still there (no detach in between).
+        let resumed = rig.publisher.attach(
+            peer: "standby", request: request, now: Stream.at, admit: gate.admit)
+        #expect(resumed.allSatisfy { $0.reset == nil })
+        #expect(rig.publisher.stats.cursorResumes == 1)
+        #expect(rig.publisher.stats.resets == 1)
+        #expect(rig.publisher.followers["standby"]?.resetsBegun == 1)
+        #expect(rig.publisher.followers["standby"]?.isResetting == false)
+        Self.pump(resumed, &rig, gate: gate)
+        Self.expectSameTree(rig)
+
+        // And again, with nothing new: a header alone, still no reset.
+        let again = rig.publisher.attach(
+            peer: "standby", request: Stream.request(cursor: rig.replicas["standby"]?.cursor),
+            now: Stream.at, admit: gate.admit)
+        #expect(again.count == 1 && again.first?.isHeaderOnly == true)
+        #expect(rig.publisher.stats.cursorResumes == 2)
+        #expect(rig.publisher.stats.resets == 1)
+    }
+
+    /// A follower whose cursor fell out of the ring still resets, and the reason says so.
+    @Test func aStallReattachBehindTheRingStillResets() async throws {
+        var rig = try await Self.rig(ringOps: 4) { repo in try repo.write("f.txt", "0\n") }
+        defer { rig.repo.cleanup() }
+        let gate = Gate()
+        Self.pump(
+            rig.publisher.attach(
+                peer: "standby", request: Stream.request(cursor: nil), now: Stream.at,
+                admit: gate.admit),
+            &rig, gate: gate)
+        let cursor = try #require(rig.replicas["standby"]?.cursor)
+
+        // Silent while the owner's ring (4 ops) turned over: the follower holds the old cursor.
+        for round in 0..<8 {
+            try rig.repo.write("f.txt", "round \(round)\n")
+            try rig.repo.write("g\(round).txt", "n\n")
+            _ = await Self.publish(&rig, gate: gate)
+        }
+        let request = Stream.request(cursor: cursor)
+        #expect(rig.publisher.attachResetReason(for: request) == .staleCursor)
+
+        let frames = rig.publisher.attach(
+            peer: "standby", request: request, now: Stream.at, admit: gate.admit)
+        #expect(frames.first?.reset != nil)
+        #expect(rig.publisher.stats.resets == 2)
+        #expect(rig.publisher.stats.cursorResumes == 0)
+        Self.pump(frames, &rig, gate: gate)
+        Self.expectSameTree(rig)
+    }
 }

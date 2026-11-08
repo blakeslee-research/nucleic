@@ -265,7 +265,7 @@ final class ProcessFootprintAttributionTests: XCTestCase {
                 return values[index]
             },
             relieve: { calls.append("relieve") },
-            emit: { readings.append($0) })
+            emit: { readings.append($0) }, gate: HydrangeaMallocReliefBackoff())
 
         // Ordering: read, relieve, read.
         XCTAssertEqual(calls.all, ["footprint", "relieve", "footprint"])
@@ -298,7 +298,103 @@ final class ProcessFootprintAttributionTests: XCTestCase {
 
     func testRealReliefRunsOnThisPlatform() {
         // Darwin relieves and logs; elsewhere the default is a no-op returning nil.
-        let result = HydrangeaMallocPressureRelief.run(reason: "test", emit: { _ in })
+        let result = HydrangeaMallocPressureRelief.run(
+            reason: "test", emit: { _ in }, gate: HydrangeaMallocReliefBackoff())
         XCTAssertEqual(result != nil, HydrangeaMallocPressureRelief.isSupported)
+    }
+
+    // MARK: Malloc pressure relief back-off (1034 soak: 36 of 36 reliefs reclaimed 0)
+
+    private let reliefStart = Date(timeIntervalSince1970: 1_700_000_000)
+
+    /// One relief against `gate` at `offset` seconds, reading a footprint that drops by
+    /// `reclaiming` bytes across the call. `calls` counts the reliefs that really ran.
+    @discardableResult
+    private func relief(
+        _ gate: HydrangeaMallocReliefBackoff, at offset: TimeInterval, reclaiming: UInt64,
+        calls: Collected, lines: Collected
+    ) -> HydrangeaMallocPressureRelief.Result? {
+        var reads: [UInt64?] = [5_000_000, 5_000_000 - reclaiming]
+        return HydrangeaMallocPressureRelief.run(
+            reason: "gc", enabled: true,
+            footprint: { reads.removeFirst() },
+            relieve: { calls.append("relieve") },
+            emit: { lines.append($0) },
+            gate: gate, now: { self.reliefStart.addingTimeInterval(offset) })
+    }
+
+    func testReliefBacksOffToHourlyAfterThreeZeroRuns() {
+        let gate = HydrangeaMallocReliefBackoff()
+        let calls = Collected()
+        let lines = Collected()
+        let limit = HydrangeaMallocReliefBackoff.consecutiveZeroLimit
+        XCTAssertEqual(limit, 3)
+        for step in 0..<limit {
+            XCTAssertNotNil(
+                relief(gate, at: TimeInterval(step) * 60, reclaiming: 0, calls: calls, lines: lines))
+        }
+        XCTAssertEqual(calls.all.count, 3)
+
+        // Backed off: every call inside the hour is skipped, without reading the footprint.
+        for offset in [300, 1_200, 3_000, 3_600 + 119] as [TimeInterval] {
+            XCTAssertNil(relief(gate, at: offset, reclaiming: 0, calls: calls, lines: lines))
+        }
+        XCTAssertEqual(calls.all.count, 3)
+
+        // An hour after the last run that happened, one probe runs; a zero keeps the back-off.
+        XCTAssertNotNil(
+            relief(gate, at: 120 + 3_600, reclaiming: 0, calls: calls, lines: lines))
+        XCTAssertEqual(calls.all.count, 4)
+        XCTAssertNil(relief(gate, at: 120 + 3_600 + 60, reclaiming: 0, calls: calls, lines: lines))
+        XCTAssertEqual(calls.all.count, 4)
+        XCTAssertNotNil(
+            relief(gate, at: 120 + 7_200, reclaiming: 0, calls: calls, lines: lines))
+        XCTAssertEqual(calls.all.count, 5)
+    }
+
+    func testReliefLogsOnlyTheFirstZeroAndEveryNonZero() {
+        let gate = HydrangeaMallocReliefBackoff()
+        let calls = Collected()
+        let lines = Collected()
+        relief(gate, at: 0, reclaiming: 0, calls: calls, lines: lines)
+        relief(gate, at: 60, reclaiming: 0, calls: calls, lines: lines)
+        relief(gate, at: 120, reclaiming: 0, calls: calls, lines: lines)
+        // Three runs, one line: the first zero says "nothing to reclaim", the rest repeat it.
+        XCTAssertEqual(calls.all.count, 3)
+        XCTAssertEqual(lines.all.count, 1)
+        XCTAssertTrue(lines.all[0].hasSuffix("reclaimedBytes=0"), lines.all[0])
+
+        // A run that reclaims logs, and ends the back-off; the zero after it logs again.
+        relief(gate, at: 120 + 3_600, reclaiming: 700, calls: calls, lines: lines)
+        XCTAssertEqual(gate.zeroStreak, 0)
+        XCTAssertEqual(lines.all.count, 2)
+        XCTAssertTrue(lines.all[1].hasSuffix("reclaimedBytes=700"), lines.all[1])
+        relief(gate, at: 120 + 3_600 + 1, reclaiming: 0, calls: calls, lines: lines)
+        XCTAssertEqual(lines.all.count, 3)
+        relief(gate, at: 120 + 3_600 + 2, reclaiming: 0, calls: calls, lines: lines)
+        XCTAssertEqual(lines.all.count, 3)
+    }
+
+    func testANonZeroRunBeforeTheLimitKeepsTheReliefOnEveryCall() {
+        let gate = HydrangeaMallocReliefBackoff()
+        let calls = Collected()
+        let lines = Collected()
+        relief(gate, at: 0, reclaiming: 0, calls: calls, lines: lines)
+        relief(gate, at: 1, reclaiming: 0, calls: calls, lines: lines)
+        relief(gate, at: 2, reclaiming: 1_000, calls: calls, lines: lines)
+        relief(gate, at: 3, reclaiming: 0, calls: calls, lines: lines)
+        relief(gate, at: 4, reclaiming: 0, calls: calls, lines: lines)
+        // The streak restarted at the non-zero, so all five ran.
+        XCTAssertEqual(calls.all.count, 5)
+        XCTAssertEqual(gate.zeroStreak, 2)
+    }
+
+    func testAZoneReleasedFigureIsPrintedOnlyWhenKnown() {
+        let known = HydrangeaMallocPressureRelief.Result(
+            reason: "gc", footprintBeforeBytes: 10, footprintAfterBytes: 10, zoneReleasedBytes: 4_096)
+        XCTAssertTrue(known.line.hasSuffix("reclaimedBytes=0 zoneReleasedBytes=4096"), known.line)
+        let unknown = HydrangeaMallocPressureRelief.Result(
+            reason: "gc", footprintBeforeBytes: 10, footprintAfterBytes: 10)
+        XCTAssertFalse(unknown.line.contains("zoneReleasedBytes"), unknown.line)
     }
 }
