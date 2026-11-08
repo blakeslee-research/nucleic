@@ -24,10 +24,10 @@ import Testing
         #expect(run.allowAgentContainers)
     }
 
-    @Test func commonAutoPolicyNeverApprovesDestructiveUnknownOrQuestions() {
+    @Test func commonAutoPolicyApprovesEverythingButQuestions() {
         #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .write))
-        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
-        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
+        #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
+        #expect(NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(
             autoApprove: true, risk: .write, requiresExplicitUserDecision: true))
         #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: false, risk: .write))

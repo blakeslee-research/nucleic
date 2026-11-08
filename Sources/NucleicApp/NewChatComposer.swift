@@ -1411,17 +1411,13 @@ struct NewChatComposer: View {
             fallbackEffort: defaultEffort)
     }
 
-    /// Auto-approve mode for the chat about to be started; defaults to the app-wide setting
-    /// until the user toggles it, but is forced on for a Nucleic Control project — those chats
-    /// run autonomously and Auto is locked on there. Mirrors the in-session button.
-    private var effectiveAuto: Bool { isControlProject || (autoOverride ?? store.defaultAuto) }
+    /// Auto-approve mode for the chat about to be started. Until the user toggles it, it defaults
+    /// to on for a Nucleic Control project and to the app-wide setting elsewhere (matching
+    /// `AppStore`'s own default for a new chat). Mirrors the in-session button.
+    private var effectiveAuto: Bool { autoOverride ?? (isControlProject || store.defaultAuto) }
 
     private var autoToggle: some View {
-        // Auto is locked on for Nucleic Control projects (nvrsion can't function without it), so
-        // disable the toggle there. Off-control it stays a normal toggle.
-        let locked = isControlProject
-        let lockedHelp = "Auto-approve is always on for Nucleic Control chats — they run autonomously."
-        return Button {
+        Button {
             autoOverride = !effectiveAuto
         } label: {
             Label {
@@ -1436,21 +1432,9 @@ struct NewChatComposer: View {
         }
         .buttonStyle(.bordered)
         .fixedSize()
-        .disabled(locked)
-        .help(locked
-            ? lockedHelp
-            : (effectiveAuto
-                ? "Auto-approve mode on: the new chat auto-approves safe actions; destructive ones still ask."
-                : "Manual approvals: every gated tool in the new chat asks first."))
-        // macOS suppresses .help on disabled controls, so overlay a transparent hit area to
-        // carry the explanation when Auto is locked on under Nucleic Control.
-        .overlay {
-            if locked {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .help(lockedHelp)
-            }
-        }
+        .help(effectiveAuto
+            ? "Auto on: the new chat approves every action without asking. Only questions and plan reviews still wait for you."
+            : "Manual approvals: every gated tool in the new chat asks first.")
     }
 
     /// Whether autoship can be enabled for the new chat: only Nucleic Control projects may

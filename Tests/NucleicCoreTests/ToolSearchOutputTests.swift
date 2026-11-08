@@ -41,9 +41,10 @@ import Testing
             == "Find tools: linear create issue")
         #expect(RiskClassifier.detail(toolName: "ToolSearch", input: input)
             == "linear create issue")
-        // `use_tool` is the contrast: unclassifiable, so it is never auto-approved.
+        // `use_tool` is the contrast: unclassifiable, so outside Auto it always asks. (Auto allows
+        // everything, unknown risk included.)
         #expect(RiskClassifier.classify(toolName: "use_tool", input: .object([:])) == .unknown)
-        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
+        #expect(!NucleicApprovalPolicy.shouldAutoApprove(autoApprove: false, risk: .unknown))
     }
 
     // MARK: - output parsing

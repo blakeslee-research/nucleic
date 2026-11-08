@@ -648,13 +648,13 @@ public actor SessionController {
         return sandbox.allowHostExec
     }
 
-    /// Whether this session's `host_exec` calls run without an approval prompt: the chat is in Auto
-    /// AND the user extended Auto over host execution app-wide. Used only to keep the system prompt
-    /// honest about who authorizes a call — the gate itself lives in
-    /// `ClaudeCodeBackend.handleHostExecCall`, which re-reads both conditions per call. Recomputed
-    /// on every start/resume, so toggling Auto mid-chat is reflected on the next turn.
+    /// Whether this session's `host_exec` calls run without an approval prompt: host execution is
+    /// available and the chat is in Auto (which allows everything). Used only to keep the system
+    /// prompt honest about who authorizes a call — the gate itself lives in
+    /// `NucleicPlatformTools.handleHostExecCall`. Recomputed on every start/resume, so toggling Auto
+    /// mid-chat is reflected on the next turn.
     private var autoApprovesHostExec: Bool {
-        allowsHostExec && session.auto && ContainerServiceSettings.hostExecAutoApprove
+        allowsHostExec && session.auto
     }
 
     /// macOS-VM opt-in: exposes the `mac_vm_exec` tool (an isolated per-session macOS VM) only when the

@@ -14919,10 +14919,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Autoship is gated on Nucleic Control — a non-controlled project never births a
         // chat with autoship on, even when the app-wide "Autoship new chats" default is set.
         let resolvedAutoShip = (autoShip ?? defaultAutoShip) && project.isNucleicControlled
-        // Auto is locked on for every Nucleic Control chat — they run autonomously by design and
-        // nvrsion can't function without it — so force it on there regardless of the app default.
-        // Off-control it follows the per-call value / app default, or rides along with autoship.
-        let resolvedAuto = (auto ?? defaultAuto) || resolvedAutoShip || project.isNucleicControlled
+        // Auto follows the per-call value when one is given. Otherwise a Nucleic Control chat
+        // starts with it on (they're built to run autonomously) and any other chat follows the app
+        // default. It also rides along with autoship.
+        let resolvedAuto =
+            (auto ?? (defaultAuto || project.isNucleicControlled)) || resolvedAutoShip
         // Lock-domain wiring (LOCKING §3.2): the base we fork from is the release target
         // (`parentRef`). If that base is another live session's branch this is a nested child —
         // inherit that session's `rootRef` (the tree's top-level branch) and link to it; else

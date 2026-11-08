@@ -178,7 +178,7 @@ struct ObsidianMCPTests {
 
     @Test func irreversibleAndExtensionActionsAlwaysRequireOneOffApproval() {
         func explicit(_ tool: String, _ input: JSONValue) -> Bool {
-            NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: tool, input: input)
+            NucleicApprovalPolicy.mustBeSeenIndividually(toolName: tool, input: input)
         }
         func noRemember(_ tool: String, _ input: JSONValue) -> Bool {
             ApprovalCoordinator.forbidsRememberedAllow(toolName: tool, input: input)

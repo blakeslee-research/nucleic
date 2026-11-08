@@ -274,11 +274,9 @@ struct SessionDetailView: View {
         session.flatMap { store.project($0.projectID) }?.nvrsionActive == true
     }
 
-    /// Effective Auto state for the composer. Under Nucleic Control every chat runs
-    /// autonomously — Auto is forced on and its toggle is locked (nvrsion in particular
-    /// can't function without it) — so this reads on regardless of the stored flag.
-    /// Off-control it's just the session's own toggle.
-    private var autoOn: Bool { isControlProject || (session?.auto ?? false) }
+    /// Auto state for the composer: the session's own toggle. Nucleic Control chats start with
+    /// Auto on, but the user can turn it off like anywhere else.
+    private var autoOn: Bool { session?.auto ?? false }
 
     /// An archived chat is read-only: the composer is dimmed and inert, its messages
     /// can't be reverted, and the send button is replaced by Unarchive (see `composer`).
@@ -1485,11 +1483,7 @@ struct SessionDetailView: View {
     private static let composerControlFont: Font = .subheadline
 
     private var autoToggle: some View {
-        // Nucleic Control chats always run autonomously, so Auto is forced on and the toggle
-        // is locked there (nvrsion can't function without it). Off-control it's a normal toggle.
-        let locked = isControlProject
         let on = autoOn
-        let lockedHelp = "Auto-approve is always on for Nucleic Control chats — they run autonomously."
         return Button {
             Task { await store.setOpenSessionAuto(!on) }
         } label: {
@@ -1504,22 +1498,10 @@ struct SessionDetailView: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(locked)
         .fixedSize()
-        .help(locked
-            ? lockedHelp
-            : (on
-                ? "Auto-approve mode on: Claude auto-approves safe actions; destructive ones still ask."
-                : "Manual approvals: every gated tool asks first."))
-        // macOS suppresses .help on disabled controls, so overlay a transparent hit area to
-        // carry the explanation when Auto is locked on under Nucleic Control.
-        .overlay {
-            if locked {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .help(lockedHelp)
-            }
-        }
+        .help(on
+            ? "Auto on: every action is approved without asking. Only questions and plan reviews still wait for you."
+            : "Manual approvals: every gated tool asks first.")
     }
 
     /// Combined Merge toggle + destination picker, rendered as one bordered unit so the
@@ -4160,16 +4142,6 @@ struct SessionDetailView: View {
             .animation(.easeInOut(duration: 0.25), value: autoOn)
             .animation(.easeInOut(duration: 0.25), value: session?.autoShip)
             .task(id: session?.projectID) { await loadShipBranches() }
-            // Auto is locked on under Nucleic Control; reconcile any legacy chat that predates
-            // that rule so the agent actually runs autonomously, matching the locked-on toggle.
-            // (New chats are already created auto-on.) Owner-only: a chat mirrored from a peer
-            // Mac is reconciled where it lives — firing setSessionAuto at the owner on every
-            // open would bump its updatedAt and reorder Recents mesh-wide just for looking.
-            .task(id: session?.id) {
-                if store.openHostID == nil, isControlProject, session?.auto == false {
-                    await store.setOpenSessionAuto(true)
-                }
-            }
             .font(.callout)
             // The mode/model controls go inert (and dim) alongside the field in an
             // archived chat — only Unarchive stays live.

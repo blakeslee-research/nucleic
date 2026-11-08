@@ -350,18 +350,12 @@ struct SessionDetailView: View {
                     .help("Context window used")
             }
             Spacer(minLength: 4)
-            // Locked on for a Nucleic Control project — those chats always run autonomously, and
-            // the host keeps Auto on regardless of what the phone sends, so show it locked on to
-            // match rather than offering a toggle that wouldn't take.
-            Toggle(isOn: Binding(get: { controlled || summary.auto },
+            Toggle(isOn: Binding(get: { summary.auto },
                                  set: { store.setSessionAuto(sessionID, $0) })) {
-                Label("Auto", systemImage: (controlled || summary.auto) ? "bolt.fill" : "bolt.slash")
+                Label("Auto", systemImage: summary.auto ? "bolt.fill" : "bolt.slash")
             }
             .toggleStyle(.button).tint(Palette.accent).font(.caption2.weight(.semibold))
-            .disabled(controlled)
-            .help(controlled
-                ? "Auto-approve is always on for Nucleic Control chats — they run autonomously."
-                : "Auto-approve safe actions; destructive ones still ask.")
+            .help("Approve every action without asking. Questions and plan reviews still wait for you.")
         }
     }
 

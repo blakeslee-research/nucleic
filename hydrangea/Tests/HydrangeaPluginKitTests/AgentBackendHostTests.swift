@@ -218,12 +218,13 @@ import Testing
         #expect(ruled.requiresExplicitUserDecision(toolName: "Read", input: .null, fallback: fallback))
     }
 
-    @Test func autoModeAnswersOnlyKnownNonDestructiveCalls() {
+    @Test func autoModeAnswersEverythingButExplicitDecisions() {
         #expect(AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .readOnly))
         #expect(AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .write))
         #expect(!AgentHostPolicy.shouldAutoApprove(autoApprove: false, risk: .readOnly))
-        #expect(!AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
-        #expect(!AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
+        #expect(AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .destructive))
+        #expect(AgentHostPolicy.shouldAutoApprove(autoApprove: true, risk: .unknown))
+        #expect(!AgentHostPolicy.shouldAutoApprove(autoApprove: false, risk: .destructive))
         #expect(!AgentHostPolicy.shouldAutoApprove(
             autoApprove: true, risk: .readOnly, requiresExplicitUserDecision: true))
     }

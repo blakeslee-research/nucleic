@@ -145,6 +145,7 @@ extension ApprovalCoordinator {
             return true
         }
         return NucleicApprovalPolicy.requiresExplicitUserDecision(toolName: toolName, input: input)
+            || NucleicApprovalPolicy.mustBeSeenIndividually(toolName: toolName, input: input)
     }
 }
 

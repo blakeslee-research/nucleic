@@ -429,7 +429,8 @@ public actor NucleicToolEndpoint: HydrangeaToolEndpointPort {
             conflictCoordinator: platform.conflictCoordinator,
             approvals: approvals(for: session, platform: platform),
             sessionID: { session }, now: configuration(for: session, platform: platform).now,
-            emit: { kind, nativeType in emit?(kind, nativeType) })
+            emit: { kind, nativeType in emit?(kind, nativeType) },
+            autoApprove: NucleicPlatformToolRun(request).autoApprove)
     }
 
     /// Register the product tools on the leased server, the way a Claude run registers them on its own,
