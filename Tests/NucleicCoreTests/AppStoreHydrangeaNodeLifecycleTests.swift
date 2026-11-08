@@ -1664,6 +1664,18 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             payload: try #require(runner.encodedCastPayload()),
             sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
 
+        // Another channel's card for the same host must not reach the seed: the read is the
+        // runner-presence channel's rows only.
+        _ = try await fixture.database.ingestCasts([WireCast(
+            originHostID: peerID,
+            channel: "activity",
+            castSeq: 1,
+            mode: .stream,
+            key: peerID,
+            typeID: "t.v1",
+            payload: Data([1]),
+            sentAt: Date(timeIntervalSince1970: 1_700_000_000))])
+
         // The store the port captures at construction, read without an `AppStore` in sight.
         let seed = await AppStore.nodeRunnerPresenceSnapshot(
             castStore: fixture.store.database as? any CastPersisting)

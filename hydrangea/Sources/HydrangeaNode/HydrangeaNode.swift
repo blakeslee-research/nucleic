@@ -186,6 +186,12 @@ public actor HydrangeaNode {
     var activeDurabilityProducerGenerationID: UInt64?
     var durabilityProducerTask: Task<Void, Never>?
     var durabilityAnnouncementPumpTask: Task<Void, Never>?
+    /// The producer start's two follow-ups that no longer hold `start()`: the lock-fence pump
+    /// (`pumpLockFences`) and the full storage-snapshot publish that replaces the stale `.running`
+    /// one. Both carry the producer epoch they started under and are cancelled by
+    /// `stopDurabilityProducer`.
+    var lockFencePumpTask: Task<Void, Never>?
+    var durabilityDiagnosticsFollowUpTask: Task<Void, Never>?
     var pendingDurabilityAnnouncements:
         [HydrangeaDurabilityAnnouncementKey: HydrangeaDurabilityAnnouncement] = [:]
     /// Constructed on the first producer generation start under node durability ownership and

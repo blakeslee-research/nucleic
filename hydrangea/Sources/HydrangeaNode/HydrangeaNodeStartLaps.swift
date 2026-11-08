@@ -12,7 +12,8 @@ import Foundation
 ///
 ///     nodeStart laps: monitor=3 ms convergence=1 ms … client.runtimeStart=812 ms … total=1789 ms
 ///
-/// A lap is the time since the previous lap, so the figures add up to `total` and a lap that is
+/// A lap is the time since the previous lap, so the figures add up to `total` (bar the one sum
+/// entry, `reconcile.prereqs`, see `prerequisiteKeys`) and a lap that is
 /// absent was not reached (a bail-out names itself by the last lap present). A name that laps
 /// twice (a generation retried inside one start) accumulates.
 ///
@@ -24,13 +25,29 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     /// The tests pin the line against it, and the 1034 soak's reader finds the legend here.
     static let keys: [String] = [
         "monitor", "convergence", "lanes", "workspaceLeases",
+        // `reconcile.prereqs` is the 1034 soak's 23.7 s lap; the laps before it say which await
+        // held it, and it is printed as their sum (see `prerequisiteKeys`).
+        "reconcile.persistenceGate", "reconcile.failureHandler", "reconcile.transferEngine",
+        "reconcile.identity", "durability.install", "durability.runtimeHooks",
+        "durability.lockAuthority", "durability.diagnostics",
         "reconcile.prereqs", "reconcile.generation", "reconcile.followUpSpawn",
         "client.rendezvous", "client.starting", "client.discovery", "client.runtimeMake",
-        "client.handlers", "client.presenceSeed", "client.observer", "client.runtimeStart",
+        "client.handlers", "client.presenceSeed", "client.presenceSeedRead", "client.observer", "client.runtimeStart",
         "client.pathMonitor", "client.transferInstall", "client.replication",
         "client.durabilityDiagnostics", "client.mirror", "client.pathMonitorStart",
         "client.running", "client.commitHook",
         "settingsConsumer",
+    ]
+
+    /// The laps `reconcile.prereqs` sums, in the order they are taken. The sum also takes in the
+    /// unlapped time between the last of them and the point it is closed, so it is the whole of
+    /// the prerequisites. It is the one entry that repeats time the entries before it already
+    /// name: the figures from `reconcile.persistenceGate` to `reconcile.prereqs` add up to
+    /// `total` plus the `reconcile.prereqs` figure.
+    static let prerequisiteKeys: [String] = [
+        "reconcile.persistenceGate", "reconcile.failureHandler", "reconcile.transferEngine",
+        "reconcile.identity", "durability.install", "durability.runtimeHooks",
+        "durability.lockAuthority", "durability.diagnostics",
     ]
 
     /// Counters printed as `name=<n>` (no unit) after the laps, always, so a zero is a finding:
@@ -67,6 +84,40 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
             entries.append((name, milliseconds))
         }
         return milliseconds
+    }
+
+    /// Closes the lap that ends now under `name` as the sum of `components` plus the time since
+    /// the previous lap, and returns it in milliseconds. The mark moves to now like any lap; the
+    /// components keep their own entries.
+    @discardableResult
+    func lapSum(_ name: String, of components: [String]) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = clock.now
+        var milliseconds = Self.milliseconds(from: mark, to: now)
+        mark = now
+        for component in components {
+            milliseconds += entries.first(where: { $0.name == component })?.milliseconds ?? 0
+        }
+        if let index = entries.firstIndex(where: { $0.name == name }) {
+            entries[index].milliseconds += milliseconds
+        } else {
+            entries.append((name, milliseconds))
+        }
+        return milliseconds
+    }
+
+    /// Records a duration measured elsewhere under `name` without moving the mark: an entry that
+    /// overlaps the laps around it (`client.presenceSeedRead` is the time inside the seed task
+    /// that `client.presenceSeed` waits on), so it is not part of the figures that add to `total`.
+    func record(_ name: String, milliseconds: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let index = entries.firstIndex(where: { $0.name == name }) {
+            entries[index].milliseconds += milliseconds
+        } else {
+            entries.append((name, milliseconds))
+        }
     }
 
     /// Adds one to the counter `name` (one of `counterKeys`).

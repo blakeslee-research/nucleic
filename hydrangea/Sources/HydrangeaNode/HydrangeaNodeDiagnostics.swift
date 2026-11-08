@@ -525,6 +525,11 @@ public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
     public let lastTickAt: Date?
     public let lastError: HydrangeaNodeFailure?
     public let storage: HydrangeaStorageDiagnostics?
+    /// `storage` was carried over from the previous snapshot (or is absent) because the per-project
+    /// store walk had not finished when `.running` was published: the node starts serving without
+    /// waiting for that walk and replaces the snapshot, with this false, once it lands. A reader
+    /// that quotes the storage figures (Mesh Viewer, a soak) must not treat them as measured now.
+    public let storageSnapshotStale: Bool
 
     public init(
         state: HydrangeaDurabilityState,
@@ -532,7 +537,8 @@ public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
         replicationGenerationID: UInt64? = nil,
         lastTickAt: Date? = nil,
         lastError: HydrangeaNodeFailure? = nil,
-        storage: HydrangeaStorageDiagnostics? = nil
+        storage: HydrangeaStorageDiagnostics? = nil,
+        storageSnapshotStale: Bool = false
     ) {
         self.state = state
         self.producerGenerationID = producerGenerationID
@@ -540,10 +546,12 @@ public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
         self.lastTickAt = lastTickAt
         self.lastError = lastError
         self.storage = storage
+        self.storageSnapshotStale = storageSnapshotStale
     }
 
     private enum CodingKeys: String, CodingKey {
         case state, producerGenerationID, replicationGenerationID, lastTickAt, lastError, storage
+        case storageSnapshotStale
     }
 
     public init(from decoder: Decoder) throws {
@@ -557,7 +565,9 @@ public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
             lastTickAt: try container.decodeIfPresent(Date.self, forKey: .lastTickAt),
             lastError: try container.decodeIfPresent(HydrangeaNodeFailure.self, forKey: .lastError),
             storage: try container.decodeIfPresent(
-                HydrangeaStorageDiagnostics.self, forKey: .storage))
+                HydrangeaStorageDiagnostics.self, forKey: .storage),
+            storageSnapshotStale: try container.decodeIfPresent(
+                Bool.self, forKey: .storageSnapshotStale) ?? false)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -568,6 +578,7 @@ public struct HydrangeaDurabilityDiagnostics: Codable, Sendable, Equatable {
         try container.encodeIfPresent(lastTickAt, forKey: .lastTickAt)
         try container.encodeIfPresent(lastError, forKey: .lastError)
         try container.encodeIfPresent(storage, forKey: .storage)
+        if storageSnapshotStale { try container.encode(true, forKey: .storageSnapshotStale) }
     }
 }
 

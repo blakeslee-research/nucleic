@@ -185,6 +185,15 @@ extension HydrangeaNode {
     /// and `isIdle()` reports true for a table holding only fenced paths — so without this pump a
     /// path fenced while the producer was down stays held until the next unrelated release.
     func activateLockAuthority() async {
+        await installLockAuthority()
+        await pumpLockFences()
+    }
+
+    /// The part of `activateLockAuthority` the server must not start without: the memoized
+    /// authority and the node's collaborators on the engine (fence check, ledger append, grant
+    /// preparation). Until it has run every wire lock verb fails closed, and the engine still
+    /// carries the app's fail-closed fence bootstrap.
+    func installLockAuthority() async {
         let authority =
             lockAuthority
             ?? HydrangeaLockAuthority(
@@ -195,6 +204,14 @@ extension HydrangeaNode {
                 knownMembers: { [weak self] in await self?.lockAuthorityKnownMembers() ?? nil })
         lockAuthority = authority
         await authority.installCollaborators()
+    }
+
+    /// The fence pump (see above): re-evaluates every parked release against the now-live fence
+    /// check. Always after `installLockAuthority()`. It is a liveness re-drive, not a gate — a
+    /// parked path stays parked, the lock stays effectively held, until it has run — and it walks
+    /// a project's heads and the app's lock contexts, which is why the 1034 start no longer
+    /// waits for it (`startDurabilityProducerIfNeeded` runs it as an epoch-guarded follow-up).
+    func pumpLockFences() async {
         await serverDependencies.lockEngine.recheckFences()
     }
 

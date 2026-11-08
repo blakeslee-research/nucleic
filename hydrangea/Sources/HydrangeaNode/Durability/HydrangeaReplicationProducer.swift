@@ -328,6 +328,16 @@ final class HydrangeaDurabilityAnnouncementIngress: @unchecked Sendable {
     }
 }
 
+/// Where `publishDurabilityDiagnostics` takes its storage figures from.
+enum HydrangeaDurabilityStorageSource {
+    /// Walk the store now (the default: every publish but the start's `.running`).
+    case measure
+    /// The previous snapshot's figures, no walk, flagged `storageSnapshotStale`.
+    case carryOver
+    /// Figures a caller already measured.
+    case measured(HydrangeaStorageDiagnostics?)
+}
+
 extension HydrangeaNode {
     func startDurabilityProducerIfNeeded() async {
         guard durabilityProducerTask == nil else { return }
@@ -337,6 +347,7 @@ extension HydrangeaNode {
                 root: configuration.durabilityStoreRoot,
                 escrow: serverDependencies.durabilityEscrow,
                 ownerDeviceID: serverDependencies.ownerDeviceIDProvider)
+            nodeStartLaps?.lap("durability.install")
         } catch {
             await publishDurabilityDiagnostics(
                 state: .off,
@@ -357,13 +368,17 @@ extension HydrangeaNode {
                 durabilityAnnouncementIngress.yield(.lockLedger, head: head)
             }
         }
+        nodeStartLaps?.lap("durability.runtimeHooks")
 
         nextDurabilityProducerGenerationID &+= 1
         let epoch = nextDurabilityProducerGenerationID
         activeDurabilityProducerGenerationID = epoch
         await durabilityRuntimeBox.startProducing()
         resolveGarbageCollectionDeadline()
-        await activateLockAuthority()
+        // The authority and its collaborators gate the server (until they are installed every wire
+        // lock verb fails closed); the fence pump below does not, so it runs after this start.
+        await installLockAuthority()
+        nodeStartLaps?.lap("durability.lockAuthority")
         let announcements = durabilityAnnouncementIngress.begin(epoch: epoch)
         durabilityAnnouncementPumpTask = Task { [weak self] in
             for await announcement in announcements {
@@ -380,12 +395,57 @@ extension HydrangeaNode {
                 await self.runDurabilityProducerPass(epoch: epoch)
             }
         }
+        // `.running` goes out at once on the previous snapshot's storage figures (flagged stale):
+        // the per-project store walk behind them was 6 s of the 1034 start, and nothing that
+        // serves reads them. A measured publish replaces them in the follow-up below.
         await publishDurabilityDiagnostics(
             state: .running,
             producerGenerationID: epoch,
             replicationGenerationID: currentReplicationGeneration?.generationID,
             lastTickAt: durabilityDiagnosticLastTickAt,
-            lastError: nil)
+            lastError: nil,
+            storage: .carryOver)
+        nodeStartLaps?.lap("durability.diagnostics")
+        startDurabilityStartFollowUps(epoch: epoch)
+    }
+
+    /// The two pieces of the producer start that used to hold `start()` and are only liveness or
+    /// diagnostics: the lock-fence pump (always after `installLockAuthority`, which has returned
+    /// by now) and the measured storage publish. Each is guarded by the producer epoch it started
+    /// under, so a stop (which clears the epoch and cancels both) or a restart that lands
+    /// meanwhile is never overwritten by a late result.
+    private func startDurabilityStartFollowUps(epoch: UInt64) {
+        lockFencePumpTask?.cancel()
+        lockFencePumpTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runLockFencePump(epoch: epoch)
+        }
+        durabilityDiagnosticsFollowUpTask?.cancel()
+        durabilityDiagnosticsFollowUpTask = Task { [weak self] in
+            guard let self else { return }
+            await self.publishMeasuredDurabilityDiagnostics(epoch: epoch)
+        }
+    }
+
+    func runLockFencePump(epoch: UInt64) async {
+        guard !Task.isCancelled, activeDurabilityProducerGenerationID == epoch else { return }
+        await pumpLockFences()
+    }
+
+    func publishMeasuredDurabilityDiagnostics(epoch: UInt64) async {
+        guard !Task.isCancelled, activeDurabilityProducerGenerationID == epoch else { return }
+        let storage = await measureDurabilityStorageDiagnostics()
+        // The walk suspended: re-check the epoch, and read the tick and generation only now (no
+        // suspension between these reads and the publish's snapshot), so a producer pass that
+        // published meanwhile is not rolled back to the values from before the walk.
+        guard !Task.isCancelled, activeDurabilityProducerGenerationID == epoch else { return }
+        await publishDurabilityDiagnostics(
+            state: .running,
+            producerGenerationID: epoch,
+            replicationGenerationID: currentReplicationGeneration?.generationID,
+            lastTickAt: durabilityDiagnosticLastTickAt,
+            lastError: nil,
+            storage: .measured(storage))
     }
 
     func stopDurabilityProducer() async {
@@ -395,6 +455,13 @@ extension HydrangeaNode {
         // producer and pump of its own, and this shutdown never touches them.
         activeDurabilityProducerGenerationID = nil
         durabilityAnnouncementIngress.invalidate()
+        // The start's follow-ups (fence pump, measured diagnostics) belong to the epoch cleared
+        // above: cancelled here, in the same turn, and their handles dropped. They may be mid-await
+        // in the engine or the store; they re-check the epoch before anything they publish.
+        lockFencePumpTask?.cancel()
+        lockFencePumpTask = nil
+        durabilityDiagnosticsFollowUpTask?.cancel()
+        durabilityDiagnosticsFollowUpTask = nil
         let producer = durabilityProducerTask
         durabilityProducerTask = nil
         let pump = durabilityAnnouncementPumpTask
@@ -883,14 +950,44 @@ extension HydrangeaNode {
         producerGenerationID: UInt64?,
         replicationGenerationID: UInt64?,
         lastTickAt: Date?,
-        lastError: HydrangeaNodeFailure?
+        lastError: HydrangeaNodeFailure?,
+        storage storageSource: HydrangeaDurabilityStorageSource = .measure
     ) async {
+        let storage: HydrangeaStorageDiagnostics?
+        var storageSnapshotStale = false
+        switch storageSource {
+        case .measure:
+            storage = await measureDurabilityStorageDiagnostics()
+        case .carryOver:
+            // No store walk: the previous snapshot's figures, flagged stale until a measured
+            // publish replaces them.
+            storage = durabilityDiagnosticSnapshot.storage
+            storageSnapshotStale = true
+        case .measured(let measured):
+            storage = measured
+        }
+        let snapshot = HydrangeaDurabilityDiagnostics(
+            state: state,
+            producerGenerationID: producerGenerationID,
+            replicationGenerationID: replicationGenerationID,
+            lastTickAt: lastTickAt,
+            lastError: lastError,
+            storage: storage,
+            storageSnapshotStale: storageSnapshotStale)
+        durabilityDiagnosticSnapshot = snapshot
+        await diagnostics.replaceDurabilitySnapshot(snapshot)
+        eventsContinuation.yield(.durabilityDiagnosticsChanged(snapshot))
+    }
+
+    /// The per-project store walk behind the diagnostics' storage figures (heads, holding ledgers,
+    /// usage, durability of every project, plus the trace root's usage). Nothing a start needs.
+    func measureDurabilityStorageDiagnostics() async -> HydrangeaStorageDiagnostics? {
         let connectedPeers = peerSnapshot?.peers.filter(\.connected).map(\.deviceID) ?? []
         let store = await durabilityRuntimeBox.withRuntime { runtime in
             await runtime.storeSnapshot(peers: connectedPeers)
         }
         let recovery = await durabilityRuntimeBox.evictionRecoveryCounts()
-        let storage = store.map {
+        return store.map {
             HydrangeaStorageDiagnostics(
                 role: $0.role,
                 bytesUsed: $0.bytesUsed,
@@ -905,16 +1002,6 @@ extension HydrangeaNode {
                 recoveredEvictions: recovery.recovered,
                 unresolvedEvictions: recovery.unresolved)
         }
-        let snapshot = HydrangeaDurabilityDiagnostics(
-            state: state,
-            producerGenerationID: producerGenerationID,
-            replicationGenerationID: replicationGenerationID,
-            lastTickAt: lastTickAt,
-            lastError: lastError,
-            storage: storage)
-        durabilityDiagnosticSnapshot = snapshot
-        await diagnostics.replaceDurabilitySnapshot(snapshot)
-        eventsContinuation.yield(.durabilityDiagnosticsChanged(snapshot))
     }
 
     /// The main root's heads, then the trace root's (C3 §3.2). The connection drops the trace heads

@@ -122,4 +122,21 @@ struct CastStoreTests {
         let gap = try await store.castsAfter(origin: peer, channel: "activity", afterSeq: 3)
         #expect(gap.map(\.castSeq) == [4, 5])
     }
+
+    /// The launch-time presence seed reads one channel across origins: only that channel's rows
+    /// (every origin, tombstones included, ordered by origin then seq), never another channel's.
+    @Test func channelSnapshotReturnsOnlyThatChannelsRowsAcrossOrigins() async throws {
+        let store = try makeStore()
+        _ = try await store.ingestCasts(
+            (1...4).map { streamCast($0, origin: origin, channel: "activity") }
+                + (1...3).map { streamCast($0, origin: peer, channel: "other") }
+                + [streamCast(1, origin: peer, channel: "wanted"),
+                   streamCast(2, origin: peer, channel: "wanted"),
+                   streamCast(1, origin: origin, channel: "wanted")])
+        let rows = try await store.castStateSnapshot(channel: "wanted")
+        #expect(rows.allSatisfy { $0.channel == "wanted" })
+        #expect(rows.map(\.originHostID) == [origin, peer, peer])
+        #expect(rows.map(\.castSeq) == [1, 1, 2])
+        #expect(try await store.castStateSnapshot(channel: "absent").isEmpty)
+    }
 }

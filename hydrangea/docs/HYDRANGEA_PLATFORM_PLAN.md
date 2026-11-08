@@ -2671,6 +2671,162 @@ What to watch in the 1034 soak:
 - A 1033 -> 1034 install showing `usage flush: done` on both Macs and atlas's redial gaps of about 3/6/12/24/30 s.
 - Unchanged: a `shared-state: preference` line (the owner must change one), and the iPhone sessionList size.
 
+**2026-11-07 Canary 1034 soak, 1035 slices (`126b42a090`, `2eb63730d4`, `007a4a28b4`).** What 1034 showed against its
+watch list (both Macs on 1034, 0.10.16, dev `59341acbb1`, from 2026-11-07 02:41 (host PID 92957) and 02:44 (atlas PID
+21885)). Two captures: at about 5 min of uptime (the launch window) and at about 4 h 36 m (07:17). The second ran with
+the owner's Orchestra workers going through the app and the host at load 9 (a `git index-pack` at 100% that turned out
+to be the app's own compaction child, Preview at 95%), so there is no clean idle figure:
+
+- Milestones once per Mac: host `Hydrangea durability started in 33108 ms` and `mesh started in 33956 ms` (1033: 9,226
+  / 10,223); atlas 2,402 / 3,254. Fail on the host, pass on atlas. `install done` 1,329 ms host / 141 ms atlas; the
+  first `startSyncServer` phase began at 5,869 / 1,967 ms since launch.
+- `startSyncServer phases` host: `prepare=78 install=1329 quarantine=291 recompute=1777 nodeStart=29708 followUp=14
+  presence=73 settle=99 sinceLaunch=39242`; atlas `nodeStart=1546`. Fail on the host, and the new `nodeStart laps:`
+  line named the phase: host `reconcile.prereqs=23760` ms, `reconcile.generation=847`, `client.presenceSeed=3115`,
+  `client.replication=563`, `client.durabilityDiagnostics=654`; atlas `reconcile.prereqs=74`, total 1,546. The
+  detached fold is no longer the cost (`nodeStart follow-up generation 1: pairedDevices=18 ms serverDidCommit=37 ms`).
+  The prerequisites are one sum, so the log cannot say which await takes the 23.7 s. The only line in that window,
+  `LOCKTRACE fence refused layer=chain-not-held project=39E59D6F seq=837` at 36.6 s, is logged by the node's real
+  fence (`recheckFences` through `AppStore.hydrangeaLockContextBatch`, and the fence's `strictWriterHeads` over the
+  547k-file project); in 1033 it logged after start. Best-supported, not proven.
+- Usage: pass on correctness, fail on the walk target. 9/5 accounts restored, every walk verified, no `not restored`
+  or `usage walk` after a completed GC pass, and no walk behind `durability-pass`. The host's nucleic walk took 41,802
+  ms with `peakFootprintDeltaBytes=0` (1033: 61,377 ms / 540 MB; target 40 s); atlas's 21,545 ms.
+- Fds and threads: host 108 -> 198 / 16 -> 18 at launch, atlas 85 / 13: pass.
+- `usage flush: done` 97 ms host / 5 ms atlas from the 1033 processes: pass. atlas's 1033 process had a 12.5 s
+  main-thread hang just before quitting (`hang-reports/hang-2026-11-07T10-44-26Z.txt` on atlas).
+- Redial ladder: not observable. atlas was on 1033 when the host relaunched (`reconnected after 8 attempts, 28 s`, 159
+  ms after the host's mesh started), and the second window has no dial lines at all (conns=1 throughout).
+- Idle CPU: inconclusive. About 1.26 cores busy with the app not idle. Main-thread `NSDisplayCycleFlush` was 760 of
+  2,025 ticks (1033 idle: 988 of 2,100), mostly session row builds, and cannot be separated from `AmbientMotionGate`
+  ticks. Steady-state Hydrangea was about 100 ticks (about 0.05 core): `serveTick` 17 (`sessionWorktree` 0),
+  `followPass` 16, `LockLedger.fold` 5, `manifest` 4, `Restore.chain` 0, and `captureProjectContent`, the usage walk
+  and GC 0. No `CPU sustained:` line on either Mac (the mesh was idle at nearly every check; the tier needs an
+  unbroken 10 min above 0.5 core across 5 s ticks and the bursty work dips).
+- Lane loop: fail, improved. 16 `large frame: laneFrame 1513965 bytes` lines, one every about 12 min from 04:21 to
+  07:09, each `(36 more since the last line)`: about 37 frames over 1 MiB per 12 min, at least 3 MiB/min (1033: about
+  4 MB/min, a line every 21 s). Host `laneResets=[session:CAAF084B>291d146d sent=2]`, `outboxesParked=0` all window
+  (1033: 1 for 90 min), backlog non-zero only at 04:21 and 07:10. On atlas all five followed lanes (sessions 20BA640D,
+  0DF65D06; roots 39E59D6F, 3E0B091D, B2A98674) re-attach together with `last=stall` every about 12 min (reattach 8
+  -> 22). The endless 15 s restart is fixed and resets finish, but a connection-level stall every 12 min remains and
+  the session lane pays a full 11 MB reset instead of a cursor resume. Candidates: `idleGrace` 30 s at
+  `HydrangeaNodeLanes.swift:218` against the 15-120 s allowances at :3354, and keepalives at :1744.
+- Closure memo: pass on shape. Chains 3 / entries 1,028 (host), 3 / 1,005 (atlas), stable all window, mismatches 0.
+  Host hits 9,263 -> 26,850 and misses 689 -> 2,087 (about 7.8/min through a stretch with no file changes, source
+  unidentified; 1033 about 12/min). atlas misses 27 -> 51, moving only at the hourly GC round.
+- GC: pass on cost. The host completed passes hourly (124CF90B about 0.8 s; 5AE5DAAD 18-21 s, 180 decoded, delta up to
+  153 MB; B2A98674 4-5 s; 39E59D6F 74.8 s and 86.4 s with 33 / 136 MB deltas against 70-150 s / 711 MB in 1033). Host
+  skips: one post-warm skip at 05:12 (holder `HydrangeaSnapshotter.swift:214` `snapshotWorktree`, lease age 194 ms,
+  `manifests=278967 elapsedMs=29800`: the post-warm check still costs 30 s) and three entry skips at 07:13-07:16
+  (holder `HydrangeaSnapshotter.swift:1313` `compactSessionHistory`, ages 10-24 s, 0 ms). On atlas 3E0B091D, 68AC9D2F
+  and B2A98674 complete hourly, but 39E59D6F skipped 12 of 12 times every about 15 min, each `manifests=0 decoded=0
+  elapsedMs=0` with zero delta (the entry skip costs nothing). The holder is always
+  `HydrangeaSyncCoordinator.swift:876` (`runChainSync` wrapping `withProjectActivity`), lease ages 4.6 s to 104.9 s:
+  back-to-back chain syncs of 1-2 min each, and every probe lands inside one. That project has never been collected on
+  atlas (1033 included).
+- Health: pass. shed 0; no crash, EXC, jetsam, pressure, forcedGrowth, pending-reconcile, hang, peer disconnect or
+  error line. Benign: hourly `grok usage unauthorized`, 1,275 `LOCKTRACE reconcile still-held session=CAAF084B` bursts
+  every 3.1 s, and malloc relief lines all `reclaimedBytes=0` (27 host / 9 atlas).
+
+Other observations:
+
+- Launch sample at 5 min: `captureProjectContent` about 1,712 of 2,130 ticks, about 1,150 of them coding the
+  retention ledger (19 MB) and heads. The ledger was decoded three times and encoded once per capture: `publishOne`'s
+  own strict snapshot, then `persistProjectWriterEpochFloor` and the snapshotter through `strictWriterHeads`. The 28
+  `gitrunner` waitpid threads were short-lived children with zero `GitSpawnGate` frames; the cost is 2-3 NSThreads per
+  child.
+- The compaction sweep is the new Hydrangea burn at 07:17: `sweepCompactableSessionHistories` -> `stageChainObjects`
+  (SHA-256 111, read 114) 335 ticks, plus about 1 core in a `git index-pack --fix-thin --stdin` child
+  (`HydrangeaSnapshotter.swift:1605`). The sweep declined 658 distinct sessions in 3 h (599 below the minimum, 58 for
+  insufficient savings after staging and index-packing, for example `freed=2707809 added=2707811`, 1 with no tip), a
+  backlog still running 4.5 h after launch. The host's phys swung 1.7 to 3.9 GB every minute under `durability-pass`
+  from 06:59, and the high water rose to 4.09 GB footprint / 4.58 GB RSS.
+- Footprint: host 1,515-3,870 MB phys (peak at 07:13 under `durability-pass`), fds 445-453 flat (the rise from 198
+  happened between 02:46 and 04:17, outside both captures; no line reached 600), threads 16-29; atlas 417-543 MB, fds
+  82-87. The host's other apps (Preview, the Metadata daemon) skew timings.
+
+What landed (committed on the branch today, three slices):
+
+- A, node start prerequisites: every await is lapped (`reconcile.persistenceGate`, `.failureHandler`,
+  `.transferEngine`, `.identity`; `durability.install`, `.runtimeHooks`, `.lockAuthority`, `.diagnostics`), with
+  `reconcile.prereqs` kept as the sum (`lapSum`, `prerequisiteKeys`). `activateLockAuthority` is split into
+  `installLockAuthority` (critical path) and `pumpLockFences`, run as an epoch-guarded follow-up. `.running` is
+  published from carried-over storage figures (`HydrangeaDurabilityStorageSource.carryOver`) with
+  `HydrangeaDurabilityDiagnostics.storageSnapshotStale` (defaulted, `decodeIfPresent`, encoded only when true) and a
+  measured-diagnostics follow-up; `stopDurabilityProducer` cancels both. `HydrangeaNodeStartLaps.record(_:milliseconds:)`
+  is the new entry point. Tests: `HydrangeaNodeStartPrereqLapsTests` (new), `NodeTestDurabilityRuntime` gates,
+  LockAuthority A6 polls. The 23.7 s is not proven to be the fence; the laps now name the await.
+- B, ledger decodes per capture: `HydrangeaShardStore.commitMetadataTransaction` seeds the strict-heads memo
+  (`seedStrictMemo`: fingerprints statted after the last rename, exact written sizes, pre-read fingerprints for files
+  not written; skipped on any failure including `publishedDurabilityUncertain`, with a pending eviction, or with a
+  ledger that needs migration). `accounted()` drops the memo only for `memoDependsOn` paths (`heads.json`,
+  `retention-roots.json`, `heads.evicting.json`, `manifests/` including quarantine). `ledgerDecodeCount` is new.
+  Mutation authority is unchanged: a publish still takes one fresh snapshot (one ledger decode and one encode), and
+  the epoch-floor persist and the snapshotter read become hits. `ensureRetentionLedger` still decodes the ledger once
+  per capture (follow-up). Tests: `HydrangeaShardMetadataMemoSeedingTests` (new, 8) and
+  `strictHeadLoadIsMemoisedUntilAFileOrManifestItDependsOnChanges`.
+- C, runner presence seed: `CastPersisting.castStateSnapshot(channel:)` (with a default), implemented in
+  `GRDBMetadataStore` as one query over `cast_event WHERE channel = ?`, and migration `v57-cast-channel-index`
+  (`CREATE INDEX IF NOT EXISTS idx_cast_channel ON cast_event(channel, origin_host_id, cast_seq)`; `DataRootFormatVersion`
+  stays 1, the change being additive). `nodeRunnerPresenceSnapshot` makes the single channel call instead of
+  `castTips()`, which scanned all of `cast_event` including stream payload rows (`mode` is in no index). The seed Task
+  times its read and the laps line gains `client.presenceSeedRead`. Tests: `CastStoreTests` +1 and
+  `AppStoreHydrangeaNodeLifecycleTests` (presence seed extended).
+
+Verification:
+
+- Linux: the whole package builds; the 19-suite 1035 filter passes 393 tests; HydrangeaCoreTests 945 with the 14 known
+  key-custody Linux-as-root issues; Node/Mesh 1,582 with the 106 known lane/lease issues; purity 180/8, convergence
+  549/0, abi 541/541.
+- Darwin (owner's Mac, host_exec, `--build-system native`): the root package builds (migration v57 included);
+  `CastStoreTests`, `AppStoreHydrangeaNodeLifecycleTests`, `AppStoreStartOrderTests`, `LaunchClockTests`,
+  `AppStoreMeshStopVisibilityTests` and `HydrangeaProvisionRedrainTests` pass (68 tests); `make dev` builds; the SDK
+  node, lock-authority, shard, service and lanes suites pass (556 tests in 36 suites, 718 s).
+
+Decisions for the owner:
+
+- GC under an activity lease on atlas: chain syncs of 1-2 min each run back to back on 39E59D6F, so GC never runs
+  there. Options: let GC proceed between syncs by having the sync coordinator yield the lease at a safe point; let
+  orphan-only GC run under a sync lease; or accept no GC on followers.
+- The Metal toolchain is now installed on the host, which unblocks the B9 W4 Darwin acceptance (in-place role switches
+  and transfer adoption) that the 2026-11-05 entry parked. Is the next slice W4 or the remaining soak items?
+
+Follow-ups:
+
+- The compaction sweep: estimate savings before `stageChainObjects` / `index-pack`, and persist declined sessions
+  across launches (`AppStore.swift` about 18629-18744, `HydrangeaSnapshotter.swift:1605`). M.
+- The 12-minute connection-level stall of all followed lanes and the session lane's full reset instead of a cursor
+  resume (`HydrangeaNodeLanes.swift:218`, :3354, :1744). M.
+- `HydrangeaProjectionStore.bump` builds and sorts the whole projection twice per upsert
+  (`HydrangeaProjectionStore.swift:356-370`). S.
+- The post-warm GC lease check still costs 30 s: move it before the listing. S.
+- Host memo misses of about 7.8/min with no file changes: instrument the miss reason. S.
+- Malloc relief never reclaims: drop or rethink it. S.
+- The client's `.running` publish still measures the store (`client.durabilityDiagnostics` 654 ms); use `.carryOver`. S.
+- `ensureRetentionLedger`'s per-capture ledger decode. S.
+- 2-3 NSThreads per git child: use one process-exit source. M.
+- Host fds of about 450 (needs `lsof`) and an idle main-thread sample with the window occluded on a quiet Mac. Owner.
+- The host's other apps (Preview, the Metadata daemon) skew timings. Owner.
+
+What to watch in the 1035 soak:
+
+- `nodeStart laps:` with `reconcile.prereqs` small and each prerequisite lap readable, and `mesh started` under 10,000
+  ms on the host.
+- `LOCKTRACE fence refused` landing after `mesh started`.
+- `nodeStart follow-up` and the measured-diagnostics follow-up present, with `storageSnapshotStale` clearing.
+- `client.presenceSeed` near 0 with `client.presenceSeedRead` in single-digit ms.
+- A 5 s sample during a capture with `persistProjectWriterEpochFloor` and the snapshotter's `strictWriterHeads` near
+  zero ledger decode (`publishOne`'s one decode and encode remain).
+- The nucleic walk under 40 s.
+- `closureMemoChains` / `closureMemoEntries` steady and the host misses explained.
+- `laneResets=` and the 12-minute stall cadence (reattach counts on atlas, `last=stall`).
+- `gc pass` on atlas 39E59D6F (entry skips at 0 ms, holder and age), and whether any pass completes under the chosen
+  policy.
+- The compaction sweep's declines per hour and the phys swing under `durability-pass`.
+- `usage flush: done` on both Macs at the 1034 -> 1035 install, and atlas's redial gaps of about 3/6/12/24/30 s if the
+  host relaunches while atlas is up.
+- Unchanged: a `shared-state: preference` line (the owner must change one), the iPhone sessionList size, and fds.
+
 ---
 
 ## Order and milestones

@@ -647,8 +647,10 @@ struct HydrangeaNodeLockAuthorityTests {
         // Starting the producer installs the node's live fence check and THEN pumps. Nothing else
         // re-drives a parked path: `reconcileLocks()` never calls `recheckFences()`, and `isIdle()`
         // reports true for a table holding only fenced paths.
+        // The pump is a follow-up of the start (the 1034 start no longer waits for it), so it is
+        // awaited with a bounded poll rather than read when `start()` returns.
         await fixture.node.start()
-        #expect(await fixture.engine.allReleasingPaths().isEmpty)
+        #expect(await Self.pollUntilNothingIsReleasing(fixture.engine))
 
         // Second generation: stop, re-park behind the app's bootstrap, restart. The pump is not a
         // one-shot at first launch.
@@ -659,9 +661,19 @@ struct HydrangeaNodeLockAuthorityTests {
         #expect(await fixture.engine.allReleasingPaths() == ["Sources"])
 
         await fixture.node.start()
-        #expect(await fixture.engine.allReleasingPaths().isEmpty)
+        #expect(await Self.pollUntilNothingIsReleasing(fixture.engine))
 
         await fixture.node.stop()
+    }
+
+    /// Polls every 5 ms, up to 5 s, until `engine` has no fenced path; false when it never does.
+    private static func pollUntilNothingIsReleasing(_ engine: HydrangeaLockManager) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < deadline {
+            if await engine.allReleasingPaths().isEmpty { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await engine.allReleasingPaths().isEmpty
     }
 
     @Test("the node borrows the app's engine — the authority never constructs one")

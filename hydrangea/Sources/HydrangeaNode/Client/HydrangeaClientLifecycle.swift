@@ -166,7 +166,14 @@ extension HydrangeaNode {
         // of queueing behind them, and nothing waits on the app's main actor for it (the port's
         // snapshot reads the cast store directly).
         let castPort = serverDependencies.clientDependencies.castMigrationPort
-        let presenceSeed = Task { await castPort.runnerPresenceSnapshot() }
+        // The task times its own read (`client.presenceSeedRead`) from the moment it runs, so a
+        // slow `client.presenceSeed` lap with a small read is scheduling, and a large read is the store.
+        let presenceSeed = Task { () -> (presence: [String: RunnerPresence], readMilliseconds: Int) in
+            let clock = ContinuousClock()
+            let began = clock.now
+            let presence = await castPort.runnerPresenceSnapshot()
+            return (presence, HydrangeaNodeStartLaps.milliseconds(from: began, to: clock.now))
+        }
         await server.transports.startRendezvousPublisher { message in
             diagnosticsLog.append(subsystem: .server, message: message, at: nodeClock.now())
         }
@@ -256,8 +263,10 @@ extension HydrangeaNode {
         // node holds), so it must land before any live cast can be folded, and the first outbound
         // traffic (the sessions publish, `nodeClientDidCommit`'s presence card) only exists once
         // the runtime runs. The read itself began at the top of this function.
-        seedRunnerPresence(await presenceSeed.value)
+        let seeded = await presenceSeed.value
+        seedRunnerPresence(seeded.presence)
         nodeStartLaps?.lap("client.presenceSeed")
+        nodeStartLaps?.record("client.presenceSeedRead", milliseconds: seeded.readMilliseconds)
         guard clientStartIsCurrent(
             generationID: generationID,
             revision: expectedRevision)
