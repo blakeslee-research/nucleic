@@ -124,12 +124,12 @@ import HydrangeaTestSupport
         let backend = makeBackend(
             factory, configuration: .init(executable: script.path),
             hostData: ClaudeHostData(
-                contextWindowArguments: { $0 == "claude-fable-5-1" ? ["--context-window", "1m"] : [] },
+                contextWindowArguments: { $0 == "claude-fable-5-2" ? ["--context-window", "1m"] : [] },
                 preAllowedHostTools: { _ in ["mcp__host__run", "mcp__host__absent"] },
                 modelProxy: proxy))
         let run = RunSpec(
             sessionID: session, worktree: dir.path, prompt: AgentInput(text: "say hello"),
-            model: "claude-fable-5-1",
+            model: "claude-fable-5-2",
             extraEnv: [
                 "FAKE_DIR": dir.path, "FAKE_FIXTURE": Self.fixture("01-simple-turn").path,
                 // The run's private `--mcp-config` file lands in its Claude config home.
@@ -173,7 +173,7 @@ import HydrangeaTestSupport
         }
         #expect(value(after: "--permission-prompt-tool") == "mcp__host__approve")
         #expect(value(after: "--allowedTools") == "Read,Glob,Grep,mcp__host__run")
-        #expect(value(after: "--model") == "claude-fable-5-1")
+        #expect(value(after: "--model") == "claude-fable-5-2")
         #expect(value(after: "--context-window") == "1m")
         #expect(args.contains("--strict-mcp-config"))
         #expect(!args.contains("--disallowedTools"))
@@ -187,7 +187,7 @@ import HydrangeaTestSupport
         #expect(try String(contentsOf: dir.appendingPathComponent("env"), encoding: .utf8)
             == "2147483647\nhttp://127.0.0.1:1\n")
         #expect(await proxy.sessions == [session])
-        #expect(await proxy.models == ["claude-fable-5-1"])
+        #expect(await proxy.models == ["claude-fable-5-2"])
         // The prompt arrived as one stream-json user message.
         let stdin = try String(contentsOf: dir.appendingPathComponent("stdin"), encoding: .utf8)
         #expect(stdin.contains("say hello"))
@@ -243,7 +243,7 @@ import HydrangeaTestSupport
         #expect(data.permissionPromptTool == nil)
         #expect(data.hostExecToolName == nil)
         #expect(data.skippableToolNames.isEmpty)
-        #expect(data.contextWindowArguments("claude-fable-5-1").isEmpty)
+        #expect(data.contextWindowArguments("claude-fable-5-2").isEmpty)
         #expect(!data.prewarmEnabled())
         #expect(data.mcpConfigFilePrefix == "agent-mcp-")
         #expect(data.stepHookFilePrefix == "agent-step-hook-")

@@ -53,7 +53,7 @@ struct ModelCatalogSupersededModelTests {
     @Test func storedPredecessorsLandOnTheirNamedSuccessors() {
         #expect(ModelCatalog.currentModel("claude-opus-5") == "claude-opus-5-5")
         #expect(ModelCatalog.currentModel("claude-sonnet-5") == "claude-sonnet-5-5")
-        #expect(ModelCatalog.currentModel("claude-fable-5") == "claude-fable-5-1")
+        #expect(ModelCatalog.currentModel("claude-fable-5") == "claude-fable-5-2")
         #expect(ModelCatalog.currentModel("gpt-5.6-sol") == "gpt-6.1-sol")
         #expect(ModelCatalog.currentModel("gpt-6-sol") == "gpt-6.1-sol")
         #expect(ModelCatalog.currentModel("gpt-5.6-luna") == "gpt-6-luna")

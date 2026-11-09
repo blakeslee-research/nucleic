@@ -15,7 +15,7 @@ import HydrangeaProtocol
                 .sessionStarted(
                     SessionStarted(
                         backendSessionID: "sess-claude-001",
-                        model: "claude-fable-5-1",
+                        model: "claude-fable-5-2",
                         cwd: "/tmp/demo",
                         toolNames: ["Bash", "Read", "Edit"])),
                 .assistantText(

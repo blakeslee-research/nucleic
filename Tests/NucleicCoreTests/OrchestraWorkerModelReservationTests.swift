@@ -9,7 +9,7 @@ import Testing
 ///
 /// Orchestra's cost story is "the expensive model supervises, and each worker costs what its own
 /// task deserves" — a worker on the supervisor's SKU is that price paid twice for work that never
-/// asked for it. It is also quota contention: on Claude, `claude-fable-5-1` is metered in its own
+/// asked for it. It is also quota contention: on Claude, `claude-fable-5-2` is metered in its own
 /// weekly window, so a long fan-out on Fable starves the conductor running it.
 ///
 /// Three separate doors led to the same place and all three are covered here: the implicit

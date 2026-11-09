@@ -174,7 +174,7 @@ struct RemoteIntelligenceLevelMemoTests {
             ("sonnet", "medium", nil),
             ("claude-haiku-5-5", "low", nil),
             ("claude-opus-5-5", "max", nil),
-            ("claude-fable-5-1", "xhigh", nil),
+            ("claude-fable-5-2", "xhigh", nil),
             ("claude-sonnet-5-5", nil, nil),
             (nil, nil, nil),
             ("opus", "high", RoutingNote(purpose: .debugging, level: .deep, reason: "test")),

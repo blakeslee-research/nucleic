@@ -11,7 +11,7 @@ enum ModelCatalog {
     /// on Codex (`codex app-server`), and the `grok-*` SKUs on the first-class `grok -p` backend.
     static let models: [String] = [
         "claude-opus-5-5",
-        "claude-fable-5-1",
+        "claude-fable-5-2",
         "claude-opus-4-8[1m]",
         "claude-opus-4-8",
         "claude-sonnet-5-5",
@@ -196,7 +196,7 @@ enum ModelCatalog {
     static func displayName(_ sku: String) -> String {
         switch sku {
         case "claude-opus-5-5": return "Opus 5.5"
-        case "claude-fable-5-1": return "Fable 5.1"
+        case "claude-fable-5-2": return "Fable 5.2"
         case "claude-opus-4-8[1m]": return "Opus 4.8"
         case "claude-opus-4-8": return "Opus 4.8"
         case "claude-sonnet-5-5": return "Sonnet 5.5"
@@ -240,7 +240,7 @@ enum ModelCatalog {
 
     /// SKUs dropped from `models` mapped to the SKU that replaced them. Only for a *strict*
     /// successor — one that is better on every axis the old SKU was picked for — since the
-    /// remap is silent: Fable 5.1 supersedes Fable 5 (same lane, same 1M window, same price),
+    /// remap is silent: Fable 5.2 supersedes Fable 5 and 5.1 (same lane, same 1M window, same price),
     /// so an install that had chosen Fable keeps choosing Fable rather than being dropped onto
     /// `fallbackModel` or left pointing at a SKU the picker no longer offers.
     ///
@@ -251,7 +251,8 @@ enum ModelCatalog {
     /// still the closest the new lineup gets, and the alternative (dropping to Opus) crosses
     /// providers.
     static let supersededModels: [String: String] = [
-        "claude-fable-5": "claude-fable-5-1",
+        "claude-fable-5": "claude-fable-5-2",
+        "claude-fable-5-1": "claude-fable-5-2",
         "claude-opus-5": "claude-opus-5-5",
         "claude-sonnet-5": "claude-sonnet-5-5",
         "gpt-5.6-sol": "gpt-6.1-sol",
@@ -274,7 +275,7 @@ enum ModelCatalog {
     ///
     /// The list is deliberately short. A supervisor plans, delegates, and synthesizes — long-horizon
     /// reasoning work — so it is offered only the models that lead that lane rather than the whole
-    /// catalog: Fable 5.1 on the Claude side, and on the GPT side both Astra (which tops the
+    /// catalog: Fable 5.2 on the Claude side, and on the GPT side both Astra (which tops the
     /// Planning and Adversarial-review Max cells) and Sol.
     struct SupervisorChoice: Hashable, Identifiable {
         let model: String
@@ -289,15 +290,15 @@ enum ModelCatalog {
 
     /// The supervisor choices, Claude lane first (matching `models` order).
     static let supervisorChoices: [SupervisorChoice] = [
-        SupervisorChoice(model: "claude-fable-5-1", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "claude-fable-5-1", effort: "max", levelName: "Max"),
+        SupervisorChoice(model: "claude-fable-5-2", effort: "xhigh", levelName: "Deep"),
+        SupervisorChoice(model: "claude-fable-5-2", effort: "max", levelName: "Max"),
         SupervisorChoice(model: "gpt-6-astra", effort: "xhigh", levelName: "Deep"),
         SupervisorChoice(model: "gpt-6-astra", effort: "max", levelName: "Max"),
         SupervisorChoice(model: "gpt-6.1-sol", effort: "xhigh", levelName: "Deep"),
         SupervisorChoice(model: "gpt-6.1-sol", effort: "max", levelName: "Max"),
     ]
 
-    /// Fable 5.1 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
+    /// Fable 5.2 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
     /// always conducted at, so an untouched install behaves as before on the current SKU.
     static let fallbackSupervisorChoice = supervisorChoices[0]
     static let fallbackSupervisorModel = fallbackSupervisorChoice.model
@@ -305,7 +306,7 @@ enum ModelCatalog {
 
     /// The choice matching a stored (model, effort) pair. Falls back to the default for anything
     /// unrecognized — including a model stored before the list was shortened (an install that had
-    /// picked Opus 5.5 as its supervisor lands on Fable 5.1 (Deep) rather than on an empty picker).
+    /// picked Opus 5.5 as its supervisor lands on Fable 5.2 (Deep) rather than on an empty picker).
     static func supervisorChoice(model: String?, effort: String?) -> SupervisorChoice {
         if let exact = supervisorChoices.first(where: { $0.model == model && $0.effort == effort }) {
             return exact
@@ -385,11 +386,11 @@ enum ModelCatalog {
     static func crossProviderAlternative(for sku: String) -> String? {
         switch sku {
         case "claude-opus-5-5": return "gpt-6.1-sol"
-        case "claude-fable-5-1": return "gpt-6-astra"
+        case "claude-fable-5-2": return "gpt-6-astra"
         case "claude-opus-4-8[1m]", "claude-opus-4-8": return "gpt-5.5"
         case "claude-sonnet-5-5", "claude-sonnet-4-6": return "gpt-5.4"
         case "claude-haiku-5-5", "claude-haiku-4-5": return "gpt-6-luna"
-        case "gpt-6-astra": return "claude-fable-5-1"
+        case "gpt-6-astra": return "claude-fable-5-2"
         case "gpt-6.1-sol": return "claude-opus-5-5"
         case "gpt-6-luna": return "claude-haiku-5-5"
         case "gpt-5.5": return "claude-opus-4-8[1m]"
@@ -410,7 +411,7 @@ enum ModelCatalog {
             return AgentContextWindowSettings.oneMillionContextTokens
         }
         if sku.contains("[1m]") { return 1_000_000 }
-        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.1: 1M (max and default)
+        if sku.hasPrefix("claude-fable") { return 1_000_000 }  // Fable 5.2: 1M (max and default)
         if sku.hasPrefix("claude-sonnet-5-5") { return 1_000_000 }  // Sonnet 5.5: 1M
         if sku.hasPrefix("claude-opus-5-5") { return 1_000_000 }  // Opus 5.5: 1M
         if sku.hasPrefix("claude-haiku-5-5") { return 1_000_000 }  // Haiku 5.5: 1M
