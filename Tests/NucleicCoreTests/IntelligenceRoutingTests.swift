@@ -1460,3 +1460,16 @@ enum PurposeFixtures {
         return try JSONDecoder().decode([Fixture].self, from: Data(contentsOf: url))
     }
 }
+
+@Suite("Model succession")
+struct ModelSuccessionTests {
+    @Test func upgradesRetiredStoredModelAndLeavesOthers() {
+        var s = Session(id: .generate(), projectID: .generate(), backend: .claudeCode, title: "t", transcriptPath: "/t")
+        s.model = "claude-fable-5-1"
+        #expect(ModelSuccession.upgradeStoredModel(&s))
+        #expect(s.model == "claude-fable-5-2")
+        #expect(!ModelSuccession.upgradeStoredModel(&s))
+        s.model = nil
+        #expect(!ModelSuccession.upgradeStoredModel(&s))
+    }
+}

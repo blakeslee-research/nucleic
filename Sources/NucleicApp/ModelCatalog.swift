@@ -250,22 +250,15 @@ enum ModelCatalog {
     /// stored Terra lands on Sol rather than on `fallbackModel`, which changes cost tier. That is
     /// still the closest the new lineup gets, and the alternative (dropping to Opus) crosses
     /// providers.
-    static let supersededModels: [String: String] = [
-        "claude-fable-5": "claude-fable-5-2",
-        "claude-fable-5-1": "claude-fable-5-2",
-        "claude-opus-5": "claude-opus-5-5",
-        "claude-sonnet-5": "claude-sonnet-5-5",
-        "gpt-5.6-sol": "gpt-6.1-sol",
-        "gpt-6-sol": "gpt-6.1-sol",
-        "gpt-5.6-luna": "gpt-6-luna",
-        "gpt-5.6-terra": "gpt-6.1-sol",
-        "grok-4.5": "grok-4.7",
-    ]
+    ///
+    /// Declared in `NucleicCore.ModelSuccession` so the session loader, which upgrades persisted
+    /// chats (Orchestra supervisors included), reads the same table.
+    static let supersededModels = ModelSuccession.successors
 
     /// `sku` with a superseded SKU replaced by its successor; anything else is returned as-is.
     /// Applied when *reading* the stored defaults rather than by rewriting UserDefaults, so the
     /// remap is idempotent and a downgrade to an older build still finds its own value intact.
-    static func currentModel(_ sku: String) -> String { supersededModels[sku] ?? sku }
+    static func currentModel(_ sku: String) -> String { ModelSuccession.current(sku) }
 
     // MARK: - Orchestra supervisor & worker selection
 
