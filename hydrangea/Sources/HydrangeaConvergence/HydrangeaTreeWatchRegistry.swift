@@ -1,6 +1,10 @@
 import Foundation
 import HydrangeaProtocol
 
+#if canImport(os)
+import os
+#endif
+
 /// The process's one view of every tree it watches (hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md
 /// §12). Convergence capture, served lanes and the app all subscribe here instead of each opening
 /// its own platform stream, which is what saturated a 12-core Mac with 53 FSEvents threads in
@@ -42,6 +46,13 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
         /// `burstReportInterval`.
         public var reportInterval: TimeInterval = 60
         public var burstReportInterval: TimeInterval = 5
+        /// Platform events within one storm (no gap of `stormQuiet`) before it is reported, once,
+        /// when it ends: `treewatch: storm <n> events in <s> s, coalesced to <m> roots`.
+        public var stormThreshold = 2000
+        public var stormQuiet: TimeInterval = 2
+        /// The coalescing window while a storm is on, so a build's churn reaches subscribers as
+        /// a few batches rather than one every `window`.
+        public var stormWindow: TimeInterval = 0.25
 
         public init() {}
     }
@@ -90,6 +101,7 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     private let scheduler: Scheduler
     private let report: (@Sendable (Diagnostics) -> Void)?
     private let now: @Sendable () -> UInt64
+    private let stormLog: @Sendable (String) -> Void
 
     // On `queue` only.
     private var subscribers: [UInt64: Subscriber] = [:]
@@ -101,6 +113,13 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     private var counters = Diagnostics()
     private var lastReportAt: UInt64?
     private var lastReported: Diagnostics?
+    /// The storm in progress: events seen, when it began and last grew, and the roots they
+    /// collapse to (an excluded directory's path, else the event's parent directory).
+    private var stormEvents = 0
+    private var stormFirstAt: UInt64 = 0
+    private var stormLastAt: UInt64 = 0
+    private var stormRoots = Set<String>()
+    private var stormCheckArmed = false
 
     private let lock = NSLock()
     private var nextSubscriberID: UInt64 = 0
@@ -124,7 +143,8 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
         backend: any HydrangeaTreeWatchBackend, configuration: Configuration,
         queue: DispatchQueue, scheduler: @escaping Scheduler,
         report: (@Sendable (Diagnostics) -> Void)? = nil,
-        now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+        now: @escaping @Sendable () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        stormLog: @escaping @Sendable (String) -> Void = HydrangeaTreeWatchRegistry.logStorm
     ) {
         self.backend = backend
         self.configuration = configuration
@@ -132,6 +152,7 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
         self.scheduler = scheduler
         self.report = report
         self.now = now
+        self.stormLog = stormLog
     }
 
     /// The latest diagnostics; readable from any thread without waiting on the queue.
@@ -261,6 +282,7 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     private func route(_ events: [HydrangeaTreeWatchEvent], from stream: Stream) {
         let started = now()
         counters.events += events.count
+        noteStorm(events: events.count, at: started)
         let cap = configuration.maxBufferedPaths
         for event in events {
             if event.isRescan {
@@ -269,18 +291,124 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
             }
             let path = event.path
             guard !path.isEmpty, !HydrangeaTreeWatchPath.isGitInternal(path) else { continue }
+            // Build and package output (`.build`, `node_modules`, ...) is dropped here, before
+            // any subscriber buffers it: one scan of the path, and a scan per route only when a
+            // component matched (the match may lie in the subscriber's own root).
+            let excludedEnd = Self.excludedDirectoryEnd(in: path)
+            if let excludedEnd, stormRoots.count < Self.maxStormRoots {
+                stormRoots.insert(String(Substring(path.utf8.prefix(excludedEnd))))
+            }
             for route in stream.routes {
                 guard let relative = HydrangeaTreeWatchPath.strip(route.prefix, from: path) else {
                     continue
+                }
+                if excludedEnd != nil, Self.excludedDirectoryEnd(in: relative) != nil { continue }
+                if excludedEnd == nil, stormRoots.count < Self.maxStormRoots {
+                    stormRoots.insert(Self.parentDirectory(of: relative))
                 }
                 route.subscriber.buffer(relative, event.hint, cap: cap)
             }
         }
         if !flushArmed, stream.routes.contains(where: { $0.subscriber.hasPending }) {
             flushArmed = true
-            scheduler(configuration.window) { [weak self] in self?.flush() }
+            let storming = stormEvents >= configuration.stormThreshold
+            let delay = storming ? max(configuration.window, configuration.stormWindow) : configuration.window
+            scheduler(delay) { [weak self] in self?.flush() }
         }
         settle(since: started)
+    }
+
+    // MARK: - Storms and excluded directories
+
+    /// Roots one storm remembers at most (the count it reports stops growing there).
+    static let maxStormRoots = 4096
+
+    /// Counts `events` into the storm in progress and, once it reaches `stormThreshold` (not
+    /// before: ordinary activity schedules nothing), arms the check that ends it.
+    private func noteStorm(events: Int, at: UInt64) {
+        // A gap of `stormQuiet` since the last event starts a new storm (the check that would end
+        // the old one is only armed once it reached the threshold).
+        if stormEvents > 0, !stormCheckArmed,
+            Double(at &- stormLastAt) / 1_000_000_000 >= configuration.stormQuiet
+        {
+            stormEvents = 0
+            stormRoots.removeAll(keepingCapacity: true)
+        }
+        if stormEvents == 0 { stormFirstAt = at }
+        stormEvents += events
+        stormLastAt = at
+        guard !stormCheckArmed, stormEvents >= configuration.stormThreshold else { return }
+        stormCheckArmed = true
+        scheduler(configuration.stormQuiet) { [weak self] in self?.endStormIfQuiet() }
+    }
+
+    /// Ends the storm once `stormQuiet` passed without an event, logging it once if it reached
+    /// `stormThreshold`; otherwise checks again when the quiet would be up.
+    func endStormIfQuiet() {
+        stormCheckArmed = false
+        guard stormEvents > 0 else { return }
+        let idle = Double(now() &- stormLastAt) / 1_000_000_000
+        if idle < configuration.stormQuiet {
+            stormCheckArmed = true
+            scheduler(configuration.stormQuiet - idle) { [weak self] in self?.endStormIfQuiet() }
+            return
+        }
+        if stormEvents >= configuration.stormThreshold {
+            let seconds = Double(stormLastAt &- stormFirstAt) / 1_000_000_000
+            stormLog(
+                "treewatch: storm \(stormEvents) events in \(String(format: "%.1f", seconds)) s, "
+                    + "coalesced to \(stormRoots.count) roots")
+        }
+        stormEvents = 0
+        stormRoots.removeAll(keepingCapacity: false)
+    }
+
+    static func logStorm(_ line: String) {
+        #if canImport(os)
+        Logger(subsystem: "com.nucleic", category: "tree-watch").notice("\(line, privacy: .public)")
+        #else
+        print(line)
+        #endif
+    }
+
+    private static func parentDirectory(of path: String) -> String {
+        guard let slash = path.utf8.lastIndex(of: UInt8(ascii: "/")) else { return "" }
+        return String(Substring(path.utf8[..<slash]))
+    }
+
+    private static let excludedNames: [[UInt8]] = [
+        ".git", ".build", "node_modules", ".swiftpm", "DerivedData",
+    ].map { Array($0.utf8) }
+
+    /// The byte offset where the first `/`-separated component of `path` that is a build or VCS
+    /// directory name (`.git`, `.build`, `node_modules`, `.swiftpm`, `DerivedData`) ends; nil
+    /// when no component is one. One pass over the bytes, no allocation.
+    static func excludedDirectoryEnd(in path: String) -> Int? {
+        path.utf8.withContiguousStorageIfAvailable { scanExcluded($0) }
+            ?? scanExcluded(Array(path.utf8))
+    }
+
+    private static func scanExcluded<C: RandomAccessCollection>(_ bytes: C) -> Int?
+    where C.Element == UInt8, C.Index == Int {
+        var start = bytes.startIndex
+        let end = bytes.endIndex
+        while start <= end {
+            var stop = start
+            while stop < end, bytes[stop] != UInt8(ascii: "/") { stop += 1 }
+            let length = stop - start
+            if length >= 4 {
+                for name in excludedNames where name.count == length {
+                    var same = true
+                    for offset in 0..<length where bytes[start + offset] != name[offset] {
+                        same = false
+                        break
+                    }
+                    if same { return stop }
+                }
+            }
+            start = stop + 1
+        }
+        return nil
     }
 
     /// Turns every subscriber's pending set into one batch: each path stat'ed once (only for a

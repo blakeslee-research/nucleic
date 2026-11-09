@@ -542,29 +542,32 @@ Deferred, not requested: binding the recipient device and grant revision into th
 
 ## 7. Waves
 
-Stage 1 waves are portable unless marked Darwin; Stage 2 waves follow D2.
+Stage 1 waves are portable unless marked Darwin; Stage 2 waves follow D2. The waves are interleaved with existing platform
+items, not run after them (owner, 2026-11-09): the last column names the item each wave rides with, as in the platform plan's
+Track T Placement paragraph. Stage 2 overlaps the Hydrangea Platform Conversion: T10-T14 run in its owner-step tail and T15
+follows it.
 
-| Wave | Size | Days | Scope |
-|---|---|---|---|
-| T0 Same-Mac groundwork | S | 3 | Store-root claim in both node hosts, with the `host-id` check (1). `hydrangead install --user` LaunchAgent, short runtime path and `sun_path` check, strict port default, Bonjour instance name, first Darwin run of both plists (1.5). `GitSpawnGate` knob (0.25). `--check` mode and coexistence lines (0.25) |
-| T1 Multi-client control socket | M | 5 | Declared client names, `clientVersion`, Darwin audit-token Team-ID check, Linux exe telemetry (1). Client registry, pending state, operator verbs and CLI (1.5). Per-client ownership of sessions and leases, approval routing, long-poll caps and fair wake-up (1.5). Corpus and caps tests (1) |
-| T2 Grants and guest trust (wire) | M | 7 | `headless`, `trust`, `GuestGrant` with signing and verification, `DeviceGrant` (1.5). Roster merge guest rules, per-recipient roster filtering, `canHoldGuests` floor, the extended forged-identity check (2). `requestedGrants` and `Welcome.grant` in the node pairing path, revocation and revision rules (1.5). `protocol-abi` round-trip tests, `guest-grant/v1` corpus, fake-mesh tests (2) |
-| T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) |
-| T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors |
-| T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) |
-| T6 Credentials to headless devices | M | 5 | Recipient filter by grant kinds on Macs, consent UI, guest sender refusal (1.5). Access-only codecs for the rotating kinds and the Mac's re-seal before expiry (1.5). The `vault-entry/*` grant pattern intersected with the vault's per-entry `delivery` and `canHoldVaultEntries`, `credentialStatus`, `credentialRead` behind `credentials.read`, audit (1). Tests (1) |
-| T7 Runner on `hydrangead` (shared with D2) | L | 10 | `HydrangeadProjects` with clones and worktrees on `HydrangeaCore` (3). Runner delegate: `runDispatchedChat` into the session controller, `materializeProject`, card with `isolation`, no rebalance (3). Per-dispatch keys and Git bundles to runner guests with consent (2). Tests incl. a Linux two-node dispatch e2e (2) |
-| T8 Non-Swift clients | S | 3 | CDDL and its corpus check (1). `json.sock` (0.75). Python and TypeScript reference clients with examples (1.25) |
-| T9 Stage 1 acceptance | S | 3 | Drills A, B, C and D (§8), Linux suite serially in a scratch container, Darwin `make test` |
-| **Stage 1** | | **52** | |
-| T10 Control v2 and delegate bridge | M | 8 | Bidirectional envelope, primary-client role, delegate calls with deadlines and fail-closed defaults, v2 corpus |
-| T11 Node host switch in the app (Darwin) | L | 10 | `nodeHost` flag, a remote node facade covering what `AppStore` calls, `meshSnapshot` and `meshDelta`, health check, fallback to in-process |
-| T12 Lock table and ledger in the daemon | M | 7 | `HydrangeaLockClient`, the ~35 app call sites made async where they are not, re-assert on reconnect under the authority generation, latency budget and soak |
-| T13 Mirror store, durability, custody and lanes across the boundary | M | 8 | Daemon-owned `TranscriptMirrorStore` with batched appends, durability source in the daemon, key custody single-process, convergence host delegate over the bridge |
-| T14 Identity and lifecycle (Darwin) | M | 6 | Team-ID-signed bundled helper and Keychain read feasibility (first), `SMAppService` registration, store-claim handover, version-skew drain and restart, crash recovery |
-| T15 Stage 2 acceptance and soak | M | 5 | Drills E and F, fold budget, one canary soak with `daemon` on both Macs |
-| **Stage 2** | | **44** | |
-| **Total** | | **96** | |
+| Wave | Size | Days | Scope | Rides with (2026-11-09) |
+|---|---|---|---|---|
+| T0 Same-Mac groundwork | S | 3 | Store-root claim in both node hosts, with the `host-id` check (1). `hydrangead install --user` LaunchAgent, short runtime path and `sun_path` check, strict port default, Bonjour instance name, first Darwin run of both plists (1.5). `GitSpawnGate` knob (0.25). `--check` mode and coexistence lines (0.25) | Now, beside the B9 W4 two-Mac drill and the 1036 soak; the first Darwin launchd run is D2's launchd item, counted once |
+| T1 Multi-client control socket | M | 5 | Declared client names, `clientVersion`, Darwin audit-token Team-ID check, Linux exe telemetry (1). Client registry, pending state, operator verbs and CLI (1.5). Per-client ownership of sessions and leases, approval routing, long-poll caps and fair wake-up (1.5). Corpus and caps tests (1) | D1's open items, beside moving the runner control plane to the v1 verbs |
+| T2 Grants and guest trust (wire) | M | 7 | `headless`, `trust`, `GuestGrant` with signing and verification, `DeviceGrant` (1.5). Roster merge guest rules, per-recipient roster filtering, `canHoldGuests` floor, the extended forged-identity check (2). `requestedGrants` and `Welcome.grant` in the node pairing path, revocation and revision rules (1.5). `protocol-abi` round-trip tests, `guest-grant/v1` corpus, fake-mesh tests (2) | Before D2's runner image switch, which sets `node.kind = cloud` on the runner boxes |
+| T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) | Lands before D2 closes (Stage 2 reuses T1-T3); guest rules follow the S1, S2 and S3 app waves |
+| T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors | Track S S2 and S3 follow-ups (the values map and project settings it serves) |
+| T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) | D2, as T7's prerequisite |
+| T6 Credentials to headless devices | M | 5 | Recipient filter by grant kinds on Macs, consent UI, guest sender refusal (1.5). Access-only codecs for the rotating kinds and the Mac's re-seal before expiry (1.5). The `vault-entry/*` grant pattern intersected with the vault's per-entry `delivery` and `canHoldVaultEntries`, `credentialStatus`, `credentialRead` behind `credentials.read`, audit (1). Tests (1) | S1's `mcp-secret-bundle` kind and platform open question 8; vault part after V2 |
+| T7 Runner on `hydrangead` (shared with D2) | L | 10 | `HydrangeadProjects` with clones and worktrees on `HydrangeaCore` (3). Runner delegate: `runDispatchedChat` into the session controller, `materializeProject`, card with `isolation`, no rebalance (3). Per-dispatch keys and Git bundles to runner guests with consent (2). Tests incl. a Linux two-node dispatch e2e (2) | Is D2's runner switch, counted once |
+| T8 Non-Swift clients | S | 3 | CDDL and its corpus check (1). `json.sock` (0.75). Python and TypeScript reference clients with examples (1.25) | Any time after T1, beside T2 and T3 |
+| T9 Stage 1 acceptance | S | 3 | Drills A, B, C and D (§8), Linux suite serially in a scratch container, Darwin `make test` | D2's acceptance (M4) |
+| **Stage 1** | | **52** | | |
+| T10 Control v2 and delegate bridge | M | 8 | Bidirectional envelope, primary-client role, delegate calls with deadlines and fail-closed defaults, v2 corpus | The conversion's owner-step tail, after D2 and T1-T3 |
+| T11 Node host switch in the app (Darwin) | L | 10 | `nodeHost` flag, a remote node facade covering what `AppStore` calls, `meshSnapshot` and `meshDelta`, health check, fallback to in-process | The conversion's owner-step tail, with `nodeHost` left at `inProcess` |
+| T12 Lock table and ledger in the daemon | M | 7 | `HydrangeaLockClient`, the ~35 app call sites made async where they are not, re-assert on reconnect under the authority generation, latency budget and soak | The conversion's owner-step tail |
+| T13 Mirror store, durability, custody and lanes across the boundary | M | 8 | Daemon-owned `TranscriptMirrorStore` with batched appends, durability source in the daemon, key custody single-process, convergence host delegate over the bridge | The conversion's owner-step tail |
+| T14 Identity and lifecycle (Darwin) | M | 6 | Team-ID-signed bundled helper and Keychain read feasibility (first), `SMAppService` registration, store-claim handover, version-skew drain and restart, crash recovery | The conversion's owner-step tail |
+| T15 Stage 2 acceptance and soak | M | 5 | Drills E and F, fold budget, one canary soak with `daemon` on both Macs | After the conversion, judged against the converted build |
+| **Stage 2** | | **44** | | |
+| **Total** | | **96** | | |
 
 Size labels are the nearest tracker bucket (S=2, M=5, L=10, KG obs 5047); days allow for the review rounds recent waves took.
 

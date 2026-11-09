@@ -1,3 +1,4 @@
+import HydrangeaCore
 import HydrangeaMesh
 import HydrangeaNode
 import XCTest
@@ -162,5 +163,110 @@ private extension HydrangeaQueueDiagnostics {
         var copy = self
         copy.transportBufferedBytes = bytes
         return copy
+    }
+}
+
+/// 1036 launch soak: the growing `laneResets=[…]` list pushed `strictHeadsMemoMissBy`,
+/// `footprintSplit`, `highWater` and `fdBreakdown` past the unified log's limit. It is capped, last,
+/// and moves to a second line when the line would be long.
+final class ProcessFootprintLaneResetsTests: XCTestCase {
+    private func resets(_ count: Int) -> [HydrangeaLaneResetSnapshot] {
+        (0..<count).map {
+            HydrangeaLaneResetSnapshot(
+                lane: "session:0000000\($0)", peer: "291d146de2c6b424", serving: true,
+                resetsSent: 10 + $0)
+        }
+    }
+
+    private func diagnostics(laneResets: [HydrangeaLaneResetSnapshot]) -> HydrangeaQueueDiagnostics {
+        HydrangeaQueueDiagnostics.make(
+            outboxes: [], connections: [],
+            strictHeadsMemo: HydrangeaStrictHeadsMemoStats(missBy: ["noEntry": 3]),
+            laneResets: laneResets)
+    }
+
+    private func sample(breakdown: String? = nil) -> ProcessFootprintSample {
+        ProcessFootprintSample(
+            footprintBytes: 2_000, residentBytes: 3_000, threadCount: 40, openDescriptors: 700,
+            physFootprintBytes: 2_000, internalBytes: 1_500, externalBytes: 300,
+            reusableBytes: 70, compressedBytes: 90, descriptorBreakdown: breakdown)
+    }
+
+    func testLaneResetsIsTheLastFieldAndEveryDiagnosticFieldComesBeforeIt() {
+        let lines = ProcessFootprintLineFormat.renderLines(
+            sample: sample(breakdown: "file=300 socket=200"),
+            queues: diagnostics(laneResets: resets(3)), highWater: ProcessFootprintHighWater())
+        let text = lines.joined(separator: "\n")
+        func index(_ needle: String) -> Int? {
+            text.range(of: needle).map { text.distance(from: text.startIndex, to: $0.lowerBound) }
+        }
+        let missBy = index("strictHeadsMemoMissBy=[noEntry=3]")
+        let split = index("footprintSplit ")
+        let marks = index("| highWater ")
+        let fds = index("| fdBreakdown file=300 socket=200")
+        let lanes = index("laneResets=[")
+        XCTAssertNotNil(missBy, text)
+        XCTAssertNotNil(lanes, text)
+        XCTAssertLessThan(missBy!, split!, text)
+        XCTAssertLessThan(split!, marks!, text)
+        XCTAssertLessThan(marks!, fds!, text)
+        XCTAssertLessThan(fds!, lanes!, text)
+        // The field names are the ones the soak greps for.
+        XCTAssertTrue(text.contains("laneResets=[session:00000002>291d146d sent=12,"), text)
+    }
+
+    func testLaneResetsKeepsTheHeaviestFourAndCountsTheRest() {
+        // `make` keeps five; the reporter shows the first four and says one more.
+        let queues = diagnostics(laneResets: resets(9))
+        XCTAssertEqual(queues.laneResets.count, 5)
+        let lines = ProcessFootprintLineFormat.renderLines(
+            sample: sample(), queues: queues, highWater: ProcessFootprintHighWater())
+        let text = lines.joined(separator: "\n")
+        XCTAssertTrue(text.contains("session:00000008>"), text)
+        XCTAssertTrue(text.contains("session:00000005>"), text)
+        XCTAssertFalse(text.contains("session:00000004>"), text)
+        XCTAssertTrue(text.contains(",+1 more]"), text)
+    }
+
+    func testAShortLineKeepsLaneResetsInline() {
+        let lines = ProcessFootprintLineFormat.renderLines(
+            sample: ProcessFootprintSample(footprintBytes: 1, residentBytes: 1),
+            queues: HydrangeaQueueDiagnostics.make(
+                outboxes: [], connections: [], laneResets: resets(1)),
+            highWater: ProcessFootprintHighWater())
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertLessThanOrEqual(lines[0].count, ProcessFootprintLineFormat.lineLimit)
+        XCTAssertTrue(lines[0].hasSuffix("laneResets=[session:00000000>291d146d sent=10]"), lines[0])
+    }
+
+    func testALongLineMovesLaneResetsToASecondLine() {
+        let long = String(repeating: "socket=1 ", count: 80)
+        let lines = ProcessFootprintLineFormat.renderLines(
+            sample: sample(breakdown: long), queues: diagnostics(laneResets: resets(5)),
+            highWater: ProcessFootprintHighWater())
+        XCTAssertEqual(lines.count, 2, lines.joined(separator: "\n"))
+        XCTAssertFalse(lines[0].contains("laneResets"), lines[0])
+        XCTAssertTrue(lines[0].contains("| fdBreakdown socket=1 "), lines[0])
+        XCTAssertTrue(
+            lines[1].hasPrefix("process footprint lanes: laneResets=[session:00000004>"), lines[1])
+        XCTAssertTrue(lines[1].hasSuffix(",+1 more]"), lines[1])
+    }
+
+    func testTheReporterEmitsTheSecondLineAndReturnsTheMinuteLine() {
+        let collected = Lines()
+        let long = String(repeating: "socket=1 ", count: 80)
+        let reporter = ProcessFootprintReporter(
+            sampler: ScriptedSampler([sample(breakdown: long)]), emit: { collected.append($0) })
+        let line = reporter.report(queues: diagnostics(laneResets: resets(5)))
+        XCTAssertEqual(collected.all.count, 2)
+        XCTAssertEqual(collected.all.first, line)
+        XCTAssertTrue(collected.all[1].hasPrefix("process footprint lanes: "), collected.all[1])
+    }
+
+    func testASummaryWithoutLaneResetsComesBackUntouched() {
+        let summary = "outboxes=0 queuedBytes=0 topLanes=[none]"
+        let split = ProcessFootprintLineFormat.splitLaneResets(summary)
+        XCTAssertEqual(split.rest, summary)
+        XCTAssertNil(split.laneResets)
     }
 }

@@ -179,12 +179,13 @@ extension HydrangeaNode {
             // `client.presenceSeedRead` is the SQL inside the store's read closure;
             // `client.presenceSeedWait` is the rest of the time from the spawn to the read's
             // return (queueing for the cooperative pool and the store's executor). Both are
-            // taken before the hop onto the node, so the node actor's own queue is in neither.
+            // taken, and the landing instant stamped, before the hop onto the node, so the node
+            // actor's own queue is in neither; `applyPresenceSeed` measures it as
+            // `client.presenceSeedHop`.
             let read = await castPort.runnerPresenceSnapshotTimed()
             let elapsed = HydrangeaNodeStartLaps.milliseconds(from: spawned, to: ContinuousClock().now)
             let sql = min(read.sqlMilliseconds ?? elapsed, elapsed)
-            laps?.record("client.presenceSeedRead", milliseconds: sql)
-            laps?.record("client.presenceSeedWait", milliseconds: elapsed - sql)
+            laps?.presenceSeedReturned(readMilliseconds: sql, waitMilliseconds: elapsed - sql)
             if let self {
                 await self.applyPresenceSeed(read.presence, generationID: generationID, laps: laps)
             } else {
@@ -662,6 +663,8 @@ extension HydrangeaNode {
         generationID: UInt64,
         laps: HydrangeaNodeStartLaps?
     ) {
+        // First thing on the node actor: the time since the read returned off it is the hop.
+        laps?.presenceSeedEnteredNode()
         defer { laps?.presenceSeedLanded() }
         // A newer generation's seed owns the marker; this one is superseded and just drops.
         guard presenceSeedGenerationID == generationID else {

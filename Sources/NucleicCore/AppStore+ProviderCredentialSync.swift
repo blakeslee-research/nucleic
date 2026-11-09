@@ -201,6 +201,14 @@ public struct ManagedGitPeerStatus: Sendable, Equatable, Identifiable {
             + "lastSeal=\(lastSealAt.map(Self.iso) ?? "never")"
     }
 
+    /// What decides whether `logLine` is written again: the logged fields without the `lastSeal`
+    /// timestamp (it moves on every seal, so it would re-log each sweep), plus the latest seal
+    /// outcome, which is a real change when it flips.
+    var logStateKey: String {
+        "active=\(advertisesBundle) rev=\(bundleUpdatedAt.map(Self.iso) ?? "none") "
+            + "sealingKey=\(sealingKeyKnown) seal=\(String(describing: lastSealResult))"
+    }
+
     static func iso(_ date: Date) -> String { date.formatted(.iso8601) }
 }
 
@@ -210,14 +218,14 @@ public struct ManagedGitDiagnostics: Sendable, Equatable {
     public var peers: [ManagedGitPeerStatus]
 }
 
-/// Per-peer seal history and the last logged line, process-wide (an extension cannot add stored
+/// Per-peer seal history and the last logged state, process-wide (an extension cannot add stored
 /// properties to `AppStore`) and keyed by device ID.
 final class ManagedGitDiagnosticsLedger: @unchecked Sendable {
     static let shared = ManagedGitDiagnosticsLedger()
 
     private let lock = NSLock()
     private var seals: [String: (at: Date?, result: ManagedGitSealResult)] = [:]
-    private var loggedLines: [String: String] = [:]
+    private var loggedStates: [String: String] = [:]
 
     func record(_ result: ManagedGitSealResult, for deviceID: String, at now: Date) {
         lock.lock()
@@ -238,15 +246,15 @@ final class ManagedGitDiagnosticsLedger: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         seals = seals.filter { deviceIDs.contains($0.key) }
-        loggedLines = loggedLines.filter { deviceIDs.contains($0.key) }
+        loggedStates = loggedStates.filter { deviceIDs.contains($0.key) }
     }
 
-    /// Whether `line` differs from the one last logged for `deviceID`; remembers it if so.
-    func claimIfChanged(_ line: String, for deviceID: String) -> Bool {
+    /// Whether `stateKey` differs from the one last logged for `deviceID`; remembers it if so.
+    func claimIfChanged(stateKey: String, for deviceID: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard loggedLines[deviceID] != line else { return false }
-        loggedLines[deviceID] = line
+        guard loggedStates[deviceID] != stateKey else { return false }
+        loggedStates[deviceID] = stateKey
         return true
     }
 }
@@ -290,11 +298,11 @@ extension AppStore {
         return ManagedGitDiagnostics(local: local, peers: managedGitPeerStatuses())
     }
 
-    /// Log a peer's `managed-git:` line once per change (each sweep, but only when it differs from
-    /// what was last logged for that peer).
+    /// Log a peer's `managed-git:` line when its state changes (checked each sweep; the line is
+    /// written only when `logStateKey` differs from what was last logged for that peer).
     func logManagedGitPeerChanges() {
         for peer in managedGitPeerStatuses()
-        where ManagedGitDiagnosticsLedger.shared.claimIfChanged(peer.logLine, for: peer.deviceID) {
+        where ManagedGitDiagnosticsLedger.shared.claimIfChanged(stateKey: peer.logStateKey, for: peer.deviceID) {
             managedGitSyncLog.notice("\(peer.logLine, privacy: .public)")
         }
     }

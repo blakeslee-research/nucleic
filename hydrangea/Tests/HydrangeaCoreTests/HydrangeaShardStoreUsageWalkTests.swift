@@ -23,6 +23,14 @@ struct HydrangeaShardStoreUsageWalkTests {
         HydrangeaShardStore(root: root, keyProvider: { _ in nil })
     }
 
+    /// A scheduled pass of `store` never waits for the process-wide launch window: suites running
+    /// in parallel keep `HydrangeaActiveTasks.shared` busy (`gc project=`, `durability-pass` in
+    /// the young test process), and a pass held there keeps its `usage-walk` task registered for
+    /// up to the 300 s quiet cap. For tests of the scheduling, not of the gate.
+    private func pinQuiet(_ store: HydrangeaShardStore) async {
+        await store.setUsageVerificationQuietGate { true }
+    }
+
     private func write(_ size: Int, to relative: String, in projectDir: URL) throws {
         let url = projectDir.appendingPathComponent(relative)
         try FileManager.default.createDirectory(
@@ -191,6 +199,9 @@ struct HydrangeaShardStoreUsageWalkTests {
 
     /// The footprint reader runs inside the walk, so it sees the registry as the walk leaves it.
     @Test func theWalkRegistersAsAnActiveTaskForItsDurationOnly() async throws {
+        // A project of its own: the registry is process-wide, and the suite's other tests walk
+        // the shared `project` in parallel, under the very task name asserted gone below.
+        let project = UUID()
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
@@ -210,6 +221,8 @@ struct HydrangeaShardStoreUsageWalkTests {
     }
 
     @Test func aFailedWalkStillClearsItsActiveTask() async throws {
+        // A project of its own, as above: the suite walks the shared `project` in parallel.
+        let project = UUID()
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
@@ -506,6 +519,7 @@ struct HydrangeaShardStoreUsageWalkTests {
 
         let store = makeStore(root: root)
         await store.setUsageVerificationDelay(.milliseconds(300))
+        await pinQuiet(store)
         let landed = Counter()
         await store.setUsageVerificationHandler { landed.bump() }
         _ = try await store.strictTotalUsage()
@@ -771,6 +785,7 @@ struct HydrangeaShardStoreUsageWalkTests {
         let store = makeStore(root: root)
         await store.setUsageVerificationDelay(.milliseconds(10))
         await store.setUsageVerificationBackoffBase(.seconds(3600))
+        await pinQuiet(store)
         let landed = Counter()
         await store.setUsageVerificationHandler { landed.bump() }
 
@@ -837,6 +852,7 @@ struct HydrangeaShardStoreUsageWalkTests {
         let store = makeStore(root: root)
         await store.setUsageVerificationDelay(.milliseconds(10))
         await store.setUsageVerificationBackoffBase(.seconds(3600))
+        await pinQuiet(store)
         let landed = Counter()
         await store.setUsageVerificationHandler { landed.bump() }
         #expect(try await store.strictTotalUsage().bytesTotal == restoredTotal)
@@ -1156,7 +1172,7 @@ struct HydrangeaShardStoreUsageWalkTests {
     @Test func aScheduledPassWalksAfterTheQuietCapEvenIfTheWindowNeverGoesQuiet() async throws {
         let (root, _) = try await persistedProject()
         defer { try? FileManager.default.removeItem(at: root) }
-        #expect(HydrangeaShardStore.defaultUsageVerificationQuietCap == .seconds(120))
+        #expect(HydrangeaShardStore.defaultUsageVerificationQuietCap == .seconds(300))
         let store = await gatedStore(root: root, gate: QuietGate())
         await store.setUsageVerificationQuietCap(.milliseconds(200))
         let landed = Counter()
@@ -1226,11 +1242,15 @@ struct HydrangeaShardStoreUsageWalkTests {
             tasks.end(busy)
             #expect(tasks.isLaunchWindowQuiet)
         }
-        // The periodic producer turn comes due every ~10 s: gating on it paused the host's walk
-        // for most of its cap (canary 1033). What is heavy inside it registers under its own name.
+        // The launch is young (the registry was just created): the producer turn holds the window
+        // (1036, the host's walk started inside the first pass). Past the 5-minute mark it does
+        // not — it comes due every ~10 s and gated the walk for most of its cap (canary 1033);
+        // the clock-injected test covers the mark itself.
         let pass = tasks.begin("durability-pass")
-        #expect(tasks.isLaunchWindowQuiet, "the periodic durability-pass held the window busy")
+        #expect(tasks.isWithinLaunchPassWindow)
+        #expect(!tasks.isLaunchWindowQuiet, "a durability-pass in the young launch did not hold the window")
         tasks.end(pass)
+        #expect(tasks.isLaunchWindowQuiet)
         tasks.end(walk)
         tasks.end(hydration)
         #expect(!tasks.hasActive(prefixes: ["durability-pass"]))
@@ -1256,12 +1276,15 @@ struct HydrangeaShardStoreUsageWalkTests {
     }
 
     /// Canary 1033, host: the walk of the nucleic project took 61 s with a 540 MB footprint delta
-    /// because it paused for every 10 s `durability-pass`. One that comes due mid-walk no longer
-    /// pauses it.
+    /// because it paused for every 10 s `durability-pass`. One that comes due mid-walk, once the
+    /// launch is past its first five minutes, no longer pauses it.
     @Test func aDurabilityPassRegisteredMidWalkDoesNotPauseTheScheduledWalk() async throws {
         let (root, _) = try await persistedProject()
         defer { try? FileManager.default.removeItem(at: root) }
-        let tasks = HydrangeaActiveTasks()
+        let launch = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = Box<Date>(launch)
+        let tasks = HydrangeaActiveTasks(clock: { now.value })
+        now.value = launch.addingTimeInterval(HydrangeaActiveTasks.launchPassWindow + 1)
         let store = await storeGated(by: tasks, root: root)
         let listed = Counter()
         let pass = Box<HydrangeaActiveTasks.Token?>(nil)
@@ -1280,6 +1303,47 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(await store.usageMeasurementCount == 1)
         #expect(tasks.hasActive(prefixes: ["durability-pass"]), "the pass was meant to span the walk")
         if let token = pass.value { tasks.end(token) }
+    }
+
+    /// 1036, host: the walk started at T+27 s inside the first durability pass and took 68.7 s. A
+    /// pass holds the window for the first five minutes after launch, not after; and a pass that
+    /// holds it all the while still lets the scheduled walk run once the quiet cap is spent.
+    @Test func aDurabilityPassHoldsTheLaunchWindowOnlyForTheFirstFiveMinutes() async throws {
+        let launch = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = Box<Date>(launch)
+        let tasks = HydrangeaActiveTasks(clock: { now.value })
+        let pass = tasks.begin("durability-pass")
+        for offset in [0.0, 27, 299] {
+            now.value = launch.addingTimeInterval(offset)
+            #expect(!tasks.isLaunchWindowQuiet, "the pass did not hold the window at T+\(offset) s")
+            #expect(tasks.launchWindowBusySummary == "durability-pass")
+        }
+        for offset in [300.0, 301, 3600] {
+            now.value = launch.addingTimeInterval(offset)
+            #expect(tasks.isLaunchWindowQuiet, "the pass held the window at T+\(offset) s")
+            #expect(tasks.launchWindowBusySummary == "none")
+        }
+        // Heavy work inside the pass is held at any age.
+        let gc = tasks.begin("durability-gc")
+        #expect(!tasks.isLaunchWindowQuiet)
+        #expect(tasks.launchWindowBusySummary == "durability-gc")
+        tasks.end(gc)
+        tasks.end(pass)
+
+        // A young launch with a pass that never ends: the walk waits out the cap, then runs.
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        now.value = launch
+        let young = HydrangeaActiveTasks(clock: { now.value })
+        let endless = young.begin("durability-pass")
+        let store = await storeGated(by: young, root: root)
+        await store.setUsageVerificationQuietCap(.milliseconds(200))
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+        for _ in 0..<200 where landed.count == 0 { try await Task.sleep(for: .milliseconds(50)) }
+        #expect(landed.count == 1, "a launch pass that never ended kept the account unverified")
+        young.end(endless)
     }
 
     /// The rest of the launch window still pauses the walk, and still lets it go on its end.

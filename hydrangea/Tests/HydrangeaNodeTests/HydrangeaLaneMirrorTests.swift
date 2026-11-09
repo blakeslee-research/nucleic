@@ -401,6 +401,7 @@ final class MirrorLaneServices: @unchecked Sendable {
                     log: { log.add($0) })
                 environment.peerServesMirrors = { knobs.serves($0) }
                 environment.mirrorPeerEligible = { _, _, peer in knobs.isEligible(peer) }
+                environment.launchWindowQuiet = { true }
                 if id == ownerID, let transcript {
                     environment.transcriptEvents = { _, seq in await transcript.after(seq) }
                     environment.traceTail = { session in
@@ -1454,6 +1455,9 @@ final class MirrorLaneServices: @unchecked Sendable {
         let box = try #require(await mesh.owner.outboxDiagnostics().first { $0.peer == "peer-mac" })
         #expect(box.parked && box.pendingFrames >= HydrangeaNodeLanes.outboxWindow)
         // The native file grows: the standby gets its bytes; the parked mirror holds nothing up.
+        // Sampled once the standby took the six checkpoints' frames: its own window (not the
+        // mirror's) may defer a poll while they are still on the way.
+        await mesh.settle()
         let deferred = await mesh.owner.stats.nativePollsDeferred
         whole.append(Data(repeating: 0x65, count: 4 * 1024))
         try whole.write(to: native)

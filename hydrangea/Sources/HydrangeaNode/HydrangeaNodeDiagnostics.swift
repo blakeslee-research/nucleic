@@ -1125,6 +1125,156 @@ struct HydrangeaGarbageCollectionScheduleState: Sendable {
     /// stop), hands the turn to a run of that generation as it ends.
     var rerunEpoch: UInt64?
     var rerunRequested: Bool { rerunEpoch != nil }
+
+    // MARK: Adaptive per-project interval (1037)
+
+    /// Each project's adaptive interval and the evidence behind it. In memory only: a restart
+    /// returns every project to the hourly interval and one pass re-establishes the evidence.
+    var scheduleByProject: [UUID: HydrangeaGCProjectSchedule] = [:]
+    /// Backoff counters since launch, for diagnostics and tests.
+    var lowYieldBackoffs = 0
+    /// Of the low-yield passes counted, those whose footprint peak crossed the heavy line and so
+    /// counted double toward a backoff.
+    var heavyLowYieldPasses = 0
+    var keyMissingBackoffs = 0
+    var freedResets = 0
+    var growthResets = 0
+    var keyReturnedResets = 0
+
+    /// How long after its last attempt `project` is due again: the busy backoff while it is being
+    /// turned away, otherwise its adaptive interval (the hour until its passes prove low-yield).
+    func retryDelay(for project: UUID) -> TimeInterval {
+        let busySkips = busySkipsByProject[project, default: 0]
+        guard busySkips == 0 else {
+            return HydrangeaNode.garbageCollectionRetryDelay(busySkips: busySkips)
+        }
+        return scheduleByProject[project]?.intervalSeconds ?? HydrangeaNode.garbageCollectionInterval
+    }
+
+    /// Feeds one pass's result to `project`'s schedule, counts what it did, and returns the change
+    /// of interval to log (nil when the interval did not move).
+    mutating func observeSchedule(
+        project: UUID, _ observation: HydrangeaGCProjectSchedule.Observation
+    ) -> HydrangeaGCProjectSchedule.Change? {
+        var schedule = scheduleByProject[project] ?? HydrangeaGCProjectSchedule()
+        let result = schedule.observe(observation)
+        scheduleByProject[project] = schedule
+        if result.heavyLowYield { heavyLowYieldPasses += 1 }
+        guard let change = result.change else { return nil }
+        switch change.reason {
+        case .lowYield: lowYieldBackoffs += 1
+        case .resetFreed: freedResets += 1
+        case .resetGrowth: growthResets += 1
+        case .keyMissing: keyMissingBackoffs += 1
+        case .resetKey: keyReturnedResets += 1
+        }
+        return change
+    }
+}
+
+/// One project's GC interval, widened while its passes keep finding nothing worth the work.
+///
+/// Canary 1036, octopus: four hours of hourly passes over two big projects cost 681 s of GC and
+/// freed under 1 MB, one pass reading 284,800 manifests for 164 s and 1.09 GB; two more projects
+/// were `skippedKeyMissing` every hour. A project whose last `lowYieldStreakToBackOff` passes each
+/// completed and freed under `lowYieldFloorBytes` doubles its interval (1 h, 2 h, 4 h … 24 h); a
+/// pass whose footprint peak crossed `heavyPeakBytes` counts double. A pass that frees at least the
+/// floor, or finds the project holding over `growthFraction` more manifests than the pass before,
+/// returns it to the hour. A project whose key is missing waits 6 h, with one notice.
+/// Only passes that ran (`completed`, `reportOnly`) count: a busy skip is the busy backoff's
+/// business and a refusal says nothing about yield.
+struct HydrangeaGCProjectSchedule: Sendable, Equatable {
+    static let baseInterval: TimeInterval = HydrangeaNode.garbageCollectionInterval
+    static let maximumInterval: TimeInterval = 24 * 3600
+    static let keyMissingInterval: TimeInterval = 6 * 3600
+    static let lowYieldFloorBytes: UInt64 = 1 << 20
+    static let lowYieldStreakToBackOff = 3
+    static let heavyPeakBytes: UInt64 = 512 << 20
+    /// What a heavy low-yield pass adds to the streak (a light one adds 1): two of them back off.
+    static let heavyLowYieldWeight = 2
+    static let growthFraction = 0.10
+
+    enum Reason: String, Sendable, Equatable {
+        case lowYield = "low-yield"
+        case resetFreed = "reset:freed"
+        case resetGrowth = "reset:growth"
+        case keyMissing = "key-missing"
+        case resetKey = "reset:key"
+    }
+
+    struct Change: Sendable, Equatable {
+        var intervalSeconds: TimeInterval
+        var reason: Reason
+
+        /// `gc schedule: project=39E59D6F interval=120 min reason=low-yield`
+        func line(project: UUID) -> String {
+            "gc schedule: project=\(project.uuidString.prefix(8))"
+                + " interval=\(Int((intervalSeconds / 60).rounded())) min reason=\(reason.rawValue)"
+        }
+    }
+
+    /// What one pass tells the schedule.
+    struct Observation: Sendable, Equatable {
+        var outcome: HydrangeaGCOutcome
+        /// Bytes the pass freed (a report-only pass: what it found eligible).
+        var bytesFreed: UInt64
+        var manifestCount: Int?
+        var peakFootprintDeltaBytes: UInt64?
+    }
+
+    var intervalSeconds = HydrangeaGCProjectSchedule.baseInterval
+    /// Weighted low-yield passes since the interval last moved or the project last yielded.
+    var lowYieldScore = 0
+    var lastManifestCount: Int?
+    var keyMissing = false
+
+    mutating func observe(_ observation: Observation) -> (change: Change?, heavyLowYield: Bool) {
+        switch observation.outcome {
+        case .skippedKeyMissing:
+            keyMissing = true
+            lowYieldScore = 0
+            let target = max(intervalSeconds, Self.keyMissingInterval)
+            guard target != intervalSeconds else { return (nil, false) }
+            intervalSeconds = target
+            return (Change(intervalSeconds: intervalSeconds, reason: .keyMissing), false)
+        case .completed, .reportOnly:
+            break
+        default:
+            return (nil, false)
+        }
+
+        let previous = intervalSeconds
+        let previousCount = lastManifestCount
+        if let count = observation.manifestCount { lastManifestCount = count }
+
+        func reset(_ reason: Reason) -> (change: Change?, heavyLowYield: Bool) {
+            lowYieldScore = 0
+            intervalSeconds = Self.baseInterval
+            guard previous != Self.baseInterval else { return (nil, false) }
+            return (Change(intervalSeconds: intervalSeconds, reason: reason), false)
+        }
+
+        // The project is back in the store's hands: a pass ran, so its key is there again.
+        if keyMissing {
+            keyMissing = false
+            return reset(.resetKey)
+        }
+        if let count = observation.manifestCount, let previousCount,
+           Double(count) > Double(previousCount) * (1 + Self.growthFraction)
+        {
+            return reset(.resetGrowth)
+        }
+        if observation.bytesFreed >= Self.lowYieldFloorBytes { return reset(.resetFreed) }
+
+        let heavy = (observation.peakFootprintDeltaBytes ?? 0) > Self.heavyPeakBytes
+        lowYieldScore += heavy ? Self.heavyLowYieldWeight : 1
+        guard lowYieldScore >= Self.lowYieldStreakToBackOff else { return (nil, heavy) }
+        lowYieldScore = 0
+        let next = min(Self.maximumInterval, intervalSeconds * 2)
+        guard next != intervalSeconds else { return (nil, heavy) }
+        intervalSeconds = next
+        return (Change(intervalSeconds: next, reason: .lowYield), heavy)
+    }
 }
 
 private struct HydrangeaLiveMeshDiagnostics: Sendable {

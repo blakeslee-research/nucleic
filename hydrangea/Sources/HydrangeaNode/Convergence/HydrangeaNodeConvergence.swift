@@ -38,6 +38,10 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     /// last left the lane (empty when none is going out). Read by every election pass, so a
     /// standby whose reset is still on its way is not set aside for being slow.
     var servedResetProgress: @Sendable () async -> [SessionID: [String: Date]] = { [:] }
+    /// Canary 1036b: what the owner's served lane of a session holds for a standby peer now
+    /// (`HydrangeaNodeLanes.servedResetFacts`), appended to a set-aside line of a peer whose
+    /// reset was seen going out. Nil by default.
+    var servedResetFacts: @Sendable (SessionID, String) async -> String? = { _, _ in nil }
     /// B9 W4: the owner's served lanes, per session: the peers following it as a mirror, for the
     /// election's tie-break (`HydrangeaStandbyElectionInputs.mirroring`). Empty by default.
     var servedMirrorHolders: @Sendable () async -> [SessionID: Set<String>] = { [:] }
@@ -656,7 +660,14 @@ actor HydrangeaNodeConvergence {
                 continue
             }
             noticeLoggedAt[notice.key] = now
-            await environment.log(notice.line)
+            // Canary 1036b: a set-aside with a reset seen going out says what the lane held.
+            if let id = notice.resetSession, let peer = notice.resetPeer,
+                let facts = await environment.servedResetFacts(id, peer)
+            {
+                await environment.log(notice.line + "; " + facts)
+            } else {
+                await environment.log(notice.line)
+            }
         }
         if noticeLoggedAt.count > Self.maxNoticeKeys {
             noticeLoggedAt = noticeLoggedAt.filter { now.timeIntervalSince($0.value) < Self.noticeInterval }

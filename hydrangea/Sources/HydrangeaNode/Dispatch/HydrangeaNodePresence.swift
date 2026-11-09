@@ -18,7 +18,12 @@ public extension HydrangeaNode {
 
     /// Compose through the host delegate, publish through the temporary cast migration port, and
     /// fold the exact same card locally so scoring cannot diverge from what peers receive.
-    func publishPresenceNow() async {
+    ///
+    /// `waitingForSeed: false` never parks on a pending durable seed: the launch publish
+    /// (`startSyncServer`) must not spend the bound on the start path, so it goes out at once with
+    /// what the node has and is flagged `presencePublishedBeforeSeed`, which makes the seed's
+    /// landing (`applyPresenceSeed`) repeat it once.
+    func publishPresenceNow(waitingForSeed: Bool = true) async {
         guard let dispatch = delegates.dispatch,
               let hostID = serverDependencies.ownerDeviceIDProvider.value()
         else { return }
@@ -28,7 +33,9 @@ public extension HydrangeaNode {
         // (`applyPresenceSeed`), and `samePresenceContent` makes that a no-op if nothing the
         // card reads changed. Once one such publish went out, later ones do not wait again.
         if presenceSeedTask != nil, !presencePublishedBeforeSeed {
-            if !(await awaitPresenceSeed(upTo: Self.presenceSeedPublishBound)) {
+            if !waitingForSeed {
+                presencePublishedBeforeSeed = true
+            } else if !(await awaitPresenceSeed(upTo: Self.presenceSeedPublishBound)) {
                 presencePublishedBeforeSeed = true
             }
         }

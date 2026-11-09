@@ -2411,13 +2411,20 @@ public final class HydrangeaService {
     public func judgeSessionHistoryCompaction(
         _ sessionID: String, project: ProjectInput, repoPath: String, allowStaging: Bool
     ) async -> HydrangeaCompactionJudgement {
-        guard await captureAdmission(projectUUID: project.uuid) == .admitted,
-            await enrollmentState(for: project) == .enrolled,
-            custodyKeyEnsured(for: project)
-        else { return .skipped }
+        // Each refusal names itself (1036: 1,045 sessions were skipped for a reason the log never
+        // gave). All of them say nothing about the chain, so none is a judgement.
+        guard await captureAdmission(projectUUID: project.uuid) == .admitted else {
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .notAdmitted)
+        }
+        guard await enrollmentState(for: project) == .enrolled else {
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .notEnrolled)
+        }
+        guard custodyKeyEnsured(for: project) else {
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .noCustodyKey)
+        }
         guard let owner = ownerDeviceID() else {
             skipProduction("compactSessionHistory")
-            return .skipped
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .noOwner)
         }
         let ref = await projectRef(for: project)
         // The fork base the chain recorded, so origin-safe resolves exactly as capture did.
@@ -2426,7 +2433,7 @@ public final class HydrangeaService {
                 projectUUID: project.uuid, stream: .history, sessionID: sessionID),
             writerDeviceID: owner)
         guard let headID = await store.writerHeads(projectUUID: project.uuid)[storedKey]?.manifestID
-        else { return .skipped }
+        else { return HydrangeaCompactionJudgement(verdict: .skipped, reason: .noOwnedHead) }
         let baseSHA = (try? await store.manifest(id: headID, projectUUID: project.uuid))?.baseSHA
         let originSafe = await originSafeSHA(
             project: project, ref: ref, baseSHA: baseSHA, repoPath: repoPath)
@@ -2445,7 +2452,8 @@ public final class HydrangeaService {
             compactionLog.notice(
                 "HYDRANGEA compaction failed session=\(sessionID, privacy: .public) error=\(String(describing: error), privacy: .public)"
             )
-            return HydrangeaCompactionJudgement(verdict: .skipped, ranRealPass: true)
+            return HydrangeaCompactionJudgement(
+                verdict: .skipped, ranRealPass: true, reason: .failed)
         }
         switch outcome {
         case .declined(let reason):
@@ -2456,16 +2464,36 @@ public final class HydrangeaService {
             }
             switch reason {
             case .deferred:
-                return HydrangeaCompactionJudgement(verdict: .skipped, deferred: true)
-            case .inFlight, .notProjectedHead, .unwalkable, .noOwnedHead:
+                return HydrangeaCompactionJudgement(
+                    verdict: .skipped, deferred: true, reason: .deferred)
+            case .inFlight:
+                return HydrangeaCompactionJudgement(verdict: .skipped, reason: .inFlight)
+            case .notProjectedHead:
+                return HydrangeaCompactionJudgement(verdict: .skipped, reason: .notProjectedHead)
+            case .unwalkable:
+                return HydrangeaCompactionJudgement(verdict: .skipped, reason: .unwalkable)
+            case .noOwnedHead:
                 // Not a property of the chain: a later pass judges it again.
-                return .skipped
+                return HydrangeaCompactionJudgement(verdict: .skipped, reason: .noOwnedHead)
             case .estimated:
-                return HydrangeaCompactionJudgement(verdict: .declined, estimated: true)
+                return HydrangeaCompactionJudgement(
+                    verdict: .declined, estimated: true, reason: .estimated)
             case .insufficientSavings:
-                return HydrangeaCompactionJudgement(verdict: .declined, ranRealPass: true)
-            default:
-                return HydrangeaCompactionJudgement(verdict: .declined)
+                return HydrangeaCompactionJudgement(
+                    verdict: .declined, ranRealPass: true, reason: .insufficientSavings)
+            case .alreadyDeclined:
+                // Answered from the ledger without a walk: declined, not skipped.
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .ledgerHit)
+            case .belowMinimum:
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .belowMinimum)
+            case .noNegatives:
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .noNegatives)
+            case .noTip:
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .noTip)
+            case .foreignLink:
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .foreignLink)
+            case .retired:
+                return HydrangeaCompactionJudgement(verdict: .declined, reason: .retired)
             }
         case .compacted(let compaction):
             compactionLog.notice(
@@ -2475,7 +2503,7 @@ public final class HydrangeaService {
                 stream: .history, sessionID: sessionID, project: project.uuid, owner: owner)
             return HydrangeaCompactionJudgement(
                 verdict: .compacted(supersededBytes: compaction.supersededBytes),
-                ranRealPass: true)
+                ranRealPass: true, reason: .compacted)
         }
     }
 

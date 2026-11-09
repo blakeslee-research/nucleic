@@ -1860,6 +1860,12 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// outcome, invalidated by any release (the held set shrinks), and pruned each pass to
     /// sessions actually holding locks so a stale entry can't outlive a full release + re-acquire.
     private var reconcileStillHeld: [SessionID: (fingerprint: String, held: Set<String>)] = [:]
+    /// `reconcileLocks` still-held log episodes: per holder, when its current still-held verdict
+    /// began and when `LOCKTRACE reconcile still-held` was last written for it. A recompute that
+    /// lands inside `stillHeldLogInterval` of that write stays silent; the episode ends (logged as
+    /// `reconcile released`) when the holder releases something or stops holding locks.
+    private var reconcileStillHeldEpisodes: [SessionID: (since: Date, lastLogged: Date)] = [:]
+    private static let stillHeldLogInterval: TimeInterval = 300
     /// The release-reconcile loop; nil when nothing holds a lock (LOCKING §4.4).
     private var lockReconcileTask: Task<Void, Never>?
     /// Re-check cadence for `reconcileLocks` — a slow backstop, since release is also event-driven
@@ -3117,6 +3123,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     }
     /// Read-only accessors for the extensions in other files (the stores themselves stay private):
     /// the live controller of `id`, whether a transfer claims it, and its fence generation.
+    /// `hydrangeaController(for:)` is a lookup only and never hydrates (it is not
+    /// `ensureController`): a session with no live controller answers nil.
     func hydrangeaController(for id: SessionID) -> SessionController? {
         controllers[id]
     }
@@ -5679,8 +5687,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Return an existing controller or construct it from canonical history exactly once. During
     /// startup this shares/promotes the eager-recovery pool; settled sessions use an independent
     /// foreground decode only after a controller-only consumer asks for one.
+    ///
+    /// Every new on-demand hydration passes `controllerHydrationBudget` (canary 1036): a
+    /// non-prioritized (background) one beyond `backgroundPerWindow` a minute is refused and
+    /// answers nil, so a sweep over many sessions can never hydrate them all; a prioritized one (a
+    /// user action or a peer's request) always runs. Either way a minute with more than
+    /// `noticeThreshold` hydrations for one `reason` logs `controllers: hydrated <n> for <reason>`.
     private func ensureController(
-        for id: SessionID, prioritizing: Bool = false
+        for id: SessionID, prioritizing: Bool = false, reason: String? = nil
     ) async -> SessionController? {
         if let controller = controllers[id] { return controller }
         guard !sessionIsTransferClaimed(id) else { return nil }
@@ -5712,6 +5726,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if let existing = controllerHydrationTasks[id] {
             task = existing
         } else {
+            // Admitted in the same main-actor slice that registers the task below, so concurrent
+            // callers for one session share a single admission.
+            let verdict = controllerHydrationBudget.admit(
+                reason: reason ?? (prioritizing ? "on-demand" : "background"),
+                background: !prioritizing, now: now())
+            if let notice = verdict.notice {
+                Self.controllerHydrationLog.notice("\(notice, privacy: .public)")
+            }
+            // Refused: no controller, and the caller takes its no-controller answer (it already
+            // handles a nil for a session it cannot hydrate).
+            guard verdict.admitted else { return nil }
             let item = SessionPreparationPool.Item(id: id, path: session.transcriptPath)
             let calendar = Calendar.current
             // In-flight storage maintenance owns this session's files; chain it ahead of
@@ -5737,6 +5762,64 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             pendingApprovals: persistedPendingApprovals[id] ?? [])
         controllerHydrationTasks[id] = nil
         return installed
+    }
+
+    /// The hydration-batch guard `ensureController` admits each new on-demand hydration through.
+    @ObservationIgnored private var controllerHydrationBudget = ControllerHydrationBudget()
+    private static let controllerHydrationLog = Logger(
+        subsystem: "com.nucleic", category: "controllers")
+
+    /// Bounds how many controllers on-demand hydration creates a minute (canary 1036: one batch
+    /// hydrated 162 settled workers, each holding its transcript open for writing for the rest of
+    /// the launch). Fixed one-minute windows, opened by the first hydration after the last one
+    /// ended. A background hydration beyond `backgroundPerWindow` in a window is refused; a
+    /// prioritized one never is. A reason whose count in a window passes `noticeThreshold` gets
+    /// one notice at the crossing and one at each doubling after it, so a runaway batch says
+    /// how big it got in a handful of lines; the first refusal in a window says so once too.
+    struct ControllerHydrationBudget: Sendable {
+        static let window: TimeInterval = 60
+        static let backgroundPerWindow = 4
+        static let noticeThreshold = 8
+
+        struct Verdict: Sendable, Equatable {
+            var admitted: Bool
+            var notice: String?
+        }
+
+        private var windowStart: Date?
+        private var hydrated: [String: Int] = [:]
+        private var background = 0
+        private var refusalNoted = false
+
+        /// Admits (or refuses) one new hydration for `reason` at `now`.
+        mutating func admit(reason: String, background isBackground: Bool, now: Date) -> Verdict {
+            if let start = windowStart, now >= start, now.timeIntervalSince(start) < Self.window {
+                // Same window.
+            } else {
+                windowStart = now
+                hydrated = [:]
+                background = 0
+                refusalNoted = false
+            }
+            if isBackground {
+                guard background < Self.backgroundPerWindow else {
+                    defer { refusalNoted = true }
+                    return Verdict(
+                        admitted: false,
+                        notice: refusalNoted ? nil
+                            : "controllers: refused background hydration for \(reason): "
+                                + "\(Self.backgroundPerWindow) a minute already hydrated")
+                }
+                background += 1
+            }
+            let count = (hydrated[reason] ?? 0) + 1
+            hydrated[reason] = count
+            let crossing = count == Self.noticeThreshold + 1
+                || (count > Self.noticeThreshold && count.nonzeroBitCount == 1)
+            return Verdict(
+                admitted: true,
+                notice: crossing ? "controllers: hydrated \(count) for \(reason)" : nil)
+        }
     }
 
     func hasControllerForTesting(_ id: SessionID) -> Bool { controllers[id] != nil }
@@ -12468,6 +12551,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 await lockManager.release(
                     sid, paths: Array(disposition.landed),
                     requiredHeads: await landedRequiredHeads(for: sid))
+                if let episode = reconcileStillHeldEpisodes.removeValue(forKey: sid) {
+                    lockLog.notice("LOCKTRACE reconcile released session=\(sid.rawValue, privacy: .public) after \(Int(Date().timeIntervalSince(episode.since)), privacy: .public) s")
+                }
             } else {
                 // Nothing released, so this exact verdict holds until the fingerprinted state
                 // (or the held set) moves — cache it so quiet passes skip the git spawns above.
@@ -12475,7 +12561,14 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 // Still held. This line reveals *why*: the files still differ from the parent, or
                 // their edit hasn't materialized yet (held pre-write / mid-re-ground), or they
                 // stopped differing without the parent moving (a discard/stash, not a landing).
-                lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) neverWritten=\(disposition.neverWritten.sorted().joined(separator: ","), privacy: .public)")
+                // Logged once per episode, then at most every `stillHeldLogInterval` while it persists.
+                let now = Date()
+                let episode = reconcileStillHeldEpisodes[sid]
+                let due = episode.map { now.timeIntervalSince($0.lastLogged) >= Self.stillHeldLogInterval } ?? true
+                if due {
+                    reconcileStillHeldEpisodes[sid] = (episode?.since ?? now, now)
+                    lockLog.notice("LOCKTRACE reconcile still-held session=\(sid.rawValue, privacy: .public) parentRef=\(session.parentRef ?? "nil", privacy: .public) held=\(held.sorted().joined(separator: ","), privacy: .public) neverWritten=\(disposition.neverWritten.sorted().joined(separator: ","), privacy: .public)")
+                }
             }
         }
         let raw = await lockManager.rawState()
@@ -12498,6 +12591,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if !reconcileStillHeld.isEmpty {
             let holders = Set(raw.holds.map(\.session))
             reconcileStillHeld = reconcileStillHeld.filter { holders.contains($0.key) }
+        }
+        // A still-held episode also ends when its holder stops holding anything outside this loop
+        // (mediated ship, turn-end sweep, manual): log that release once and drop the episode.
+        if !reconcileStillHeldEpisodes.isEmpty {
+            let holders = Set(raw.holds.map(\.session))
+            let now = Date()
+            for (sid, episode) in reconcileStillHeldEpisodes where !holders.contains(sid) {
+                lockLog.notice("LOCKTRACE reconcile released session=\(sid.rawValue, privacy: .public) after \(Int(now.timeIntervalSince(episode.since)), privacy: .public) s")
+            }
+            reconcileStillHeldEpisodes = reconcileStillHeldEpisodes.filter { holders.contains($0.key) }
         }
         // Mesh-wide (design §10): this Mac's own queue plus every peer waiter the shared ledger
         // fold reports, so a chat blocked on another Mac shows its waiting indicator here too.
@@ -14656,14 +14759,48 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Workers panel. Worker copies are persisted by arbitration/release handling even though the
     /// supervisor owns the actual lock; reading the transcript here means the list survives panel
     /// closes and app relaunches instead of depending on ephemeral UI bookkeeping.
+    ///
+    /// Never hydrates (canary 1036: every row of a large lineage's panel asking here hydrated a
+    /// controller per worker, each holding its transcript open for writing for the rest of the
+    /// launch — 162 writers in one batch). A worker with a live controller, or one mid-install,
+    /// answers from it; any other is a settled worker whose transcript is read once, off-main and
+    /// read-only, the way `refreshWorkerTokenTallies` reads cold workers. Since it never goes
+    /// through `ensureController`, the hydration budget never caps a row: each local worker's row
+    /// shows its full trail, and only a peer's worker (no local row: `[]` here) falls back to the
+    /// bounded trail its owner publishes in the facet, as before.
     public func workerLockEvents(for sessionID: SessionID) async -> [NoteLock] {
-        guard summaries.first(where: { $0.id == sessionID })?.spawnedBySessionID != nil,
-              let controller = await ensureController(for: sessionID, prioritizing: false)
-        else { return [] }
-        return await controller.transcriptSoFar().compactMap { event in
-            guard case .note(let note) = event.kind else { return nil }
-            return note.lock
+        func locks(_ events: [AgentEvent]) -> [NoteLock] {
+            events.compactMap { event in
+                guard case .note(let note) = event.kind else { return nil }
+                return note.lock
+            }
         }
+        guard summaries.first(where: { $0.id == sessionID })?.spawnedBySessionID != nil
+        else { return [] }
+        if let controller = controllers[sessionID] {
+            return locks(await controller.transcriptSoFar())
+        }
+        if let installing = controllerInstallTasks[sessionID],
+           let controller = await installing.value
+        {
+            return locks(await controller.transcriptSoFar())
+        }
+        var record = persistedSessionRecords[sessionID]
+        if record == nil { record = try? await database.loadSession(id: sessionID) }
+        guard let session = record, session.movedToDeviceID == nil else { return [] }
+        // Same storage handshake as `refreshWorkerTokenTallies`: pinned so maintenance skips it,
+        // and any maintenance already running is waited out before the read.
+        let alreadyPinned = storagePinnedSessions.contains(sessionID)
+        storagePinnedSessions.insert(sessionID)
+        defer { if !alreadyPinned { storagePinnedSessions.remove(sessionID) } }
+        if let maintenance = sessionStorageMaintenanceTasks[sessionID] { await maintenance.value }
+        let path = session.transcriptPath
+        let events = await Task.detached(priority: .utility) { () -> [AgentEvent] in
+            let url = URL(fileURLWithPath: path)
+            SessionStorageArchiver.restoreForHydration(sessionDir: url.deletingLastPathComponent())
+            return (try? TranscriptReader(url: url).read().events) ?? []
+        }.value
+        return locks(events)
     }
 
     /// The session whose workers a chat's Workers panel should list: its own id for an ordinary
@@ -18615,7 +18752,31 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Chats whose staging was held off by the footprint gate: offered, but judged again once a pass
     /// may stage (re-offered then, so the first candidates of the list cannot starve the rest).
     private var hydrangeaCompactionDeferredSessions: Set<SessionID> = []
+    /// Chats whose last judgement was a plain skip (a refusal that is not a property of the chain:
+    /// admission, in flight, not the projected head, a failure), and when. The service promises
+    /// that "a later pass judges it again", so a skipped chat leaves ``hydrangeaCompactionOfferedSessions``
+    /// once ``hydrangeaCompactionSkipCooldown`` has passed (1036: they were never re-offered until
+    /// relaunch).
+    private var hydrangeaCompactionSkippedAt: [SessionID: Date] = [:]
+    static let hydrangeaCompactionSkipCooldown: TimeInterval = 30 * 60
+    /// When the last `compaction sweep: deferred` line was logged: at most one a minute.
+    private var lastCompactionDeferredLogAt: Date = .distantPast
     private static let compactionSweepLog = Logger(subsystem: "com.nucleic", category: "storage")
+    /// How often the sweep runs: backs off while passes compact nothing and learn nothing, returns
+    /// to a minute on new work or a newly archived chat (1036: 163 identical passes in four hours).
+    private var hydrangeaCompactionSweepPolicy = HydrangeaCompactionSweepPolicy()
+    /// Chats a pass has judged at least once this launch. A pass whose candidates are all in here
+    /// (a cooled-down skip, a deferred chat) is a retry, not new work, for the backoff.
+    private var hydrangeaCompactionJudgedOnce: Set<SessionID> = []
+
+    /// Feeds the backoff the outcome of a pass (or of finding nothing to offer) and logs a change.
+    private func noteCompactionSweep(startedAt: Date, compacted: Int, newWork: Int) {
+        if let change = hydrangeaCompactionSweepPolicy.noteSweep(
+            startedAt: startedAt, compacted: compacted, newWork: newWork)
+        {
+            Self.compactionSweepLog.notice("\(change.line, privacy: .public)")
+        }
+    }
 
     /// A chat whose Hydrangea data the storage sweep will shrink: re-cut an archived chat's
     /// history, or delete the streams of a chat whose row is gone.
@@ -18648,17 +18809,41 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         guard hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive,
             let node = hydrangeaNode
         else { return }
+        // Backed off while passes find nothing to do; a newly archived chat (a session settled)
+        // brings the sweep back to a minute at once. Checked first: a held-off tick costs a count
+        // over the in-memory summaries, not a database read.
+        if let change = hydrangeaCompactionSweepPolicy.noteArchivedCount(
+            summaries.reduce(0) { $0 + ($1.archived ? 1 : 0) })
+        {
+            Self.compactionSweepLog.notice("\(change.line, privacy: .public)")
+        }
+        let sweepWallStart = now()
+        guard hydrangeaCompactionSweepPolicy.isDue(at: sweepWallStart) else { return }
         // Paced (canary 1034): not while the launch window is busy, and not staging above the
         // footprint ceiling. Retiring deleted chats is cheap and the user's own action, so it is
         // never held back.
+        // Not during a usage walk either (1036): it reads the same disk, and its own gate waits
+        // for the same quiet, so the two never start on each other.
+        let tasks = HydrangeaActiveTasks.shared
+        let holders = tasks.launchWindowBusyNames + tasks.names.filter { $0.hasPrefix("usage-walk") }
         let gate = HydrangeaCompactionPacing.gate(
-            launchWindowQuiet: HydrangeaActiveTasks.shared.isLaunchWindowQuiet,
+            launchWindowQuiet: holders.isEmpty,
             footprintBytes: HydrangeaProcessMemory.current()?.physFootprintBytes)
+        if gate == .deferPass, now().timeIntervalSince(lastCompactionDeferredLogAt) >= 60 {
+            lastCompactionDeferredLogAt = now()
+            let shown = holders.prefix(HydrangeaActiveTasks.summaryLimit).joined(separator: ", ")
+            let active = holders.count > HydrangeaActiveTasks.summaryLimit
+                ? "\(shown), +\(holders.count - HydrangeaActiveTasks.summaryLimit) more" : shown
+            Self.compactionSweepLog.notice("compaction sweep: deferred (\(active, privacy: .public))")
+        }
         let pendingRetirements = (try? await database.pendingHydrangeaRetirements()) ?? []
         if gate == .full, !hydrangeaCompactionDeferredSessions.isEmpty {
             hydrangeaCompactionOfferedSessions.subtract(hydrangeaCompactionDeferredSessions)
             hydrangeaCompactionDeferredSessions.removeAll()
         }
+        // A plain skip is judged again once its cooldown has passed, like a deferred one at the
+        // next full gate (the service's "a later pass judges it again").
+        if gate != .deferPass { releaseCooledDownCompactionSkips(at: now()) }
         // A statement, not a ternary: `await` to the right of an operator is not allowed.
         let batch: [HydrangeaStorageCandidate]
         if gate == .deferPass {
@@ -18670,8 +18855,26 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Re-checked: Clean Up may have started while the candidates were being listed.
         guard !batch.isEmpty || !pendingRetirements.isEmpty, hydrangeaCompactionTask == nil,
             !hydrangeaCompactionExclusive
-        else { return }
-        for entry in batch { hydrangeaCompactionOfferedSessions.insert(entry.sessionID) }
+        else {
+            // Looked and found nothing to offer: an idle pass (not while the launch window held the
+            // pass off, which looked at nothing).
+            if batch.isEmpty, pendingRetirements.isEmpty, gate != .deferPass,
+                hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive
+            {
+                noteCompactionSweep(startedAt: sweepWallStart, compacted: 0, newWork: 0)
+            }
+            return
+        }
+        // Sessions this launch has not judged before are new work for the backoff; a retry of a
+        // cooled-down skip or a deferred chat is not, and nor is a pass of nothing but those.
+        let firstLooks = batch.filter {
+            $0.kind == .compact && !hydrangeaCompactionJudgedOnce.contains($0.sessionID)
+        }.count
+        let deletions = batch.filter { $0.kind == .deleted }.count
+        for entry in batch {
+            hydrangeaCompactionOfferedSessions.insert(entry.sessionID)
+            hydrangeaCompactionJudgedOnce.insert(entry.sessionID)
+        }
         hydrangeaCompactionTask = Task { @MainActor [weak self] in
             if !pendingRetirements.isEmpty {
                 await self?.drainHydrangeaRetirements(node: node)
@@ -18679,6 +18882,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             var budget = HydrangeaCompactionPassBudget(gate: gate)
             var untouched: [SessionID] = []
             var deferred: [SessionID] = []
+            var skipped: [SessionID] = []
+            let sweepStartedAt = ContinuousClock.now
             for entry in batch {
                 if entry.kind == .deleted {
                     guard !Task.isCancelled else { continue }
@@ -18695,19 +18900,58 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     entry.sessionID.rawValue, project: entry.project, repoPath: entry.repoPath,
                     allowStaging: budget.allowsStaging)
                 budget.note(judgement)
-                if judgement.deferred { deferred.append(entry.sessionID) }
+                if judgement.deferred {
+                    deferred.append(entry.sessionID)
+                } else if judgement.verdict == .skipped {
+                    skipped.append(entry.sessionID)
+                }
             }
+            let elapsed = ContinuousClock.now - sweepStartedAt
+            let elapsedMs = Int(elapsed.components.seconds) * 1000
+                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             if let self {
                 self.hydrangeaCompactionOfferedSessions.subtract(untouched)
                 self.hydrangeaCompactionDeferredSessions.formUnion(deferred)
+                self.recordCompactionSkips(skipped, at: self.now())
                 // One line a pass, not one per session; those stay at debug in the service.
                 if budget.tally.judged > 0 {
-                    Self.compactionSweepLog.notice(
-                        "\(budget.tally.line, privacy: .public)")
+                    let line = "\(budget.tally.line) elapsedMs=\(elapsedMs)"
+                    Self.compactionSweepLog.notice("\(line, privacy: .public)")
                 }
+                // The aggregate of why, so size floor, statistical rule, ledger hit and a refusal
+                // can be told apart without a line per session.
+                if let reasons = budget.tally.reasonsLine {
+                    Self.compactionSweepLog.notice("\(reasons, privacy: .public)")
+                }
+                // Idle unless it compacted, learned something, retired chats or left candidates
+                // unlooked-at for the next pass.
+                self.noteCompactionSweep(
+                    startedAt: sweepWallStart, compacted: budget.tally.compacted,
+                    newWork: budget.tally.newInformation + untouched.count + firstLooks + deletions
+                        + pendingRetirements.count)
                 self.hydrangeaCompactionTask = nil
             }
         }
+    }
+
+    /// Notes the sessions a pass judged with a plain skip, so ``releaseCooledDownCompactionSkips(at:)``
+    /// can offer them again after ``hydrangeaCompactionSkipCooldown``.
+    func recordCompactionSkips(_ sessions: [SessionID], at date: Date) {
+        for id in sessions { hydrangeaCompactionSkippedAt[id] = date }
+    }
+
+    /// Takes every skipped session whose cooldown has passed out of the offered set, so the next
+    /// candidate listing includes it again. Returns the sessions released.
+    @discardableResult
+    func releaseCooledDownCompactionSkips(at date: Date) -> [SessionID] {
+        let due = hydrangeaCompactionSkippedAt.filter {
+            date.timeIntervalSince($0.value) >= Self.hydrangeaCompactionSkipCooldown
+        }.map(\.key)
+        for id in due {
+            hydrangeaCompactionSkippedAt.removeValue(forKey: id)
+            hydrangeaCompactionOfferedSessions.remove(id)
+        }
+        return due
     }
 
     /// Compact or delete one candidate: the superseded bytes of a compaction, or the streams a
@@ -22887,8 +23131,10 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             await node.awaitServerCommitFollowUp()
             _ = lap("followUp")
             // The one presence publication the pass deferred: capabilities and the quarantine
-            // state it settled go out once the node can send them.
-            await hydrangeaNode?.publishPresenceNow()
+            // state it settled go out once the node can send them. It does not wait for the
+            // durable presence seed (the 1036 soak spent the whole 2 s bound here): it goes out
+            // now with what the node has, and the seed's landing republishes once.
+            await hydrangeaNode?.publishPresenceNow(waitingForSeed: false)
             _ = lap("presence")
             syncSharedProjectSettingsWithPeers()
             syncSharedPreferencesWithPeers()

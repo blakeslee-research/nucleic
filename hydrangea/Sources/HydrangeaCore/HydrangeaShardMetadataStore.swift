@@ -108,6 +108,20 @@ struct HydrangeaShardMetadataCounters: Equatable, Sendable {
     /// (`noEntry`, `fingerprint:heads`, `fingerprint:ledger`, `key`, `dropped:<kind>`,
     /// `migrationNeeded`) — see ``HydrangeaStrictHeadsMemoStats``. Mutating loads never count.
     var missBy: [String: Int] = [:]
+    /// Committed transactions that replaced `heads.json`: each is exactly one durable rename
+    /// (temp write, `fsync`, rename). The denominator of the coalescing ratio.
+    var headsCommits = 0
+    /// Head publications that rode a transaction another publication had already opened (every
+    /// committed publication after the first in its transaction). Zero for single-call publishes;
+    /// `headsCoalesced / headsCommits` is what a batch saved in commits.
+    var headsCoalesced = 0
+    /// Publication snapshots served from a verified strict-heads memo entry instead of decoding
+    /// `heads.json` and `retention-roots.json` (1037 E, see `openMetadataTransaction`).
+    var memoSnapshots = 0
+    /// `heads.json` entries re-encoded by a commit, and entries whose cached bytes were spliced in
+    /// unchanged (the incremental encoder, `encodedHeads(_:projectUUID:)`).
+    var headsEntriesEncoded = 0
+    var headsEntriesReused = 0
 }
 
 /// The strict-heads memo's miss reasons, summed over every store in the process: what
@@ -118,15 +132,41 @@ struct HydrangeaShardMetadataCounters: Equatable, Sendable {
 /// leaving it to a hypothesis. Observability only — nothing reads it to decide anything.
 public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
     public var missBy: [String: Int] = [:]
+    /// Process-wide sums of ``HydrangeaShardMetadataCounters/headsCommits``,
+    /// ``HydrangeaShardMetadataCounters/headsCoalesced`` and
+    /// ``HydrangeaShardMetadataCounters/memoSnapshots`` (1037 E): the soak reads the commit ratio
+    /// and how many publications skipped the decode off the footprint line.
+    public var headsCommits = 0
+    public var headsCoalesced = 0
+    public var snapshotMemoHits = 0
 
-    public init(missBy: [String: Int] = [:]) { self.missBy = missBy }
+    public init(
+        missBy: [String: Int] = [:], headsCommits: Int = 0, headsCoalesced: Int = 0,
+        snapshotMemoHits: Int = 0
+    ) {
+        self.missBy = missBy
+        self.headsCommits = headsCommits
+        self.headsCoalesced = headsCoalesced
+        self.snapshotMemoHits = snapshotMemoHits
+    }
 
     /// `strictHeadsMemoMissBy=[dropped:manifestPut=3,noEntry=1]`: non-zero reasons only, sorted by
-    /// name so the line is stable between samples; nil while there are none.
+    /// name so the line is stable between samples — followed by
+    /// `headsCommits=N headsCoalesced=M snapshotMemoHits=K` once any heads commit or memo-served
+    /// publication snapshot has happened. nil while there is nothing to say.
     public var summary: String? {
+        var parts: [String] = []
         let present = missBy.filter { $0.value > 0 }.sorted { $0.key < $1.key }
             .map { "\($0.key)=\($0.value)" }
-        return present.isEmpty ? nil : "strictHeadsMemoMissBy=[\(present.joined(separator: ","))]"
+        if !present.isEmpty {
+            parts.append("strictHeadsMemoMissBy=[\(present.joined(separator: ","))]")
+        }
+        if headsCommits > 0 || headsCoalesced > 0 || snapshotMemoHits > 0 {
+            parts.append(
+                "headsCommits=\(headsCommits) headsCoalesced=\(headsCoalesced) snapshotMemoHits=\(snapshotMemoHits)"
+            )
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
     }
 
     private static let processLock = NSLock()
@@ -138,6 +178,16 @@ public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
 
     static func record(_ reason: String) {
         processLock.withLock { processCounters.missBy[reason, default: 0] += 1 }
+    }
+
+    /// Adds one store's heads-commit deltas to the process-wide sums.
+    static func recordHeads(commits: Int = 0, coalesced: Int = 0, memoSnapshots: Int = 0) {
+        guard commits != 0 || coalesced != 0 || memoSnapshots != 0 else { return }
+        processLock.withLock {
+            processCounters.headsCommits += commits
+            processCounters.headsCoalesced += coalesced
+            processCounters.snapshotMemoHits += memoSnapshots
+        }
     }
 }
 

@@ -37,6 +37,9 @@ public struct LanePublisherStats: Sendable, Equatable {
     /// bytes (exact from the ring, else an even share of the owning entry's size).
     public var chunksDeduped = 0
     public var bytesDeduped = 0
+    /// Canary 1036: times a reset's first part was held back because its follower's connection
+    /// is backlogged (`LanePublisher.resetStartHeld`); the reset starts on a later catch-up.
+    public var resetStartsHeld = 0
 
     public init() {}
 
@@ -468,6 +471,8 @@ public struct LanePublisher: Sendable {
 
         /// Whether a part of a reset is still to go out.
         public var isResetting: Bool { pendingReset != nil }
+        /// Canary 1036: a reset none of whose parts went out yet (the one `resetStartHeld` holds).
+        public var hasUnstartedReset: Bool { pendingReset.map { $0.next == 0 } ?? false }
         /// Chunks its acks named missing and that were not resent yet.
         public var queuedMissingChunks: Int { missing.count }
         /// Fences recorded for it and not yet produced.
@@ -634,6 +639,13 @@ public struct LanePublisher: Sendable {
     public var sharedChunks: LaneFollowerChunks?
     /// B9 W2: chunks sent as references since `drainDedupe`, and their bytes, per peer.
     public private(set) var dedupedByPeer: [String: DedupeCount] = [:]
+    /// Canary 1036: the peers whose connection is backlogged now (the node sets this before each
+    /// producing call). A reset none of whose parts went out yet does not start for them: its
+    /// listing and the chunk fill behind it would queue megabytes behind a paused connection,
+    /// where every other lane's keepalive already waits. A reset under way goes on, and a
+    /// listing-only one (`LaneResetSeed.tree`, one small frame) is not held. Nothing else
+    /// changes: the follower stays parked (`isParked`) and a later catch-up starts it.
+    public var resetStartHeld: Set<String> = []
     /// B9 W2: the last op of the ring's epoch that may have touched the native file (one
     /// `publish(ops:)` logged; for a ring handed over, its tip, whose ops this publisher cannot
     /// tell): a follower whose cursor is past it holds the native file as the owner streamed it.
@@ -1262,6 +1274,12 @@ public struct LanePublisher: Sendable {
     private mutating func resetPart(_ peer: String, now: Date, admit: Admission) -> Step {
         guard var pending = followers[peer]?.pendingReset else { return .progressed }
         let index = pending.next
+        // Canary 1036: no new bulk reset into a backlogged connection; asked before admission,
+        // so nothing is reserved or listed for it meanwhile.
+        if index == 0, pending.seed != .tree, resetStartHeld.contains(peer) {
+            stats.resetStartsHeld += 1
+            return .stopped([])
+        }
         guard admitted(peer, pending.sizes[index] + Self.frameOverheadEstimate, admit) else {
             return .stopped([])
         }

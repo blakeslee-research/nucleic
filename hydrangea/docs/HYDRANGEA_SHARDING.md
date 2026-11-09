@@ -880,13 +880,24 @@ not run one it can already answer:
   least 8 samples a chain is declined without staging when `chain bytes * (2 * best ratio + 0.02)`
   is still under `minimumSavings` (a chain must beat twice the best of 8 or more real results, plus
   2%, to be wrongly declined; with best ratio 0 that is every chain under 3.2 GiB at the 64 MiB
-  floor). Every 8th statistical decline runs the real pass anyway so the bucket re-learns, and a
-  rechunk or a bucket with fewer than 8 samples always runs. Biased to running when unsure.
+  floor). Every 8th statistical decline runs the real pass anyway so the bucket re-learns (every
+  32nd once the bucket has 16 or more samples and none ever netted anything: canary 1036's 15 real
+  passes on 0.6 to 1.4 GB chains netted -2 to -210 bytes each), and a rechunk or a bucket with
+  fewer than 8 samples always runs. Biased to running when unsure.
 - *Pacing* (`AppStore.sweepCompactableSessionHistories`). Sixteen candidates a pass, at most one of
   them a real pass, one task in flight; nothing while `HydrangeaActiveTasks.isLaunchWindowQuiet` is
   false; judge-only (no staging) while the process footprint is above 2.5 GiB. Each pass prints one
   line, `compaction sweep: judged=<n> compacted=<n> declined=<n> (estimated=<n>) skipped=<n>
-  freedBytes=<n>`; per-session declines are debug.
+  freedBytes=<n> elapsedMs=<n>`, and one `compaction sweep reasons: <reason>=<n> ...` line
+  (`belowMinimum`, `estimated`, `insufficientSavings`, `ledgerHit`, `noOwnedHead`, `notAdmitted`,
+  `inFlight`, ... largest first); per-session declines are debug. `skipped` means *not judged* (a
+  refusal that says nothing about the chain); a ledger hit is `declined` with reason `ledgerHit`.
+- *Sweep backoff* (`HydrangeaCompactionSweepPolicy`). A pass that compacts nothing and learns
+  nothing new (no chain judged at its head for the first time, no retirement, no session looked at
+  for the first time this launch) doubles the wait before the next one, 1 -> 2 -> 4 ... capped at
+  60 min, logged as `compaction sweep: backoff <n> min (nothing compacted in <k> sweeps)`. A
+  compaction, new work, or a newly archived chat (a session settled; archived chains do not grow)
+  resets it to a minute (`compaction sweep: backoff reset to 1 min (<why>)`).
 
 **Residual.** Only session `history` chains are re-cut. Snapshot and transcript chains, and the
 project lane, dedup with CDC only for payloads written after D24.

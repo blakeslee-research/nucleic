@@ -1,6 +1,7 @@
 import Foundation
 import GRDB
 import HydrangeaProtocol
+import os
 import HydrangeaContinuity
 
 /// Mesh-cast persistence (`CastPersisting`) over the `cast_event` table (v27). Every method is
@@ -118,7 +119,14 @@ extension GRDBMetadataStore: CastPersisting {
             let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
                 .map(Self.cast(from:))
             let parts = began.duration(to: clock.now).components
-            return (casts, Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000))
+            let milliseconds = Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+            // The launch presence seed rides this read: a SQL that itself exceeds 1 s says the
+            // store, not the node actor or the cooperative pool, is what held the seed.
+            if channel == MeshCastChannel.runnerPresence, milliseconds > 1_000 {
+                Logger(subsystem: "com.nucleic", category: "mesh-lifecycle").notice(
+                    "presence seed read slow: sql=\(milliseconds, privacy: .public) ms rows=\(casts.count, privacy: .public)")
+            }
+            return (casts, milliseconds)
         }
     }
 

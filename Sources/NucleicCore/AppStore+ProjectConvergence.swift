@@ -5,6 +5,11 @@ import HydrangeaConvergence
 import HydrangeaHostSensing
 import HydrangeaNode
 import HydrangeaPluginCodex
+#if canImport(os)
+import os
+
+private let convergenceUnifiedLog = Logger(subsystem: "com.nucleic", category: "convergence")
+#endif
 
 /// Live project convergence (docs/HYDRANGEA_MATERIALIZATION.md for the lanes it reads;
 /// hydrangea/docs/HYDRANGEA_CONVERGENCE_B5_PLAN.md for the phases). The node runs it now: the
@@ -403,7 +408,9 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
     /// project's root or trunk). `sessionWorktree` answers nil for it, since a standby is never
     /// served a finished chat, so the node asks this for a mirror follower alone, which takes the
     /// settled state once and detaches. Nil for a live chat (`sessionWorktree` is its answer) and
-    /// for one this Mac holds no controller of.
+    /// for one this Mac holds no controller of. It reads the live controller only and never
+    /// hydrates one (`hydrangeaController(for:)` is a lookup), so a follower asking about every
+    /// settled chat costs no controllers or transcript writers (canary 1036 soak).
     public func mirrorWorktree(_ id: SessionID) async -> HydrangeaSessionWorktree? {
         guard let controller = hydrangeaController(for: id),
             !hydrangeaSessionIsTransferClaimed(id)
@@ -742,8 +749,14 @@ extension AppStore: HydrangeaConvergenceHostDelegate {
         return outcome
     }
 
+    /// The node's convergence lines (`standby: ...`, `lane switch: ...`, `lanes: ...`) reach the
+    /// unified log at `.notice` (category `convergence`); the node keeps its own in-memory ring.
     public func convergenceDidLog(_ line: String) async {
+        #if canImport(os)
+        convergenceUnifiedLog.notice("\(line, privacy: .public)")
+        #else
         print(line)
+        #endif
     }
 
     func convergenceProject(

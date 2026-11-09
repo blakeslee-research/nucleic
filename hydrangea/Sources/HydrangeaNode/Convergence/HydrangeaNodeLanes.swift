@@ -140,6 +140,11 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     var treeInUse: @Sendable (_ tree: URL) -> Bool = {
         HydrangeaNodeLanes.processWorkingDirectoryInside($0)
     }
+    /// Canary 1036, follower side: whether the launch window is quiet
+    /// (`HydrangeaActiveTasks.isLaunchWindowQuiet`). A settled one-shot follow (B9 W3) starts only
+    /// then: at launch the owner is already sending every cold lane's first reset on the same
+    /// connection. Tests that pace one-shots pin it.
+    var launchWindowQuiet: @Sendable () -> Bool = { HydrangeaActiveTasks.shared.isLaunchWindowQuiet }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -230,6 +235,20 @@ actor HydrangeaNodeLanes {
         let allowance = stallAllowance(strikes)
         guard let age = otherLaneBulkAge, age < stallTimeout else { return allowance }
         return max(allowance, stallCeiling)
+    }
+    /// Canary 1036: as above, and also stretched to `stallCeiling` while `ownerDelivering`: a bulk
+    /// frame of another lane of the owner arrived during this lane's silence, or within
+    /// `stallTimeout` before it began. With the owner's connection paused behind a saturated
+    /// outbox one 1.5-2.8 MB frame can take longer than `stallTimeout` to cross, so the age rule
+    /// alone lapsed between two frames and every quiet lane of the owner re-attached at 15 s and
+    /// again at 30 s (atlas, 17:06:57-17:07:48), though its keepalive was only queued behind them.
+    static func stallThreshold(
+        strikes: Int, otherLaneBulkAge: TimeInterval?, ownerDelivering: Bool
+    ) -> TimeInterval {
+        guard ownerDelivering else {
+            return stallThreshold(strikes: strikes, otherLaneBulkAge: otherLaneBulkAge)
+        }
+        return max(stallAllowance(strikes), stallCeiling)
     }
     static let endedRetry: TimeInterval = 30
     /// How long a served lane outlives its last follower, still capturing into its ring, so a
@@ -1834,6 +1853,10 @@ actor HydrangeaNodeLanes {
             let excluded = HydrangeaTreeWatchOptions(excludedPrefixes: stream.excludedPrefixes)
             let paths = batch.map(\.path).filter {
                 !$0.isEmpty && !HydrangeaTreeChange.isGitInternal($0) && !excluded.excludes($0)
+                    // Build output in the worktree (`.build`, `node_modules`, ...) is no lane
+                    // content: it must neither set a capture pending nor wake the debounce
+                    // (the registry drops it first; this keeps another source honest).
+                    && !LaneCapturer.isInExcludedDirectory($0)
             }
             guard !paths.isEmpty else { return }
             stream.pending?.formUnion(paths)
@@ -2220,6 +2243,23 @@ actor HydrangeaNodeLanes {
     private func promoteFirstResets(_ peer: String) -> [LaneSubject] {
         var promoted: [LaneSubject] = []
         let now = environment.clock.now()
+        // Canary 1036: no new first (or stale-cursor) reset while the peer's connection is
+        // backlogged; the lanes keep their place in line, and `settleFirstResets` (every serve
+        // tick) promotes them once it drains.
+        if firstResetQueue[peer]?.isEmpty == false, let backlog = connectionBacklog(peer) {
+            backlogHeldFirstResets.insert(peer)
+            noteBacklogDeferral("reset", peer: peer, backlog: backlog, now: now)
+            return promoted
+        }
+        // Drained after a hold: the lanes it held come back one at a time, the next once the last
+        // released reset has sent its first part (`advanceHeldResets`), not all into the
+        // connection that just emptied.
+        let staggered = backlogHeldFirstResets.contains(peer)
+        defer { if firstResetQueue[peer] == nil { backlogHeldFirstResets.remove(peer) } }
+        if staggered {
+            advanceHeldResets(peer)
+            if releasedReset(peer) != nil { return promoted }
+        }
         while (firstResets[peer]?.count ?? 0) < firstResetCap, let next = firstResetQueue[peer]?.first {
             if mirrorFirstResets.contains(OutboxKey(subject: next, peer: peer)),
                 (firstResets[peer] ?? [:]).keys.filter({
@@ -2236,8 +2276,93 @@ actor HydrangeaNodeLanes {
                 updateResetSummary(peer, now: now) { $0.promoted += 1 }
             }
             promoted.append(next)
+            if staggered {
+                releaseHeldReset(next, peer: peer, now: now)
+                break
+            }
         }
         return promoted
+    }
+
+    /// The peers whose first resets a connection backlog held since their line last emptied.
+    private var backlogHeldFirstResets: Set<String> = []
+
+    // MARK: - Reset admission under connection backlog (canary 1036)
+
+    // The 1036 launch: the host's one connection to atlas sat paused with 28 MB queued
+    // (`paused=1 queuedBytes=28045486 connBacklogBytes=5670254`), two 11.2 MB session resets at
+    // the top, while ~94 more 1.5-2.8 MB lane frames went out behind them. Every other lane's
+    // keepalive waited in the same transport queue, so the follower saw silence on all of them.
+    // A new bulk reset (a first or stale-cursor attach's, or one begun in a catch-up) does not
+    // start into a connection whose backlog is past `resetBacklogThreshold`; it waits, and starts
+    // once the backlog drains. A reset under way goes on.
+
+    /// The transport backlog (bytes handed to the peer's connections and not yet written, the
+    /// footprint's `connBacklogBytes`) past which no new bulk reset starts for a peer. A paused
+    /// connection is always past it: the bulk gate engages at 8 MiB and releases at 4 MiB.
+    static let resetBacklogThreshold = 2 * 1024 * 1024
+    /// The least time between two `lanes: deferred` lines of one kind for one peer.
+    static let backlogDeferralLogInterval: TimeInterval = 60
+
+    /// The peer's transport backlog when it is past `resetBacklogThreshold`, else nil. Read from
+    /// the device's account on the outbound budget, which every connection to the device charges
+    /// its unwritten bytes to (`OutboundBacklog`), so no connection needs asking.
+    private func connectionBacklog(_ peer: String) -> Int? {
+        let backlog = environment.outboundBudget.account(peer: peer).inFlightBytes
+        return backlog > Self.resetBacklogThreshold ? backlog : nil
+    }
+
+    /// When each `lanes: deferred <kind> for <peer>` line was last logged.
+    private var backlogDeferralLogged: [String: Date] = [:]
+
+    /// Per peer, the lanes whose reset start was held (by a backlog, or behind a release), oldest
+    /// first: once the backlog is under `resetBacklogThreshold` they go one at a time.
+    private var heldResetQueue: [String: [LaneSubject]] = [:]
+    /// Per peer, the held reset released last whose first part has not gone out yet: until it has
+    /// (or `releasedResetLimit` passed), no other reset of the peer starts.
+    private var releasedResets: [String: (subject: LaneSubject, at: Date)] = [:]
+    private func releasedReset(_ peer: String) -> LaneSubject? { releasedResets[peer]?.subject }
+    /// The longest a released reset holds its peer's others back without sending its first part
+    /// (its admission refused, a mirror over its ceiling): then the next one goes anyway.
+    static let releasedResetLimit: TimeInterval = 30
+
+    private func hasUnstartedReset(_ subject: LaneSubject, peer: String) -> Bool {
+        served[subject]?.publisher.followers[peer]?.hasUnstartedReset == true
+    }
+
+    /// `subject`'s held reset may start: `lanes: resumed reset for <peer> after backlog hold`.
+    private func releaseHeldReset(_ subject: LaneSubject, peer: String, now: Date) {
+        releasedResets[peer] = (subject, now)
+        logLaneLine("lanes: resumed reset for \(Self.peerLabel(peer)) after backlog hold")
+    }
+
+    /// With `peer`'s backlog under the threshold: the released reset that sent its first part (or
+    /// is gone, or has held the others for `releasedResetLimit`) lets the oldest held one go next,
+    /// one line per release. Lanes whose reset started or went meanwhile leave the queue.
+    private func advanceHeldResets(_ peer: String) {
+        let now = environment.clock.now()
+        if let released = releasedResets[peer],
+            !hasUnstartedReset(released.subject, peer: peer)
+                || now.timeIntervalSince(released.at) >= Self.releasedResetLimit
+        {
+            releasedResets[peer] = nil
+        }
+        guard releasedResets[peer] == nil, var queue = heldResetQueue[peer] else { return }
+        queue.removeAll { !hasUnstartedReset($0, peer: peer) }
+        if !queue.isEmpty { releaseHeldReset(queue.removeFirst(), peer: peer, now: now) }
+        heldResetQueue[peer] = queue.isEmpty ? nil : queue
+    }
+
+    private func noteBacklogDeferral(_ kind: String, peer: String, backlog: Int, now: Date) {
+        let key = "\(kind)|\(peer)"
+        if let last = backlogDeferralLogged[key],
+            now.timeIntervalSince(last) < Self.backlogDeferralLogInterval
+        {
+            return
+        }
+        backlogDeferralLogged[key] = now
+        logLaneLine(
+            "lanes: deferred \(kind) for \(Self.peerLabel(peer)): connection backlog \(backlog) B")
     }
 
     private func dropFirstReset(_ subject: LaneSubject, peer: String) {
@@ -2605,7 +2730,38 @@ actor HydrangeaNodeLanes {
             mirrorCeiling: (environment.mirrorPeerCeiling, environment.mirrorProcessCeiling),
             processCharge: { budget.snapshot().processCharged })
         let now = environment.clock.now()
+        // Canary 1036: a new bulk reset does not start into a backlogged connection
+        // (`LanePublisher.resetStartHeld`); the serve tick's backstop catches the follower up.
+        // Once the backlog is under the threshold the held resets go one at a time per peer
+        // (`advanceHeldResets`): released together they refilled the connection at once.
+        var backlogs: [String: Int] = [:]
+        var held: Set<String> = []
+        for peer in peers.keys {
+            if let backlog = connectionBacklog(peer) {
+                backlogs[peer] = backlog
+                held.insert(peer)
+                continue
+            }
+            advanceHeldResets(peer)
+            if let released = releasedReset(peer), released != subject { held.insert(peer) }
+        }
+        served[subject]!.publisher.resetStartHeld = held
+        let heldBefore = served[subject]!.publisher.stats.resetStartsHeld
         let frames = body(&served[subject]!.publisher, gate.admit, now)
+        if let stream = served[subject], stream.publisher.stats.resetStartsHeld > heldBefore {
+            for peer in held.sorted()
+            where stream.publisher.followers[peer]?.hasUnstartedReset == true {
+                // One still in the first-reset line is released by its promotion instead.
+                if releasedReset(peer) != subject, !isFirstResetWaiting(subject, peer: peer),
+                    heldResetQueue[peer]?.contains(subject) != true
+                {
+                    heldResetQueue[peer, default: []].append(subject)
+                }
+                if let backlog = backlogs[peer] {
+                    noteBacklogDeferral("reset", peer: peer, backlog: backlog, now: now)
+                }
+            }
+        }
         return (frames, gate)
     }
 
@@ -3061,9 +3217,13 @@ actor HydrangeaNodeLanes {
                     continuation.resume(returning: nil)
                     return
                 }
-                let task = Task { [self] in
-                    let delivered = await sink(frame)
-                    settle(delivered)
+                // Canary 1036: the frame's own reservation, held until the sink returns, is not
+                // charged a second time by the connection's control admission of that frame.
+                let task = ByteReservation.$handingOff.withValue(reservation) {
+                    Task { [self] in
+                        let delivered = await sink(frame)
+                        settle(delivered)
+                    }
                 }
                 lock.withLock { self.task = task }
             }
@@ -3325,6 +3485,8 @@ actor HydrangeaNodeLanes {
             // in one worktree are followed under their lane owner (`planSessionLanes`).
             candidates = await environment.delegate.standbyCandidates()
             standbyCandidateSessions = Set(candidates.map(\.sessionID))
+            standbyCandidateOwners = Dictionary(
+                candidates.map { ($0.sessionID, $0.ownerDeviceID) }, uniquingKeysWith: { a, _ in a })
             for (candidate, group) in await planSessionLanes(candidates, local: local, pin: pin) {
                 guard let projectUUID = candidate.projectUUID else { continue }
                 let repo = projects.first { $0.namespaces.contains(projectUUID) }?.rootPath
@@ -3362,6 +3524,10 @@ actor HydrangeaNodeLanes {
         // that member, tree and cursor and all; the lanes an earlier run kept for such sessions go.
         let (moving, moveTargets) = await rekeySharedLanes(desired)
         await collectEarlierLanes(desired)
+        // Canary 1036: a hold for a reset in flight lasts only while the lane stays unwanted.
+        unwantedHeldSince = unwantedHeldSince.filter { desired[$0.key] == nil && followed[$0.key] != nil }
+        mirrorEndedSinceAttach = mirrorEndedSinceAttach.filter { followed[$0] != nil }
+        standbyEndedSinceAttach = standbyEndedSinceAttach.filter { followed[$0] != nil }
         for (subject, follow) in followed {
             if follow.promoted, case .session(let id) = subject,
                 let promoted = promotedSession(onLane: id),
@@ -3407,6 +3573,28 @@ actor HydrangeaNodeLanes {
                 }
                 forget(subject)
                 continue
+            }
+            // Canary 1036: a mirror is not stopped as unwanted with its reset in flight while its
+            // session is still in the ledger (not archived, removed or tombstoned) and mirrors are
+            // on here: the reset finishes, and the next pass sets it down or stops it with the
+            // tree complete. Bounded by `unwantedResetHoldLimit`.
+            // Canary 1036b: a standby too. Its owner's election may name nobody for a pass (the
+            // peer set aside at its grace with no other peer to try) and name it again the next;
+            // stopping then threw the reset's tree and state away (`discard`), and the re-election
+            // started over at `reset:first-attach` (octopus, every 12 min 02 s).
+            if wanted == nil {
+                if follow.role == .mirror || follow.role == .standby, resetInFlight(subject, follow),
+                    keepsUnwantedMidReset(subject, now: now)
+                {
+                    continue
+                }
+                let held = unwantedHeldSince[subject].map {
+                    " (kept \(Int(now.timeIntervalSince($0))) s for its reset in flight)"
+                } ?? ""
+                unwantedHeldSince[subject] = nil
+                logLaneLine(
+                    "lanes: stop \(Self.describe(subject)) unwanted: \(unwantedReason(subject, follow))"
+                        + held)
             }
             noteFollowedEnd(
                 subject,
@@ -3515,13 +3703,21 @@ actor HydrangeaNodeLanes {
             await refreshWriteBackBaseline(subject)
             if !follow.attached {
                 await attach(subject)
-            } else if now.timeIntervalSince(follow.lastFrameAt)
-                > Self.stallThreshold(
-                    strikes: follow.stallStrikes,
-                    otherLaneBulkAge: otherLaneBulkAge(follow.owner, besides: subject, now: now))
+            } else if case let bulkAge = otherLaneBulkAge(follow.owner, besides: subject, now: now),
+                case let delivering = ownerDeliveringBulk(
+                    follow.owner, besides: subject, silentSince: follow.lastFrameAt),
+                now.timeIntervalSince(follow.lastFrameAt)
+                    > Self.stallThreshold(
+                        strikes: follow.stallStrikes, otherLaneBulkAge: bulkAge,
+                        ownerDelivering: delivering)
             {
                 stats.stallReattaches += 1
-                followed[subject]?.stallStrikes = follow.stallStrikes + 1
+                // Canary 1036: silent while the owner was demonstrably delivering other lanes'
+                // bulk on the same connection, the lane was queued, not stalled: it re-attaches
+                // at the ceiling but takes no strike, so its back-off is its own silence's alone.
+                if !delivering, !(bulkAge.map({ $0 < Self.stallTimeout }) ?? false) {
+                    followed[subject]?.stallStrikes = follow.stallStrikes + 1
+                }
                 noteReattach(subject, reason: "stall")
                 await attach(subject)
             } else if case .session(let id) = subject, follow.role == .standby,
@@ -3536,6 +3732,76 @@ actor HydrangeaNodeLanes {
         await noteMirrorPause(mirrorPause)
         // B9 W2: a lane whose wait for chunks another lane carries ran out asks for them itself.
         await resumeAwaitingLanes(landed: [])
+    }
+
+    /// Canary 1036: the longest an unwanted mirror (1036b: or standby) is kept for its reset in flight, from the pass
+    /// that first found it unwanted.
+    static let unwantedResetHoldLimit: TimeInterval = 300
+    /// Since when each mirror or standby kept for its reset in flight has been unwanted.
+    private var unwantedHeldSince: [LaneSubject: Date] = [:]
+    /// Why `addMirrorFollows` last left each group out, for the `lanes: stop <lane> unwanted:`
+    /// line. Only the reasons it can tell; anything else reads as no longer planned.
+    private var mirrorUnwantedReasons: [SessionLaneGroup: String] = [:]
+
+    /// Canary 1036b: each session the ledger offered on the last pass, and its owner then.
+    private var standbyCandidateOwners: [SessionID: String] = [:]
+    /// Canary 1036b: the lane owners the bound left out on the last plan (`planSessionLanes`).
+    private var boundLeftOutSessions: Set<SessionID> = []
+
+    /// Whether an unwanted mirror or standby with its reset in flight is kept this pass: its
+    /// session is still in the ledger, and it has not been held past `unwantedResetHoldLimit`; a
+    /// mirror also needs mirrors on here, and a standby the ledger still naming the owner it
+    /// follows (a session that moved owner is not held). Logs `lanes: keep <lane> for its reset in
+    /// flight, though unwanted: <reason>` once a hold; kept, it sends no stop and keeps its tree,
+    /// state and attach, so a re-election carries on where the reset is.
+    private func keepsUnwantedMidReset(_ subject: LaneSubject, now: Date) -> Bool {
+        guard case .session(let id) = subject,
+            standbyCandidateSessions?.contains(id) == true, let follow = followed[subject]
+        else { return false }
+        if follow.role == .mirror {
+            guard mirrorSwitch == true else { return false }
+        } else if follow.role == .standby {
+            // Left out by this host's own bound (`maxSessionLanesPerPeer`): set down at once, as
+            // before 1036b; the hold is for the owner's election naming nobody for a pass.
+            guard standbyCandidateOwners[id] == follow.owner, !boundLeftOutSessions.contains(id)
+            else { return false }
+        } else {
+            return false
+        }
+        if let since = unwantedHeldSince[subject] {
+            return now.timeIntervalSince(since) <= Self.unwantedResetHoldLimit
+        }
+        unwantedHeldSince[subject] = now
+        logLaneLine(
+            "lanes: keep \(Self.describe(subject)) for its reset in flight, though unwanted: "
+                + unwantedReason(subject, follow))
+        return true
+    }
+
+    /// Why a followed lane is no longer wanted here, as far as this host can tell.
+    private func unwantedReason(_ subject: LaneSubject, _ follow: Followed) -> String {
+        if case .session(let id) = subject, standbyCandidateSessions?.contains(id) == false {
+            return "the session left the ledger (archived, removed or tombstoned)"
+        }
+        if follow.role == .mirror {
+            if mirrorSwitch != true { return "mirrors are off here" }
+            if let group = follow.laneGroup {
+                if settledMirrors[group] != nil {
+                    return "every session of its worktree settled; set down"
+                }
+                if case .session(let id) = subject,
+                    let dropped = setDownDropped[Self.directoryName(id.rawValue)]
+                {
+                    return "every session of its worktree settled; not kept: \(dropped)"
+                }
+                if let why = mirrorUnwantedReasons[group] { return why }
+            }
+            return "no longer planned as a mirror (its group is followed in another role, "
+                + "made way for a transfer, or its lane moved)"
+        }
+        if follow.role == .standby { return "this host no longer stands by for it" }
+        if follow.role == .lease { return "its lease is no longer held here" }
+        return "it is no longer followed from this owner"
     }
 
     /// B9 W0: why `open` last returned false per subject, so each condition logs once and again
@@ -3681,11 +3947,21 @@ actor HydrangeaNodeLanes {
             wantsCheckpoints: follow.role == .standby,
             localTreeID: declares ? follow.replica.localTreeID : nil, localBase: localBase,
             chunkRefs: takesRefs)
+        // Cleared before the send, so an `end` that answers this very request keeps its mark.
+        mirrorEndedSinceAttach.remove(subject)
+        standbyEndedSinceAttach.remove(subject)
         let sent = await environment.sendFollow(request, follow.owner)
         guard followed[subject] != nil else { return }
-        followed[subject]?.attached = sent
-        followed[subject]?.endedAt = nil
-        followed[subject]?.transcriptStreaming = sent && transcript != nil
+        // Canary 1036: an owner that ended this very request while it was being sent (a mirror
+        // turned away `overloaded` or `notDesignated` at once) already left the lane detached
+        // with its `endedAt` (`settleReceipt`): kept, so the lane waits out its hold and asks
+        // again, rather than reading as attached until a stall re-attach, which the owner's bulk
+        // on other lanes now stretches to the ceiling.
+        if !mirrorEndedSinceAttach.contains(subject) {
+            followed[subject]?.attached = sent
+            followed[subject]?.endedAt = nil
+            followed[subject]?.transcriptStreaming = sent && transcript != nil
+        }
         if sent {
             followed[subject]?.lastFrameAt = environment.clock.now()
             stats.attaches += 1
@@ -3736,6 +4012,19 @@ actor HydrangeaNodeLanes {
             if newest.map({ at > $0 }) ?? true { newest = at }
         }
         return newest.map { now.timeIntervalSince($0) }
+    }
+
+    /// Canary 1036: whether a bulk frame of a lane of `owner` other than `subject` arrived after
+    /// `silentSince - stallTimeout`, the moment a lane silent since `silentSince` would have last
+    /// been reached had its keepalive not queued behind it. Another lane's bulk arriving while
+    /// this one is silent is what a connection paused behind megabytes looks like from here: the
+    /// bytes still flow, a frame at a time, and every quiet lane's keepalive waits behind them.
+    private func ownerDeliveringBulk(
+        _ owner: String, besides subject: LaneSubject, silentSince: Date
+    ) -> Bool {
+        guard let lanes = ownerBulkAt[owner] else { return false }
+        let since = silentSince.addingTimeInterval(-Self.stallTimeout)
+        return lanes.contains { $0.key != subject && $0.value > since }
     }
 
     /// A frame from `peer`. Ignored unless it is the owner this host follows the subject from.
@@ -3841,6 +4130,12 @@ actor HydrangeaNodeLanes {
         let listedOnlyBefore = follow.replica.seededListingOnly
         var receipt = follow.replica.receive(frame, sealer: sealer, ready: ready)
         HydrangeaActiveTasks.shared.end(applyTask)
+        if frame.reset != nil || frame.sealedOps != nil {
+            // Canary 1036: stamped again once applied. A multi-MB apply holds this actor (atlas's
+            // 11 MB `lane-apply session:CAAF084B`), and the other lanes' frames that crossed
+            // meanwhile wait for it: their silence is this apply's, not their owner's.
+            ownerBulkAt[peer, default: [:]][frame.subject] = environment.clock.now()
+        }
         // Progress: a frame the lane took with no reset still waiting on parts or chunks (a
         // keepalive or ops of a caught-up lane, or the frame that completed a reset). Not the
         // parts of a reset that is still coming, nor one that was rejected.
@@ -3982,6 +4277,7 @@ actor HydrangeaNodeLanes {
                 await noteMirrorEnded(frame.subject, reason: reason, by: peer)
                 return
             }
+            standbyEndedSinceAttach.insert(frame.subject)
             await environment.log(
                 "lanes: \(Self.describe(frame.subject)) ended by \(peer): \(reason.rawValue)")
             await noteLaneRefused(frame.subject, reason: reason, by: peer)
@@ -3989,6 +4285,7 @@ actor HydrangeaNodeLanes {
         }
         // The owner serves this worktree's lane: a later refusal starts a new round.
         if let group = followed[frame.subject]?.laneGroup { laneRefusalRound[group] = nil }
+        standbyEndedSinceAttach.remove(frame.subject)
         if follow.role == .mirror {
             noteMirrorServed(frame.subject)
             if receipt.completedReset { await noteMirrorReset(frame.subject) }
@@ -4411,12 +4708,29 @@ actor HydrangeaNodeLanes {
     /// time seen while a reset was going out, kept after it finished so the standby still has its
     /// own apply and coverage publication to wait out. Sampled by every election pass.
     private var resetProgressSeen: [OutboxKey: Date] = [:]
+    /// Canary 1036b: each served standby's outbox as the last sample found it (its generation and
+    /// the payload bytes it had handed to the connection), so a sample can tell bulk left since.
+    private var resetProgressSent: [OutboxKey: (generation: UInt64, bytes: Int)] = [:]
+    /// Canary 1036b: when payload bytes of a standby's reset were last seen leaving its outbox.
+    private var resetBytesSeenAt: [OutboxKey: Date] = [:]
 
-    /// Owner: the newest reset-frame time per served session lane and standby peer, empty for a
-    /// peer that never had a reset going out. A keepalive between a reset's parts bumps the frame
-    /// time too, which only errs toward the grace; `HydrangeaStandbyElector.resetExtensionCap`
-    /// bounds it.
+    /// Whether a served standby's reset is in flight: listing parts still to go
+    /// (`LanePublisher.Follower.isResetting`), or the listing out and not yet acked as applied
+    /// (`resetOpSeq`), which is the chunk fill behind it. The listing alone is a part or two (the
+    /// 1036 soak's 1,522,321-byte first frame), produced by the attach itself; the tens of MB after
+    /// it go as missing chunks, with `isResetting` already false.
+    private static func standbyResetInFlight(_ follower: LanePublisher.Follower) -> Bool {
+        follower.isResetting || follower.resetOpSeq != nil
+    }
+
+    /// Owner: the newest reset-progress time per served session lane and standby peer, empty for
+    /// a peer that never had a reset going out. Progress is a listing part produced
+    /// (`lastFrameAt` while parts remain), or, for the whole reset (the chunk fill included),
+    /// payload bytes that left the follower's outbox since the previous sample (a header-only
+    /// keepalive carries none, so a follower that stopped taking chunks shows none). Sampled by
+    /// every election pass; `HydrangeaStandbyElector.resetExtensionCap` bounds the grace it buys.
     func servedResetProgress() -> [SessionID: [String: Date]] {
+        let now = environment.clock.now()
         var live = Set<OutboxKey>()
         var result: [SessionID: [String: Date]] = [:]
         for (subject, stream) in served {
@@ -4424,15 +4738,57 @@ actor HydrangeaNodeLanes {
             for (peer, follower) in stream.publisher.followers where follower.role == .standby {
                 let key = OutboxKey(subject: subject, peer: peer)
                 live.insert(key)
-                if follower.isResetting {
+                let inFlight = Self.standbyResetInFlight(follower)
+                if follower.isResetting, !follower.hasUnstartedReset {
                     resetProgressSeen[key] = max(
                         resetProgressSeen[key] ?? .distantPast, follower.lastFrameAt)
+                }
+                if let outbox = outboxes[key] {
+                    let previous = resetProgressSent[key]
+                    let left = previous.map {
+                        $0.generation == outbox.generation ? outbox.sentBytes > $0.bytes : outbox.sentBytes > 0
+                    } ?? (outbox.sentBytes > 0)
+                    if inFlight, left {
+                        resetProgressSeen[key] = now
+                        resetBytesSeenAt[key] = now
+                    }
+                    resetProgressSent[key] = (outbox.generation, outbox.sentBytes)
                 }
                 if let seen = resetProgressSeen[key] { result[id, default: [:]][peer] = seen }
             }
         }
         for key in resetProgressSeen.keys where !live.contains(key) { resetProgressSeen[key] = nil }
+        for key in resetProgressSent.keys where !live.contains(key) { resetProgressSent[key] = nil }
+        for key in resetBytesSeenAt.keys where !live.contains(key) { resetBytesSeenAt[key] = nil }
         return result
+    }
+
+    /// Owner, Canary 1036b: what the served lane of `id` holds for standby `peer` now, for the
+    /// election's set-aside line: whether its reset is in flight and in which half, the resets
+    /// begun for it, the frames and payload bytes it was sent, when bytes last left during a
+    /// reset, and what its outbox still holds. Nil when `peer` does not follow the lane here.
+    func servedResetFacts(_ id: SessionID, peer: String) -> String? {
+        let subject = LaneSubject.session(sessionID: id)
+        guard let follower = served[subject]?.publisher.followers[peer] else { return nil }
+        let key = OutboxKey(subject: subject, peer: peer)
+        let now = environment.clock.now()
+        let phase = follower.hasUnstartedReset ? "held before its first part"
+            : follower.isResetting ? "listing parts left"
+            : follower.resetOpSeq != nil ? "listing out, chunk fill until applied" : "none"
+        var facts = "lane reset: \(phase), resets begun \(follower.resetsBegun), "
+            + "frames \(follower.frameSeq), missing chunks queued \(follower.queuedMissingChunks)"
+        if let outbox = outboxes[key] {
+            facts += ", sent \(outbox.sentBytes) B in \(outbox.sent) frames, pending \(outbox.pending) frames"
+                + " (\(max(0, outbox.queuedBytes - outbox.sentBytes)) B)" + (outbox.parked ? ", parked" : "")
+        } else {
+            facts += ", no outbox"
+        }
+        if let at = resetBytesSeenAt[key] {
+            facts += ", reset bytes last left \(Int(now.timeIntervalSince(at))) s ago"
+        } else {
+            facts += ", no reset bytes seen leaving"
+        }
+        return facts
     }
 
     /// Sessions whose mirror the stream writes now.
@@ -4837,6 +5193,7 @@ actor HydrangeaNodeLanes {
             if ranked.count > cap { leftOut[peer] = Array(ranked.dropFirst(cap)) }
         }
         sharedLanes = shared
+        boundLeftOutSessions = Set(leftOut.values.flatMap { $0.map(\.candidate.sessionID) })
         laneGroupOwners = owners
         laneGroupMembers = members
         lanelessSessions = laneless
@@ -5570,6 +5927,67 @@ actor HydrangeaNodeLanes {
         return now.timeIntervalSince(since) >= settledFollowNoFrameWait
     }
 
+    /// Canary 1036: whether a lane's reset is in flight here: parts of it still to come, or
+    /// attached with no cursor yet (asked for, its first part not landed). A lane like this is
+    /// neither stopped as unwanted nor left out of a settled group's plan while it lasts.
+    ///
+    /// A mirror its owner ended since its last attach (`mirrorEndedSinceAttach`) has no reset
+    /// coming, however `attached` reads: an `end` that lands while `attach` still awaits its
+    /// `sendFollow` is overwritten by that attach's `attached = sent`.
+    private func resetInFlight(_ subject: LaneSubject, _ follow: Followed) -> Bool {
+        if follow.role == .mirror, mirrorEndedSinceAttach.contains(subject) { return false }
+        if follow.role != .mirror, standbyEndedSinceAttach.contains(subject) { return false }
+        return follow.replica.isResetting || (follow.attached && follow.replica.cursor == nil)
+    }
+
+    /// Canary 1036: the mirrors their owner ended (`noteMirrorEnded`) and that have neither been
+    /// served a frame since nor sent a new follow request: `resetInFlight` is false for them.
+    private var mirrorEndedSinceAttach: Set<LaneSubject> = []
+    /// Canary 1036b: the same for every other role (a standby turned away `notDesignated` or
+    /// `sessionGone` while its attach awaited `sendFollow`, which then reads `attached` again):
+    /// no reset is coming, so the unwanted-standby hold does not keep it. Only `resetInFlight`
+    /// reads it; the attach still sets `attached` for these roles as before.
+    private var standbyEndedSinceAttach: Set<LaneSubject> = []
+
+    /// Canary 1036: whether `owner` is delivering bulk to this host now: a bulk frame of any of
+    /// its lanes arrived within `stallTimeout`, or a lane of it has a reset in flight.
+    private func ownerBusyWithBulk(_ owner: String, now: Date) -> Bool {
+        if ownerBulkAt[owner]?.values.contains(where: { now.timeIntervalSince($0) < Self.stallTimeout })
+            == true
+        {
+            return true
+        }
+        return followed.contains { $0.value.owner == owner && resetInFlight($0.key, $0.value) }
+    }
+
+    /// Canary 1036: whether a new settled one-shot follow from `owner` may start now, past the
+    /// cap and checks `addMirrorFollows` makes itself. None while the launch window is busy (the
+    /// owner is sending every cold lane's first reset then), and one at a time per owner while it
+    /// is delivering bulk to this host (its connection is the one the reset would queue on).
+    /// Says why once a minute per owner: `lanes: deferred one-shot for <owner>: <why>`.
+    private func settledOneShotAdmitted(_ owner: String, launchQuiet: inout Bool?, now: Date) -> Bool {
+        let quiet = launchQuiet ?? environment.launchWindowQuiet()
+        launchQuiet = quiet
+        let why: String
+        if !quiet {
+            why = "launch window busy"
+        } else if settledOneShots.keys.contains(where: { $0.ownerDeviceID == owner }),
+            ownerBusyWithBulk(owner, now: now)
+        {
+            why = "owner delivering bulk, one at a time"
+        } else {
+            return true
+        }
+        let key = "one-shot|\(owner)"
+        if backlogDeferralLogged[key].map({ now.timeIntervalSince($0) >= Self.backlogDeferralLogInterval })
+            ?? true
+        {
+            backlogDeferralLogged[key] = now
+            logLaneLine("lanes: deferred one-shot for \(Self.peerLabel(owner)): \(why)")
+        }
+        return false
+    }
+
     /// Follower: one mirror per worktree group of every other Mac's live sessions in a project
     /// this host holds with its key, from owners whose last Welcome advertised
     /// `canServeLaneMirrors` and that are reached over a direct path, while mirrors are on here.
@@ -5592,6 +6010,7 @@ actor HydrangeaNodeLanes {
         plannedMirrorMembers = [:]
         settledMirrors = [:]
         setDownDropped = [:]
+        mirrorUnwantedReasons = [:]
         guard let local else {
             mirrorSwitch = nil
             return
@@ -5642,6 +6061,8 @@ actor HydrangeaNodeLanes {
         // B9 W3: the set-down mirrors this pass could keep, the lane each is under, and since when
         // its group is idle.
         var settling: [(group: SessionLaneGroup, subject: LaneSubject, idleSince: Date)] = []
+        // Canary 1036: the launch window, read once a pass when a one-shot would start.
+        var launchQuiet: Bool?
         for (group, list) in grouped {
             let ordered = list.sorted {
                 HydrangeaSessionLaneGroups.precedes(Self.laneMember($0, group), Self.laneMember($1, group))
@@ -5687,6 +6108,17 @@ actor HydrangeaNodeLanes {
                 let refusedSettled = mirrorRefusals[group] ?? [:]
                 let settledMember = (underNow.flatMap { refusedSettled[$0.sessionID] == nil ? $0 : nil })
                     ?? ordered.first { refusedSettled[$0.sessionID] == nil }
+                // Canary 1036: a mirror whose reset is in flight when its group settles (a live
+                // chat between two turns reads as finished) finishes that reset as the group's
+                // one-shot, whatever the one-shot cap: it is not a new start, and dropped here it
+                // was stopped as `unwanted` with the bytes already sent thrown away (atlas, the
+                // 11 MB `session:CAAF084B` reset, 17:07:48). Once done it is set down, tree kept.
+                if settledOneShots[group] == nil, let kept = mirroredNow,
+                    let following = followed[kept.subject], resetInFlight(kept.subject, following),
+                    settledMirrorSeen[group].map({ latest > $0 }) ?? true
+                {
+                    settledOneShots[group] = now
+                }
                 if mirrored, settledMirrorSeen[group] == nil, settledOneShots[group] == nil {
                     settledMirrorSeen[group] = latest
                 }
@@ -5703,7 +6135,8 @@ actor HydrangeaNodeLanes {
                     }
                 } else if !mirrorDiskLow, mirrorServingPeers[group.ownerDeviceID] == true,
                     settledMirrorSeen[group].map({ latest > $0 }) ?? true,
-                    settledOneShots.count < Self.maxSettledOneShots, settledMember != nil
+                    settledOneShots.count < Self.maxSettledOneShots, settledMember != nil,
+                    settledOneShotAdmitted(group.ownerDeviceID, launchQuiet: &launchQuiet, now: now)
                 {
                     let projectUUID = group.key.projectUUID
                     if keys[projectUUID] == nil {
@@ -5724,6 +6157,9 @@ actor HydrangeaNodeLanes {
                     let since = mirrorSettledSince[group] ?? now
                     mirrorSettledSince[group] = since
                     settling.append((group, kept, ordered.compactMap(\.updatedAt).max() ?? since))
+                } else {
+                    mirrorUnwantedReasons[group] =
+                        "every session of its worktree settled, with no cursor and no one-shot follow now"
                 }
                 // The owner turned its sessions away as they finished: once one is live again,
                 // the group is asked for at once.
@@ -5737,7 +6173,10 @@ actor HydrangeaNodeLanes {
             }
             let followable = !live.isEmpty && mirrorServingPeers[group.ownerDeviceID] == true
                 && keys[projectUUID] == true
-            guard followable || mirrored else { continue }
+            guard followable || mirrored else {
+                mirrorUnwantedReasons[group] = "its owner serves no mirrors now, or the lane key is not here"
+                continue
+            }
             eligible[group.ownerDeviceID, default: 0] += 1
             let refused = mirrorRefusals[group] ?? [:]
             var member: HydrangeaStandbyCandidate?
@@ -5777,6 +6216,9 @@ actor HydrangeaNodeLanes {
         let cap = max(0, environment.maxMirrorLanes)
         let kept = Array(ranked.prefix(cap))
         let leftOut = Dictionary(grouping: ranked.dropFirst(cap), by: \.group.ownerDeviceID)
+        for mirror in ranked.dropFirst(cap) {
+            mirrorUnwantedReasons[mirror.group] = "over the bound of \(environment.maxMirrorLanes) mirror lanes"
+        }
         // B9 W3: set-down mirrors take what room the live ones leave under the bound, the most
         // recently active first. One whose group was idle past `setDownMirrorIdleLimit`, every one
         // while new mirrors wait for disk, and those past the bound are not kept: `collectMirrors`
@@ -6806,6 +7248,7 @@ actor HydrangeaNodeLanes {
         _ subject: LaneSubject, reason: LaneEndReason, by peer: String
     ) async {
         guard case .session(let id) = subject else { return }
+        mirrorEndedSinceAttach.insert(subject)
         let line = "lanes: mirror of \(id.rawValue) ended by \(Self.peerLabel(peer)): \(reason.rawValue)"
         if loggedMirrorEnds[subject] != line {
             loggedMirrorEnds[subject] = line
@@ -6826,6 +7269,7 @@ actor HydrangeaNodeLanes {
 
     /// The owner sent a mirror a frame: a later end logs again, and its back-off starts over.
     private func noteMirrorServed(_ subject: LaneSubject) {
+        mirrorEndedSinceAttach.remove(subject)
         loggedMirrorEnds[subject] = nil
         mirrorRetryAt[subject] = nil
         if let group = followed[subject]?.laneGroup { mirrorOverloads[group] = nil }

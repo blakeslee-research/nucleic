@@ -201,6 +201,9 @@ extension HydrangeaNode {
         environment.servedResetProgress = { [weak self] in
             await self?.laneService?.servedResetProgress() ?? [:]
         }
+        environment.servedResetFacts = { [weak self] id, peer in
+            await self?.laneService?.servedResetFacts(id, peer: peer)
+        }
         environment.servedMirrorHolders = { [weak self] in
             await self?.laneService?.servedMirrorHolders() ?? [:]
         }

@@ -146,6 +146,17 @@ public enum HydrangeaCompactionEstimator {
     public static let ratioFloor = 0.02
     /// Run one real pass in this many statistical declines (the first `probeEvery - 1` decline).
     public static let probeEvery = 8
+    /// The probe interval once a bucket is settled: at least twice ``minimumSamples`` real results
+    /// and not one of them netted anything. Canary 1036: 15 passes on 0.6 to 1.4 GB chains netted
+    /// -2 to -210 bytes each, and every probe was a multi-GB staging for the same answer.
+    public static let settledProbeEvery = 32
+
+    /// Statistical declines between two probes of this bucket: ``probeEvery``, stretched to
+    /// ``settledProbeEvery`` for a bucket that has never seen a net saving across at least
+    /// `2 * minimumSamples` real passes. A bucket that has saved anything keeps the short interval.
+    public static func probeInterval(for stats: HydrangeaCompactionBucketStats) -> Int {
+        stats.samples >= 2 * minimumSamples && stats.maxNetRatio <= 0 ? settledProbeEvery : probeEvery
+    }
 
     public enum Decision: Sendable, Equatable {
         /// Stage and pack: the real pass decides.
@@ -278,7 +289,7 @@ public struct HydrangeaCompactionLedger: Codable, Sendable, Equatable {
         else { return .run }
         var stats = buckets[key] ?? HydrangeaCompactionBucketStats()
         stats.declinedSinceProbe += 1
-        if stats.declinedSinceProbe >= HydrangeaCompactionEstimator.probeEvery {
+        if stats.declinedSinceProbe >= HydrangeaCompactionEstimator.probeInterval(for: stats) {
             stats.declinedSinceProbe = 0
             buckets[key] = stats
             return .probe
@@ -310,6 +321,69 @@ public struct HydrangeaCompactionLedger: Codable, Sendable, Equatable {
     }
 }
 
+// MARK: - Why a judgement came out as it did
+
+/// The reason a sweep pass tallies one judgement under, so the next soak can tell the size floor
+/// from the statistical rule from a refusal (canary 1036: 1,045 sessions were `skipped` for a
+/// reason the log never named). Raw values are the names the reasons line prints.
+///
+/// **`skipped` is not "already judged".** A ledger hit is `declined` (`ledgerHit`); `skipped` is
+/// only ever a chain that was *not* judged: a refusal that says nothing about the chain.
+public enum HydrangeaCompactionSweepReason: String, Sendable, Equatable, CaseIterable, Hashable {
+    // Judged: `compacted` or `declined`.
+    case compacted
+    case belowMinimum
+    case estimated
+    case insufficientSavings
+    case noNegatives
+    case noTip
+    case foreignLink
+    case retired
+    /// The ledger already holds a standing judgement for this head: answered without a walk.
+    case ledgerHit
+    // Not judged: `skipped`.
+    /// This device wrote no history chain for the session (or this owner's head is not there).
+    case noOwnedHead
+    case notAdmitted
+    case notEnrolled
+    case noCustodyKey
+    case noOwner
+    case inFlight
+    case notProjectedHead
+    case unwalkable
+    /// A claim on the session's streams was held by another pass.
+    case claimHeld
+    /// Staging was held off (`allowStaging == false`).
+    case deferred
+    case failed
+    /// A judgement that named no reason.
+    case other
+
+    /// The reason a judgement with none stated is tallied under.
+    public static func derived(from judgement: HydrangeaCompactionJudgement) -> Self {
+        switch judgement.verdict {
+        case .compacted: .compacted
+        case .declined: judgement.estimated ? .estimated : .other
+        case .skipped: judgement.deferred ? .deferred : .other
+        }
+    }
+
+    /// Whether this verdict tells the sweep something it did not know: a chain judged at this head
+    /// for the first time (and recorded in the ledger), not a repeat or a refusal. The backoff
+    /// treats a pass that learned nothing new and compacted nothing as idle
+    /// (``HydrangeaCompactionSweepPolicy``).
+    public var isNewInformation: Bool {
+        switch self {
+        case .compacted, .belowMinimum, .estimated, .insufficientSavings, .noNegatives, .noTip,
+            .foreignLink, .retired:
+            true
+        case .ledgerHit, .noOwnedHead, .notAdmitted, .notEnrolled, .noCustodyKey, .noOwner,
+            .inFlight, .notProjectedHead, .unwalkable, .claimHeld, .deferred, .failed, .other:
+            false
+        }
+    }
+}
+
 // MARK: - Result of one judgement
 
 /// What one compaction attempt did, as the sweep counts it.
@@ -332,15 +406,19 @@ public struct HydrangeaCompactionJudgement: Sendable, Equatable {
     public var ranRealPass: Bool
     /// Skipped only because staging was held off (`allowStaging == false`): worth retrying.
     public var deferred: Bool
+    /// Why, for the sweep's per-pass reasons line. nil is derived from the verdict (see
+    /// ``HydrangeaCompactionSweepReason/derived(from:)``).
+    public var reason: HydrangeaCompactionSweepReason?
 
     public init(
         verdict: Verdict, estimated: Bool = false, ranRealPass: Bool = false,
-        deferred: Bool = false
+        deferred: Bool = false, reason: HydrangeaCompactionSweepReason? = nil
     ) {
         self.verdict = verdict
         self.estimated = estimated
         self.ranRealPass = ranRealPass
         self.deferred = deferred
+        self.reason = reason
     }
 
     public static let skipped = HydrangeaCompactionJudgement(verdict: .skipped)
@@ -408,12 +486,31 @@ public struct HydrangeaCompactionSweepTally: Sendable, Equatable {
     public var estimated = 0
     public var skipped = 0
     public var freedBytes: UInt64 = 0
+    /// Judgements by reason (see ``HydrangeaCompactionSweepReason``).
+    public private(set) var reasons: [HydrangeaCompactionSweepReason: Int] = [:]
 
     public init() {}
 
     public var judged: Int { compacted + declined + skipped }
 
+    /// Judgements that told the sweep something new (see
+    /// ``HydrangeaCompactionSweepReason/isNewInformation``).
+    public var newInformation: Int {
+        reasons.reduce(0) { $0 + ($1.key.isNewInformation ? $1.value : 0) }
+    }
+
+    /// `compaction sweep reasons: belowMinimum=12 ledgerHit=3 ...`, largest first (ties by name):
+    /// one line a pass, never one per session. nil when the pass judged nothing.
+    public var reasonsLine: String? {
+        guard !reasons.isEmpty else { return nil }
+        let parts = reasons.sorted {
+            $0.value != $1.value ? $0.value > $1.value : $0.key.rawValue < $1.key.rawValue
+        }.map { "\($0.key.rawValue)=\($0.value)" }
+        return "compaction sweep reasons: " + parts.joined(separator: " ")
+    }
+
     public mutating func add(_ judgement: HydrangeaCompactionJudgement) {
+        reasons[judgement.reason ?? .derived(from: judgement), default: 0] += 1
         switch judgement.verdict {
         case .compacted(let superseded):
             compacted += 1
