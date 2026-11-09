@@ -4948,6 +4948,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // runnable controller for it, or a relaunch would resurrect it on the source.
             && session.movedToDeviceID == nil {
             let statusBeforeRecovery = session.status
+            // A chat pinned to a superseded model (Orchestra supervisors and workers included)
+            // moves to its successor; persisted below with the other metadata-only normalisations.
+            if ModelSuccession.upgradeStoredModel(&session) { normalized.insert(session.id) }
             if Self.isOrphanedOrchestraWorker(session) {
                 // An Orchestra worker is driven by a detached run task that cannot outlive the
                 // process owning it, so at launch NO worker is mid-turn however its row reads.
@@ -4988,6 +4991,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         pendingOrchestraRecovery += pending.filter { interruptedWorkerIDs.contains($0.id) }
         persistedSessionRecords.merge(
             Dictionary(uniqueKeysWithValues: ownedSessions.map { ($0.id, $0) })) { _, new in new }
+        for session in pending where persistedSessionRecords[session.id]?.model != session.model {
+            persistedSessionRecords[session.id]?.model = session.model
+        }
         for session in pending {
             persistedPendingApprovals[session.id] = pendingApprovals[session.id] ?? []
         }
