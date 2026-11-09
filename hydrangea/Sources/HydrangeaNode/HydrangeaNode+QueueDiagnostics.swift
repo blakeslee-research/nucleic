@@ -96,6 +96,12 @@ public struct HydrangeaLaneResetSnapshot: Sendable, Equatable {
     /// How much this lane has cost, for ranking the lines (the most first).
     var weight: Int { resetsSent + reattaches + resetsRejected + ended + refused }
 
+    /// Nothing was sent, rejected, re-attached or ended: the lane only ever refused (a launch-time
+    /// `end=refused:notDesignated:standby`, say).
+    var refusalOnly: Bool {
+        refused > 0 && resetsSent == 0 && resetsRejected == 0 && reattaches == 0 && ended == 0
+    }
+
     /// `session:CAAF084B>291d146d sent=N` (serving) or
     /// `session:CAAF084B<291d146d rejected=N reattach=N last=stall` (following), then, once the
     /// stream ended or was refused, ` ended=N refused=N end=<cause> attach=<outcome>`.
@@ -117,6 +123,9 @@ public struct HydrangeaLaneResetSnapshot: Sendable, Equatable {
 public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// How many entries the `top…` lists keep.
     public static let defaultTopCount = 5
+    /// How many `laneResets` entries ``make(outboxes:connections:topCount:listener:closureMemo:strictHeadsMemo:laneResets:)``
+    /// keeps; the footprint line shows fewer, picked by recency (1037 K).
+    public static let laneResetsKept = 12
 
     public var laneOutboxCount = 0
     public var laneOutboxPendingFrames = 0
@@ -158,7 +167,7 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
     /// caller supplied them; the summary adds `strictHeadsMemoMissBy=[…]` only once one is non-zero.
     public var strictHeadsMemo: HydrangeaStrictHeadsMemoStats?
     /// The lanes whose resets or re-attaches repeat, most first (`HydrangeaLaneResetSnapshot`):
-    /// at most `defaultTopCount`. Empty on a healthy node, and the summary leaves it out then.
+    /// at most `laneResetsKept`. Empty on a healthy node, and the summary leaves it out then.
     public var laneResets: [HydrangeaLaneResetSnapshot] = []
 
     /// The no-progress deadline (`SyncHost.defaultBulkNoProgressDeadline`, 120 s): a queue that old
@@ -215,11 +224,17 @@ public struct HydrangeaQueueDiagnostics: Sendable, Equatable {
         var result = HydrangeaQueueDiagnostics()
         result.closureMemo = closureMemo
         result.strictHeadsMemo = strictHeadsMemo
-        // Ties break by name so the line is stable between samples.
+        // Ties break by name so the line is stable between samples. A lane with anything but
+        // refusals comes before one that only ever refused: those stick from launch with the
+        // largest cumulative weight and used to push the live lane out of the cap (1037 K). A
+        // snapshot has no timestamps, so this stays a cost ranking; the footprint reporter
+        // re-ranks what it gets here by when each entry last changed. The cap is wider than the
+        // other lists so the live lane is among the entries it sees.
         result.laneResets = Array(
             laneResets.sorted {
-                ($0.weight, $1.lane, $1.peer) > ($1.weight, $0.lane, $0.peer)
-            }.prefix(topCount))
+                ($0.refusalOnly ? 0 : 1, $0.weight, $1.lane, $1.peer)
+                    > ($1.refusalOnly ? 0 : 1, $1.weight, $0.lane, $0.peer)
+            }.prefix(laneResetsKept))
         if let listener {
             result.listenerRestarts = listener.restarts
             result.listenerDown = listener.recovering + (listener.acceptStreamDead ? 1 : 0)

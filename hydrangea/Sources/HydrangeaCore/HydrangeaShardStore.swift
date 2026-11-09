@@ -1351,7 +1351,11 @@ public actor HydrangeaShardStore {
             // nothing of — allocated nothing: on 1027 the trace root's pass over a project it
             // holds nothing of was followed by a relief that reclaimed 0 bytes, every time. Off
             // the store actor, so the relief never holds up the next call into the store.
-            if stats.manifestsDecoded > 0 || stats.manifests > 0 {
+            // A `skippedUnchanged` pass repeats the completing pass's figures on its line but
+            // allocated nothing.
+            if (stats.manifestsDecoded > 0 || stats.manifests > 0)
+                && report.outcome != .skippedUnchanged
+            {
                 let relieve = manifestGraphCache.pressureRelief
                 Task.detached(priority: .utility) { relieve("gc \(gcLabel)") }
             }
@@ -1387,6 +1391,35 @@ public actor HydrangeaShardStore {
             report.outcome = .skippedKeyMissing
             report.blockedReason = .init(code: .keyMissing)
             return report
+        }
+
+        // Unchanged since the last completed pass (1038): canary 1037 ran GC over project 39E59D6F
+        // every 1-2 h, 90-99 s and a 530 MB footprint delta each, rebuilding a 389k-ref graph that
+        // the memo had already saved from decoding (`decoded=1`) to free under 300 KB in 4 h.
+        // When the project's fan-outs, heads.json, retention ledger, key, mode and age floors all
+        // match what the last completed pass saw, and no blob that pass found too young has aged
+        // in since, the answer is the same one: finish here, before the lease check (a project
+        // nothing has touched needs no window and must not hold a sync for one) and before the
+        // warm phase. `.full` never skips: its retirement plan also depends on the fleet policy.
+        // A mismatch drops the old mark; only a clean completion below records a new one.
+        var unchangedCapture: UnchangedCapture?
+        if mode != .full {
+            unchangedCapture = unchangedFingerprint(project: project, key: key, mode: mode, policy: policy)
+            if let capture = unchangedCapture,
+               let mark = manifestGraphCache.unchangedMarks[project],
+               mark.fingerprint == capture.fingerprint,
+               mark.validUntil.map({ now <= $0 }) ?? true
+            {
+                manifestGraphCache.unchangedSkips += 1
+                stats.abortedAt = "entry"
+                stats.manifests = mark.manifests
+                stats.shards = mark.shards
+                stats.shardRefs = mark.shardRefs
+                stats.graphBytes = mark.graphBytes
+                report.outcome = .skippedUnchanged
+                return report
+            }
+            manifestGraphCache.unchangedMarks[project] = nil
         }
 
         // An open activity lease turns the pass away here, before anything is listed, decoded or
@@ -1730,24 +1763,44 @@ public actor HydrangeaShardStore {
             /// The graph node of a manifest candidate.
             var node: Int32?
         }
-        func agedCandidate(_ url: URL, cutoff: Date) -> Candidate? {
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let mtime = attributes[.modificationDate] as? Date,
-                  mtime < cutoff
-            else { return nil }
-            let bytes = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
-            return Candidate(url: url, id: url.lastPathComponent, bytes: bytes)
+        /// When the first blob this pass found unreachable but too young comes of age: the
+        /// unchanged mark expires then, because the same listing answers differently after it.
+        /// `agedCandidate` is pure — it captures no mutable state — and the loops below fold the
+        /// `tooYoung` dates into a plain local, because a mutable capture shared by several
+        /// closures trips Darwin's region isolation.
+        enum Aged {
+            case candidate(Candidate)
+            case tooYoung(comesOfAge: Date)
+            case unreadable
         }
+        func agedCandidate(_ url: URL, cutoff: Date) -> Aged {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let mtime = attributes[.modificationDate] as? Date
+            else { return .unreadable }
+            guard mtime < cutoff else {
+                return .tooYoung(comesOfAge: mtime.addingTimeInterval(now.timeIntervalSince(cutoff)))
+            }
+            let bytes = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            return .candidate(Candidate(url: url, id: url.lastPathComponent, bytes: bytes))
+        }
+        var earliestComingOfAge: Date?
 
         let sweepCutoff = now.addingTimeInterval(-policy.sweepMinAge)
         // Every listed manifest is a held node: the graph was synchronized with this listing.
-        let manifestCandidates = manifestURLs.compactMap { url -> Candidate? in
+        var manifestCandidates: [Candidate] = []
+        for url in manifestURLs {
             guard let node = graph.presentNode(url.lastPathComponent),
                   !reachedManifests[Int(node)]
-            else { return nil }
-            var candidate = agedCandidate(url, cutoff: sweepCutoff)
-            candidate?.node = node
-            return candidate
+            else { continue }
+            switch agedCandidate(url, cutoff: sweepCutoff) {
+            case .candidate(var candidate):
+                candidate.node = node
+                manifestCandidates.append(candidate)
+            case .tooYoung(let comesOfAge):
+                earliestComingOfAge = min(earliestComingOfAge ?? comesOfAge, comesOfAge)
+            case .unreadable:
+                break
+            }
         }
         var candidateManifests = [Bool](repeating: false, count: graph.nodes.count)
         for candidate in manifestCandidates {
@@ -1787,13 +1840,48 @@ public actor HydrangeaShardStore {
             fullModeDetail?.fullManifestBytesEligible = released.reduce(0) { $0 + $1.bytes }
         }
 
-        let shardCandidates = shardURLs.compactMap { url -> Candidate? in
-            guard !isProtectedShard(url.lastPathComponent, in: protectedShards) else { return nil }
-            return agedCandidate(url, cutoff: sweepCutoff)
+        var shardCandidates: [Candidate] = []
+        for url in shardURLs {
+            guard !isProtectedShard(url.lastPathComponent, in: protectedShards) else { continue }
+            switch agedCandidate(url, cutoff: sweepCutoff) {
+            case .candidate(let candidate):
+                shardCandidates.append(candidate)
+            case .tooYoung(let comesOfAge):
+                earliestComingOfAge = min(earliestComingOfAge ?? comesOfAge, comesOfAge)
+            case .unreadable:
+                break
+            }
         }
         let quarantineCutoff = now.addingTimeInterval(-policy.quarantineMinAge)
-        let quarantineCandidates = quarantineURLs.compactMap {
-            agedCandidate($0, cutoff: quarantineCutoff)
+        var quarantineCandidates: [Candidate] = []
+        for url in quarantineURLs {
+            switch agedCandidate(url, cutoff: quarantineCutoff) {
+            case .candidate(let candidate):
+                quarantineCandidates.append(candidate)
+            case .tooYoung(let comesOfAge):
+                earliestComingOfAge = min(earliestComingOfAge ?? comesOfAge, comesOfAge)
+            case .unreadable:
+                break
+            }
+        }
+        let comingOfAgeAt = earliestComingOfAge
+
+        /// Leaves the unchanged mark for the next pass — only when this one found nothing to do:
+        /// nothing eligible, nothing removed, no failed deletion, and the fingerprint taken
+        /// before the warm phase was recorded far enough from any change to be trusted. A pass
+        /// that freed or could not free anything records none, so the next one runs in full.
+        func recordUnchangedMark(validUntil: Date?) {
+            guard let capture = unchangedCapture, capture.settled,
+                  report.manifestFilesEligible + report.shardFilesEligible
+                      + report.quarantineFilesEligible == 0,
+                  report.manifestFilesRemoved + report.shardFilesRemoved
+                      + report.quarantineFilesRemoved == 0,
+                  report.deletionFailures == 0
+            else { return }
+            manifestGraphCache.unchangedMarks[project] = HydrangeaGCUnchangedMark(
+                fingerprint: capture.fingerprint, validUntil: validUntil,
+                manifests: stats.manifests, shards: stats.shards, shardRefs: stats.shardRefs,
+                graphBytes: stats.graphBytes)
         }
 
         if mode == .reportOnly {
@@ -1801,6 +1889,7 @@ public actor HydrangeaShardStore {
             report.shardBytesEligible = shardCandidates.reduce(0) { $0 + $1.bytes }
             report.quarantineFilesEligible = quarantineCandidates.count
             report.quarantineBytesEligible = quarantineCandidates.reduce(0) { $0 + $1.bytes }
+            recordUnchangedMark(validUntil: comingOfAgeAt)
             return report
         }
 
@@ -1859,7 +1948,88 @@ public actor HydrangeaShardStore {
             }
         }
         report.fullMode = fullModeDetail
+        recordUnchangedMark(validUntil: comingOfAgeAt)
         return report
+    }
+
+    /// What `unchangedFingerprint` read: the canonical rendering, and whether every timestamp in
+    /// it is old enough (against `manifestGraphCache.unchangedSettleSeconds`) to be trusted to
+    /// show a later change.
+    private struct UnchangedCapture {
+        var fingerprint: String
+        var settled: Bool
+    }
+
+    /// Everything a non-`.full` pass reads, as one comparable string, in a few hundred `stat`s and
+    /// two short directory listings (the fan-out roots hold at most 256 prefixes plus
+    /// `quarantine`), never a listing of the manifests themselves:
+    /// - the mode and both age floors (a report-only mark must not skip a deleting pass);
+    /// - the key (a re-keyed project could read differently);
+    /// - `heads.json` and `retention-roots.json`: the same file identity the strict-heads memo
+    ///   trusts (device, inode, size, mtime — every write is a rename onto the path);
+    /// - for `manifests/` and `objects/`: the root and every child directory — the fan-outs and
+    ///   their `quarantine` — by name, inode, size and mtime to the nanosecond. A directory's
+    ///   mtime moves whenever an entry is created, removed or renamed in it, which is the only
+    ///   way a manifest or shard is added or removed (both are written by rename and immutable
+    ///   after), on APFS and on ext4 alike. A change inside the timestamp granularity of the last
+    ///   look cannot be ruled out, so `settled` is false when anything read was modified within
+    ///   `unchangedSettleSeconds` of now; such a pass records no mark.
+    /// nil when anything cannot be read: an unreadable store is never called unchanged.
+    private func unchangedFingerprint(
+        project: UUID, key: HydrangeaCrypto.ProjectKey, mode: HydrangeaGCMode,
+        policy: HydrangeaRetention
+    ) -> UnchangedCapture? {
+        let startedAt = manifestGraphCache.clock()
+        var newest = Date.distantPast
+        func bits(_ date: Date) -> UInt64 { date.timeIntervalSinceReferenceDate.bitPattern }
+        func render(_ fingerprint: FileFingerprint?) -> String? {
+            switch fingerprint {
+            case nil: return nil
+            case .absent?: return "absent"
+            case .file(let device, let inode, let size, let modified)?:
+                newest = max(newest, modified)
+                return "\(device):\(inode):\(size):\(bits(modified))"
+            }
+        }
+        guard let heads = render(fileFingerprint(headsURL(project))),
+              let ledger = render(fileFingerprint(retentionLedgerURL(project)))
+        else { return nil }
+
+        func stamp(_ url: URL) -> String? {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let modified = attributes[.modificationDate] as? Date,
+                  let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
+            else { return nil }
+            newest = max(newest, modified)
+            let size = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
+            return "\(inode):\(size):\(bits(modified))"
+        }
+        /// nil when the root exists but cannot be read; "absent" when it does not exist.
+        func tree(_ root: URL) -> String? {
+            guard FileManager.default.fileExists(atPath: root.path) else { return "absent" }
+            guard let rootStamp = stamp(root),
+                  let children = try? FileManager.default.contentsOfDirectory(
+                      at: root, includingPropertiesForKeys: nil, options: [])
+            else { return nil }
+            var rendered = ["." + rootStamp]
+            rendered.reserveCapacity(children.count + 1)
+            for child in children.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                guard let childStamp = stamp(child) else { return nil }
+                rendered.append(child.lastPathComponent + ":" + childStamp)
+            }
+            return rendered.joined(separator: ",")
+        }
+        guard let manifests = tree(manifestsDir(project)),
+              let objects = tree(objectsDir(project))
+        else { return nil }
+
+        let fingerprint = [
+            "v1", mode.rawValue, "\(policy.sweepMinAge.bitPattern)",
+            "\(policy.quarantineMinAge.bitPattern)", HydrangeaCrypto.blobID(key.bytes),
+            "heads=" + heads, "ledger=" + ledger, "manifests=" + manifests, "objects=" + objects,
+        ].joined(separator: "|")
+        let settled = startedAt.timeIntervalSince(newest) >= manifestGraphCache.unchangedSettleSeconds
+        return UnchangedCapture(fingerprint: fingerprint, settled: settled)
     }
 
     // MARK: - Full-mode planner (spec §7.3 rule 1, Stage 2b — capability-gated, ships dark)
@@ -2895,7 +3065,33 @@ public actor HydrangeaShardStore {
         private(set) var observedMutations = 0
         /// The directory listed last, relative to the project (`""` for its root).
         private(set) var lastListedKey = ""
-        private var completionLine = ""
+        /// The `usage walk` line, once ``finish()`` has built it.
+        private(set) var completionLine = ""
+        /// What the store's scheduling of this walk reports on the line (1037): the time it was
+        /// held back before it began, the time it sat paused between chunks, and the chunks it
+        /// took. Zero for a launch measure, which is one uninterrupted job.
+        var deferredMs = 0
+        var pausedMs = 0
+        var chunks = 0
+        /// The wall time of the whole walk, pauses included. Set by ``finish()``.
+        private(set) var elapsedMs = 0
+        /// The directory being listed when a chunk ended before it did. Only a directory with more
+        /// entries than one chunk is ever left open between steps.
+        private final class DirectoryCursor {
+            let position: Position
+            let enumerator: FileManager.DirectoryEnumerator
+            let failure: EnumerationFailure
+            var subdirectories: [(url: URL, position: Position)] = []
+            init(
+                position: Position, enumerator: FileManager.DirectoryEnumerator,
+                failure: EnumerationFailure
+            ) {
+                self.position = position
+                self.enumerator = enumerator
+                self.failure = failure
+            }
+        }
+        private var cursor: DirectoryCursor?
         private let activeTask: HydrangeaActiveTasks.Token
         private let readFootprint: @Sendable () -> UInt64?
         private let startFootprint: UInt64?
@@ -2931,18 +3127,35 @@ public actor HydrangeaShardStore {
         func trackMutations() { tracksMutations = true }
 
         /// Deregisters the active task. Exactly once, whether the walk finished or failed.
-        func end() { HydrangeaActiveTasks.shared.end(activeTask) }
+        func end() {
+            closeCursor()
+            HydrangeaActiveTasks.shared.end(activeTask)
+        }
+
+        /// Lets go of the directory held open across a chunk boundary, and its descriptor.
+        private func closeCursor() {
+            guard cursor != nil else { return }
+            cursor = nil
+            openHandles -= 1
+        }
 
         private func samplePeakFootprint() {
             guard let sample = readFootprint() else { return }
             peakFootprint = max(peakFootprint ?? sample, sample)
         }
 
-        /// Lists one directory. `false` once nothing is left to list.
-        func step() throws -> Bool {
-            guard let next = stack.popLast() else { return false }
-            try walk(next.url, at: next.position)
-            return !stack.isEmpty
+        /// Lists entries until the directory in hand is done — or, when it holds more than
+        /// `entryBudget` of them, until `entryBudget` have been read, leaving it open for the next
+        /// call. One call is one chunk: the deferred walk yields the store actor (and may pause)
+        /// after each, so a directory of hundreds of thousands of entries no longer holds a
+        /// cooperative thread for its whole listing. `false` once nothing is left to list.
+        func step(entryBudget: Int = .max) throws -> Bool {
+            if cursor == nil {
+                guard let next = stack.popLast() else { return false }
+                try beginDirectory(next.url, at: next.position)
+            }
+            if cursor != nil { try advance(entryBudget: max(1, entryBudget)) }
+            return cursor != nil || !stack.isEmpty
         }
 
         /// Whether the walk will see (or has already seen) this path's *current* state, so a
@@ -2967,6 +3180,15 @@ public actor HydrangeaShardStore {
             from old: AccountedFileState, to new: AccountedFileState
         ) {
             guard tracksMutations else { return }
+            // A directory left open between chunks has been listed in part: an entry the store
+            // touches there may already have been read, or not yet, and the enumerator does not say
+            // which. Neither skipping the mutation nor replaying it is then exact, so the walk is
+            // spoiled and the pass takes it again — rare, since only a directory larger than one
+            // chunk is ever open across a yield.
+            if let cursor, Array(relativePath.dropLast()).starts(with: cursor.position.relative) {
+                invalidated = true
+                return
+            }
             guard !willObserve(Array(relativePath.dropLast())) else {
                 observedMutations += 1
                 return
@@ -2974,7 +3196,9 @@ public actor HydrangeaShardStore {
             mutations.append(Mutation(kind: kind, old: old, new: new))
         }
 
-        private func walk(_ directory: URL, at position: Position) throws {
+        /// Starts listing `directory`: notes it as listed and opens its enumerator into ``cursor``
+        /// (left nil for a directory that vanished, which is an empty one).
+        private func beginDirectory(_ directory: URL, at position: Position) throws {
             let key = position.relative.joined(separator: "/")
             pendingKeys.remove(key)
             listedKeys.insert(key)
@@ -3004,9 +3228,16 @@ public actor HydrangeaShardStore {
             else { throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)") }
             openHandles += 1
             peakOpenHandles = max(peakOpenHandles, openHandles)
-            defer { openHandles -= 1 }
+            cursor = DirectoryCursor(position: position, enumerator: enumerator, failure: failure)
+        }
+
+        /// Reads up to `entryBudget` entries of the open directory. When it ends the directory, its
+        /// subdirectories are queued and the enumerator — and its descriptor — closed; otherwise
+        /// the directory stays open for the next chunk.
+        private func advance(entryBudget: Int) throws {
+            guard let current = cursor else { return }
+            let position = current.position
             let keySet = Set(keys)
-            var subdirectories: [(url: URL, position: Position)] = []
             func visit(_ entry: URL) throws {
                 let values = try entry.resourceValues(forKeys: keySet)
                 if values.isDirectory == true {
@@ -3016,7 +3247,7 @@ public actor HydrangeaShardStore {
                     child.hidden = child.hidden || name.hasPrefix(".")
                     child.name = name
                     child.relative.append(name)
-                    subdirectories.append((entry, child))
+                    current.subdirectories.append((entry, child))
                 } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
                     // The persisted account is not part of what it describes.
                     if position.relative.isEmpty,
@@ -3040,31 +3271,45 @@ public actor HydrangeaShardStore {
                 }
             }
             var finished = false
-            while !finished {
-                // One pool per bounded batch: a flat directory of hundreds of thousands of entries
-                // would otherwise hold every URL and resource-value dictionary until it ended.
-                try HydrangeaShardStore.autoreleasing {
-                    var batch = 0
-                    while batch < poolBatch {
-                        guard let entry = enumerator.nextObject() as? URL else {
-                            finished = true
-                            return
+            var consumed = 0
+            do {
+                while !finished, consumed < entryBudget {
+                    // One pool per bounded batch: a flat directory of hundreds of thousands of
+                    // entries would otherwise hold every URL and resource-value dictionary until it
+                    // ended.
+                    try HydrangeaShardStore.autoreleasing {
+                        var batch = 0
+                        while batch < poolBatch, consumed < entryBudget {
+                            guard let entry = current.enumerator.nextObject() as? URL else {
+                                finished = true
+                                return
+                            }
+                            batch += 1
+                            consumed += 1
+                            entries += 1
+                            if entries % entrySampleInterval == 0 { samplePeakFootprint() }
+                            try visit(entry)
                         }
-                        batch += 1
-                        entries += 1
-                        if entries % entrySampleInterval == 0 { samplePeakFootprint() }
-                        try visit(entry)
                     }
+                    if let error = current.failure.error { throw error }
                 }
-                if let error = failure.error { throw error }
+            } catch {
+                closeCursor()
+                throw error
+            }
+            guard finished else {
+                // The chunk is spent with the directory still open.
+                samplePeakFootprint()
+                return
             }
             directories += 1
             directoriesListed += 1
             if directories % 64 == 0 { samplePeakFootprint() }
-            for subdirectory in subdirectories {
+            for subdirectory in current.subdirectories {
                 pendingKeys.insert(subdirectory.position.relative.joined(separator: "/"))
             }
-            stack.append(contentsOf: subdirectories)
+            stack.append(contentsOf: current.subdirectories)
+            closeCursor()
         }
 
         /// Closes the measurement and returns its account. The `usage walk` line is not logged
@@ -3072,7 +3317,7 @@ public actor HydrangeaShardStore {
         func finish() -> HydrangeaUsageAccount {
             samplePeakFootprint()
             let elapsed = clockStart.duration(to: clock.now).components
-            let elapsedMs = Int(
+            elapsedMs = Int(
                 ((Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18) * 1000).rounded())
             let footprintDelta = startFootprint.flatMap { start in
                 peakFootprint.map { $0 > start ? $0 - start : 0 }
@@ -3080,7 +3325,8 @@ public actor HydrangeaShardStore {
             completionLine = HydrangeaShardStore.usageWalkLine(
                 project: project, files: files, directories: directories,
                 bytes: account.totalBytes, elapsedMs: elapsedMs,
-                peakFootprintDeltaBytes: footprintDelta)
+                peakFootprintDeltaBytes: footprintDelta,
+                deferredMs: deferredMs, pausedMs: pausedMs, chunks: chunks)
             return account
         }
 
@@ -3109,19 +3355,30 @@ public actor HydrangeaShardStore {
         while try walk.step() {}
         let account = walk.finish()
         walk.logCompleted()
+        usageLastWalkMs[project] = walk.elapsedMs
         return account
     }
 
     /// `usage walk: project=39E59D6F files=… dirs=… bytes=… elapsedMs=… peakFootprintDeltaBytes=…`;
     /// an unreadable footprint (everywhere but Darwin) prints `n/a`.
+    ///
+    /// The deferred walk appends what its scheduling did (1037): `deferredMs=` held back before it
+    /// began (the launch window, and for a large project the T+10 min mark), `pausedMs=` spent
+    /// paused between chunks for a durability pass or lane apply, `chunks=` the cooperative
+    /// checkpoints it took. A launch measure, one uninterrupted job, passes none of them.
     static func usageWalkLine(
         project: UUID, files: Int, directories: Int, bytes: UInt64, elapsedMs: Int,
-        peakFootprintDeltaBytes: UInt64?
+        peakFootprintDeltaBytes: UInt64?,
+        deferredMs: Int? = nil, pausedMs: Int? = nil, chunks: Int? = nil
     ) -> String {
-        "usage walk: project=\(project.uuidString.prefix(8)) files=\(files) dirs=\(directories)"
-            + " bytes=\(bytes)"
+        var line = "usage walk: project=\(project.uuidString.prefix(8)) files=\(files)"
+            + " dirs=\(directories) bytes=\(bytes)"
             + " elapsedMs=\(elapsedMs)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
+        if let deferredMs { line += " deferredMs=\(deferredMs)" }
+        if let pausedMs { line += " pausedMs=\(pausedMs)" }
+        if let chunks { line += " chunks=\(chunks)" }
+        return line
     }
 
     private static func autoreleasing<T>(_ body: () throws -> T) rethrows -> T {
@@ -3499,11 +3756,157 @@ public actor HydrangeaShardStore {
     /// What the running scheduled pass has waited so far, against ``usageVerificationQuietCap``.
     private var usageQuietWaited: Duration = .zero
 
+    // MARK: Usage walk pacing (1037)
+    //
+    // The persisted usage accounts follow every mutation, so the launch walk of a restored account
+    // is a verification, not a requirement. A big project's walk (1037 canary: 572,730 files, 61 s,
+    // a 605 MB footprint delta, started at T+45 s beside lane catch-up and the durability pass) is
+    // therefore held to the quiet after the launch's busiest ten minutes, and every deferred walk
+    // goes in chunks that yield, and pause for a durability pass or lane apply, within a bound.
+
+    /// A project whose account reports more files than this, or whose last walk took longer than
+    /// ``defaultUsageLargeProjectWalkMs``, is "large".
+    static let defaultUsageLargeProjectFiles = 100_000
+    static let defaultUsageLargeProjectWalkMs = 20_000
+    /// A large project's walk starts no earlier than this long after launch...
+    static let defaultUsageLargeWalkEarliest: Duration = .seconds(600)
+    /// ...and no later than this, whatever the launch window is doing.
+    static let defaultUsageLargeWalkCap: Duration = .seconds(1800)
+    /// Entries a deferred walk reads between cooperative checkpoints.
+    static let defaultUsageWalkChunkEntries = 5_000
+    /// The most one walk pauses in all, between chunks, for a durability pass or lane apply.
+    static let defaultUsageWalkPauseCap: Duration = .seconds(120)
+
+    var usageLargeProjectFiles = HydrangeaShardStore.defaultUsageLargeProjectFiles
+    var usageLargeProjectWalkMs = HydrangeaShardStore.defaultUsageLargeProjectWalkMs
+    var usageLargeWalkEarliest = HydrangeaShardStore.defaultUsageLargeWalkEarliest
+    var usageLargeWalkCap = HydrangeaShardStore.defaultUsageLargeWalkCap
+    var usageWalkChunkEntries = HydrangeaShardStore.defaultUsageWalkChunkEntries
+    var usageWalkPauseCap = HydrangeaShardStore.defaultUsageWalkPauseCap
+
+    /// How long ago the launch was, as the large-project rule reads it: the time since this store
+    /// was made, which is the launch for the process's stores. A test replaces it with a clock it
+    /// drives.
+    var usageVerificationLaunchAge: @Sendable () -> Duration = HydrangeaShardStore.launchAgeClock()
+
+    private static func launchAgeClock() -> @Sendable () -> Duration {
+        let born = ContinuousClock.now
+        return { born.duration(to: ContinuousClock.now) }
+    }
+
+    /// Whether the walk may go on past a chunk: no durability pass and no lane apply is running.
+    var usageWalkPauseClear: @Sendable () -> Bool = {
+        !HydrangeaActiveTasks.shared.isUsageWalkPauseBusy
+    }
+    /// Whether a lane apply is running, which a large project's walk does not start beside.
+    var usageLaneApplyActive: @Sendable () -> Bool = {
+        HydrangeaActiveTasks.shared.isLaneApplyActive
+    }
+
+    /// How long the last walk of each project took in this process, for the "large" test.
+    private var usageLastWalkMs: [UUID: Int] = [:]
+    /// The `usage walk` line of each project's last deferred walk. Test observability.
+    private(set) var usageWalkCompletedLines: [UUID: String] = [:]
+    /// Every wait the scheduled pass has slept, in all; the walk's deferred and paused figures are
+    /// differences of it.
+    private var usageWaitAccumulated: Duration = .zero
+    /// What the running walk has paused so far, against ``usageWalkPauseCap``.
+    private var usageWalkPaused: Duration = .zero
+
+    func setUsageLargeProjectThresholds(files: Int, walkMs: Int) {
+        usageLargeProjectFiles = files
+        usageLargeProjectWalkMs = walkMs
+    }
+    func setUsageLargeWalkWindow(earliest: Duration, cap: Duration) {
+        usageLargeWalkEarliest = earliest
+        usageLargeWalkCap = cap
+    }
+    func setUsageWalkChunkEntries(_ entries: Int) { usageWalkChunkEntries = entries }
+    func setUsageWalkPauseCap(_ cap: Duration) { usageWalkPauseCap = cap }
+    func setUsageVerificationLaunchAge(_ age: @escaping @Sendable () -> Duration) {
+        usageVerificationLaunchAge = age
+    }
+    func setUsageWalkPauseClear(_ clear: @escaping @Sendable () -> Bool) {
+        usageWalkPauseClear = clear
+    }
+    func setUsageLaneApplyActive(_ active: @escaping @Sendable () -> Bool) {
+        usageLaneApplyActive = active
+    }
+
+    /// Whether `project`'s walk is a long one: its account reports more files than
+    /// ``usageLargeProjectFiles``, or its last walk took more than ``usageLargeProjectWalkMs``.
+    private func isLargeUsageProject(_ project: UUID, account: HydrangeaUsageAccount) -> Bool {
+        account.fileCount > usageLargeProjectFiles
+            || (usageLastWalkMs[project] ?? 0) > usageLargeProjectWalkMs
+    }
+
+    private static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(parts.seconds) * 1000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+    }
+
+    /// Holds a *large* project's scheduled walk until the launch is ``usageLargeWalkEarliest`` old
+    /// and the launch window is quiet with no lane apply running — or until it is
+    /// ``usageLargeWalkCap`` old, when it goes regardless. A small project, an ungated call and a
+    /// walk that has no restored account to verify pass straight through (the existing quiet rule,
+    /// ``waitForUsageQuiet()``, is all they wait for).
+    private func waitForLargeProjectWindow(_ project: UUID) async {
+        guard usageVerificationGated, let account = usageAccounts[project],
+              account.restoredUnverified, isLargeUsageProject(project, account: account)
+        else { return }
+        var waited: Duration = .zero
+        var heldBy: String?
+        while usageAccounts[project]?.restoredUnverified == true {
+            let age = usageVerificationLaunchAge()
+            if age >= usageLargeWalkCap { break }
+            if age >= usageLargeWalkEarliest, usageVerificationQuietGate(), !usageLaneApplyActive() {
+                break
+            }
+            if heldBy == nil {
+                heldBy = age < usageLargeWalkEarliest
+                    ? "large-project-window" : usageVerificationQuietHolders()
+            }
+            let poll = usageVerificationQuietPoll
+            do { try await Task.sleep(for: poll) } catch { break }
+            waited += poll
+            usageWaitAccumulated += poll
+        }
+        if let heldBy {
+            let line = "usage walk: project=\(project.uuidString.prefix(8)) large"
+                + " files=\(account.fileCount) deferred \(waited.components.seconds) s for \(heldBy)"
+            Self.usageWalkLog.notice("\(line, privacy: .public)")
+        }
+    }
+
+    /// Between chunks of a scheduled walk: holds while a durability pass or lane apply is running,
+    /// for at most ``usageWalkPauseCap`` in all and never past the large-walk cap's launch age —
+    /// so a pass that comes due every ten seconds slows the walk by a bounded amount, not for good.
+    private func pauseUsageWalkWhileBusy() async {
+        guard usageVerificationGated else { return }
+        while usageWalkPaused < usageWalkPauseCap,
+              usageVerificationLaunchAge() < usageLargeWalkCap,
+              !usageWalkPauseClear()
+        {
+            let poll = usageVerificationQuietPoll
+            do { try await Task.sleep(for: poll) } catch {
+                usageWalkPaused = usageWalkPauseCap
+                return
+            }
+            usageWalkPaused += poll
+            usageWaitAccumulated += poll
+        }
+    }
+
     /// The most directory enumerators any one deferred walk held open at once. Test observability.
     private(set) var usageWalkOpenHandlePeak = 0
 
     func setUsageVerificationQuietGate(_ gate: @escaping @Sendable () -> Bool) {
         usageVerificationQuietGate = gate
+        // A gate a test injects stands for the whole of the launch window's quiet: the walk's own
+        // pause and the lane-apply check read the process-wide registry, which suites running in
+        // parallel keep busy. A test that wants them sets them after.
+        usageWalkPauseClear = { true }
+        usageLaneApplyActive = { false }
     }
 
     func setUsageVerificationQuietPoll(_ poll: Duration) { usageVerificationQuietPoll = poll }
@@ -3530,6 +3933,7 @@ public actor HydrangeaShardStore {
                 return
             }
             usageQuietWaited += poll
+            usageWaitAccumulated += poll
         }
         // One line per scheduled pass, when its first wait ends (1036: the host's walk started at
         // T+27 s inside the first durability pass and took 68.7 s, with nothing in the log to say
@@ -3545,10 +3949,13 @@ public actor HydrangeaShardStore {
     private func scheduleUsageVerification() {
         guard usageVerificationTask == nil else { return }
         let delay = usageVerificationWait()
-        // Default priority, not `.utility`: the walk is stat-bound, and at utility QoS it ran at a
-        // third of the pace of the same walk made synchronously (canary 1032). It already yields
-        // the store actor between directories, and waits for the launch window to go quiet.
-        usageVerificationTask = Task(priority: .medium) { [weak self] in
+        // `.utility` since 1037: the walk verifies an account that is already being served, so it
+        // takes the cores the launch's own work leaves. (On 1032 the walk at utility QoS ran at a
+        // third of the pace of the same walk made synchronously, which is why it was `.medium`;
+        // it now also waits for the launch window and, large or small, goes in chunks that pause
+        // for a durability pass or lane apply — compare `elapsedMs` less `pausedMs` and
+        // `deferredMs` on the line against the 1036 figure to see whether the pace cost remains.)
+        usageVerificationTask = Task(priority: .utility) { [weak self] in
             if delay > .zero { try? await Task.sleep(for: delay) }
             await self?.runScheduledUsageVerification()
         }
@@ -3617,7 +4024,9 @@ public actor HydrangeaShardStore {
     ///   out of the restored state.
     func verifyRestoredUsage(project: UUID) async -> Bool {
         for _ in 0..<Self.usageVerificationAttempts {
+            let waitedAtStart = usageWaitAccumulated
             await waitForUsageQuiet()
+            await waitForLargeProjectWindow(project)
             guard let restored = usageAccounts[project], restored.restoredUnverified,
                   usageWalks[project] == nil
             else { return false }
@@ -3639,16 +4048,31 @@ public actor HydrangeaShardStore {
             walk.toleratesVanishedDirectories = true
             usageWalks[project] = walk
             let stepHook = usageWalkStepHook
+            let chunkEntries = max(1, usageWalkChunkEntries)
+            walk.deferredMs = Self.milliseconds(usageWaitAccumulated - waitedAtStart)
+            let waitedAtWalkStart = usageWaitAccumulated
+            usageWalkPaused = .zero
             var failure: Error?
             do {
-                while try walk.step() {
+                // One step is one chunk: a whole directory, or `chunkEntries` entries of a larger
+                // one. Each ends in a checkpoint — a yield of the store actor, a pause while a
+                // durability pass or lane apply runs, the launch-window quiet — so a 570k-file
+                // walk never holds a cooperative thread for more than a chunk.
+                while try walk.step(entryBudget: chunkEntries) {
+                    walk.chunks += 1
                     await Task.yield()
+                    await pauseUsageWalkWhileBusy()
                     await waitForUsageQuiet()
                     await stepHook?(project, walk.lastListedKey)
+                    // Spoiled meanwhile (the account dropped, or a mutation of a directory held
+                    // open between chunks): the rest of the walk would be thrown away.
+                    if walk.invalidated { break }
                 }
             } catch {
                 failure = error
             }
+            walk.chunks += 1
+            walk.pausedMs = Self.milliseconds(usageWaitAccumulated - waitedAtWalkStart)
             walk.end()
             usageWalks[project] = nil
             usageWalkOpenHandlePeak = max(usageWalkOpenHandlePeak, walk.peakOpenHandles)
@@ -3667,6 +4091,8 @@ public actor HydrangeaShardStore {
             }
             guard consistent else { continue }
             walk.logCompleted()
+            usageWalkCompletedLines[project] = walk.completionLine
+            usageLastWalkMs[project] = max(0, walk.elapsedMs - walk.pausedMs)
             usageReplayedMutationCount += walk.mutations.count
             usageObservedMutationCount += walk.observedMutations
             let line = Self.usageAccountVerifiedLine(
@@ -5374,17 +5800,112 @@ public actor HydrangeaShardStore {
         strictHeadsMemoDropKind[uuid] = nil
     }
 
-    /// The one encoder of `retention-roots.json`. Callers pass an already-normalized ledger.
+    /// The canonical `retention-roots.json` bytes, encoded whole. The reference the incremental
+    /// encoder (``encodedLedger(_:projectUUID:)``) must equal byte for byte
+    /// (`HydrangeaShardStoreCoalescingTests`). Callers pass an already-normalized ledger.
+    static func fullyEncodedLedger(_ normalized: HydrangeaRetentionLedger) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(normalized)
+    }
+
+    /// What ``ledgerEncodingCache`` holds for one project (1037 K).
+    private struct LedgerEncodingCache {
+        /// The normalized ledger the bytes below encode: an identical one is served as is.
+        var ledger: HydrangeaRetentionLedger
+        var bytes: Data
+        /// Each page's encoded `ledger` record array, with the records it was encoded from. The
+        /// records are the bulk of a page (tens of thousands on a long-lived lane) and do not
+        /// change when only the page's head stamp does, which is every worktree-snapshot advance.
+        var pageRecords: [HydrangeaStoredHeadKey: (records: [HydrangeaRetainedRootRecord], bytes: Data)]
+    }
+
+    /// The last encoded ledger per project, bounded to ``ledgerEncodingCacheLimit`` projects;
+    /// anything evicted is simply re-encoded next time. A pure function of content — nothing in it
+    /// depends on disk state, so no write failure or external edit can make it stale.
+    private var ledgerEncodingCache: [UUID: LedgerEncodingCache] = [:]
+    private static let ledgerEncodingCacheLimit = 16
+
+    /// ``fullyEncodedLedger(_:)``, byte for byte, re-encoding only what differs from the project's
+    /// last encoded ledger (1037 K: Canary 1037 spent 279 samples of a 5 s capture in a whole-
+    /// ledger `JSONEncoder` run on every worktree head advance, whose only change is a page's
+    /// head stamp).
+    ///
+    /// A compact `.sortedKeys` ledger is `{"streams":[<page>,…],"v":1}`, each page's encoding is
+    /// independent of its neighbours, and within a page the key `ledger` sorts after `key` and
+    /// before `legacyWriterGap`, so a page is its small shell (every field but the records)
+    /// encoded fresh with the records' own array encoding spliced into the empty `"ledger":[]`.
+    /// The marker cannot occur inside any string value, whose quotes are always escaped. Should it
+    /// ever be missing the page falls back to a whole-page encode. Internal (not private) only so
+    /// the byte-identity tests can drive sequences the publication API cannot produce.
+    func encodedLedger(
+        _ normalized: HydrangeaRetentionLedger, projectUUID: UUID
+    ) throws -> Data {
+        let cached = ledgerEncodingCache.removeValue(forKey: projectUUID)
+        if let cached, cached.ledger == normalized {
+            ledgerEncodingCache[projectUUID] = cached
+            return cached.bytes
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let emptyRecords = Data("\"ledger\":[]".utf8)
+        var pageRecords: [HydrangeaStoredHeadKey: (records: [HydrangeaRetainedRootRecord], bytes: Data)] = [:]
+        pageRecords.reserveCapacity(normalized.streams.count)
+        var data = Data()
+        data.append(Data("{\"streams\":[".utf8))
+        var first = true
+        for page in normalized.streams {
+            var shell = page
+            shell.ledger = []
+            let shellBytes = try encoder.encode(shell)
+            let pageBytes: Data
+            if page.ledger.isEmpty {
+                pageBytes = shellBytes
+            } else if let marker = shellBytes.range(of: emptyRecords) {
+                let storedKey = page.storedHeadKey
+                let recordBytes: Data
+                if let hit = cached?.pageRecords[storedKey], hit.records == page.ledger {
+                    recordBytes = hit.bytes
+                } else {
+                    recordBytes = try encoder.encode(page.ledger)
+                }
+                pageRecords[storedKey] = (page.ledger, recordBytes)
+                var spliced = Data()
+                spliced.reserveCapacity(shellBytes.count + recordBytes.count)
+                spliced.append(shellBytes[shellBytes.startIndex..<(marker.upperBound - 2)])
+                spliced.append(recordBytes)
+                spliced.append(shellBytes[marker.upperBound...])
+                pageBytes = spliced
+            } else {
+                pageBytes = try encoder.encode(page)
+            }
+            if !first { data.append(UInt8(ascii: ",")) }
+            first = false
+            data.append(pageBytes)
+        }
+        data.append(Data("],\"v\":\(normalized.v)}".utf8))
+        if ledgerEncodingCache.count >= Self.ledgerEncodingCacheLimit {
+            ledgerEncodingCache.removeAll(keepingCapacity: true)
+        }
+        ledgerEncodingCache[projectUUID] = LedgerEncodingCache(
+            ledger: normalized, bytes: data, pageRecords: pageRecords)
+        return data
+    }
+
+    /// The one writer of `retention-roots.json`. Callers pass an already-normalized ledger, and
+    /// only call this when the ledger changed (``HydrangeaShardMetadataTransaction/writePlan()``
+    /// compares it with the snapshot; a heads-only commit never reaches here). One file, one
+    /// durable replacement, one fsync; `ledgerWrites` counts the ones that landed.
     private func persistRetentionLedger(
         _ normalized: HydrangeaRetentionLedger, projectUUID: UUID
     ) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(normalized)
+        let data = try encodedLedger(normalized, projectUUID: projectUUID)
         metadataCounters.ledgerEncodes += 1
         metadataCounters.ledgerBytesWritten += UInt64(data.count)
         lastWrittenLedgerSize = UInt64(data.count)
         try accountedAtomicWrite(data, to: retentionLedgerURL(projectUUID))
+        metadataCounters.ledgerWrites += 1
+        HydrangeaStrictHeadsMemoStats.recordLedger(writes: 1)
     }
 
     /// A retention assertion this build understands. An unrecognised `v` is *unknown*, which is
@@ -6233,6 +6754,11 @@ public enum HydrangeaGCOutcome: String, Codable, Sendable, Equatable {
     case reportOnly
     case skippedBusy
     case skippedKeyMissing
+    /// Nothing the pass reads has changed since this process's last completed pass found nothing
+    /// to do: the manifest and object fan-outs, heads.json, the retention ledger, the key, the
+    /// mode and the age floors are as that pass left them, and no young blob has come of age.
+    /// Neither a completed pass nor a refusal: no deletion, no listing, no lease taken.
+    case skippedUnchanged
     case blockedHeadsUnreadable
     case blockedStoreUnreadable
     case blockedUnreadableManifest

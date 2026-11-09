@@ -179,4 +179,59 @@ import HydrangeaProtocol
             #expect(text.contains(name), "\(name)")
         }
     }
+
+    // MARK: - Self-writes (canary 1037: atlas's replica reset read as an external storm)
+
+    @Test func announcedSelfWritesAreNeitherCountedNorAStorm() async throws {
+        let h = Harness(stormThreshold: 100)
+        let inbox = Collector(h.registry.changes(under: "/p"))
+        h.drain()
+        let written = (0..<300).map { "tree/dir\($0 % 10)/f\($0).swift" }
+        h.registry.expectSelfWrites(root: "/p", paths: written, for: 60)
+        h.emit(written, from: "/p")
+        // The directories above a written path are the writer's too.
+        h.emit((0..<10).map { "tree/dir\($0)" } + ["tree"], from: "/p")
+        h.fire()
+        h.clock.advance(seconds: 3)
+        h.fire()
+        #expect(h.registry.diagnostics.events == 0)
+        #expect(h.registry.selfWritesDroppedCount == 311)
+        #expect(h.lines.all.isEmpty)
+        #expect(h.scheduler.pending == 0)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(inbox.all.isEmpty)
+        await inbox.cancel()
+    }
+
+    @Test func anExternalWriteDuringTheWindowStillCountsAndAStormStillReports() async throws {
+        let h = Harness(stormThreshold: 100)
+        let inbox = Collector(h.registry.changes(under: "/p"))
+        h.drain()
+        h.registry.expectSelfWrites(root: "/p", paths: ["tree/mine.swift"], for: 60)
+        h.emit(["tree/mine.swift", "tree/theirs.swift"], from: "/p")
+        #expect(h.registry.diagnostics.events == 1)
+        // A real storm inside the window is still one storm line.
+        h.emit((0..<150).map { "other/f\($0).swift" }, from: "/p")
+        h.clock.advance(seconds: 3)
+        h.fire()
+        #expect(h.lines.all == ["treewatch: storm 151 events in 0.0 s, coalesced to 2 roots"])
+        h.fire()
+        try await inbox.waitForBatches(1)
+        #expect(Set(inbox.all.flatMap { $0.map(\.path) }).contains("tree/theirs.swift"))
+        #expect(!Set(inbox.all.flatMap { $0.map(\.path) }).contains("tree/mine.swift"))
+        await inbox.cancel()
+    }
+
+    @Test func aSelfWriteAnnouncementLapsesWhenItsWindowDoes() async throws {
+        let h = Harness()
+        let inbox = Collector(h.registry.changes(under: "/p"))
+        h.drain()
+        h.registry.expectSelfWrites(root: "/p", paths: ["a.swift"], for: 5)
+        h.emit(["a.swift"], from: "/p")
+        #expect(h.registry.diagnostics.events == 0)
+        h.clock.advance(seconds: 6)
+        h.emit(["a.swift"], from: "/p")
+        #expect(h.registry.diagnostics.events == 1)
+        await inbox.cancel()
+    }
 }

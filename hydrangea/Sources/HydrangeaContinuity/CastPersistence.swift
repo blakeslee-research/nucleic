@@ -43,6 +43,28 @@ public struct CastTip: Codable, Sendable, Equatable {
     }
 }
 
+/// One channel snapshot read off the store's reader queue (`castStateSnapshotOnReaderQueue`).
+public struct CastStateSnapshotRead: Sendable {
+    public var casts: [WireCast]
+    /// The SQL and row decode inside the read body, in whole milliseconds.
+    public var readMilliseconds: Int
+    /// When the read body began running on the store's reader (after the store's reader
+    /// acquisition, so a caller measuring from its request sees the acquire time).
+    public var enteredAt: ContinuousClock.Instant
+    /// When the read finished and was handed to `deliver`, stamped on the delivering thread.
+    public var deliveredAt: ContinuousClock.Instant
+
+    public init(
+        casts: [WireCast], readMilliseconds: Int,
+        enteredAt: ContinuousClock.Instant, deliveredAt: ContinuousClock.Instant
+    ) {
+        self.casts = casts
+        self.readMilliseconds = readMilliseconds
+        self.enteredAt = enteredAt
+        self.deliveredAt = deliveredAt
+    }
+}
+
 /// Durable storage for mesh casts — owned publishes and mirrored peers' casts in one table,
 /// keyed by the mesh-wide identity `(originHostID, channel, castSeq)`. Implemented by
 /// `GRDBMetadataStore` (the `cast_event` table, v27); a seam like `SessionMetadataStore` so
@@ -93,6 +115,17 @@ public protocol CastPersisting: Sendable {
     /// the cooperative pool (the 1035 launch's 16.3 s "read" was mostly the latter).
     func castStateSnapshotTimed(channel: String) async throws -> (casts: [WireCast], readMilliseconds: Int)
 
+    /// `castStateSnapshotTimed(channel:)` through the store's own asynchronous read API, with the
+    /// answer DELIVERED from the store's reader queue instead of resumed on the cooperative pool:
+    /// `deliver` runs on whatever thread finished the read (GRDB: the reader's dispatch queue), so
+    /// a cooperative pool saturated by other work cannot delay the read, nor the stamps taken in
+    /// `deliver` (the 1037 launch's seed took 17.5 s with a 0 ms SQL while the durability pass held
+    /// the pool). `enteredAt`/`readMilliseconds` of the result are stamped inside the read body.
+    /// `deliver` is called exactly once and must be quick (stamp, hand off, return).
+    func castStateSnapshotOnReaderQueue(
+        channel: String,
+        deliver: @escaping @Sendable (Result<CastStateSnapshotRead, Error>) -> Void)
+
     /// Drop everything from one origin — unpair/revoke cleanup.
     func removeCasts(origin: String) async throws
 }
@@ -117,5 +150,35 @@ extension CastPersisting {
         let casts = try await castStateSnapshot(channel: channel)
         let parts = began.duration(to: clock.now).components
         return (casts, Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000))
+    }
+
+    /// Default: a detached userInitiated task runs the plain timed read and delivers from it. A
+    /// store with a real reader queue overrides this so the read never waits for the pool.
+    public func castStateSnapshotOnReaderQueue(
+        channel: String,
+        deliver: @escaping @Sendable (Result<CastStateSnapshotRead, Error>) -> Void
+    ) {
+        Task.detached(priority: .userInitiated) {
+            let entered = ContinuousClock.now
+            do {
+                let read = try await self.castStateSnapshotTimed(channel: channel)
+                deliver(.success(CastStateSnapshotRead(
+                    casts: read.casts, readMilliseconds: read.readMilliseconds,
+                    enteredAt: entered, deliveredAt: ContinuousClock.now)))
+            } catch {
+                deliver(.failure(error))
+            }
+        }
+    }
+
+    /// `castStateSnapshotOnReaderQueue` as an async call: the continuation is resumed from the
+    /// delivering thread, so the one cooperative step is the awaiting task's own resume (its
+    /// stamps are already in the result).
+    public func castStateSnapshotOnReaderQueue(
+        channel: String
+    ) async throws -> CastStateSnapshotRead {
+        try await withCheckedThrowingContinuation { continuation in
+            castStateSnapshotOnReaderQueue(channel: channel) { continuation.resume(with: $0) }
+        }
     }
 }

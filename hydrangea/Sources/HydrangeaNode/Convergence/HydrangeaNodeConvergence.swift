@@ -38,6 +38,10 @@ struct HydrangeaNodeConvergenceEnvironment: Sendable {
     /// last left the lane (empty when none is going out). Read by every election pass, so a
     /// standby whose reset is still on its way is not set aside for being slow.
     var servedResetProgress: @Sendable () async -> [SessionID: [String: Date]] = { [:] }
+    /// Canary 1037: the owner's served lanes, per session and standby peer: when that peer's
+    /// reset was last seen acked (`HydrangeaNodeLanes.servedResetAcks`), read right after
+    /// `servedResetProgress`, so the elector waits for the coverage that follows an ack.
+    var servedResetAcks: @Sendable () async -> [SessionID: [String: Date]] = { [:] }
     /// Canary 1036b: what the owner's served lane of a session holds for a standby peer now
     /// (`HydrangeaNodeLanes.servedResetFacts`), appended to a set-aside line of a peer whose
     /// reset was seen going out. Nil by default.
@@ -597,11 +601,20 @@ actor HydrangeaNodeConvergence {
                     && lanes.held.contains($0.sessionID)
             }
         }
-        guard registry.update(
+        let changed = registry.update(
             isStandby: isStandby, localDeviceID: local, candidates: candidates, lanes: lanes)
-        else { return }
+        // Canary 1037: what the card's bound left out, once per change.
+        let capLine = registry.capLine
+        if capLine != loggedCapLine {
+            loggedCapLine = capLine
+            if let capLine { await environment.log(capLine) }
+        }
+        guard changed else { return }
         await environment.coverageChanged()
     }
+
+    /// Canary 1037: the coverage-cap line last logged (nil: nothing was left out).
+    private var loggedCapLine: String?
 
     /// When each election notice (`HydrangeaStandbyElector.Notice.key`) was last logged.
     private var noticeLoggedAt: [String: Date] = [:]
@@ -610,6 +623,13 @@ actor HydrangeaNodeConvergence {
     /// Times a standby's grace was restarted for a reset still going out. Read by tests and the
     /// footprint capture.
     var standbyGraceExtensions: Int { elector.graceExtensions }
+    /// Canary 1037: set-asides of a standby that worked overridden because no other peer
+    /// qualified, and each session named on such a standby with since when, for tests and the
+    /// soak (how long a session ran on a standby that never covered).
+    var standbyKeepsWithoutAlternative: Int { elector.keepsWithoutAlternative }
+    var standbyKeptWithoutCoverage: [SessionID: (deviceID: String, since: Date)] {
+        elector.keptWithoutCoverage
+    }
 
     /// The no-standby lines last logged, one per group of sessions with the same misses (B9 W0):
     /// a line logs once per change, and a group that gains a standby (or goes away) forgets it,
@@ -641,6 +661,7 @@ actor HydrangeaNodeConvergence {
             return
         }
         inputs.resetProgress = await environment.servedResetProgress()
+        inputs.resetAcked = await environment.servedResetAcks()
         inputs.mirroring = await environment.servedMirrorHolders()
         box.setPin(inputs.pin)
         let sessions = inputs.policy.enabled ? await environment.delegate.standbySessions() : []

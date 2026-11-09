@@ -130,6 +130,45 @@ extension GRDBMetadataStore: CastPersisting {
         }
     }
 
+    /// `castStateSnapshotTimed` through GRDB's own asynchronous read (`asyncRead`: a reader-pool
+    /// dispatch queue, no Swift concurrency anywhere in it). The read body runs on the reader's
+    /// queue and `deliver` is called from that same queue, so a saturated cooperative pool delays
+    /// neither the read nor the stamps: `enteredAt` is taken the moment the body starts (after the
+    /// reader was acquired), `readMilliseconds` covers the SQL and decode only, `deliveredAt` is
+    /// taken right before `deliver`. The 1037 launch's seed read 0 ms of SQL and still took 17.5 s;
+    /// the caller can now tell the spawn, the reader acquisition and the pool apart.
+    public func castStateSnapshotOnReaderQueue(
+        channel: String,
+        deliver: @escaping @Sendable (Result<CastStateSnapshotRead, Error>) -> Void
+    ) {
+        writer.asyncRead { dbResult in
+            let clock = ContinuousClock()
+            let entered = clock.now
+            let db: Database
+            do {
+                db = try dbResult.get()
+            } catch {
+                deliver(.failure(error))
+                return
+            }
+            do {
+                let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
+                    .map(Self.cast(from:))
+                let parts = entered.duration(to: clock.now).components
+                let milliseconds = Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+                if channel == MeshCastChannel.runnerPresence, milliseconds > 1_000 {
+                    Logger(subsystem: "com.nucleic", category: "mesh-lifecycle").notice(
+                        "presence seed read slow: sql=\(milliseconds, privacy: .public) ms rows=\(casts.count, privacy: .public)")
+                }
+                deliver(.success(CastStateSnapshotRead(
+                    casts: casts, readMilliseconds: milliseconds,
+                    enteredAt: entered, deliveredAt: clock.now)))
+            } catch {
+                deliver(.failure(error))
+            }
+        }
+    }
+
     public func removeCasts(origin: String) async throws {
         try await writer.write { db in
             try db.execute(

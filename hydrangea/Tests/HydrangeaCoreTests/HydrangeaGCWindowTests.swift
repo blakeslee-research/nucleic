@@ -62,10 +62,13 @@ struct HydrangeaGCWindowTests {
         return url
     }
 
-    private func makeStore(root: URL, name: String) -> HydrangeaShardStore {
+    private func makeStore(root: URL, name: String) async -> HydrangeaShardStore {
         let held = key
-        return HydrangeaShardStore(
+        let store = HydrangeaShardStore(
             root: root.appendingPathComponent(name, isDirectory: true), keyProvider: { _ in held })
+        // 1038 Q: record no unchanged mark here, so no later pass in these multi-pass tests is skipped.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
+        return store
     }
 
     /// One manifest (one shard) for `session`'s own lane, advanced as the source's head.
@@ -127,10 +130,10 @@ struct HydrangeaGCWindowTests {
     @Test func backToBackSyncsYieldExactlyOnceAndThePassCompletesInTheWindow() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = makeStore(root: root, name: "owner")
+        let source = await makeStore(root: root, name: "owner")
         _ = try await produce(on: source, session: "s1", seq: 1)
         _ = try await produce(on: source, session: "s2", seq: 1)
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let project = projectUUID
 
         let events = Events()
@@ -178,10 +181,10 @@ struct HydrangeaGCWindowTests {
     @Test func noYieldWhenNothingIsDue() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = makeStore(root: root, name: "owner")
+        let source = await makeStore(root: root, name: "owner")
         _ = try await produce(on: source, session: "s1", seq: 1)
         _ = try await produce(on: source, session: "s2", seq: 1)
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let coordinator = makeCoordinator(store: store, source: source)
         let passes = Counter()
         await store.setGCWindowHandler { _ in passes.increment() }
@@ -198,9 +201,9 @@ struct HydrangeaGCWindowTests {
     @Test func noYieldOnAStoreWithoutAProducerHandler() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = makeStore(root: root, name: "owner")
+        let source = await makeStore(root: root, name: "owner")
         let head = try await produce(on: source, session: "s1", seq: 1)
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let coordinator = makeCoordinator(store: store, source: source)
         await store.markGCWanted(project: projectUUID)
         #expect(await store.gcWindowWanted(project: projectUUID) == false)
@@ -218,10 +221,10 @@ struct HydrangeaGCWindowTests {
     @Test func theBoundedWaitExpiresAndTheCooldownSpacesTheNextWindow() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = makeStore(root: root, name: "owner")
+        let source = await makeStore(root: root, name: "owner")
         let first = try await produce(on: source, session: "s1", seq: 1)
         let second = try await produce(on: source, session: "s2", seq: 1)
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let coordinator = makeCoordinator(store: store, source: source)
         await coordinator.configureGCWindow(maxWait: .milliseconds(250), cooldown: .seconds(600))
         await store.setGCWindowPollInterval(.milliseconds(10))
@@ -251,10 +254,10 @@ struct HydrangeaGCWindowTests {
     @Test func aSyncInFlightIsNeverInterruptedByTheWindow() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let source = makeStore(root: root, name: "owner")
+        let source = await makeStore(root: root, name: "owner")
         let first = try await produce(on: source, session: "s1", seq: 1)
         let second = try await produce(on: source, session: "s2", seq: 1)
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let project = projectUUID
 
         let inFlight = Latch()
@@ -312,7 +315,7 @@ struct HydrangeaGCWindowTests {
     @Test func theWindowLineNamesALeaseThatTurnedThePassAway() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root, name: "receiver")
+        let store = await makeStore(root: root, name: "receiver")
         let project = projectUUID
         await store.setGCWindowPollInterval(.milliseconds(5))
         let asked = Counter()

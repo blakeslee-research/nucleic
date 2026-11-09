@@ -172,22 +172,55 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 721)[session.sessionID] == "a")
     }
 
-    @Test func staleResetProgressDoesNotExtendTheGraceAndTheAsideLastsOnePass() {
+    @Test func staleResetProgressDoesNotExtendTheGraceAndAWorkedPeerIsKeptWithNoAlternative() {
         var elector = HydrangeaStandbyElector()
         let peers = [peer("a")]
         _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
         // The last frame left 110 s ago: past the 60 s window, so the reset has stopped.
         let stale = graceInputs(peers, progress: ["a": epoch + 10])
-        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == nil)
+        // Canary 1037: set aside for the full hold, yet still named: no other peer qualifies, and
+        // naming nobody for a pass made its standby stop and throw a complete replica away.
+        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == "a")
         #expect(elector.setAsideCount == 1)
         #expect(elector.graceExtensions == 0)
-        #expect(elector.notices.first?.line.contains("reset progress: stale, last frame 110 s ago") == true)
-        #expect(elector.notices.first?.line.hasSuffix("held out 0 s") == true)
-        // It had been working, so the next pass elects it again, from a fresh grace.
+        #expect(elector.keepsWithoutAlternative == 1)
+        let aside = elector.notices.first { $0.key.hasPrefix("aside|") }?.line ?? ""
+        #expect(aside.contains("reset progress: stale, last frame 110 s ago"), "\(aside)")
+        #expect(aside.hasSuffix("held out 600 s"), "\(aside)")
+        let keep = elector.notices.first { $0.key.hasPrefix("keep|") }?.line ?? ""
+        #expect(keep == "standby: keeping a for session chat-1 despite no coverage after 120 s "
+            + "(no alternative); named 120 s without coverage, 1 set-asides overridden", "\(keep)")
+        #expect(elector.keptWithoutCoverage[session.sessionID]?.deviceID == "a")
+        // Every later pass names it too, silently, from a fresh grace that started at the keep.
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 122)[session.sessionID] == "a")
-        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 241)[session.sessionID] == "a")
-        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 242)[session.sessionID] == nil)
+        #expect(elector.notices.isEmpty)
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 239)[session.sessionID] == "a")
+        // That grace runs out: set aside and kept again; the keep line waits out its 10 minutes.
+        #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 240)[session.sessionID] == "a")
         #expect(elector.setAsideCount == 2)
+        #expect(elector.keepsWithoutAlternative == 2)
+        #expect(elector.notices.contains { $0.key.hasPrefix("aside|") })
+        #expect(!elector.notices.contains { $0.key.hasPrefix("keep|") })
+        // Ten minutes after the first, the keep line says how long the session ran on it.
+        var now = epoch + 240
+        var last: [HydrangeaStandbyElector.Notice] = []
+        while now < epoch + 720 {
+            now += 120
+            #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: now)[session.sessionID] == "a")
+            last = elector.notices
+        }
+        #expect(last.first { $0.key.hasPrefix("keep|") }?.line
+            == "standby: keeping a for session chat-1 despite no coverage after 120 s "
+                + "(no alternative); named 720 s without coverage, 6 set-asides overridden")
+        #expect(elector.keepsWithoutAlternative == 6)
+        // It covers at last: the set-aside is over and the keep with it.
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        let covering = [peer("a", Self.card(coverage: coverage))]
+        #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: now + 10)[session.sessionID] == "a")
+        #expect(elector.keptWithoutCoverage.isEmpty)
+        #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: now + 1000)[session.sessionID] == "a")
+        #expect(elector.setAsideCount == 6)
     }
 
     @Test func theResetGraceExtensionIsCapped() {
@@ -210,9 +243,34 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         now += 120
         let result = elector.run(
             sessions: [session], inputs: graceInputs(peers, progress: ["a": now - 1]), now: now)
-        #expect(result[session.sessionID] == nil)
+        // Canary 1037: set aside at the cap, for the full hold, but kept named: no other peer
+        // qualifies, and naming nobody would make its standby stop and drop what it holds.
+        #expect(result[session.sessionID] == "a")
         #expect(elector.setAsideCount == 1)
-        #expect(elector.notices.first?.line.contains("reset progress: cap of 1800 s reached") == true)
+        #expect(elector.keepsWithoutAlternative == 1)
+        let aside = elector.notices.first { $0.key.hasPrefix("aside|") }?.line ?? ""
+        #expect(aside.contains("reset progress: cap of 1800 s reached"), "\(aside)")
+        #expect(aside.hasSuffix("held out 600 s"), "\(aside)")
+        #expect(elector.notices.contains {
+            $0.key.hasPrefix("keep|") && $0.line.hasPrefix("standby: keeping a for session chat-1 despite ")
+                && $0.line.contains("(no alternative)")
+        })
+        // With another peer that qualifies, the capped one gives way to it instead.
+        var other = HydrangeaStandbyElector()
+        _ = other.run(sessions: [session], inputs: graceInputs([peer("a", rtt: 1), peer("b", rtt: 5)]), now: epoch)
+        var at = epoch
+        for _ in 0..<extensions {
+            at += 120
+            _ = other.run(
+                sessions: [session],
+                inputs: graceInputs([peer("a", rtt: 1), peer("b", rtt: 5)], progress: ["a": at - 1]), now: at)
+        }
+        at += 120
+        #expect(other.run(
+            sessions: [session],
+            inputs: graceInputs([peer("a", rtt: 1), peer("b", rtt: 5)], progress: ["a": at - 1]), now: at
+        )[session.sessionID] == "b")
+        #expect(other.keepsWithoutAlternative == 0)
     }
 
     @Test func theAssignmentsAnswerTheElectedStandbyOrThePinAndReportChanges() {
@@ -376,19 +434,23 @@ extension HydrangeaStandbyElectionTests {
         _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
         // Frames left until 30 s in, then stopped (the connection wedged): stale at the grace.
         let stale = graceInputs(peers, progress: ["atlas": epoch + 30])
-        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == nil)
+        // Canary 1037: set aside, but kept named while no other peer qualifies.
+        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == "atlas")
         let aside = elector.notices.first { $0.key.hasPrefix("aside|") }
         #expect(aside?.line.contains(
             "reset progress: stale, last frame 90 s ago; extension 0 s of 1800 s granted, "
                 + "120 s since elected") == true)
-        #expect(aside?.line.hasSuffix("held out 0 s") == true)
+        #expect(aside?.line.hasSuffix("held out 600 s") == true)
         // The caller appends what the owner's lane holds for the peer.
         #expect(aside?.resetSession == session.sessionID)
         #expect(aside?.resetPeer == "atlas")
         // The progress line comes after it, once.
-        #expect(elector.notices.last?.line
-            == "standby: reset to atlas for session chat-1 seen going out, last frame 90 s ago, "
-                + "120 s into its grace")
+        let progressIndex = elector.notices.firstIndex { $0.key.hasPrefix("progress|") }
+        let asideIndex = elector.notices.firstIndex { $0.key.hasPrefix("aside|") }
+        #expect(progressIndex.map { index in asideIndex.map { index > $0 } ?? false } == true)
+        #expect(elector.notices.filter { $0.key.hasPrefix("progress|") }.map(\.line)
+            == ["standby: reset to atlas for session chat-1 seen going out, last frame 90 s ago, "
+                + "120 s into its grace"])
         // A peer that never showed a reset names none: the caller adds nothing.
         var silent = HydrangeaStandbyElector()
         _ = silent.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
@@ -396,5 +458,102 @@ extension HydrangeaStandbyElectionTests {
         #expect(silent.notices.count == 1)
         #expect(silent.notices.first?.resetSession == nil)
         #expect(silent.notices.first?.resetPeer == nil)
+    }
+}
+
+/// Canary 1037 (CAAF084B to atlas, at the 120 s grace): the 36-frame reset was acked about a
+/// minute before the grace ran out, atlas's coverage had not reached the owner yet, and the
+/// elector set it aside for one pass, naming nobody; atlas stopped the lane as unwanted and the
+/// re-election reset it all again. Now an acked reset earns `coverageSettleSeconds` from the ack,
+/// and a peer that worked is never replaced by nobody.
+extension HydrangeaStandbyElectionTests {
+    private func settleInputs(
+        _ peers: [Election.Peer], progress: [String: Date] = [:], acked: [String: Date] = [:]
+    ) -> HydrangeaStandbyElectionInputs {
+        HydrangeaStandbyElectionInputs(
+            policy: .init(coverageGraceSeconds: 120, setAsideSeconds: 600),
+            localDeviceID: "owner", ownerPresence: Self.card(), pin: nil, peers: peers,
+            resetProgress: progress.isEmpty ? [:] : [session.sessionID: progress],
+            resetAcked: acked.isEmpty ? [:] : [session.sessionID: acked])
+    }
+
+    @Test func anAckedResetIsAwaitedForTheSettleWindowThenSetAsideForTheFullHold() {
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("atlas", rtt: 1), peer("other", rtt: 5)]
+        #expect(elector.run(sessions: [session], inputs: settleInputs(peers), now: epoch)[session.sessionID] == "atlas")
+        // The last frame left 50 s in and the reset was acked 2 s later: at the grace the progress
+        // is stale (70 s), but the ack is 68 s old, inside the settle window.
+        let progress = ["atlas": epoch + 50]
+        let acked = ["atlas": epoch + 52]
+        let atGrace = settleInputs(peers, progress: progress, acked: acked)
+        #expect(elector.run(sessions: [session], inputs: atGrace, now: epoch + 120)[session.sessionID] == "atlas")
+        #expect(elector.setAsideCount == 0)
+        #expect(elector.notices.first { $0.key.hasPrefix("settle|") }?.line
+            == "standby: awaiting coverage from atlas for session chat-1: its reset was acked 68 s ago, "
+                + "up to 120 s from the ack, 120 s into its grace")
+        // Said once for the assignment; the window holds to 120 s from the ack.
+        #expect(elector.run(sessions: [session], inputs: atGrace, now: epoch + 150)[session.sessionID] == "atlas")
+        #expect(!elector.notices.contains { $0.key.hasPrefix("settle|") })
+        #expect(elector.run(sessions: [session], inputs: atGrace, now: epoch + 171)[session.sessionID] == "atlas")
+        #expect(elector.setAsideCount == 0)
+        // No coverage 120 s after the ack: set aside for the full hold, and the other peer is tried.
+        #expect(elector.run(sessions: [session], inputs: atGrace, now: epoch + 172)[session.sessionID] == "other")
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.keepsWithoutAlternative == 0)
+        #expect(elector.notices.first { $0.key.hasPrefix("aside|") }?.line
+            == "standby: set aside atlas for session chat-1 after 172 s without coverage (reset acked "
+                + "120 s ago; extension 0 s of 1800 s granted, 172 s since elected; coverage never "
+                + "published within 120 s of the reset ack), held out 600 s")
+
+        // Coverage inside the window: never set aside, and the grace restarts from it.
+        var covered = HydrangeaStandbyElector()
+        _ = covered.run(sessions: [session], inputs: settleInputs(peers), now: epoch)
+        #expect(covered.run(sessions: [session], inputs: atGrace, now: epoch + 120)[session.sessionID] == "atlas")
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        let covering = [peer("atlas", Self.card(coverage: coverage), rtt: 1), peer("other", rtt: 5)]
+        let late = settleInputs(covering, progress: progress, acked: acked)
+        #expect(covered.run(sessions: [session], inputs: late, now: epoch + 160)[session.sessionID] == "atlas")
+        #expect(covered.run(sessions: [session], inputs: late, now: epoch + 900)[session.sessionID] == "atlas")
+        #expect(covered.setAsideCount == 0)
+    }
+
+    @Test func aStandbyThatWorkedIsNeverReplacedByNobody() {
+        // The 1037 shape: progress stale at the grace, no ack known, no other peer. Every pass
+        // names atlas; none names nobody, so its follower never sees itself unwanted.
+        var elector = HydrangeaStandbyElector()
+        let only = [peer("atlas")]
+        _ = elector.run(sessions: [session], inputs: settleInputs(only), now: epoch)
+        let stale = settleInputs(only, progress: ["atlas": epoch + 40])
+        var pass: TimeInterval = 2
+        while pass <= 1200 {
+            #expect(elector.run(sessions: [session], inputs: stale, now: epoch + pass)[session.sessionID]
+                == "atlas", "pass at \(Int(pass)) s")
+            pass += 2
+        }
+        #expect(elector.setAsideCount >= 9)
+        #expect(elector.keepsWithoutAlternative == elector.setAsideCount)
+        #expect(elector.keptWithoutCoverage[session.sessionID]?.deviceID == "atlas")
+        #expect(elector.noStandbyMisses.isEmpty)
+
+        // Kept, it still gives way to a peer that qualifies...
+        let two = [peer("atlas"), peer("bravo")]
+        #expect(elector.run(sessions: [session], inputs: settleInputs(two), now: epoch + 1202)[session.sessionID]
+            == "bravo")
+        #expect(elector.keptWithoutCoverage.isEmpty)
+
+        // ...and a kept peer that stops qualifying (no direct path) is not named.
+        var lost = HydrangeaStandbyElector()
+        _ = lost.run(sessions: [session], inputs: settleInputs(only), now: epoch)
+        #expect(lost.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == "atlas")
+        let gone = settleInputs([peer("atlas", direct: false)], progress: ["atlas": epoch + 40])
+        #expect(lost.run(sessions: [session], inputs: gone, now: epoch + 122)[session.sessionID] == nil)
+        #expect(lost.keptWithoutCoverage.isEmpty)
+
+        // A peer that never worked keeps the full hold with nobody named, as before.
+        var silent = HydrangeaStandbyElector()
+        _ = silent.run(sessions: [session], inputs: settleInputs(only), now: epoch)
+        #expect(silent.run(sessions: [session], inputs: settleInputs(only), now: epoch + 120)[session.sessionID] == nil)
+        #expect(silent.keepsWithoutAlternative == 0)
     }
 }

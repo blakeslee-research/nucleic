@@ -114,6 +114,43 @@ class LogParsingTests(unittest.TestCase):
         self.assertEqual((last['sent'], samples), (41, 2))
         self.assertEqual(M.last_footprint([], SESSION), (None, 0))
 
+    # 1037 K: a minute is the core line, the detail line, then (when a lane reset) the lanes line.
+    CORE = ('2026-11-08 10:01:00.1 I  nucleic[1:2] [com.nucleic:footprint] process footprint: '
+            'footprintBytes=222 rssBytes=9 threads=3 fds=4 | outboxes=1 | highWaterBy=none '
+            '| highWater footprintBytes=300')
+    DETAIL = ('2026-11-08 10:01:00.1 I  nucleic[1:2] [com.nucleic:footprint] process footprint '
+              'detail: closureMemoHits=1 | footprintSplit physFootprintBytes=1')
+    LANES = ('2026-11-08 10:01:00.1 I  nucleic[1:2] [com.nucleic:footprint] process footprint '
+             'lanes: laneResets=[root:39E59D6F>aabbccdd sent=9,'
+             'session:CAAF084B>291d146d sent=12 ended=3 refused=1 end=sink-closed '
+             'attach=reset:first-attach,'
+             'session:CAAF084B<291d146d rejected=2 reattach=3 last=stall ended=1 refused=0 '
+             'end=stop-sent,+2 more]')
+
+    def test_the_lanes_line_is_not_a_core_line_and_carries_the_counters(self):
+        self.assertIsNone(M.parse_footprint_line(self.LANES, SESSION))
+        self.assertIsNone(M.parse_footprint_line(self.DETAIL, SESSION))
+        self.assertIsNone(M.parse_lanes_line(self.CORE, SESSION))
+        lanes = M.parse_lanes_line(self.LANES, SESSION)
+        # Entries with `ended=`/`end=` suffixes and a `root:` entry first still parse; `+2 more`
+        # is not an entry; both CAAF084B entries (serving and following) are the session's.
+        self.assertEqual((lanes['sent'], lanes['rejected'], lanes['reattach'], lanes['lanes']),
+                         (12, 2, 3, 2))
+        self.assertEqual(lanes['last'], 'stall')
+
+    def test_last_footprint_joins_a_core_line_with_the_lanes_line_after_its_detail(self):
+        older = self.CORE.replace('footprintBytes=222', 'footprintBytes=111')
+        last, samples = M.last_footprint(
+            ['junk', older, self.DETAIL, self.CORE, self.DETAIL, self.LANES], SESSION)
+        self.assertEqual(samples, 2)
+        self.assertEqual((last['footprintBytes'], last['sent'], last['rejected'], last['lanes']),
+                         (222, 12, 2, 2))
+        # A minute with no lanes line reads as zero, and does not inherit the previous minute's.
+        quiet, count = M.last_footprint([self.CORE, self.DETAIL, self.LANES, self.CORE], SESSION)
+        self.assertEqual((quiet['sent'], quiet['lanes'], count), (0, 0, 2))
+        # A lanes line before any core line belongs to no sample.
+        self.assertEqual(M.last_footprint([self.LANES], SESSION), (None, 0))
+
     def test_large_frames_count_only_the_kind_over_the_limit(self):
         lines = ['large frame: laneFrame 1048576 bytes',
                  'large frame: laneFrame 2000000 bytes (3 more since the last line)',

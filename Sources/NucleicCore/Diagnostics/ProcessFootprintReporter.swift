@@ -106,21 +106,31 @@ public struct ProcessFootprintHighWater: Sendable, Equatable {
 // MARK: - Line format
 
 public enum ProcessFootprintLineFormat {
-    /// The one line logged per sample. Sizes are bytes, an unreadable figure is `n/a`, and the
+    /// The lines logged per sample. Sizes are bytes, an unreadable figure is `n/a`, and the
     /// queue fields are `queues=unavailable` until the Hydrangea node has started.
+    ///
+    /// Line 1, the core process fields (what ``render(sample:queues:highWater:)`` returns):
     ///
     ///     process footprint: footprintBytes=… rssBytes=… threads=… fds=… | outboxes=… outboxFrames=…
     ///     outboxBytes=… outboxPeakBytes=… conns=… connBacklogBytes=… transportBufferedBytes=…
     ///     shed=… paused=… queuedBytes=… topLanes=[lane>peer:BYTESB/FRAMESf,…] topPeers=[peer:BYTESB,…]
-    ///     kinds=[kind=BYTES,…] | footprintSplit physFootprintBytes=… internalBytes=… externalBytes=…
-    ///     reusableBytes=… compressedBytes=… highWaterBy=<task> | highWater footprintBytes=… rssBytes=…
-    ///     threads=… fds=… queuedBytes=… outboxBytes=… connBacklogBytes=… transportBufferedBytes=…
+    ///     kinds=[kind=BYTES,…] outboxReservedBytes=… outboxesParked=… | highWaterBy=<tasks>
+    ///     | highWater footprintBytes=… rssBytes=… threads=… fds=… queuedBytes=… outboxBytes=…
+    ///     connBacklogBytes=… transportBufferedBytes=…
     ///
-    /// The growing `laneResets=[…]` list is the line's last field (1036: it pushed
-    /// `strictHeadsMemoMissBy`, `footprintSplit`, `highWater` and `fdBreakdown` past the unified
-    /// log's limit, `<…>`), capped to ``laneResetsShown`` entries and `+N more`. When the whole line
-    /// would pass ``lineLimit`` it moves to a second line, `process footprint lanes: laneResets=[…]`
-    /// (see ``renderLines(sample:queues:highWater:)``).
+    /// Line 2, always, the memo and diagnostic fields:
+    ///
+    ///     process footprint detail: closureMemoHits=… … closureMemoMissBy=[…] … strictHeadsMemoMissBy=[…]
+    ///     headsCommits=… headsCoalesced=… snapshotMemoHits=… ledgerWrites=… | fdBreakdown …
+    ///     | footprintSplit physFootprintBytes=… internalBytes=… externalBytes=… reusableBytes=…
+    ///     compressedBytes=…
+    ///
+    /// Line 3, only when a lane has reset or re-attached: `process footprint lanes: laneResets=[…]`.
+    ///
+    /// Every line is under ``lineLimit`` by construction (1037 K: the one line had grown to ~1000
+    /// characters and the unified log cut it at `<…>` whenever `highWaterBy` named two tasks). A
+    /// list field gives up trailing entries for `+N more`, longest list first, and `highWaterBy`
+    /// is capped to ``highWaterByLimit`` characters; the scalar core fields are never cut.
     public static func render(
         sample: ProcessFootprintSample, queues: HydrangeaQueueDiagnostics?,
         highWater: ProcessFootprintHighWater
@@ -128,16 +138,22 @@ public enum ProcessFootprintLineFormat {
         renderLines(sample: sample, queues: queues, highWater: highWater)[0]
     }
 
-    /// How many `laneResets` entries the minute line keeps before `+N more`.
+    /// How many `laneResets` entries the lanes line keeps before `+N more`.
     public static let laneResetsShown = 4
-    /// The length past which `laneResets` leaves the minute line for a second line.
+    /// Every line is shorter than this.
     public static let lineLimit = 900
+    /// How many characters of `highWaterBy` the core line keeps (whole task names, then `+N more`).
+    public static let highWaterByLimit = 160
+    /// Room the detail line holds back for `fdBreakdown` before the memo fields take the rest.
+    static let breakdownReserve = 220
     /// The second line's prefix.
+    public static let detailLinePrefix = "process footprint detail:"
+    /// The lanes line's prefix.
     public static let lanesLinePrefix = "process footprint lanes:"
 
-    /// The minute line, and, when `laneResets` does not fit within ``lineLimit``, the second line
-    /// that carries it. One or two lines; the first is what ``render(sample:queues:highWater:)``
-    /// returns.
+    /// The core line, the detail line, and (when any lane has reset) the lanes line, in that
+    /// order. The first is what ``render(sample:queues:highWater:)`` returns. `queues.laneResets`
+    /// is shown in the order it arrives (the reporter ranks it by recency first).
     public static func renderLines(
         sample: ProcessFootprintSample, queues: HydrangeaQueueDiagnostics?,
         highWater: ProcessFootprintHighWater
@@ -145,28 +161,152 @@ public enum ProcessFootprintLineFormat {
         func value<T>(_ number: T?) -> String { number.map { "\($0)" } ?? "n/a" }
         let process = "footprintBytes=\(value(sample.footprintBytes)) rssBytes=\(value(sample.residentBytes)) "
             + "threads=\(value(sample.threadCount)) fds=\(value(sample.openDescriptors))"
-        // The node's summary puts `laneResets=[…]` mid-line; it is taken out here and appended
-        // last, so every other field (the memo miss reasons included) comes before it.
-        let (queueFields, laneResets) = splitLaneResets(queues?.summary ?? "queues=unavailable")
-        // Between the queues and the high-water marks, so every earlier field and the marks' tail
-        // stay byte-identical. The split reads 0 where there is no `task_vm_info`.
-        let split = "footprintSplit physFootprintBytes=\(sample.physFootprintBytes ?? 0) "
-            + "internalBytes=\(sample.internalBytes ?? 0) externalBytes=\(sample.externalBytes ?? 0) "
-            + "reusableBytes=\(sample.reusableBytes ?? 0) compressedBytes=\(sample.compressedBytes ?? 0) "
-            + "highWaterBy=\(highWater.footprintBy)"
+        // The node's summary is one string; the memo fields belong on the detail line and
+        // `laneResets` on its own, so both come out of the copy the core line reads.
+        var coreQueues = queues
+        coreQueues?.closureMemo = nil
+        coreQueues?.strictHeadsMemo = nil
+        coreQueues?.laneResets = []
+        let queueFields = coreQueues?.summary ?? "queues=unavailable"
+        let laneResets = queues.flatMap { splitLaneResets($0.summary).laneResets }
+
         let marks = "footprintBytes=\(highWater.footprintBytes) rssBytes=\(highWater.residentBytes) "
             + "threads=\(highWater.threadCount) fds=\(highWater.openDescriptors) "
             + "queuedBytes=\(highWater.queuedBytes) outboxBytes=\(highWater.laneOutboxBytes) "
             + "connBacklogBytes=\(highWater.connectionBacklogBytes) "
             + "transportBufferedBytes=\(highWater.transportBufferedBytes)"
-        // Only above the sampler's threshold, so every earlier field keeps its place; before
-        // `laneResets`, which is the one field allowed to be cut.
-        let breakdown = sample.descriptorBreakdown.map { " | fdBreakdown \($0)" } ?? ""
-        let core = "process footprint: \(process) | \(queueFields) | \(split) | highWater \(marks)\(breakdown)"
-        guard let laneResets else { return [core] }
-        let inline = "\(core) \(laneResets)"
-        if inline.count <= lineLimit { return [inline] }
-        return [core, "\(lanesLinePrefix) \(laneResets)"]
+        let by = cappedHighWaterBy(highWater.footprintBy)
+        let core = shortenLists(
+            "process footprint: \(process) | \(queueFields) | highWaterBy=\(by) | highWater \(marks)",
+            to: lineLimit)
+
+        // The split reads 0 where there is no `task_vm_info`.
+        let split = "footprintSplit physFootprintBytes=\(sample.physFootprintBytes ?? 0) "
+            + "internalBytes=\(sample.internalBytes ?? 0) externalBytes=\(sample.externalBytes ?? 0) "
+            + "reusableBytes=\(sample.reusableBytes ?? 0) compressedBytes=\(sample.compressedBytes ?? 0)"
+        let memo = [queues?.closureMemo?.summary, queues?.strictHeadsMemo?.summary]
+            .compactMap { $0 }.joined(separator: " ")
+        // The memo fields and the split are fixed; `fdBreakdown` (present only above the sampler's
+        // descriptor threshold) takes what room is left, between them on the line.
+        // A breakdown reserves up to ``breakdownReserve`` characters, so memo miss reasons never
+        // crowd it out entirely.
+        let reserve = sample.descriptorBreakdown.map {
+            min($0.count + " | fdBreakdown ".count, breakdownReserve)
+        } ?? 0
+        let memoShown = shortenLists(
+            memo, to: max(1, lineLimit - detailLinePrefix.count - split.count - 8 - reserve))
+        func detailLine(breakdown: String?) -> String {
+            var parts: [String] = []
+            if !memoShown.isEmpty { parts.append(memoShown) }
+            if let breakdown { parts.append("fdBreakdown \(breakdown)") }
+            parts.append(split)
+            return "\(detailLinePrefix) \(parts.joined(separator: " | "))"
+        }
+        var detail = detailLine(breakdown: nil)
+        if let text = sample.descriptorBreakdown {
+            let room = lineLimit - 1 - detail.count - " | fdBreakdown ".count
+            let fitted = fittedBreakdown(text, room: room)
+            if !fitted.isEmpty { detail = detailLine(breakdown: fitted) }
+        }
+        var lines = [core, detail]
+        if let laneResets {
+            lines.append(shortenLists("\(lanesLinePrefix) \(laneResets)", to: lineLimit))
+        }
+        return lines
+    }
+
+    /// `highWaterBy` (the task names active when the footprint last peaked, `, `-separated, which
+    /// may already end `+N more`) kept to whole names within ``highWaterByLimit`` characters, the
+    /// dropped ones folded into one `+N more`.
+    static func cappedHighWaterBy(_ summary: String) -> String {
+        var names = summary.components(separatedBy: ", ")
+        var more = 0
+        if let last = names.last, last.hasPrefix("+"), last.hasSuffix(" more"),
+            let count = Int(last.dropFirst().dropLast(" more".count))
+        {
+            more = count
+            names.removeLast()
+        }
+        var kept: [String] = []
+        var length = 0
+        for name in names {
+            let added = name.count + (kept.isEmpty ? 0 : 2)
+            if !kept.isEmpty, length + added > highWaterByLimit {
+                more += names.count - kept.count
+                break
+            }
+            kept.append(name)
+            length += added
+        }
+        if let only = kept.first, kept.count == 1, only.count > highWaterByLimit {
+            kept[0] = String(only.prefix(highWaterByLimit - 1)) + "…"
+        }
+        var result = kept.joined(separator: ", ")
+        if more > 0 { result += result.isEmpty ? "+\(more) more" : ", +\(more) more" }
+        return result.isEmpty ? "none" : result
+    }
+
+    /// The descriptor breakdown cut to `room` characters: its lists shortened first, then words
+    /// dropped for `+N more`. Empty when there is no room to say anything.
+    static func fittedBreakdown(_ text: String, room: Int) -> String {
+        guard room >= 24 else { return "" }
+        let shortened = droppingListEntries(text, to: room + 1)
+        if shortened.count <= room { return shortened }
+        let words = shortened.split(separator: " ", omittingEmptySubsequences: true)
+        var kept = words.count
+        while kept > 1 {
+            let candidate = words.prefix(kept).joined(separator: " ") + " +\(words.count - kept) more"
+            if candidate.count <= room { return candidate }
+            kept -= 1
+        }
+        return String(shortened.prefix(room - 1)) + "…"
+    }
+
+    /// ``droppingListEntries(_:to:)``, then, if the line is still too long (no list left to give),
+    /// cut with an ellipsis rather than overrun the log's limit. Under `limit` characters always.
+    static func shortenLists(_ line: String, to limit: Int) -> String {
+        let shortened = droppingListEntries(line, to: limit)
+        if shortened.count >= limit { return String(shortened.prefix(max(0, limit - 3))) + " …" }
+        return shortened
+    }
+
+    /// `line` brought under `limit` characters, if its lists allow, by dropping trailing entries
+    /// from its `[a,b,c]` lists, the list with the most text first, and folding them into
+    /// `+N more` (an existing `+N more` entry is added to). A list never loses its last real
+    /// entry, and nothing outside the brackets is touched.
+    static func droppingListEntries(_ line: String, to limit: Int) -> String {
+        var line = line
+        while line.count >= limit {
+            var best: (range: Range<String.Index>, entries: [String], more: Int)?
+            var cursor = line.startIndex
+            while let open = line[cursor...].firstIndex(of: "["),
+                let close = line[open...].firstIndex(of: "]")
+            {
+                cursor = line.index(after: close)
+                let inner = line.index(after: open)
+                var entries = line[inner..<close].split(
+                    separator: ",", omittingEmptySubsequences: true
+                ).map(String.init)
+                var more = 0
+                if let last = entries.last, last.hasPrefix("+"), last.hasSuffix(" more"),
+                    let count = Int(last.dropFirst().dropLast(" more".count))
+                {
+                    more = count
+                    entries.removeLast()
+                }
+                guard entries.count >= 2 else { continue }
+                let size = line.distance(from: inner, to: close)
+                let bestSize = best.map { line.distance(from: $0.range.lowerBound, to: $0.range.upperBound) } ?? 0
+                if size > bestSize { best = (inner..<close, entries, more) }
+            }
+            guard let best else { break }
+            var entries = best.entries
+            entries.removeLast()
+            let more = best.more + 1
+            line.replaceSubrange(
+                best.range, with: entries.joined(separator: ",") + ",+\(more) more")
+        }
+        return line
     }
 
     /// `summary` without its ` laneResets=[…]` field, and that field capped to
@@ -276,6 +416,87 @@ public struct SystemProcessFootprintSampler: ProcessFootprintSampling {
     #endif
 }
 
+// MARK: - Lane reset recency
+
+/// Orders the `laneResets` entries by when each last *changed* and drops the stale launch-time
+/// ones (1037 K). The node ranks them by cumulative weight, which keeps sticky entries from launch
+/// (`end=refused:notDesignated:standby`) on top for the whole run and hides the live lane behind
+/// them. A snapshot carries no timestamps, so the reporter keeps its own: the minute an entry was
+/// first seen or its counters or causes last differed from the previous sample.
+struct ProcessFootprintLaneResetRecency {
+    /// An entry whose only content is `refused` and which has not changed for this long is
+    /// dropped from the line: it is a launch-time refusal, not something still happening.
+    static let quietAfter: TimeInterval = 600
+    /// How many entries are remembered; the oldest changes are forgotten past it.
+    static let remembered = 256
+
+    private struct Entry {
+        var fingerprint: String
+        var changedAt: Date
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    private static func id(_ reset: HydrangeaLaneResetSnapshot) -> String {
+        "\(reset.lane)|\(reset.serving ? ">" : "<")|\(reset.peer)"
+    }
+
+    private static func fingerprint(_ reset: HydrangeaLaneResetSnapshot) -> String {
+        "\(reset.resetsSent)/\(reset.resetsRejected)/\(reset.reattaches)/\(reset.ended)/"
+            + "\(reset.refused)/\(reset.lastReattachReason ?? "-")/\(reset.lastEnd ?? "-")/"
+            + "\(reset.lastAttach ?? "-")"
+    }
+
+    private static func weight(_ reset: HydrangeaLaneResetSnapshot) -> Int {
+        reset.resetsSent + reset.reattaches + reset.resetsRejected + reset.ended + reset.refused
+    }
+
+    /// Only a launch-time refusal: nothing was sent, rejected, re-attached or ended.
+    private static func isRefusalOnly(_ reset: HydrangeaLaneResetSnapshot) -> Bool {
+        reset.refused > 0 && reset.resetsSent == 0 && reset.resetsRejected == 0
+            && reset.reattaches == 0 && reset.ended == 0
+    }
+
+    /// `resets` with each entry's change time updated against this sample, the quiet refusal-only
+    /// ones removed, and the rest most recently changed first (ties: heavier first, then by name).
+    mutating func rank(
+        _ resets: [HydrangeaLaneResetSnapshot], now: Date
+    ) -> [HydrangeaLaneResetSnapshot] {
+        for reset in resets {
+            let key = Self.id(reset)
+            let fingerprint = Self.fingerprint(reset)
+            if var entry = entries[key] {
+                if entry.fingerprint != fingerprint {
+                    entry.fingerprint = fingerprint
+                    entry.changedAt = now
+                    entries[key] = entry
+                }
+            } else {
+                entries[key] = Entry(fingerprint: fingerprint, changedAt: now)
+            }
+        }
+        if entries.count > Self.remembered {
+            let keep = Set(
+                entries.sorted { $0.value.changedAt > $1.value.changedAt }
+                    .prefix(Self.remembered).map(\.key))
+            entries = entries.filter { keep.contains($0.key) }
+        }
+        let times = entries
+        let changed = { (reset: HydrangeaLaneResetSnapshot) -> Date in
+            times[Self.id(reset)]?.changedAt ?? now
+        }
+        return resets
+            .filter { !(Self.isRefusalOnly($0) && now.timeIntervalSince(changed($0)) >= Self.quietAfter) }
+            .sorted { lhs, rhs in
+                let (left, right) = (changed(lhs), changed(rhs))
+                if left != right { return left > right }
+                let (leftWeight, rightWeight) = (Self.weight(lhs), Self.weight(rhs))
+                if leftWeight != rightWeight { return leftWeight > rightWeight }
+                return (lhs.lane, lhs.peer) < (rhs.lane, rhs.peer)
+            }
+    }
+}
+
 // MARK: - Reporter
 
 /// Logs one public line a minute with the process footprint and the Hydrangea node's queue
@@ -311,6 +532,7 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     private let sampler: any ProcessFootprintSampling
     private let emit: (@Sendable (String) -> Void)?
     private let activeTasks: HydrangeaActiveTasks
+    private let now: @Sendable () -> Date
     private let queue = DispatchQueue(label: "nucleic.process-footprint", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var peakTimer: DispatchSourceTimer?
@@ -321,19 +543,24 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     private var loggedPeakBytes: UInt64 = 0
     /// The queue totals of the last minute sample; nil until one has seen a running node.
     private var latestQueues: HydrangeaQueueDiagnostics?
+    /// When each `laneResets` entry last changed, across minute samples (1037 K).
+    private var laneRecency = ProcessFootprintLaneResetRecency()
 
     /// - Parameters:
     ///   - sampler: the process reads; the system one by default.
     ///   - emit: replaces the log (tests); receives the finished line.
     ///   - activeTasks: the registry whose names attribute a peak; the process-wide one by default.
+    ///   - now: the clock `laneResets` recency is measured on; tests inject one.
     public init(
         sampler: any ProcessFootprintSampling = SystemProcessFootprintSampler(),
         emit: (@Sendable (String) -> Void)? = nil,
-        activeTasks: HydrangeaActiveTasks = .shared
+        activeTasks: HydrangeaActiveTasks = .shared,
+        now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.sampler = sampler
         self.emit = emit
         self.activeTasks = activeTasks
+        self.now = now
     }
 
     /// Starts the timer on a background queue; idempotent. The first line comes one `interval`
@@ -396,13 +623,20 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     @discardableResult
     func report(queues: HydrangeaQueueDiagnostics?) -> String {
         let sample = sampler.sample()
+        let at = now()
         let lines = lock.withLock { () -> [String] in
             highWater.absorb(sample, queues, activeTasks: activeTasks.summary)
             latestQueues = queues
+            // The lanes line shows what changed most recently, not what has cost most since
+            // launch, and not the launch-time refusals that never changed again.
+            var ranked = queues
+            if let resets = queues?.laneResets {
+                ranked?.laneResets = laneRecency.rank(resets, now: at)
+            }
             return ProcessFootprintLineFormat.renderLines(
-                sample: sample, queues: queues, highWater: highWater)
+                sample: sample, queues: ranked, highWater: highWater)
         }
-        // The minute line, then (only when `laneResets` would not fit it) `process footprint lanes:`.
+        // The core line, the detail line, then (only when a lane has reset) the lanes line.
         for line in lines { if let emit { emit(line) } else { logLine(line) } }
         return lines[0]
     }

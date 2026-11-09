@@ -7,6 +7,9 @@ struct HydrangeaLaneCoverageState: Sendable, Equatable {
     var covered: [HydrangeaStandbyCoverage] = []
     /// Every session this host holds a lane for, ready or not.
     var held: Set<SessionID> = []
+    /// Canary 1037: the sessions covered through another session's lane (one lane per worktree):
+    /// published after every session with a lane of its own when the card's cap is reached.
+    var shared: Set<SessionID> = []
 }
 
 /// What this host publishes as `RunnerPresence.standbyCoverage` (B5 §5.1): membership, not
@@ -24,25 +27,55 @@ struct HydrangeaLaneCoverageState: Sendable, Equatable {
 ///   took over), the session is gone from the host's ledger, or the lane is discarded.
 struct HydrangeaStandbyRegistry: Sendable, Equatable {
     private(set) var coverage: [HydrangeaStandbyCoverage] = []
+    /// Canary 1037: the sessions the last update covered but could not publish under the card's
+    /// bound (`HydrangeaStandbyCoverage.maxEntries`), sorted; and how many of them are sharers.
+    private(set) var droppedByCap: [SessionID] = []
+    private(set) var droppedSharers = 0
 
     /// Folds the host's current candidates and lanes in; true when the published set changed.
     mutating func update(
         isStandby: Bool, localDeviceID: String?, candidates: [HydrangeaStandbyCandidate],
         lanes: HydrangeaLaneCoverageState
     ) -> Bool {
-        let next = isStandby
-            ? Self.next(
+        var next: [HydrangeaStandbyCoverage] = []
+        var dropped: [SessionID] = []
+        if isStandby {
+            let chosen = Self.next(
                 from: coverage, localDeviceID: localDeviceID, candidates: candidates, lanes: lanes)
-            : []
+            next = chosen.coverage
+            dropped = chosen.dropped
+        }
+        droppedByCap = dropped
+        droppedSharers = dropped.filter { lanes.shared.contains($0) }.count
         guard next != coverage else { return false }
         coverage = next
         return true
     }
 
+    /// Canary 1037: the line for coverage the card's bound left out, or nil when nothing was.
+    var capLine: String? {
+        guard !droppedByCap.isEmpty else { return nil }
+        let cap = HydrangeaStandbyCoverage.maxEntries
+        guard droppedSharers < droppedByCap.count else {
+            return "standby: coverage card capped at \(cap), dropped \(droppedByCap.count) sharers"
+        }
+        let owners = droppedByCap.count - droppedSharers
+        return "standby: coverage card capped at \(cap), dropped \(droppedByCap.count) sessions "
+            + "(\(droppedSharers) sharers, \(owners) with a lane of their own)"
+    }
+
+    /// Canary 1037 (atlas, CAAF084B): the card carries at most `maxEntries` entries, and
+    /// `HydrangeaStandbyCoverage.normalized` keeps the lowest session IDs. Atlas followed 7 lanes
+    /// carrying 323 sessions, 255 of the sharers' IDs and four lane owners sorting below
+    /// CAAF084B's, so CAAF084B itself never reached its owner's election, which set atlas aside
+    /// after every grace. The entries are chosen here by rank first, so the cap drops sharers
+    /// last of all: (0) a session whose owner elected this host, (1) one with a lane of its own
+    /// otherwise designating this host (the "Standby Mac"), (2) a session sharing another's lane;
+    /// by session ID within a rank.
     private static func next(
         from current: [HydrangeaStandbyCoverage], localDeviceID: String?,
         candidates: [HydrangeaStandbyCandidate], lanes: HydrangeaLaneCoverageState
-    ) -> [HydrangeaStandbyCoverage] {
+    ) -> (coverage: [HydrangeaStandbyCoverage], dropped: [SessionID]) {
         var byID: [SessionID: HydrangeaStandbyCandidate] = [:]
         for candidate in candidates where candidate.ownerDeviceID != localDeviceID {
             byID[candidate.sessionID] = candidate
@@ -57,6 +90,21 @@ struct HydrangeaStandbyRegistry: Sendable, Equatable {
         for entry in lanes.covered where matches(entry) && !held.contains(entry.sessionID) {
             kept.append(entry)
         }
-        return HydrangeaStandbyCoverage.normalized(kept)
+        // One entry per session (the first after sorting, as `normalized` keeps), then by rank.
+        var seen = Set<SessionID>()
+        let unique = kept.sorted().filter { !$0.ownerDeviceID.isEmpty && seen.insert($0.sessionID).inserted }
+        func rank(_ entry: HydrangeaStandbyCoverage) -> Int {
+            if lanes.shared.contains(entry.sessionID) { return 2 }
+            guard let localDeviceID, byID[entry.sessionID]?.standbyDeviceID == localDeviceID
+            else { return 1 }
+            return 0
+        }
+        let ranked = unique.enumerated().sorted {
+            let (a, b) = (rank($0.element), rank($1.element))
+            return a != b ? a < b : $0.offset < $1.offset
+        }.map(\.element)
+        let cap = HydrangeaStandbyCoverage.maxEntries
+        let dropped = ranked.dropFirst(cap).map(\.sessionID).sorted { $0.rawValue < $1.rawValue }
+        return (HydrangeaStandbyCoverage.normalized(Array(ranked.prefix(cap))), dropped)
     }
 }

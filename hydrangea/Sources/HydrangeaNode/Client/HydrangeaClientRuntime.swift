@@ -861,6 +861,14 @@ public protocol HydrangeaNodeCastMigrationPort: Sendable {
     /// The same snapshot with the store's own read time (the SQL inside its read closure) split
     /// out, so the launch laps can tell the store from the wait for its executor.
     func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead
+    /// The launch seed's read, started SYNCHRONOUSLY by the caller and delivered by `deliver`
+    /// (called exactly once, from whatever thread finished the read, so it must only stamp and
+    /// hand off). A port over a store with its own reader queue starts the read on that queue at
+    /// the call, so a cooperative pool saturated by other launch work (the 1037 durability pass:
+    /// 17.5 s for a 0 ms SQL) delays neither the read nor its stamps. The default falls back to a
+    /// detached `runnerPresenceSnapshotTimed()`, whose `enteredAt` is the task body starting.
+    func runnerPresenceSnapshotOnReaderQueue(
+        deliver: @escaping @Sendable (HydrangeaRunnerPresenceSeedRead) -> Void)
     func publishRunnerPresence(_ presence: RunnerPresence) async
     func queuedDispatchContexts() async -> [HydrangeaQueuedDispatchContext]
     func didResolveQueuedDispatches(
@@ -875,10 +883,22 @@ public protocol HydrangeaNodeCastMigrationPort: Sendable {
 public struct HydrangeaRunnerPresenceSeedRead: Sendable {
     public var presence: [String: RunnerPresence]
     public var sqlMilliseconds: Int?
+    /// When the store's read body began running on its reader queue (`nil` when the port cannot
+    /// tell): the laps' `acquire` is the time from the synchronous kick returning to this (the
+    /// dispatch and the reader acquisition; for the default port, the detached task starting).
+    public var enteredAt: ContinuousClock.Instant?
+    /// When the read was handed back, stamped on the store's own thread before the cooperative
+    /// hop to the node (`nil` when the port cannot tell): the hop is measured from here.
+    public var deliveredAt: ContinuousClock.Instant?
 
-    public init(presence: [String: RunnerPresence], sqlMilliseconds: Int?) {
+    public init(
+        presence: [String: RunnerPresence], sqlMilliseconds: Int?,
+        enteredAt: ContinuousClock.Instant? = nil, deliveredAt: ContinuousClock.Instant? = nil
+    ) {
         self.presence = presence
         self.sqlMilliseconds = sqlMilliseconds
+        self.enteredAt = enteredAt
+        self.deliveredAt = deliveredAt
     }
 }
 
@@ -887,6 +907,20 @@ extension HydrangeaNodeCastMigrationPort {
     public func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead {
         HydrangeaRunnerPresenceSeedRead(
             presence: await runnerPresenceSnapshot(), sqlMilliseconds: nil)
+    }
+
+    /// Default: the detached timed read, delivered when it returns. The pool is needed to START
+    /// it, so `enteredAt` (unless the port's own timed read reports one) is the task body running.
+    public func runnerPresenceSnapshotOnReaderQueue(
+        deliver: @escaping @Sendable (HydrangeaRunnerPresenceSeedRead) -> Void
+    ) {
+        Task.detached(priority: .userInitiated) {
+            let entered = ContinuousClock.now
+            var read = await self.runnerPresenceSnapshotTimed()
+            read.enteredAt = read.enteredAt ?? entered
+            read.deliveredAt = read.deliveredAt ?? ContinuousClock.now
+            deliver(read)
+        }
     }
 }
 

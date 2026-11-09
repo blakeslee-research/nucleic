@@ -261,12 +261,147 @@ struct HydrangeaShardStoreCoalescingTests {
         let quiet = HydrangeaStrictHeadsMemoStats()
         #expect(quiet.summary == nil)
         let stats = HydrangeaStrictHeadsMemoStats(
-            missBy: ["noEntry": 2], headsCommits: 10, headsCoalesced: 4, snapshotMemoHits: 9)
+            missBy: ["noEntry": 2], headsCommits: 10, headsCoalesced: 4, snapshotMemoHits: 9,
+            ledgerWrites: 3)
         #expect(
             stats.summary
-                == "strictHeadsMemoMissBy=[noEntry=2] headsCommits=10 headsCoalesced=4 snapshotMemoHits=9")
+                == "strictHeadsMemoMissBy=[noEntry=2] headsCommits=10 headsCoalesced=4 snapshotMemoHits=9 ledgerWrites=3")
         let headsOnly = HydrangeaStrictHeadsMemoStats(headsCommits: 1)
-        #expect(headsOnly.summary == "headsCommits=1 headsCoalesced=0 snapshotMemoHits=0")
+        #expect(
+            headsOnly.summary
+                == "headsCommits=1 headsCoalesced=0 snapshotMemoHits=0 ledgerWrites=0")
+    }
+
+    // MARK: Ledger writes (1037 K)
+
+    @Test func nHeadsOnlyAdvancesWriteTheLedgerZeroTimes() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        // A worktree checkpoint creates the ledger: that one is a real ledger write.
+        let lane = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 1)
+        let created = await store.metadataCounters
+        let processBefore = HydrangeaStrictHeadsMemoStats.processStats.ledgerWrites
+        try await store.advanceHeadWithRetention(f.checkpoint(lane, retaining: []))
+        let afterCheckpoint = await store.metadataCounters
+        #expect(afterCheckpoint.ledgerWrites - created.ledgerWrites == 1)
+        #expect(HydrangeaStrictHeadsMemoStats.processStats.ledgerWrites - processBefore >= 1)
+
+        let ledgerBytes = try Data(contentsOf: f.ledgerURL)
+        let ledgerIdentity = try f.identity(f.ledgerURL)
+        for index in 1...6 {
+            let next = try await f.put(
+                store, stream: .history, sessionID: "s\(index)", seq: 1)
+            try await store.advanceHead(next)
+        }
+        let after = await store.metadataCounters
+        #expect(after.headsCommits - afterCheckpoint.headsCommits == 6)
+        #expect(after.ledgerWrites == afterCheckpoint.ledgerWrites)
+        #expect(after.ledgerEncodes == afterCheckpoint.ledgerEncodes)
+        #expect(after.ledgerBytesWritten == afterCheckpoint.ledgerBytesWritten)
+        // retention-roots.json was never touched: same bytes, same inode.
+        #expect(try Data(contentsOf: f.ledgerURL) == ledgerBytes)
+        #expect(try f.identity(f.ledgerURL) == ledgerIdentity)
+    }
+
+    @Test func aLedgerMutationWritesItOnceAndTheBytesAreAFullEncode() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        let laneA = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 1)
+        try await store.advanceHeadWithRetention(f.checkpoint(laneA, retaining: []))
+
+        // A second writer lane adds a page: the ledger changed, so it is written exactly once.
+        let laneB = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-B", seq: 1)
+        let before = await store.metadataCounters
+        try await store.advanceHeadWithRetention(f.checkpoint(laneB, retaining: []))
+        let after = await store.metadataCounters
+        #expect(after.ledgerWrites - before.ledgerWrites == 1)
+        #expect(after.ledgerEncodes - before.ledgerEncodes == 1)
+        #expect(after.headsCommits - before.headsCommits == 1)
+
+        let onDisk = try Data(contentsOf: f.ledgerURL)
+        let decoded = try JSONDecoder().decode(HydrangeaRetentionLedger.self, from: onDisk)
+        #expect(decoded.streams.count == 2)
+        #expect(onDisk == (try HydrangeaShardStore.fullyEncodedLedger(decoded.normalized())))
+
+        // A worktree head's stamp and retained roots are ledger facts too: a second checkpoint
+        // writes the ledger once more (and, again, the file is exactly a full encode).
+        let laneANext = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 2)
+        let beforeStamp = await store.metadataCounters
+        try await store.advanceHeadWithRetention(
+            f.checkpoint(
+                laneANext,
+                retaining: [f.retained(laneA, successor: laneANext.manifestID)]))
+        let afterStamp = await store.metadataCounters
+        #expect(afterStamp.ledgerWrites - beforeStamp.ledgerWrites == 1)
+        let onDiskNext = try Data(contentsOf: f.ledgerURL)
+        let decodedNext = try JSONDecoder().decode(
+            HydrangeaRetentionLedger.self, from: onDiskNext)
+        #expect(onDiskNext == (try HydrangeaShardStore.fullyEncodedLedger(decodedNext.normalized())))
+    }
+
+    @Test func theIncrementalLedgerEncodeIsByteIdenticalToAFullEncode() async throws {
+        let f = try ShardMetadataFixture()
+        let store = f.store()
+        let project = f.project
+        func root(_ id: String, seq: UInt64) -> HydrangeaRetainedRestoreRoot {
+            HydrangeaRetainedRestoreRoot(
+                manifestID: id, ownerGeneration: 1, snapshotSeq: seq,
+                successorCheckpointManifestID: "succ-\(id)")
+        }
+        func page(
+            _ session: String?, owner: String? = nil, stamp: UInt64? = nil,
+            records: [HydrangeaRetainedRootRecord] = []
+        ) -> HydrangeaRetentionStreamLedger {
+            HydrangeaRetentionStreamLedger(
+                key: HydrangeaStreamKey(
+                    projectUUID: project, stream: .worktreeSnapshot, sessionID: session),
+                head: stamp.map {
+                    HydrangeaRetentionHeadStamp(
+                        manifestID: "m-\(session ?? "lane")-\($0)", ownerGeneration: 1,
+                        snapshotSeq: $0)
+                },
+                advertisedRoots: records.map(\.root.manifestID), ledger: records,
+                writerDeviceID: owner)
+        }
+        func check(_ step: String, _ ledger: HydrangeaRetentionLedger) async throws {
+            let normalized = ledger.normalized()
+            let incremental = try await store.encodedLedger(normalized, projectUUID: project)
+            #expect(incremental == (try HydrangeaShardStore.fullyEncodedLedger(normalized)), "step \(step)")
+            #expect(
+                try JSONDecoder().decode(HydrangeaRetentionLedger.self, from: incremental)
+                    == normalized, "step \(step)")
+        }
+
+        let records = [
+            HydrangeaRetainedRootRecord(root: root("r1", seq: 1), state: .active),
+            HydrangeaRetainedRootRecord(root: root("r2", seq: 2), state: .active),
+        ]
+        try await check("empty", HydrangeaRetentionLedger())
+        var ledger = HydrangeaRetentionLedger(streams: [
+            page("s1", stamp: 1, records: records), page("s2", stamp: 1), page(nil, stamp: 1),
+        ])
+        try await check("three pages", ledger)
+        try await check("the identical ledger again", ledger)
+        // Only the stamp moves: the records' cached bytes are spliced back in.
+        ledger.streams[0].head = HydrangeaRetentionHeadStamp(
+            manifestID: "m-s1-2", ownerGeneration: 1, snapshotSeq: 2)
+        try await check("stamp only", ledger)
+        ledger.streams[0].record(root("r3", seq: 3), as: .active)
+        try await check("a record appended", ledger)
+        ledger.streams[0].ledger[0].state = .retirementEligible
+        try await check("a record's state moved", ledger)
+        ledger.streams[1].legacyWriterGap = true
+        try await check("a flag moved", ledger)
+        ledger.streams.append(page("s3", stamp: 4, records: records))
+        try await check("a page added", ledger)
+        ledger.streams.removeFirst()
+        try await check("a page removed", ledger)
+        ledger.streams.removeAll()
+        try await check("all pages removed", ledger)
     }
 }
 

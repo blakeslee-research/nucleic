@@ -1140,6 +1140,9 @@ struct HydrangeaGarbageCollectionScheduleState: Sendable {
     var freedResets = 0
     var growthResets = 0
     var keyReturnedResets = 0
+    /// Passes that finished `skippedUnchanged` (nothing the pass reads had changed since the last
+    /// completed one). They neither back a project off nor reset it, and log no schedule line.
+    var gcUnchangedSkips = 0
 
     /// How long after its last attempt `project` is due again: the busy backoff while it is being
     /// turned away, otherwise its adaptive interval (the hour until its passes prove low-yield).
@@ -1156,6 +1159,11 @@ struct HydrangeaGarbageCollectionScheduleState: Sendable {
     mutating func observeSchedule(
         project: UUID, _ observation: HydrangeaGCProjectSchedule.Observation
     ) -> HydrangeaGCProjectSchedule.Change? {
+        // Counted, and nothing else: the schedule's evidence is passes that ran.
+        if observation.outcome == .skippedUnchanged {
+            gcUnchangedSkips += 1
+            return nil
+        }
         var schedule = scheduleByProject[project] ?? HydrangeaGCProjectSchedule()
         let result = schedule.observe(observation)
         scheduleByProject[project] = schedule
@@ -1182,7 +1190,8 @@ struct HydrangeaGarbageCollectionScheduleState: Sendable {
 /// floor, or finds the project holding over `growthFraction` more manifests than the pass before,
 /// returns it to the hour. A project whose key is missing waits 6 h, with one notice.
 /// Only passes that ran (`completed`, `reportOnly`) count: a busy skip is the busy backoff's
-/// business and a refusal says nothing about yield.
+/// business and a refusal says nothing about yield. A `skippedUnchanged` pass (1038) did not look
+/// at all and counts for nothing either way.
 struct HydrangeaGCProjectSchedule: Sendable, Equatable {
     static let baseInterval: TimeInterval = HydrangeaNode.garbageCollectionInterval
     static let maximumInterval: TimeInterval = 24 * 3600
@@ -1239,6 +1248,10 @@ struct HydrangeaGCProjectSchedule: Sendable, Equatable {
             return (Change(intervalSeconds: intervalSeconds, reason: .keyMissing), false)
         case .completed, .reportOnly:
             break
+        case .skippedUnchanged:
+            // Neither low-yield nor a reset: the pass did not look, so it is no evidence of yield,
+            // and the interval stays where the last real pass left it.
+            return (nil, false)
         default:
             return (nil, false)
         }

@@ -2234,7 +2234,16 @@ struct HydrangeaAppStoreCastMigrationPort: HydrangeaNodeCastMigrationPort {
     func runnerPresenceSnapshotTimed() async -> HydrangeaRunnerPresenceSeedRead {
         let read = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: castStore)
         return HydrangeaRunnerPresenceSeedRead(
-            presence: read.presence, sqlMilliseconds: read.sqlMilliseconds)
+            presence: read.presence, sqlMilliseconds: read.sqlMilliseconds,
+            enteredAt: read.enteredAt, deliveredAt: read.deliveredAt)
+    }
+
+    /// Forwards to the store's `asyncRead` path; synchronous, so the launch seed's read starts at
+    /// the call, never behind the cooperative pool.
+    func runnerPresenceSnapshotOnReaderQueue(
+        deliver: @escaping @Sendable (HydrangeaRunnerPresenceSeedRead) -> Void
+    ) {
+        AppStore.nodeRunnerPresenceSnapshotOnReaderQueue(castStore: castStore, deliver: deliver)
     }
 
     func publishRunnerPresence(_ presence: RunnerPresence) async {

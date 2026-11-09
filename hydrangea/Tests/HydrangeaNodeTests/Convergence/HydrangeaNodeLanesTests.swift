@@ -1046,3 +1046,142 @@ import HydrangeaProtocol
         #expect(await other.link.follows.contains { $0.stop })
     }
 }
+
+/// Canary 1037 (CAAF084B to atlas): the 36-frame reset completed and was acked; the owner's
+/// election, seeing no coverage yet, named nobody for a pass; atlas stopped the lane as unwanted
+/// (the 1036b hold covered only a reset in flight), threw tree and cursor away, and the
+/// re-election reset it from the start. A standby with a complete replica is now held the same
+/// way, and says whether its lane counts as coverage.
+@Suite(.serialized) struct HydrangeaNodeLanesCompleteReplicaHoldTests {
+    private typealias Mesh = LaneTestMesh
+
+    private static func candidate(standby: String?) -> HydrangeaStandbyCandidate {
+        HydrangeaStandbyCandidate(
+            sessionID: Mesh.session, ownerDeviceID: Mesh.ownerID, ownerGeneration: 1, complete: true,
+            projectUUID: Mesh.projectUUID, branch: "nucleic/lane-chat", standbyDeviceID: standby)
+    }
+
+    private static func name(_ mesh: Mesh, standby: String?) {
+        mesh.standbyDelegate.setCandidates([candidate(standby: standby)])
+        mesh.ownerDelegate.setWorktree(
+            HydrangeaSessionWorktree(
+                sessionID: Mesh.session, path: mesh.worktree, branch: "nucleic/lane-chat",
+                projectUUID: Mesh.projectUUID, ownerGeneration: 1, standbyDeviceID: standby),
+            for: Mesh.session)
+    }
+
+    private static func fortyFiles() -> [String: Data] {
+        var files: [String: Data] = [:]
+        for index in 0..<40 {
+            files["parts/part-\(index).bin"] = Data((0..<8_192).map {
+                UInt8(truncatingIfNeeded: $0 &* (index * 2 + 5) &+ index)
+            })
+        }
+        return files
+    }
+
+    @Test func anUnnamedStandbyWithACompleteReplicaIsKeptAndResumesByCursor() async throws {
+        let mesh = try await Mesh.make(pin: nil, elected: Mesh.standbyID)
+        defer { mesh.cleanup() }
+        await mesh.advance(0)
+        await mesh.advance(1)
+        #expect(await mesh.standbyMatchesOwner())
+        let replica = try #require(await mesh.standby.replica(Mesh.subject))
+        let tree = replica.treeRoot
+        #expect(replica.cursor != nil)
+        #expect(await mesh.standby.coverageDiagnosis(Mesh.session) == "covering session lane-chat gen=1")
+
+        // The owner names nobody for a pass (1037: its election set the standby aside with its
+        // coverage not in yet): the complete replica is kept, tree, state and cursor, and no stop
+        // goes out.
+        Self.name(mesh, standby: nil)
+        await mesh.advance(2)
+        let kept = try #require(await mesh.standby.replica(Mesh.subject))
+        #expect(kept === replica)
+        #expect(kept.cursor != nil)
+        #expect(FileManager.default.fileExists(atPath: tree.path))
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        let held = await mesh.standby.coverageDiagnosis(Mesh.session) ?? ""
+        #expect(held.hasPrefix("not covering session lane-chat: no longer named its standby here (held "),
+                "\(held)")
+
+        // Named again: the same lane carries on from its cursor; no second reset, no stop.
+        Self.name(mesh, standby: Mesh.standbyID)
+        for _ in 0..<3 { await mesh.advance(2) }
+        #expect(await mesh.standbyMatchesOwner())
+        #expect(await mesh.standby.replica(Mesh.subject) === replica)
+        #expect(replica.resetsCompleted == 1)
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        #expect(await mesh.link.follows.filter { !$0.stop && $0.cursor == nil }.count == 1)
+        #expect(await mesh.standby.coverageDiagnosis(Mesh.session) == "covering session lane-chat gen=1")
+    }
+
+    @Test func anUnnamedCompleteStandbyIsStoppedAfterTheHoldOrAtOnceWhenItsSessionGoes() async throws {
+        let mesh = try await Mesh.make(pin: nil, elected: Mesh.standbyID)
+        defer { mesh.cleanup() }
+        await mesh.advance(0)
+        await mesh.advance(1)
+        let tree = try #require(await mesh.standby.replica(Mesh.subject)).treeRoot
+        #expect(await mesh.standby.replica(Mesh.subject)?.cursor != nil)
+        mesh.standbyDelegate.setCandidates([Self.candidate(standby: nil)])
+        await mesh.advance(2)
+        #expect(await mesh.standby.replica(Mesh.subject) != nil)
+        // Held while unnamed, up to the limit, then stopped and discarded.
+        let limit = Int(HydrangeaNodeLanes.unwantedResetHoldLimit)
+        for _ in 0..<(limit / 10 - 1) { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Mesh.subject) != nil)
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        for _ in 0..<3 { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Mesh.subject) == nil)
+        #expect(await mesh.link.follows.contains { $0.stop })
+        #expect(!FileManager.default.fileExists(atPath: tree.path))
+
+        // Gone from the ledger: no hold at all.
+        let other = try await Mesh.make(pin: nil, elected: Mesh.standbyID)
+        defer { other.cleanup() }
+        await other.advance(0)
+        await other.advance(1)
+        #expect(await other.standby.replica(Mesh.subject)?.cursor != nil)
+        other.standbyDelegate.setCandidates([])
+        await other.advance(2)
+        #expect(await other.standby.replica(Mesh.subject) == nil)
+        #expect(await other.link.follows.contains { $0.stop })
+    }
+
+    @Test func theStandbySaysWhetherItsLaneCountsAsCoverageAndTheOwnerSeesTheAck() async throws {
+        let mesh = try await Mesh.make(files: Self.fortyFiles(), pin: nil, elected: Mesh.standbyID)
+        defer { mesh.cleanup() }
+        let held = HydrangeaNodeLanesStandbyResetHoldTests.HeldChunkFrames()
+        await mesh.link.setFrameFilter { held.filter($0) }
+        await mesh.advance(0)
+        await mesh.advance(1)
+        // Mid-reset: no cursor yet, so no coverage, and the owner has no ack.
+        #expect(await mesh.standby.replica(Mesh.subject)?.cursor == nil)
+        let midReset = await mesh.standby.coverageDiagnosis(Mesh.session) ?? ""
+        #expect(midReset.hasPrefix("not covering session lane-chat: cursor nil"), "\(midReset)")
+        _ = await mesh.owner.servedResetProgress()
+        #expect(await mesh.owner.servedResetAcks()[Mesh.session]?[Mesh.standbyID] == nil)
+
+        // The chunks land and the standby acks the reset: it covers at generation 1, and the
+        // owner's next sample records the ack the elector waits on.
+        for frame in held.release() { await mesh.standby.receive(frame, from: Mesh.ownerID) }
+        for _ in 0..<3 { await mesh.advance(2) }
+        #expect(await mesh.standbyMatchesOwner())
+        #expect(await mesh.standby.coverageDiagnosis(Mesh.session) == "covering session lane-chat gen=1")
+        #expect(await mesh.standby.coverageState.covered == [HydrangeaStandbyCoverage(
+            sessionID: Mesh.session, ownerDeviceID: Mesh.ownerID, ownerGeneration: 1)])
+        #expect(await mesh.standby.coverageState.shared.isEmpty)
+        _ = await mesh.owner.servedResetProgress()
+        let acked = await mesh.owner.servedResetAcks()[Mesh.session]?[Mesh.standbyID]
+        #expect(acked != nil)
+        // Sampled again with nothing new: the ack keeps its time.
+        await mesh.advance(2)
+        _ = await mesh.owner.servedResetProgress()
+        #expect(await mesh.owner.servedResetAcks()[Mesh.session]?[Mesh.standbyID] == acked)
+        let facts = await mesh.owner.servedResetFacts(Mesh.session, peer: Mesh.standbyID) ?? ""
+        #expect(facts.contains("lane reset: none"), "\(facts)")
+
+        // A lane that is no standby says nothing.
+        #expect(await mesh.standby.coverageDiagnosis(SessionID(rawValue: "nope")) == nil)
+    }
+}

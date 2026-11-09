@@ -16,9 +16,12 @@ struct HydrangeaShardStoreGCTests {
 
     // MARK: - Fixture plumbing
 
-    private func makeStore(root: URL) -> HydrangeaShardStore {
+    private func makeStore(root: URL) async -> HydrangeaShardStore {
         let held = key
-        return HydrangeaShardStore(root: root, keyProvider: { _ in held })
+        let store = HydrangeaShardStore(root: root, keyProvider: { _ in held })
+        // 1038 Q: record no unchanged mark here, so no later pass in these multi-pass tests is skipped.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
+        return store
     }
 
     private func tempRoot() throws -> URL {
@@ -317,7 +320,7 @@ struct HydrangeaShardStoreGCTests {
     func graphPassDeletesExactlyWhatTheDictionaryPassWouldAcrossRounds(seed: UInt64) async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         let policy = HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600)
         // Round 0 builds the cache from nothing; rounds 1 and 2 add content to a warm cache, and
@@ -350,7 +353,7 @@ struct HydrangeaShardStoreGCTests {
     func aBrokenHeadClosureBlocksIdentically(seed: UInt64) async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let policy = HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600)
         try await buildRandomStore(store, root: root, seed: seed, round: 0, breakHeadClosure: true)
         let now = Date()
@@ -362,7 +365,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func adoptionOverTheGraphPinsTheSameLegacyRootsAsTheDictionaryAudit() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let shard = try await putShard(store, payload: "adoption")
         // Two severed worktree segments (one of two manifests), one headed history chain.
         let first = try await putManifest(
@@ -399,7 +402,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aManifestReplacedInPlaceIsDecodedAgain() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let shard = try await putShard(store, payload: "replaced in place")
         let (manifestID, _) = try await putManifest(
             store, stream: .history, sessionID: "orphan", seq: 1, shards: [shard])
@@ -410,6 +413,11 @@ struct HydrangeaShardStoreGCTests {
         // window out for real, so the stamps below are genuinely settled whatever this
         // filesystem's granularity.
         try await Task.sleep(for: .milliseconds(2_100))
+        // This test is about the manifest cache's per-file stamps. The unchanged-since-last-pass
+        // skip (1038 Q) is keyed on the fan-out directories, which an in-place rewrite does not
+        // touch (the store only ever writes a manifest by rename), so it would answer the
+        // rewritten passes below without reading the cache at all; keep it from recording a mark.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
         _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
         #expect(await store.garbageCollectionPassStats(project: projectUUID)?.manifestsDecoded == 2)
         _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
@@ -457,7 +465,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aStampVouchesOnlyOnceItsCtimeIsAFullSettleWindowOlderThanTheObservation() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let (manifestID, _) = try await putManifest(
             store, stream: .history, sessionID: "fresh", seq: 1, shards: [])
         let url = blobURL(root: root, kind: "manifests", id: manifestID)
@@ -474,6 +482,10 @@ struct HydrangeaShardStoreGCTests {
 
         let held = key
         let project = projectUUID
+        // The stamp trust runs on the fake clock below; the unchanged-since-last-pass skip (1038 Q)
+        // runs on the wall clock, and on a loaded runner the real time between the write and the
+        // first pass can pass its 2 s settle window and turn the later passes into skips.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
         // Observed half a window after the write: nothing is recorded, so every pass reads the
         // file again (the warm phase and the synchronous phase each read it, nothing is cached).
         await store.setManifestStampTrust(project: project, key: held) { ctime + window / 2 }
@@ -493,7 +505,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aFreshlyRewrittenManifestIsReadAgainWhateverTheFilesystemsCtimeGranularity() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let (manifestID, _) = try await putManifest(
             store, stream: .history, sessionID: "coarse", seq: 1, shards: [])
         let url = blobURL(root: root, kind: "manifests", id: manifestID)
@@ -533,7 +545,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aFullPassWhoseFleetSnapshotAgesOutDuringTheWarmPhaseDeletesNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         for index in 0..<4 {
             let shard = try await putShard(store, payload: "aging-\(index)")
             try await putManifest(
@@ -578,7 +590,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aCommittedEvictionDropsTheProjectsCachedGraphAndACancelledOneKeepsIt() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let shard = try await putShard(store, payload: "evicted")
         let history = try await putManifest(
             store, stream: .history, sessionID: "h", seq: 1, shards: [shard])
@@ -614,10 +626,11 @@ struct HydrangeaShardStoreGCTests {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         try await putManifest(
-            makeStore(root: root), stream: .history, sessionID: "o", seq: 1, shards: [])
+            await makeStore(root: root), stream: .history, sessionID: "o", seq: 1, shards: [])
 
         // A pass that stops at the missing key allocated nothing worth handing back.
         let keyless = HydrangeaShardStore(root: root, keyProvider: { _ in nil })
+        await keyless.setGarbageCollectionUnchangedSettle(seconds: .infinity)  // 1038 Q: no mark.
         let skipped = Reliefs()
         await keyless.setGarbageCollectionPressureRelief { skipped.record($0) }
         let missing = await keyless.collectGarbage(project: projectUUID, mode: .reportOnly)
@@ -625,7 +638,7 @@ struct HydrangeaShardStoreGCTests {
         try await Task.sleep(for: .milliseconds(200))
         #expect(skipped.seen.isEmpty)
 
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let completed = Reliefs()
         await store.setGarbageCollectionPressureRelief { completed.record($0) }
         let report = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
@@ -640,7 +653,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aManifestDeletedBehindTheStoreLeavesTheGraph() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let shard = try await putShard(store, payload: "deleted behind")
         let parent = try await putManifest(
             store, stream: .history, sessionID: "h", seq: 1, shards: [shard])
@@ -667,6 +680,8 @@ struct HydrangeaShardStoreGCTests {
         let box = KeyBox(key)
         let store = HydrangeaShardStore(
             root: root, keyProvider: { _ in box.lock.withLock { box.key } })
+        // 1038 Q: record no unchanged mark, so the second pass below is never turned into a skip.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
         let shard = try await putShard(store, payload: "rekeyed")
         let (manifestID, _) = try await putManifest(
             store, stream: .history, sessionID: "orphan", seq: 1, shards: [shard])
@@ -706,7 +721,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aLeaseTakenMidWarmLetsTheWarmPhaseFinishAndTheRetryDecodesNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         let policy = HydrangeaRetention(sweepMinAge: 3600)
         var orphanShards: [HydrangeaManifest.ShardRef] = []
@@ -787,7 +802,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aSecondPassOverTheSameProjectWhileOneIsWarmingIsSkippedBusy() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         for index in 0..<3 {
             try await putManifest(
                 store, stream: .history, sessionID: "o-\(index)", seq: 1, shards: [])
@@ -812,7 +827,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func thePassIsRegisteredAsAnActiveTaskWhileItRuns() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         try await putManifest(store, stream: .history, sessionID: "o", seq: 1, shards: [])
         final class Box: @unchecked Sendable {
             let lock = NSLock()
@@ -950,7 +965,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func peakFootprintDeltaIsTheHighestSampleOverTheStart() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         for index in 0..<3 {
             try await putManifest(store, stream: .history, sessionID: "o-\(index)", seq: 1, shards: [])
         }
@@ -1019,7 +1034,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func fiftyThousandManifestStoreStaysWithinTheMemoryBudget() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         // Relief is called here, between the measurements, not by the pass on its own thread.
         await store.setGarbageCollectionPressureRelief { _ in }
@@ -1123,7 +1138,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aLeaseOpenedDuringTheWarmPhaseSkipsThePassWhereItStopsSuspending() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         for index in 0..<5 {
             try await putManifest(
@@ -1177,7 +1192,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aPendingEvictionStopsTheWarmPhaseAndTurnsPassesAwayAtTheDoorWithOneLine() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         let shard = try await putShard(store, payload: "evicting")
         let history = try await putManifest(
@@ -1250,7 +1265,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func thePressureReliefSkipsOnlyAPassThatListedAndDecodedNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         let reliefs = Reliefs()
         await store.setGarbageCollectionPressureRelief { reliefs.record($0) }
@@ -1289,7 +1304,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func theListingKeepsTheDictionaryPassesPathOrderForAMisplacedFile() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let manifests = projectDir(root).appendingPathComponent("manifests", isDirectory: true)
         // Two unreadable files: a canonical id in its own fan-out, and a stray name in a fan-out
         // that sorts first. By name alone the canonical id would be the first one reported.
@@ -1325,7 +1340,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func aPendingEvictionMidWarmLeavesAnOrphanPassDeletingNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         let policy = HydrangeaRetention(sweepMinAge: 3600)
         let shard = try await putShard(store, payload: "orphan-evicting-headed")
@@ -1396,7 +1411,7 @@ struct HydrangeaShardStoreGCTests {
     @Test func thePressureReliefFollowsAPassSkippedBusyAfterAFullWarm() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         await settleStamps(store)
         for index in 0..<5 {
             try await putManifest(

@@ -279,8 +279,11 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
 
     /// One platform delivery: each event goes to every subscriber under it, filtered, into its
     /// pending set. No stat here.
-    private func route(_ events: [HydrangeaTreeWatchEvent], from stream: Stream) {
+    private func route(_ allEvents: [HydrangeaTreeWatchEvent], from stream: Stream) {
         let started = now()
+        // Events the replica announced as its own writes are dropped before anything counts them.
+        let events = droppingSelfWrites(allEvents, root: stream.root, at: started)
+        guard !events.isEmpty else { return }
         counters.events += events.count
         noteStorm(events: events.count, at: started)
         let cap = configuration.maxBufferedPaths
@@ -316,6 +319,63 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
             scheduler(delay) { [weak self] in self?.flush() }
         }
         settle(since: started)
+    }
+
+    // MARK: - Self-writes
+
+    /// Absolute paths a lane replica announced it is about to write, with when each announcement
+    /// lapses (uptime nanoseconds). Guarded by `selfWriteLock`, not `queue`, so an announcement
+    /// made before a write is in force before any event that write causes is routed.
+    private let selfWriteLock = NSLock()
+    private var selfWrites: [String: UInt64] = [:]
+    private var selfWritesDropped = 0
+    /// Announced paths held at most; beyond it announcements are ignored (events count as usual).
+    static let maxSelfWrites = 1 << 20
+
+    /// Announces that the caller is about to write `paths` (relative to `root`, `/`-separated):
+    /// events for those paths and the directories above them, until `duration` passes, are the
+    /// caller's own and are dropped here, so a replica's reset of a large tree is neither counted
+    /// as a storm nor re-captured. A write by anyone else to a path not announced still counts;
+    /// the same path inside the window is taken to be the announcer's.
+    public func expectSelfWrites(root: String, paths: [String], for duration: TimeInterval) {
+        let root = HydrangeaTreeWatchPath.trimmed(root)
+        let at = now()
+        let until = at &+ UInt64(max(0, duration) * 1_000_000_000)
+        selfWriteLock.withLock {
+            if selfWrites.count > 0 { selfWrites = selfWrites.filter { $0.value > at } }
+            for path in paths where !path.isEmpty {
+                var current = path
+                while selfWrites.count < Self.maxSelfWrites {
+                    let absolute = Self.absolute(root, current)
+                    if let held = selfWrites[absolute], held >= until { break }
+                    selfWrites[absolute] = until
+                    guard let slash = current.utf8.lastIndex(of: UInt8(ascii: "/")) else { break }
+                    current = String(Substring(current.utf8[..<slash]))
+                }
+            }
+        }
+    }
+
+    /// Events dropped as announced self-writes since the registry began.
+    public var selfWritesDroppedCount: Int { selfWriteLock.withLock { selfWritesDropped } }
+
+    private static func absolute(_ root: String, _ relative: String) -> String {
+        root.isEmpty || root == "/" ? "/" + relative : root + "/" + relative
+    }
+
+    private func droppingSelfWrites(
+        _ events: [HydrangeaTreeWatchEvent], root: String, at: UInt64
+    ) -> [HydrangeaTreeWatchEvent] {
+        selfWriteLock.lock()
+        defer { selfWriteLock.unlock() }
+        guard !selfWrites.isEmpty else { return events }
+        let kept = events.filter { event in
+            if event.isRescan || event.path.isEmpty { return true }
+            guard let until = selfWrites[Self.absolute(root, event.path)], until > at else { return true }
+            return false
+        }
+        selfWritesDropped += events.count - kept.count
+        return kept
     }
 
     // MARK: - Storms and excluded directories

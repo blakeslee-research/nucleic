@@ -1396,4 +1396,233 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(await store.verifyRestoredUsage() == [project])
         #expect(await store.usageWalkOpenHandlePeak == 1)
     }
+
+    // MARK: - Size-aware deferral, chunks and pauses (canary 1037)
+
+    /// One `key=<n>` figure of a `usage walk` line.
+    private func lineValue(_ line: String, _ key: String) -> Int? {
+        line.split(separator: " ").first { $0.hasPrefix("\(key)=") }
+            .flatMap { Int($0.dropFirst(key.count + 1)) }
+    }
+
+    private func waitUntil(_ condition: @Sendable () -> Bool) async throws {
+        for _ in 0..<400 where !condition() { try await Task.sleep(for: .milliseconds(25)) }
+    }
+
+    /// 1037, host: the 572k-file project's launch walk began at T+45 s beside lane catch-up and the
+    /// durability pass. Its account says it is large, so the scheduled walk waits for T+10 min and
+    /// for no lane apply, on a launch clock the test drives.
+    @Test func aLargeProjectsWalkWaitsForTenMinutesAndNoLaneApply() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        // The fixture has 46 files: "large" for this test is anything past ten.
+        await store.setUsageLargeProjectThresholds(files: 10, walkMs: 20_000)
+        let age = Box<Duration>(.seconds(45))
+        let lane = Box<Bool>(false)
+        await store.setUsageVerificationLaunchAge { age.value }
+        await store.setUsageLaneApplyActive { lane.value }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+        #expect(await store.usageRestoreCount == 1)
+
+        // T+45 s, the window quiet: a small project would be walking by now.
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(await store.usageMeasurementCount == 0, "a large project walked at T+45 s")
+        #expect(await store.usageVerificationScheduled)
+        age.value = .seconds(599)
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await store.usageMeasurementCount == 0, "a large project walked before T+10 min")
+
+        // T+10 min, but a lane apply is running.
+        age.value = .seconds(600)
+        lane.value = true
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(await store.usageMeasurementCount == 0, "a large project walked beside a lane apply")
+        #expect(landed.count == 0)
+
+        lane.value = false
+        try await waitUntil { landed.count > 0 }
+        #expect(landed.count == 1)
+        #expect(await store.usageMeasurementCount == 1)
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(line, "deferredMs")) >= 500, "\(line)")
+        #expect(lineValue(line, "pausedMs") == 0, "\(line)")
+        #expect(try #require(lineValue(line, "chunks")) >= 1, "\(line)")
+    }
+
+    /// The hard cap: a launch window that never goes quiet, and a lane apply that never ends, keep a
+    /// large project's walk off only until T+30 min.
+    @Test func aLargeProjectsWalkRunsByTheThirtyMinuteCap() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate())
+        await store.setUsageVerificationQuietCap(.milliseconds(100))
+        await store.setUsageLargeProjectThresholds(files: 10, walkMs: 20_000)
+        let age = Box<Duration>(.seconds(700))
+        await store.setUsageVerificationLaunchAge { age.value }
+        await store.setUsageLaneApplyActive { true }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(await store.usageMeasurementCount == 0)
+        age.value = .seconds(1799)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(await store.usageMeasurementCount == 0, "the walk ran before the cap")
+        age.value = .seconds(1800)
+        try await waitUntil { landed.count > 0 }
+        #expect(landed.count == 1, "the cap did not release the walk")
+        #expect(await store.usageMeasurementCount == 1)
+    }
+
+    /// A project below both thresholds keeps today's rule: only the launch window's quiet.
+    @Test func aSmallProjectsWalkRunsAsBeforeWithoutWaitingForTenMinutes() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        await store.setUsageVerificationLaunchAge { .seconds(30) }
+        await store.setUsageLaneApplyActive { true }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        try await waitUntil { landed.count > 0 }
+        #expect(landed.count == 1, "a small project waited for the large-project window")
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(line, "deferredMs")) < 500, "\(line)")
+        #expect(lineValue(line, "pausedMs") == 0, "\(line)")
+    }
+
+    /// A durability pass or lane apply that starts mid-walk holds it between chunks, and the walk
+    /// goes on when it ends; the paused time is on the line.
+    @Test func theWalkPausesWhileADurabilityPassOrLaneApplyIsActiveAndResumes() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        let busy = Box<Bool>(false)
+        await store.setUsageWalkPauseClear { !busy.value }
+        let listed = Counter()
+        await store.setUsageWalkStepHook { _, _ in
+            listed.bump()
+            if listed.count == 1 { busy.value = true }
+        }
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        try await waitUntil { listed.count > 0 }
+        try await Task.sleep(for: .milliseconds(300))
+        let pausedAt = listed.count
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(pausedAt == 1)
+        #expect(listed.count == pausedAt, "the walk kept listing through a pass")
+        #expect(landed.count == 0)
+
+        busy.value = false
+        try await waitUntil { landed.count > 0 }
+        #expect(landed.count == 1)
+        #expect(listed.count > pausedAt)
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(line, "pausedMs")) >= 200, "\(line)")
+    }
+
+    /// The pause is bounded: a pass that never ends holds the walk for the pause cap, not for good.
+    @Test func theWalksPauseIsBounded() async throws {
+        let (root, _) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await gatedStore(root: root, gate: QuietGate(quiet: true))
+        await store.setUsageWalkPauseClear { false }
+        await store.setUsageWalkPauseCap(.milliseconds(100))
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        _ = try await store.strictTotalUsage()
+
+        try await waitUntil { landed.count > 0 }
+        #expect(landed.count == 1, "a pass that never ended kept the walk paused for good")
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        let paused = try #require(lineValue(line, "pausedMs"))
+        #expect(paused >= 100 && paused < 5_000, "\(line)")
+    }
+
+    /// A directory with more entries than a chunk is read in several, with the same figures as an
+    /// unchunked walk and a checkpoint (the step hook) between them.
+    @Test func aLargeDirectoryIsWalkedInChunksWithTheSameFigures() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        for index in 0..<20 { try write(index + 1, to: "objects/aa/f\(index)", in: projectDir) }
+        _ = await makeStore(root: root).usage(project: project)
+        let store = await restoringStore(root: root)
+        _ = await store.usage(project: project)
+        await store.setUsageWalkChunkEntries(3)
+        let inLargeDirectory = Counter()
+        await store.setUsageWalkStepHook { _, listed in
+            if listed == "objects/aa" { inLargeDirectory.bump() }
+        }
+
+        #expect(await store.verifyRestoredUsage() == [project])
+        // 20 entries in chunks of 3: a checkpoint after each of the first six, none after the end.
+        #expect(inLargeDirectory.count >= 6, "the directory was read in one go")
+        #expect(await store.usageWalkOpenHandlePeak == 1)
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(line, "chunks")) >= 8, "\(line)")
+        let expected = try referenceTotals(projectDir)
+        #expect(lineValue(line, "files") == expected.files, "\(line)")
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await store.usage(project: project).shardCount == 20)
+    }
+
+    /// A write into a directory left open between chunks cannot be placed against what the walk has
+    /// read, so the walk is spoiled and taken again — never counted twice or missed.
+    @Test func aWriteIntoADirectoryHeldOpenBetweenChunksSpoilsTheWalkAndItIsRetaken() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        for index in 0..<20 { try write(index + 1, to: "objects/aa/f\(index)", in: projectDir) }
+        _ = await makeStore(root: root).usage(project: project)
+        let store = await restoringStore(root: root)
+        _ = await store.usage(project: project)
+        await store.setUsageWalkChunkEntries(3)
+        let writes = Counter()
+        // A shard that lands in the very directory the walk holds open: its id starts with `aa`.
+        var data = Data()
+        repeat { data = Data("late-\(UUID().uuidString)".utf8) } while
+            !HydrangeaCrypto.blobID(data).hasPrefix("aa")
+        let late = data
+        await store.setUsageWalkStepHook { [store] _, listed in
+            guard listed == "objects/aa", writes.count == 0 else { return }
+            writes.bump()
+            try? await store.putShard(
+                ciphertext: late, expectedID: HydrangeaCrypto.blobID(late), projectUUID: project)
+        }
+
+        #expect(await store.verifyRestoredUsage() == [project])
+        #expect(writes.count == 1)
+        #expect(await store.usageMeasurementCount == 2, "the spoiled walk was not taken again")
+        let expected = try referenceTotals(projectDir)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await store.usage(project: project).shardCount == 21)
+    }
+
+    @Test func theUsageWalkLineCarriesTheSchedulingCounters() {
+        let line = HydrangeaShardStore.usageWalkLine(
+            project: project, files: 572_730, directories: 515, bytes: 1, elapsedMs: 61_426,
+            peakFootprintDeltaBytes: 9000, deferredMs: 540_000, pausedMs: 1_200, chunks: 17)
+        #expect(line.hasPrefix("usage walk: project=6F2A91C4 files=572730 "))
+        #expect(line.hasSuffix(
+            " elapsedMs=61426 peakFootprintDeltaBytes=9000 deferredMs=540000 pausedMs=1200 chunks=17"))
+        // The helper the scheduling reads: a pass is a pause, as is a lane apply.
+        let tasks = HydrangeaActiveTasks()
+        #expect(!tasks.isLaneApplyActive && !tasks.isUsageWalkPauseBusy)
+        let pass = tasks.begin("durability-pass")
+        #expect(tasks.isUsageWalkPauseBusy && !tasks.isLaneApplyActive)
+        tasks.end(pass)
+        let apply = tasks.begin("lane-apply session:CAAF084B")
+        #expect(tasks.isLaneApplyActive && tasks.isUsageWalkPauseBusy)
+        tasks.end(apply)
+        #expect(!tasks.isUsageWalkPauseBusy)
+    }
 }

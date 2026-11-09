@@ -4178,7 +4178,7 @@ public final class HydrangeaService {
         // Every deletion already bumped the store's removal generation; a pass that ran drops the
         // project's validated closures as well. Skipped and report-only passes deleted nothing.
         switch report.outcome {
-        case .skippedBusy, .skippedKeyMissing, .reportOnly: break
+        case .skippedBusy, .skippedKeyMissing, .skippedUnchanged, .reportOnly: break
         default: validatedClosureMemo.invalidate(projectUUID: projectUUID)
         }
         return report

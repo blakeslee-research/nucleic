@@ -568,7 +568,9 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     /// The phase a `skippedBusy` pass stopped in: `entry` (turned away before anything was listed
     /// or decoded), `warm` (a lease or an eviction found between two decode batches; `decoded=`
     /// says how far it got and what it read stays cached) or `postWarm` (the check where the pass
-    /// stops suspending). Nil for a pass that was not turned away.
+    /// stops suspending), or `entry` for a `skippedUnchanged` pass too (nothing listed or decoded:
+    /// the project is exactly as the last completed pass left it). Nil for a pass that was not
+    /// turned away.
     var abortedAt: String?
     var manifests = 0
     /// Manifests read and verified this pass (the rest the cache vouched for).
@@ -604,6 +606,26 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     }
 }
 
+/// What the last COMPLETED pass of this process saw of a project, so the next pass can tell that
+/// nothing it reads has changed (`outcome=skippedUnchanged`). In memory only: a restart runs one
+/// full pass first.
+struct HydrangeaGCUnchangedMark: Sendable, Equatable {
+    /// Canonical rendering of everything a pass reads: mode, age floors, key identity, the
+    /// heads.json and retention-roots.json file identities, and the identity (inode, mtime, size)
+    /// of the manifests and objects fan-out roots and each of their fan-out and quarantine
+    /// directories. Compared as a whole; never parsed.
+    var fingerprint: String
+    /// The earliest moment a blob the pass found too young to sweep (or quarantine residue too
+    /// young to remove) comes of age: from then on the same listing has a different answer.
+    /// Nil when the pass met no young candidate.
+    var validUntil: Date?
+    // The completing pass's figures, repeated on the skip's `gc pass` line.
+    var manifests = 0
+    var shards = 0
+    var shardRefs = 0
+    var graphBytes = 0
+}
+
 /// The store's GC-side state: the per-project graph cache, the projects with a pass in flight,
 /// the last pass's figures, the reason a pass was last turned away at the door, and the test seam
 /// for the warm phase.
@@ -613,6 +635,14 @@ struct HydrangeaManifestGraphCache {
     var lastPass: [UUID: HydrangeaGCPassStats] = [:]
     /// Per project, why its last pass was turned away before it began, until a pass gets through.
     var entrySkips: [UUID: HydrangeaGCBusyReason] = [:]
+    /// Per project, the last completed pass's view of it, while that pass found nothing to do.
+    var unchangedMarks: [UUID: HydrangeaGCUnchangedMark] = [:]
+    /// Passes finished as `skippedUnchanged` since launch. Test and diagnostic observability.
+    var unchangedSkips = 0
+    /// A directory or file touched this recently when a pass starts could still be mid-change in
+    /// the filesystem's timestamp granularity (ext4 rounds to a kernel tick), so a pass that began
+    /// that close to a change records no mark. Replaced by tests.
+    var unchangedSettleSeconds: TimeInterval = 2
     /// Lines `noteEntrySkip` has logged. Test observability; never consulted by production logic.
     private(set) var entrySkipLinesLogged = 0
     /// Called after each warm-phase yield with the project and the manifests decoded so far, before
@@ -674,6 +704,22 @@ extension HydrangeaShardStore {
 
     func setGarbageCollectionClock(_ clock: @escaping @Sendable () -> Date) {
         manifestGraphCache.clock = clock
+    }
+
+    /// How close to a change a pass may begin and still record an unchanged mark (default 2 s).
+    /// Test seam.
+    func setGarbageCollectionUnchangedSettle(seconds: TimeInterval) {
+        manifestGraphCache.unchangedSettleSeconds = seconds
+    }
+
+    /// Passes this store has finished as `skippedUnchanged`. Test observability.
+    func garbageCollectionUnchangedSkips() -> Int {
+        manifestGraphCache.unchangedSkips
+    }
+
+    /// The mark `project`'s last completed pass left, if it left one. Test observability.
+    func garbageCollectionUnchangedMark(project: UUID) -> HydrangeaGCUnchangedMark? {
+        manifestGraphCache.unchangedMarks[project]
     }
 
     func setGarbageCollectionPressureRelief(_ relief: @escaping @Sendable (String) -> Void) {
