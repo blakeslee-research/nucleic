@@ -140,6 +140,20 @@ public final class HydrangeaActiveTasks: @unchecked Sendable {
     /// ``launchWindowBusyNames`` as one fragment for a log line, `none` when quiet.
     public var launchWindowBusySummary: String { Self.summary(of: launchWindowBusyNames) }
 
+    /// A lane replica applying a batch (`lane-apply <label>`).
+    public static let laneApplyPrefix = "lane-apply"
+
+    /// Whether a lane apply is running: the disk and CPU a large project's usage verification walk
+    /// does not start beside, and pauses for.
+    public var isLaneApplyActive: Bool { hasActive(prefixes: [Self.laneApplyPrefix]) }
+
+    /// Whether the usage verification walk should hold between chunks: a durability pass (at any
+    /// age — unlike ``isLaunchWindowQuiet``, which counts it only while the launch is young) or a
+    /// lane apply is running. The walk's pause is bounded, so this never starves it for good.
+    public var isUsageWalkPauseBusy: Bool {
+        hasActive(prefixes: [Self.launchPassPrefix, Self.laneApplyPrefix])
+    }
+
     /// Every active task's name, oldest first.
     public var names: [String] {
         lock.withLock { entries.keys.sorted().compactMap { entries[$0] } }

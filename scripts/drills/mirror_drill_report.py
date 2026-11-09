@@ -78,45 +78,80 @@ def tree_summary(rows):
 # ---- log parsing ----------------------------------------------------------------------------
 
 FOOTPRINT = re.compile(r'process footprint: footprintBytes=(\d+|n/a)')
+# The lanes line (1037 K): `laneResets` moved off the core line onto its own, so a minute is
+# `process footprint:` (core), `process footprint detail:` and, when a lane reset, this one.
+LANES_LINE = re.compile(r'process footprint lanes: ')
 LANE_RESETS = re.compile(r'laneResets=\[([^\]]*)\]')
-SERVING = re.compile(r'^session:([0-9A-Za-z]+)>([0-9A-Za-z]+) sent=(\d+)$')
+# An entry may carry ` ended=N refused=N end=<cause> attach=<outcome>` after its counters.
+SERVING = re.compile(r'^session:([0-9A-Za-z]+)>([0-9A-Za-z]+) sent=(\d+)(?: .*)?$')
 FOLLOWING = re.compile(
-    r'^session:([0-9A-Za-z]+)<([0-9A-Za-z]+) rejected=(\d+) reattach=(\d+) last=(.*)$')
+    r'^session:([0-9A-Za-z]+)<([0-9A-Za-z]+) rejected=(\d+) reattach=(\d+) '
+    r'last=(.*?)(?: ended=\d+ refused=\d+ .*)?$')
+# Entries begin at `session:`/`root:`/`lease:`; a trailing `+N more` is not an entry.
+ENTRY_SPLIT = re.compile(r',(?=(?:session|root|lease):|\+\d+ more)')
 LARGE_FRAME = re.compile(r'large frame: (\S+) (\d+) bytes')
 LAPS_PREFIX = 'nodeStart laps:'
 
 
+def _lane_fields(text, session):
+    """The `laneResets=[...]` counters in `text` for the lane of `session` (matched by the lane's
+    8-character session prefix, case-insensitively); None when `text` has no such list."""
+    resets = LANE_RESETS.search(text)
+    if not resets:
+        return None
+    fields = {'sent': 0, 'rejected': 0, 'reattach': 0, 'last': None, 'lanes': 0}
+    wanted = session.lower()
+    # `last=` text may hold commas, so split only where a new entry begins.
+    for entry in ENTRY_SPLIT.split(resets.group(1)):
+        entry = entry.strip()
+        serving, following = SERVING.match(entry), FOLLOWING.match(entry)
+        hit = serving or following
+        if not hit or not wanted.startswith(hit.group(1).lower()):
+            continue
+        fields['lanes'] += 1
+        if serving:
+            fields['sent'] += int(serving.group(3))
+        else:
+            fields['rejected'] += int(following.group(3))
+            fields['reattach'] += int(following.group(4))
+            fields['last'] = following.group(5)
+    return fields
+
+
 def parse_footprint_line(line, session):
-    """Fields of one `process footprint:` line for the lane of `session` (matched by the lane's
-    8-character session prefix, case-insensitively), or None when it is not a footprint line.
-    Counters are cumulative per process; an absent laneResets entry means zero."""
+    """Fields of one `process footprint:` (core) line for the lane of `session`, or None when it
+    is not one. Counters are cumulative per process; an absent laneResets entry means zero. The
+    lane counters are read from the line when it still carries `laneResets` (older logs); newer
+    ones put them on the `process footprint lanes:` line, see `parse_lanes_line`."""
     match = FOOTPRINT.search(line)
     if not match:
         return None
     result = {'footprintBytes': None if match.group(1) == 'n/a' else int(match.group(1)),
               'sent': 0, 'rejected': 0, 'reattach': 0, 'last': None, 'lanes': 0}
-    wanted = session.lower()
-    resets = LANE_RESETS.search(line)
-    if resets:
-        # `last=` text may hold commas, so split only where a new `session:` entry begins.
-        for entry in re.split(r',(?=session:)', resets.group(1)):
-            entry = entry.strip()
-            serving, following = SERVING.match(entry), FOLLOWING.match(entry)
-            hit = serving or following
-            if not hit or not wanted.startswith(hit.group(1).lower()):
-                continue
-            result['lanes'] += 1
-            if serving:
-                result['sent'] += int(serving.group(3))
-            else:
-                result['rejected'] += int(following.group(3))
-                result['reattach'] += int(following.group(4))
-                result['last'] = following.group(5)
+    result.update(_lane_fields(line, session) or {})
     return result
 
 
+def parse_lanes_line(line, session):
+    """The lane counters of one `process footprint lanes:` line for `session`, or None."""
+    if not LANES_LINE.search(line):
+        return None
+    return _lane_fields(line, session)
+
+
 def last_footprint(lines, session):
-    samples = [s for s in (parse_footprint_line(l, session) for l in lines) if s]
+    """The latest footprint sample and how many there were. A sample starts at a
+    `process footprint:` line; the `process footprint lanes:` line that follows it (past the
+    `detail:` line) adds the lane counters, so one minute reads the same in either log shape."""
+    samples = []
+    for line in lines:
+        sample = parse_footprint_line(line, session)
+        if sample:
+            samples.append(sample)
+            continue
+        lanes = parse_lanes_line(line, session)
+        if lanes is not None and samples:
+            samples[-1].update(lanes)
     return (samples[-1] if samples else None), len(samples)
 
 

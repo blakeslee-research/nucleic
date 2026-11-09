@@ -353,6 +353,8 @@ public enum HydrangeaCompactionSweepReason: String, Sendable, Equatable, CaseIte
     case unwalkable
     /// A claim on the session's streams was held by another pass.
     case claimHeld
+    /// The project's mutation fence refused the reader lease (a project mutation is in progress).
+    case fenceHeld
     /// Staging was held off (`allowStaging == false`).
     case deferred
     case failed
@@ -378,7 +380,7 @@ public enum HydrangeaCompactionSweepReason: String, Sendable, Equatable, CaseIte
             .foreignLink, .retired:
             true
         case .ledgerHit, .noOwnedHead, .notAdmitted, .notEnrolled, .noCustodyKey, .noOwner,
-            .inFlight, .notProjectedHead, .unwalkable, .claimHeld, .deferred, .failed, .other:
+            .inFlight, .notProjectedHead, .unwalkable, .claimHeld, .fenceHeld, .deferred, .failed, .other:
             false
         }
     }

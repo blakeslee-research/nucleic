@@ -32,12 +32,17 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
         "durability.lockAuthority", "durability.diagnostics",
         "reconcile.prereqs", "reconcile.generation", "reconcile.followUpSpawn",
         "client.rendezvous", "client.starting", "client.discovery", "client.runtimeMake",
-        // `client.presenceSeed` is only the spawn of the read now (near 0 whatever the load):
-        // `…Read` is the SQL inside the store's read closure, `…Wait` the rest of the read's
-        // elapsed time (the store's executor and the cooperative pool), and `…Hop` the time from
-        // the read's return (recorded off the node actor) to the node actor starting the merge
-        // (the node actor's own queue, the 1035 cause). None of them adds to `total`.
-        "client.handlers", "client.presenceSeed", "client.presenceSeedRead", "client.presenceSeedWait",
+        // `client.presenceSeed` is only the spawn of the read now (near 0 whatever the load).
+        // The read's own time is split five ways (1037: SQL 0 ms yet 17.5 s elapsed):
+        // `…Schedule` is the spawn to the detached task body running (the cooperative pool),
+        // `…Acquire` the task body to the store's read closure starting on its reader queue
+        // (reader acquisition), `…Read` the SQL inside that closure, `…Wait` the TOTAL of the
+        // read's elapsed time beyond the SQL (it includes Schedule and Acquire; kept for grep
+        // compatibility), and `…Hop` the time from the read's delivery (stamped on the store's
+        // reader queue) to the node actor starting the merge (the cooperative resume and the node
+        // actor's own queue, the 1035 cause). None of them adds to `total`.
+        "client.handlers", "client.presenceSeed", "client.presenceSeedSchedule",
+        "client.presenceSeedAcquire", "client.presenceSeedRead", "client.presenceSeedWait",
         "client.presenceSeedHop",
         "client.observer", "client.runtimeStart",
         "client.pathMonitor", "client.transferInstall", "client.replication",
@@ -102,6 +107,7 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
             // The detached read may have landed before this lap (even before the laps between its
             // spawn and this one): its entries move to right after the lap, as `keys` has them.
             let seedEntries: Set<String> = [
+                "client.presenceSeedSchedule", "client.presenceSeedAcquire",
                 "client.presenceSeedRead", "client.presenceSeedWait", "client.presenceSeedHop",
             ]
             let landed = entries.filter { seedEntries.contains($0.name) }
@@ -149,10 +155,16 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
             return
         }
         let anchors: [String] = switch name {
-        case "client.presenceSeedRead": ["client.presenceSeed"]
-        case "client.presenceSeedWait": ["client.presenceSeedRead", "client.presenceSeed"]
+        case "client.presenceSeedSchedule": ["client.presenceSeed"]
+        case "client.presenceSeedAcquire": ["client.presenceSeedSchedule", "client.presenceSeed"]
+        case "client.presenceSeedRead":
+            ["client.presenceSeedAcquire", "client.presenceSeedSchedule", "client.presenceSeed"]
+        case "client.presenceSeedWait":
+            ["client.presenceSeedRead", "client.presenceSeedAcquire",
+             "client.presenceSeedSchedule", "client.presenceSeed"]
         case "client.presenceSeedHop":
-            ["client.presenceSeedWait", "client.presenceSeedRead", "client.presenceSeed"]
+            ["client.presenceSeedWait", "client.presenceSeedRead", "client.presenceSeedAcquire",
+             "client.presenceSeedSchedule", "client.presenceSeed"]
         default: []
         }
         for anchor in anchors {
@@ -209,10 +221,27 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
     /// The detached read returned, called from the read's own task BEFORE the hop onto the node
     /// actor: stamps the landing instant, then records the read's SQL and the rest of its elapsed
     /// time. The node actor's queue is in neither, and `presenceSeedEnteredNode()` measures it.
-    func presenceSeedReturned(readMilliseconds: Int, waitMilliseconds: Int) {
+    ///
+    /// `returnedAt` is the instant the store handed the read back (stamped on its own reader
+    /// queue, before the cooperative resume), so the hop includes the resume; without it the
+    /// instant is now. `scheduleMilliseconds`/`acquireMilliseconds` split the wait (nil: the port
+    /// could not tell, no entry); they are parts of `waitMilliseconds`, not additions to it.
+    func presenceSeedReturned(
+        readMilliseconds: Int,
+        waitMilliseconds: Int,
+        scheduleMilliseconds: Int? = nil,
+        acquireMilliseconds: Int? = nil,
+        returnedAt: ContinuousClock.Instant? = nil
+    ) {
         lock.lock()
-        seedReturnedAt = clock.now
+        seedReturnedAt = returnedAt ?? clock.now
         lock.unlock()
+        if let scheduleMilliseconds {
+            record("client.presenceSeedSchedule", milliseconds: scheduleMilliseconds)
+        }
+        if let acquireMilliseconds {
+            record("client.presenceSeedAcquire", milliseconds: acquireMilliseconds)
+        }
         record("client.presenceSeedRead", milliseconds: readMilliseconds)
         record("client.presenceSeedWait", milliseconds: waitMilliseconds)
     }
@@ -245,12 +274,19 @@ final class HydrangeaNodeStartLaps: @unchecked Sendable {
 
     static let lateLinePrefix = "presence seed landed:"
 
-    /// `presence seed landed: read=<n> ms wait=<n> ms hop=<n> ms after=<n> ms`, `after` being the
-    /// time since the seed was spawned (caller holds the lock).
+    /// `presence seed landed: schedule=<n> ms acquire=<n> ms read=<n> ms wait=<n> ms hop=<n> ms
+    /// after=<n> ms`, `after` being the time since the seed was spawned and `wait` the total of
+    /// the elapsed time beyond the SQL (schedule and acquire are parts of it). `schedule` and
+    /// `acquire` read `n/a` when the port could not tell (caller holds the lock).
     private func lateLandingLine() -> String {
         func figure(_ name: String) -> Int { entries.first(where: { $0.name == name })?.milliseconds ?? 0 }
+        func optional(_ name: String) -> String {
+            entries.first(where: { $0.name == name }).map { "\($0.milliseconds) ms" } ?? "n/a"
+        }
         let after = Self.milliseconds(from: seedSpawned ?? origin, to: clock.now)
-        return "\(Self.lateLinePrefix) read=\(figure("client.presenceSeedRead")) ms"
+        return "\(Self.lateLinePrefix) schedule=\(optional("client.presenceSeedSchedule"))"
+            + " acquire=\(optional("client.presenceSeedAcquire"))"
+            + " read=\(figure("client.presenceSeedRead")) ms"
             + " wait=\(figure("client.presenceSeedWait")) ms"
             + " hop=\(figure("client.presenceSeedHop")) ms after=\(after) ms"
     }

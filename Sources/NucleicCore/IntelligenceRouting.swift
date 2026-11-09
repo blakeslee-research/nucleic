@@ -126,7 +126,7 @@ public struct RoutingNote: Sendable, Equatable {
 ///   and a task costs 13× Luna's (FrontierCode $1.33 vs $0.10).
 /// - **GPT-6 Luna at `max`** sits inside the band behind Haiku on the Quick stop, and carries
 ///   the `quickFix` row from Light up.
-/// - **Fable 5.1** survives in exactly one cell — `planning` at Max — where its long-horizon
+/// - **Fable 5.2** survives in exactly one cell — `planning` at Max — where its long-horizon
 ///   synthesis is the thing being bought. It outranks Astra there; its T3 price is what lets
 ///   Astra win the in-band swap.
 /// - **Grok 4.7** is a fallback lane only (`fallbackLanes`). It is ranked last in every cell
@@ -563,7 +563,7 @@ public enum IntelligenceRouter {
 
     /// The routing matrix. Per cell: ranked candidates, preferred lane first, each carrying
     /// the `competence` this (model, effort) pair shows on *this* kind of work. Claude lane uses
-    /// haiku-5-5/sonnet-5-5/opus-5-5/fable-5.1; GPT lane uses luna/sol/astra; the xAI lane is
+    /// haiku-5-5/sonnet-5-5/opus-5-5/fable-5.2; GPT lane uses luna/sol/astra; the xAI lane is
     /// grok-4.7.
     ///
     /// The Quick-stop Haiku scores are the cell's old Sonnet-`low` score plus one (AA index 38 vs
@@ -592,7 +592,7 @@ public enum IntelligenceRouter {
             // two sit inside the band, though, and Fable's T3 price hands Astra the swap on a fresh
             // connected account — so Fable is what a Claude-pinned account, or a pressured Codex
             // window, gets.
-            .max:      [.init("claude-fable-5-1", "max", competence: 99),    .init("gpt-6-astra", "max", competence: 97),         .init("grok-4.7", "high", competence: 84)],
+            .max:      [.init("claude-fable-5-2", "max", competence: 99),    .init("gpt-6-astra", "max", competence: 97),         .init("grok-4.7", "high", competence: 84)],
         ],
         // Sonnet 5.5's home row: agentic execution is where it matches or beats Opus 5.5
         // (Terminal-Bench 70.6 vs 66.4, AutomationBench 44.7 vs 42.5) at half the price, so it

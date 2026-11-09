@@ -29,6 +29,10 @@ public struct HydrangeaCompactionSweepPolicy: Sendable, Equatable {
             case backoff(idleSweeps: Int)
             /// Back to the base interval; `why` names what brought it back.
             case reset(why: String)
+            /// Stayed at the base interval because the sweep keeps finding new work; `terms` is
+            /// the already-formatted `newInfo=.. firstLooksNew=.. deletions=.. retirements=..
+            /// untouched=..`.
+            case holding(terms: String)
         }
 
         public var kind: Kind
@@ -43,9 +47,61 @@ public struct HydrangeaCompactionSweepPolicy: Sendable, Equatable {
                 "compaction sweep: backoff \(minutes) min (nothing compacted in \(idle) sweeps)"
             case .reset(let why):
                 "compaction sweep: backoff reset to \(minutes) min (\(why))"
+            case .holding(let terms):
+                "compaction sweep: holding \(minutes) min (\(terms))"
             }
         }
     }
+
+    /// What a pass did besides compacting, term by term, so a reset (or a sweep that will not back
+    /// off) names its cause. `untouched` (candidates past the per-pass cap, offered again next
+    /// pass) is reported but is **not** new work, and neither is a re-offer of a skipped chat.
+    public struct NewWork: Sendable, Equatable {
+        /// Judged verdicts that were new information (`HydrangeaCompactionSweepReason.isNewInformation`).
+        public var newInfo = 0
+        /// Candidates judged for the first time this launch whose verdict was new information: a
+        /// subset of `newInfo`, shown so the soak can tell a new chat from a re-judged one. A first
+        /// look whose verdict is not new information (ledgerHit, noOwnedHead, ...) is not new work.
+        public var firstLooksNew = 0
+        public var deletions = 0
+        /// Pending retirements not seen by the previous sweep.
+        public var retirements = 0
+        /// Informational only.
+        public var untouched = 0
+
+        public init(
+            newInfo: Int = 0, firstLooksNew: Int = 0, deletions: Int = 0, retirements: Int = 0,
+            untouched: Int = 0
+        ) {
+            self.newInfo = newInfo
+            self.firstLooksNew = firstLooksNew
+            self.deletions = deletions
+            self.retirements = retirements
+            self.untouched = untouched
+        }
+
+        /// The count that counts: `untouched` is excluded, and `firstLooksNew` is already inside
+        /// `newInfo`. A caller passing `firstLooksNew` alone still counts it.
+        public var total: Int { max(newInfo, firstLooksNew) + deletions + retirements }
+
+        /// The non-zero terms, `newInfo=2 firstLooksNew=16`; empty when none.
+        public var nonZeroTerms: String {
+            [("newInfo", newInfo), ("firstLooksNew", firstLooksNew), ("deletions", deletions),
+             ("retirements", retirements)]
+                .filter { $0.1 > 0 }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+        }
+
+        /// All terms, for the holding line.
+        public var allTerms: String {
+            "newInfo=\(newInfo) firstLooksNew=\(firstLooksNew) deletions=\(deletions) "
+                + "retirements=\(retirements) untouched=\(untouched)"
+        }
+    }
+
+    /// At most one `holding` line this often.
+    public static let holdingLogIntervalSeconds: TimeInterval = 600
+    /// When the last `holding` line was produced.
+    public private(set) var lastHoldingLogAt: Date?
 
     /// The wait in force.
     public private(set) var intervalSeconds: TimeInterval = HydrangeaCompactionSweepPolicy.baseIntervalSeconds
@@ -83,14 +139,38 @@ public struct HydrangeaCompactionSweepPolicy: Sendable, Equatable {
         return Change(kind: .backoff(idleSweeps: idleSweeps), minutes: Int(doubled / 60))
     }
 
+    /// `noteSweep` with the terms of the pass's new work: a reset names them
+    /// (`<why>: newInfo=.. firstLooksNew=..`, non-zero ones), and a sweep that stays at the base
+    /// interval because of new work logs `holding` at most once per ten minutes.
+    @discardableResult
+    public mutating func noteSweep(startedAt: Date, compacted: Int, work: NewWork) -> Change? {
+        let terms = work.nonZeroTerms
+        if compacted == 0, work.total == 0 {
+            return noteSweep(startedAt: startedAt, compacted: 0, newWork: 0)
+        }
+        let base = compacted > 0 ? "compacted \(compacted)" : "new work"
+        let why = terms.isEmpty ? base : "\(base): \(terms)"
+        // `noteSweep(newWork:)` resets with its own why; redo the reset here to carry the terms.
+        defer { nextSweepAt = startedAt.addingTimeInterval(intervalSeconds) }
+        if let reset = resetInterval(why: why) { return reset }
+        if let last = lastHoldingLogAt, startedAt.timeIntervalSince(last) < Self.holdingLogIntervalSeconds,
+            startedAt >= last
+        {
+            return nil
+        }
+        lastHoldingLogAt = startedAt
+        return Change(kind: .holding(terms: work.allTerms), minutes: 1)
+    }
+
     /// Note how many chats are archived now. More than last time is a newly settled session, a new
     /// candidate: the wait returns to the base interval so it is looked at at once. Returns the
-    /// change to log, nil when nothing was backed off or the count did not grow.
+    /// change to log (`new candidate: archived <old> -> <new>`), nil when nothing was backed off or
+    /// the count did not grow.
     @discardableResult
     public mutating func noteArchivedCount(_ count: Int) -> Change? {
         defer { lastArchivedCount = count }
         guard let last = lastArchivedCount, count > last else { return nil }
-        return resetInterval(why: "new candidate")
+        return resetInterval(why: "new candidate: archived \(last) -> \(count)")
     }
 
     private mutating func resetInterval(why: String) -> Change? {

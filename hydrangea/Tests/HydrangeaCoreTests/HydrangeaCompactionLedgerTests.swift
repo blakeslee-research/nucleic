@@ -502,7 +502,7 @@ struct HydrangeaCompactionSweepPolicyTests {
         #expect(!policy.isDue(at: t0.addingTimeInterval(60)))
         // One more archived chat: reset.
         let change = policy.noteArchivedCount(119)
-        #expect(change?.line == "compaction sweep: backoff reset to 1 min (new candidate)")
+        #expect(change?.line == "compaction sweep: backoff reset to 1 min (new candidate: archived 118 -> 119)")
         #expect(policy.isDue(at: t0.addingTimeInterval(60)))
         // Growth with no backoff in force has nothing to reset and logs nothing.
         #expect(policy.noteArchivedCount(125) == nil)
@@ -520,5 +520,83 @@ struct HydrangeaCompactionSweepPolicyTests {
             policy.noteSweep(startedAt: now, compacted: 0, newWork: 0)
         }
         #expect(runs <= 12)
+    }
+
+    /// Canary 1037: every claim refusal collapsed into `other` (`other=15 ledgerHit=1`). The
+    /// producer now names them: the project fence `fenceHeld`, the session's transfer claim
+    /// `claimHeld`, and a producing runtime that is not accepting (or has no resolved owner)
+    /// `notAdmitted`. A refusal is a not-judged skip, never new information, and `other` stays the
+    /// fallback only for a judgement that names nothing.
+    @Test func eachClaimRefusalIsTalliedUnderItsOwnReasonAndNeverAsOther() {
+        let refusals: [(HydrangeaCompactionSweepReason, String)] = [
+            (.fenceHeld, "fenceHeld"), (.claimHeld, "claimHeld"), (.notAdmitted, "notAdmitted"),
+        ]
+        var tally = HydrangeaCompactionSweepTally()
+        for (reason, name) in refusals {
+            #expect(reason.rawValue == name)
+            #expect(!reason.isNewInformation)
+            tally.add(HydrangeaCompactionJudgement(verdict: .skipped, reason: reason))
+        }
+        #expect(tally.skipped == 3)
+        #expect(tally.newInformation == 0)
+        let line = tally.reasonsLine ?? ""
+        #expect(line == "compaction sweep reasons: claimHeld=1 fenceHeld=1 notAdmitted=1")
+        #expect(!line.contains("other"))
+        // A skip that names nothing is still `other`.
+        tally.add(.skipped)
+        #expect(tally.reasonsLine?.contains("other=1") == true)
+    }
+
+    // MARK: - New-work terms (canary 1037 follow-up)
+
+    /// 40 candidates under a 16 cap, every judgement a ledger hit: every candidate is a first look,
+    /// but a first look whose verdict is not new information (`firstLooksNew=0`, `newInfo=0`) is
+    /// not new work, and `untouched` is not either, so the sweep backs off from the first pass and
+    /// the second is already delayed, while the rest are still walked at the backed-off cadence.
+    @Test func allLedgerHitSweepsWithFortyCandidatesBackOffFromTheSecondSweep() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        var clock = t0
+        var lines: [String?] = []
+        for _ in 0..<4 {
+            let work = HydrangeaCompactionSweepPolicy.NewWork(
+                newInfo: 0, firstLooksNew: 0, untouched: 24)
+            lines.append(policy.noteSweep(startedAt: clock, compacted: 0, work: work)?.line)
+            clock = clock.addingTimeInterval(policy.intervalSeconds)
+        }
+        #expect(lines[0] == "compaction sweep: backoff 2 min (nothing compacted in 1 sweeps)")
+        #expect(lines[1] == "compaction sweep: backoff 4 min (nothing compacted in 2 sweeps)")
+        #expect(lines[2] == "compaction sweep: backoff 8 min (nothing compacted in 3 sweeps)")
+        #expect(policy.intervalSeconds > 60)
+        #expect(!policy.isDue(at: t0.addingTimeInterval(60)))
+    }
+
+    @Test func aFirstTimeJudgedCandidateWithNewInformationResetsOnceAndNotAgain() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        for _ in 0..<3 { policy.noteSweep(startedAt: t0, compacted: 0, work: .init(untouched: 24)) }
+        #expect(policy.intervalSeconds == 480)
+        let reset = policy.noteSweep(
+            startedAt: t0, compacted: 0, work: .init(newInfo: 1, firstLooksNew: 1, untouched: 3))
+        #expect(reset?.line == "compaction sweep: backoff reset to 1 min (new work: newInfo=1 firstLooksNew=1)")
+        // The same candidate is not a first look the next time: idle again, backing off again.
+        let next = policy.noteSweep(startedAt: t0, compacted: 0, work: .init(untouched: 3))
+        #expect(next?.line == "compaction sweep: backoff 2 min (nothing compacted in 1 sweeps)")
+    }
+
+    @Test func aSweepHoldingAtOneMinuteLogsOncePerTenMinutes() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        let work = HydrangeaCompactionSweepPolicy.NewWork(
+            newInfo: 3, firstLooksNew: 2, deletions: 3, retirements: 4, untouched: 5)
+        let first = policy.noteSweep(startedAt: t0, compacted: 0, work: work)
+        #expect(first?.line == "compaction sweep: holding 1 min (newInfo=3 firstLooksNew=2 deletions=3 retirements=4 untouched=5)")
+        #expect(policy.noteSweep(startedAt: t0.addingTimeInterval(60), compacted: 0, work: work) == nil)
+        #expect(policy.noteSweep(startedAt: t0.addingTimeInterval(599), compacted: 0, work: work) == nil)
+        #expect(policy.noteSweep(startedAt: t0.addingTimeInterval(600), compacted: 0, work: work) != nil)
+    }
+
+    @Test func untouchedAloneIsNotNewWork() {
+        let work = HydrangeaCompactionSweepPolicy.NewWork(untouched: 24)
+        #expect(work.total == 0 && work.nonZeroTerms.isEmpty)
+        let some = HydrangeaCompactionSweepPolicy.NewWork(newInfo: 2, retirements: 1, untouched: 9)
+        #expect(some.nonZeroTerms == "newInfo=2 retirements=1")
     }
 }

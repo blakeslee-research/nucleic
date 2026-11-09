@@ -497,8 +497,8 @@ import Testing
                 providerUtilization: [.claudeCode: 60, .codex: 60],
                 providerResets: [.claudeCode: halfway, .codex: halfway], asOf: now),
             .init(
-                modelUtilization: ["claude-opus-5-5": 99, "claude-fable-5-1": 99],
-                modelResets: ["claude-opus-5-5": halfway, "claude-fable-5-1": halfway],
+                modelUtilization: ["claude-opus-5-5": 99, "claude-fable-5-2": 99],
+                modelResets: ["claude-opus-5-5": halfway, "claude-fable-5-2": halfway],
                 asOf: now),
         ]
         for purpose in allPurposes {
@@ -761,7 +761,7 @@ import Testing
 
         #expect(limits.providers == [.claudeCode, .codex])
         #expect(limits.models.contains("claude-opus-5-5"))
-        #expect(limits.models.contains("claude-fable-5-1"))
+        #expect(limits.models.contains("claude-fable-5-2"))
         // The same stale snapshots stop excluding routes as soon as their reset passes.
         let reset = IntelligenceRouter.Limits(
             claudeUsage: claude, codexUsage: codex,
@@ -829,7 +829,7 @@ import Testing
             codexUsage: nil, claudeRateLimit: nil, now: now)
 
         #expect(!limits.providers.contains(.claudeCode))
-        #expect(limits.contains(model: "claude-fable-5-1"))
+        #expect(limits.contains(model: "claude-fable-5-2"))
         #expect(!limits.contains(model: "claude-opus-5-5"))
 
         // The top of the planning row is the one cell Fable still holds, and Astra sits right
@@ -930,7 +930,7 @@ import Testing
             connected: [.claudeCode, .codex], limits: limits,
             fallback: fallback)
         #expect(resolution.model == "claude-opus-5-5")
-        #expect(limits.modelUtilization["claude-fable-5-1"] == 80)
+        #expect(limits.modelUtilization["claude-fable-5-2"] == 80)
     }
 
     /// Equal-to or below elapsed time is sustainable and therefore neutral. A raw 40/60 split
@@ -1090,7 +1090,7 @@ import Testing
             connected: [.claudeCode, .codex, .grok], limits: limits,
             fallback: fallback)
 
-        #expect(resolution.model == "claude-fable-5-1")
+        #expect(resolution.model == "claude-fable-5-2")
 
         // With both providers fresh, the in-band cost call hands the cell to Astra.
         let rested = IntelligenceRouter.route(
@@ -1290,7 +1290,7 @@ import Testing
     /// can produce this SKU on its own.
     private let fallback = (model: "app-default-model", effort: "high")
     private let reserved = IntelligenceRouter.Exclusion(
-        model: "claude-fable-5-1", reason: "reserved for the supervisor")
+        model: "claude-fable-5-2", reason: "reserved for the supervisor")
 
     /// The first stop is a sibling at the *same* level — the slider's ask is preserved, only the
     /// SKU moves. Planning · Max is where that is visible: excluding Astra, which a fresh connected
@@ -1302,7 +1302,7 @@ import Testing
                 model: "gpt-6-astra", reason: "reserved for the supervisor"),
             fallback: fallback)
 
-        #expect(resolution.model == "claude-fable-5-1")
+        #expect(resolution.model == "claude-fable-5-2")
         #expect(resolution.isAvailable)
         #expect(
             IntelligenceRouter.matrix[.planning]?[.max]?
@@ -1322,7 +1322,7 @@ import Testing
         #expect(resolution.effort == "high")
         #expect(resolution.model != fallback.model)
         #expect(resolution.isAvailable)
-        #expect(resolution.reason.contains("claude-fable-5-1 is reserved for the supervisor"))
+        #expect(resolution.reason.contains("claude-fable-5-2 is reserved for the supervisor"))
     }
 
     /// The last-resort case the exclusion is explicitly documented as losing: every Adversarial
@@ -1367,7 +1367,7 @@ import Testing
             pinned: .claudeCode, excluding: reserved, fallback: fallback)
 
         #expect(BackendID.forModel(resolution.model) == .claudeCode)
-        #expect(resolution.model != "claude-fable-5-1")
+        #expect(resolution.model != "claude-fable-5-2")
         #expect(resolution.isAvailable)
     }
 

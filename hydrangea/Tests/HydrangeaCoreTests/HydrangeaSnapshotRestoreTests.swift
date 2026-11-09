@@ -69,8 +69,11 @@ struct HydrangeaSnapshotRestoreTests {
         return f
     }
 
-    private func makeStore(_ f: Fixture) -> HydrangeaShardStore {
-        HydrangeaShardStore(root: f.storeRoot, keyProvider: { [key] _ in key })
+    private func makeStore(_ f: Fixture) async -> HydrangeaShardStore {
+        let store = HydrangeaShardStore(root: f.storeRoot, keyProvider: { [key] _ in key })
+        // 1038 Q: record no unchanged mark here, so the second pass of a multi-pass test is never skipped.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
+        return store
     }
 
     private func projectRef() -> HydrangeaManifest.ProjectRef {
@@ -152,7 +155,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func killedWorktreeRestoresStageIdenticalOnFreshClone() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
 
@@ -199,7 +202,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func cleanAndIdenticalTicksNoOp() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
 
@@ -226,7 +229,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func scratchIndexPersistsAcrossTicksAndIsDroppedOnArchive() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         // Pins the persistent-index mechanics under the legacy name (switch explicitly off).
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
@@ -277,7 +280,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func dormantSnapshotUsesOnlyFrozenRefsAndScratchName() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         // The dark state is the kill-switched one now that the defaults are on: set it explicitly.
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
@@ -311,7 +314,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func activatedSnapshotMaintainsBothRefSpellingsOnEveryUpdate() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true)
@@ -346,7 +349,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func activatedDropDeletesBothRefSpellings() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true)
@@ -369,7 +372,7 @@ struct HydrangeaSnapshotRestoreTests {
     {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let active = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true)
@@ -402,7 +405,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func reactivatedRefResolverDoesNotResurrectAfterDownWindowDeletion() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let active = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true)
@@ -428,7 +431,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func refRollbackResidueIsIgnoredDownAndReconvergesOnNextActivatedTouch() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         // "Down" is the kill-switched state; the defaults are on now, so say so explicitly.
         let dormant = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
@@ -462,7 +465,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func activatedScratchIndexUsesNewNameAndCleansLegacy() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             newScratchIndexNameActivated: true)
@@ -491,7 +494,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func refAndScratchActivationsAreIndependent() async throws {
         let refsFixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: refsFixture.root) }
-        let refsStore = makeStore(refsFixture)
+        let refsStore = await makeStore(refsFixture)
         let refsSnapshotter = HydrangeaSnapshotter(
             store: refsStore, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true,
@@ -512,7 +515,7 @@ struct HydrangeaSnapshotRestoreTests {
 
         let scratchFixture = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: scratchFixture.root) }
-        let scratchStore = makeStore(scratchFixture)
+        let scratchStore = await makeStore(scratchFixture)
         let scratchSnapshotter = HydrangeaSnapshotter(
             store: scratchStore, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: false,
@@ -540,7 +543,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func hiddenAnchorRefsSurviveGC() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let id = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -557,7 +560,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func unmergedIndexFallsBackToSingleTree() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         // Land the dirty state so a conflicting merge is possible, then manufacture a
@@ -597,7 +600,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func gitignoredFilesAreNotCaptured() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         try f.write(".gitignore", "ignored.log\n", in: f.sessionWT)
@@ -690,7 +693,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func historyChainExtendsPerTipMoveAndSkipsCovered() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
 
@@ -721,7 +724,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func projectHistoryResumesItsWriterLaneBesideAnotherWriter() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
 
         let first = try #require(try await snapshotter.snapshotHistory(
@@ -789,7 +792,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func anOriginlessSessionPackIsThinAgainstItsOwnersProjectLane() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (lane, session, ctx) = try await captureLaneThenOriginlessSession(
             f, snapshotter: snapshotter)
@@ -813,7 +816,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aSecondProjectWriterDoesNotStrandASessionThinAgainstTheFirstLane() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (_, _, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: snapshotter)
 
@@ -878,7 +881,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func compactingAWholeRepoSessionChainIsLosslessAndLetsOrphanGCReclaimIt() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (rewoundTip, ctx) = try await captureLegacyRewoundSessionChain(
             f, snapshotter: snapshotter)
@@ -929,7 +932,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func compactionRecutsAChainWhoseTipsTheRepositoryHasCollected() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (rewoundTip, ctx) = try await captureLegacyRewoundSessionChain(
             f, snapshotter: snapshotter)
@@ -973,7 +976,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aSessionChainAlreadyThinAgainstTheLaneIsNotRecompacted() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (_, session, ctx) = try await captureLaneThenOriginlessSession(
             f, snapshotter: snapshotter)
@@ -995,7 +998,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aFixedSizeCutChainIsRecutOnceIntoContentDefinedShards() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         var random = SystemRandomNumberGenerator()
         let words = (0..<(10 << 20) / 8).map { _ in random.next() as UInt64 }
@@ -1068,7 +1071,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func theEstimatorDeclinesAnUnprofitableChainWithoutStagingIt() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         // Eight real passes that freed nothing, in both chain shapes, as a prior launch left them.
         var seeded = HydrangeaCompactionLedger()
         for shape in HydrangeaCompactionShape.allCases {
@@ -1113,7 +1116,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func theEstimatorLeavesAProfitableChainToTheRealPass() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = compactionSnapshotter(f, store: store)
         let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
 
@@ -1144,7 +1147,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aCompactedHeadIsRememberedAcrossLaunches() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let first = compactionSnapshotter(f, store: store)
         let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: first)
         let compaction = try #require(try await first.compactSessionHistory(
@@ -1167,7 +1170,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aPersistedDeclineHoldsAtTheNextLaunchUntilTheChainAdvances() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let first = compactionSnapshotter(f, store: store)
         let (_, session, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: first)
         func compact(_ snapshotter: HydrangeaSnapshotter) async throws
@@ -1216,7 +1219,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aLaneDependentDeclineLapsesAfterSevenDaysAtTheSameHead() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = compactionSnapshotter(f, store: store)
         let (_, _, ctx) = try await captureLaneThenOriginlessSession(f, snapshotter: snapshotter)
         let day: UInt64 = 24 * 3600 * 1000
@@ -1249,7 +1252,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aResuscitatorsNewerGenerationChainTakesTheHeadFromALongerOldOne() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, original) = try await populateSession(f)
         let snapshotKey = HydrangeaStreamKey(
@@ -1312,7 +1315,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func deletingASessionRetiresItsStreamsAndLetsOrphanGCReclaimThem() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
         let historyKey = HydrangeaStreamKey(
@@ -1366,7 +1369,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func retirementNeverTouchesAChainAnotherOwnerWrites() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (_, ctx) = try await captureLegacyRewoundSessionChain(f, snapshotter: snapshotter)
         let before = await store.heads(projectUUID: projectUUID)
@@ -1387,7 +1390,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func nativeTranscriptSegmentsAndRebaseRoundTrip() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, _) = try await populateSession(f)
         let ctx = sessionContext(f, baseSHA: baseSHA)
@@ -1427,7 +1430,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func branchCollisionAborts() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -1449,7 +1452,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func retireOfASessionThatNeverSnapshottedIsANoOp() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let gitDir = try await f.sh(["rev-parse", "--absolute-git-dir"], in: f.sessionWT)
@@ -1474,7 +1477,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func retireIsIdempotent() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -1496,7 +1499,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func snapshotAfterRetireRestartsTheChainWhenAnchorObjectsAreGone() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let firstID = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -1541,7 +1544,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func snapshotAfterRetireKeepsTheChainWhenAnchorObjectsSurvive() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let firstID = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -1615,7 +1618,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRetireInsideTheAnchorWriteIsCompensated() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let (_, ctx) = try await populateSession(f)
 
         let parked = f.root.appendingPathComponent("parked").path
@@ -1651,7 +1654,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRetireDuringPackingLeavesNoChainLink() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let (_, ctx) = try await populateSession(f)
 
         let parked = f.root.appendingPathComponent("parked").path
@@ -1689,7 +1692,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aHostileSessionIDIsRefusedAndTouchesNoForeignRef() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let (baseSHA, benign) = try await populateSession(f)
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
@@ -1755,7 +1758,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aCaptureStraddlingARetireAbortsWithoutResurrectingRefs() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let (_, ctx) = try await populateSession(f)
 
         let parked = f.root.appendingPathComponent("parked").path
@@ -1805,7 +1808,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func activatedRetireThenSnapshotReAnchorsBothRefSpellings() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(
             store: store, keyProvider: { [key] _ in key },
             dualRefMaintenanceActivated: true, newScratchIndexNameActivated: true)
@@ -1877,7 +1880,7 @@ struct HydrangeaSnapshotRestoreTests {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let (baseSHA, ctx) = try await populateSession(f)
-        let legacyStore = makeStore(f)
+        let legacyStore = await makeStore(f)
         let firstID = try await produce(
             f, ctx, baseSHA: baseSHA,
             snapshotter: HydrangeaSnapshotter(
@@ -1894,7 +1897,7 @@ struct HydrangeaSnapshotRestoreTests {
         try await f.sh(["add", "-A"], in: f.sessionWT)
         try await f.sh(["commit", "-m", "land everything"], in: f.sessionWT)
 
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let outcome = try await snapshotter.snapshotWorktree(ctx)
         guard case .snapshotted(let secondID) = outcome else {
@@ -1953,7 +1956,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func periodicCheckpointsCutExactlyAtTheSegmentDepth() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -1990,7 +1993,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func anAnchorLossRestartIsCommittedAsACheckpointWithItsSeveredRoot() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         let firstID = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -2056,7 +2059,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func anUnreadableRetentionLedgerStopsTheCaptureWithoutAdvancing() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -2082,7 +2085,7 @@ struct HydrangeaSnapshotRestoreTests {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
         let (baseSHA, ctx) = try await populateSession(f)
-        let firstStore = makeStore(f)
+        let firstStore = await makeStore(f)
         let firstID = try await produce(
             f, ctx, baseSHA: baseSHA,
             snapshotter: HydrangeaSnapshotter(
@@ -2110,7 +2113,7 @@ struct HydrangeaSnapshotRestoreTests {
             }
         }
 
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         try f.write("README.md", "an ordinary edit on a known chain\n", in: f.sessionWT)
         let outcome = try await snapshotter.snapshotWorktree(ctx)
@@ -2130,7 +2133,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aLegacyWriterGapFallsBackToThePreviousHeadsOwnAssertion() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
+        let cut = try await checkpointedSession(f, await makeStore(f))
         let misleading = HydrangeaRetainedRestoreRoot(
             manifestID: String(repeating: "c", count: 64), ownerGeneration: 1,
             snapshotSeq: 999, successorCheckpointManifestID: cut.checkpointID)
@@ -2145,7 +2148,7 @@ struct HydrangeaSnapshotRestoreTests {
             return ledger
         }
 
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         try f.write("gap-fallback.txt", "ordinary chained capture\n", in: f.sessionWT)
         guard case .snapshotted = try await snapshotter.snapshotWorktree(cut.ctx) else {
@@ -2169,7 +2172,7 @@ struct HydrangeaSnapshotRestoreTests {
         _ = try await produce(
             f, ctx, baseSHA: baseSHA,
             snapshotter: HydrangeaSnapshotter(
-                store: makeStore(f), keyProvider: { [key] _ in key }))
+                store: await makeStore(f), keyProvider: { [key] _ in key }))
         try plantHeads(f) { heads in
             heads.map {
                 HydrangeaHead(
@@ -2178,7 +2181,7 @@ struct HydrangeaSnapshotRestoreTests {
             }
         }
 
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         try f.write("README.md", "hello hydrangea — checkpointed\n", in: f.sessionWT)
         try f.write("late.txt", "written just before the checkpoint\n", in: f.sessionWT)
@@ -2208,7 +2211,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func onlyTheWorktreeStreamAdvertisesRetention() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -2234,7 +2237,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aNativeTranscriptRebaseIsUntouchedByCheckpointing() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         let (baseSHA, ctx) = try await populateSession(f)
         _ = try await produce(f, ctx, baseSHA: baseSHA, snapshotter: snapshotter)
@@ -2387,7 +2390,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func restorePointsListTheCurrentHeadAndEveryPinnedSegmentNewestFirst() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let cut = try await checkpointedSession(f, store)
 
         let points = try await makeRestore(store).restorePoints(
@@ -2407,7 +2410,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func restorePointDiscoveryLeavesHeadsAndLedgerByteIdentical() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
+        let cut = try await checkpointedSession(f, await makeStore(f))
         let headsURL = projectDir(f).appendingPathComponent("heads.json")
         let ledgerURL = projectDir(f).appendingPathComponent("retention-roots.json")
 
@@ -2426,7 +2429,7 @@ struct HydrangeaSnapshotRestoreTests {
         let headsBefore = try Data(contentsOf: headsURL)
         let ledgerBefore = try Data(contentsOf: ledgerURL)
 
-        let points = try await makeRestore(makeStore(f)).restorePoints(
+        let points = try await makeRestore(await makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
         #expect(points.map(\.head.manifestID) == [cut.checkpointID, cut.rootID])
         #expect(try Data(contentsOf: headsURL) == headsBefore)
@@ -2443,8 +2446,8 @@ struct HydrangeaSnapshotRestoreTests {
     {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
-        let planting = makeStore(f)
+        let cut = try await checkpointedSession(f, await makeStore(f))
+        let planting = await makeStore(f)
         for seq in UInt64(100)...UInt64(111) {
             try await plantRoot(
                 f, planting, sessionID: cut.ctx.sessionID, seq: seq, state: .active,
@@ -2458,7 +2461,7 @@ struct HydrangeaSnapshotRestoreTests {
             successor: cut.checkpointID)
 
         #expect(HydrangeaRestore.defaultRestorePointLimit == 8)
-        let points = try await makeRestore(makeStore(f)).restorePoints(
+        let points = try await makeRestore(await makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
         // K = 8 active-generation manifests total: 1 current + 7 roots, then both unbounded.
         #expect(points.count == 10)
@@ -2470,7 +2473,7 @@ struct HydrangeaSnapshotRestoreTests {
         #expect(points[9].head.ownerGeneration == 0)
 
         // The bound is the caller's to tighten, and tightening it still cannot elide those two.
-        let tight = try await makeRestore(makeStore(f)).restorePoints(
+        let tight = try await makeRestore(await makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID, limit: 2)
         #expect(tight.count == 4)
         #expect(tight.map { $0.head.manifestID }.contains(permanent))
@@ -2483,7 +2486,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func restorePointsEnumerateKLiveSegmentManifestsAfterBoundaryRetirement() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let cut = try await checkpointedSession(f, store)
         let snapshotter = HydrangeaSnapshotter(store: store, keyProvider: { [key] _ in key })
         var liveIDs = [cut.checkpointID]
@@ -2555,8 +2558,8 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRetiredRootIsNotARestorePointAndNeitherIsOneWeDoNotHold() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
-        let planting = makeStore(f)
+        let cut = try await checkpointedSession(f, await makeStore(f))
+        let planting = await makeStore(f)
         let retired = try await plantRoot(
             f, planting, sessionID: cut.ctx.sessionID, seq: 300, state: .retired,
             successor: cut.checkpointID)
@@ -2567,7 +2570,7 @@ struct HydrangeaSnapshotRestoreTests {
             f, planting, sessionID: cut.ctx.sessionID, seq: 302, state: .active,
             successor: cut.checkpointID, held: false)
 
-        let ids = try await makeRestore(makeStore(f)).restorePoints(
+        let ids = try await makeRestore(await makeStore(f)).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID
         ).map { $0.head.manifestID }
         #expect(ids.contains(eligible))
@@ -2582,11 +2585,11 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func anUnreadableRetentionLedgerFailsDiscoveryClosed() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
+        let cut = try await checkpointedSession(f, await makeStore(f))
         try Data(#"{"v":99,"streams":[]}"#.utf8).write(
             to: projectDir(f).appendingPathComponent("retention-roots.json"), options: .atomic)
 
-        let restore = makeRestore(makeStore(f))
+        let restore = makeRestore(await makeStore(f))
         await #expect(throws: (any Error).self) {
             _ = try await restore.restorePoints(
                 projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
@@ -2599,10 +2602,10 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aLedgerlessStoreOffersExactlyTheCurrentHead() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
+        let cut = try await checkpointedSession(f, await makeStore(f))
         try plantHeads(f) { $0 }  // strips nothing, but removes the ledger beside heads.json
 
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let points = try await makeRestore(store).restorePoints(
             projectUUID: projectUUID, sessionID: cut.ctx.sessionID)
         #expect(points.count == 1)
@@ -2623,7 +2626,7 @@ struct HydrangeaSnapshotRestoreTests {
     {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let cut = try await checkpointedSession(f, store)
         let headPrint = try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
         #expect(headPrint != cut.rootPrint)  // precondition: the two points really differ
@@ -2663,7 +2666,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aBrokenRetainedHistoryClosureDoesNotBlockAnUnrelatedTarget() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let cut = try await checkpointedSession(f, store)
         let missingShardID = String(repeating: "b", count: 64)
         let broken = HydrangeaManifest(
@@ -2689,7 +2692,7 @@ struct HydrangeaSnapshotRestoreTests {
         }
 
         try await cloneReceiver(f)
-        _ = try await makeRestore(makeStore(f)).materializeWorktree(
+        _ = try await makeRestore(await makeStore(f)).materializeWorktree(
             projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
             at: f.restoredWT, manifestID: cut.rootID)
         #expect(
@@ -2702,7 +2705,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRestoreTargetWithAnIncompleteClosureFailsTypedAndLeavesNoWorktree() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let cut = try await checkpointedSession(f, store)
         let root = try #require(try await store.manifest(id: cut.rootID, projectUUID: projectUUID))
         let shardID = try #require(root.shards.first?.id)
@@ -2714,7 +2717,7 @@ struct HydrangeaSnapshotRestoreTests {
                 .appendingPathComponent(shardID))
 
         try await cloneReceiver(f)
-        let restore = makeRestore(makeStore(f))
+        let restore = makeRestore(await makeStore(f))
         await #expect(throws: HydrangeaRestoreError.missingShard(shardID)) {
             _ = try await restore.materializeWorktree(
                 projectRepoPath: f.repoB, projectUUID: projectUUID,
@@ -2732,14 +2735,14 @@ struct HydrangeaSnapshotRestoreTests {
     {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let cut = try await checkpointedSession(f, makeStore(f))
+        let cut = try await checkpointedSession(f, await makeStore(f))
         let headPrint = try await f.fingerprint(of: f.sessionWT, branch: cut.ctx.branch)
         try Data(#"{"v":99,"streams":[]}"#.utf8).write(
             to: projectDir(f).appendingPathComponent("retention-roots.json"), options: .atomic)
 
         let repoC = f.root.appendingPathComponent("repoC").path
         try await receiverClone(f, at: repoC)
-        let restore = makeRestore(makeStore(f))
+        let restore = makeRestore(await makeStore(f))
         await #expect(throws: (any Error).self) {
             _ = try await restore.materializeWorktree(
                 projectRepoPath: repoC, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
@@ -2747,7 +2750,7 @@ struct HydrangeaSnapshotRestoreTests {
         }
 
         try await cloneReceiver(f)
-        _ = try await makeRestore(makeStore(f)).materializeWorktree(
+        _ = try await makeRestore(await makeStore(f)).materializeWorktree(
             projectRepoPath: f.repoB, projectUUID: projectUUID, sessionID: cut.ctx.sessionID,
             at: f.restoredWT)
         #expect(try await f.fingerprint(of: f.restoredWT, branch: cut.ctx.branch) == headPrint)
@@ -2787,7 +2790,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func remoteBackfillThenMaterializeRestoresTipAndDirtyIndexSplit() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let holder = makeStore(f)
+        let holder = await makeStore(f)
         let receiver = HydrangeaShardStore(
             root: f.root.appendingPathComponent("receiver-hydrangea"),
             keyProvider: { [key] _ in key })
@@ -2818,7 +2821,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func retainedOlderPointBackfillsFromHolderThenMaterializes() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let holder = makeStore(f)
+        let holder = await makeStore(f)
         let cut = try await checkpointedSession(f, holder)
         let receiver = HydrangeaShardStore(
             root: f.root.appendingPathComponent("receiver-retained-hydrangea"),
@@ -2936,7 +2939,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func historyCaptureStopsAtTheConfiguredObjectBudgetBeforePublishing() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
 
         await #expect(throws: HydrangeaProjectHistoryError.captureBudgetExceeded(
             dimension: .objectCount, limit: 0, observedAtLeast: 1)
@@ -2951,7 +2954,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func sharedBudgetCountsTraversalsAcrossRefsNotGlobalUniqueObjects() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await f.sh(["branch", "work", "main"], in: f.repoA)
         let traversal = try await f.sh(
             ["rev-list", "--objects", "--no-object-names", "refs/heads/main"], in: f.repoA)
@@ -3020,7 +3023,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func historyCaptureNeverPreparesMoreThanTheConfiguredSegmentBudget() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         await #expect(throws: HydrangeaProjectHistoryError.captureBudgetExceeded(
             dimension: .segmentCount, limit: 0, observedAtLeast: 1)
         ) {
@@ -3068,7 +3071,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func elapsedBudgetCancelsTheGitProcessGroupAndAllStreamingPumps() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let marker = f.root.appendingPathComponent("elapsed-git-started")
         let shim = f.root.appendingPathComponent("elapsed-git.sh")
         try writeExecutableShim(
@@ -3133,7 +3136,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func compressibleHistorySegmentsAndEachSegmentIndexesAlone() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 9, bytes: 1 << 20, compressible: true, prefix: "text", message: "bulk text")
 
@@ -3186,7 +3189,7 @@ struct HydrangeaSnapshotRestoreTests {
             f, count: 3, bytes: 2 << 20, compressible: false, prefix: "rand", seed: 0x5EED,
             message: "bulk random")
 
-        let first = makeStore(f)
+        let first = await makeStore(f)
         let a = try captured(try await captureHistory(f, snapshotter(first)))
         let second = HydrangeaShardStore(
             root: f.root.appendingPathComponent("store-b"), keyProvider: { [key] _ in key })
@@ -3209,7 +3212,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func oversizedSingleObjectStaysWholeAndIsReportedDirectOnly() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 1, bytes: 5 << 20, compressible: false, prefix: "huge", seed: 0xC0FFEE,
             message: "one huge blob")
@@ -3237,7 +3240,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func emptyDeltaProducesOneZeroShardSegment() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         _ = try captured(try await captureHistory(f, snapshotter(store)))
 
         try await f.sh(["branch", "dup", "main"], in: f.repoA)
@@ -3264,7 +3267,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func throwAfterNonfinalSegmentLeavesOldHeadByteIdentical() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let crypto = HydrangeaCrypto(projectKey: key)
         let oldTip = try await f.sh(["rev-parse", "refs/heads/main"], in: f.repoA)
 
@@ -3303,7 +3306,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func projectHistoryProducerRefusesSessionScope() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         await #expect(throws: HydrangeaProjectHistoryError.sessionScoped) {
             _ = try await self.snapshotter(store).snapshotProjectHistoryGroup(
                 project: self.projectRef(), sessionID: "sess-1", repoPath: f.repoA,
@@ -3327,7 +3330,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func producerMemoryDoesNotScaleWithHistorySize() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let chunk = HydrangeaPayload.maxShardPlaintextBytes
 
         // Incompressible, so the packs are about as big as the blobs and the two captures really
@@ -3382,7 +3385,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func missingOrCorruptBranchCacheRebuildsFromTheExactLane() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0xA11CE,
             message: "base history")
@@ -3429,7 +3432,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func twoWritersCachesNeverCrossAuthorizeNegatives() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 2, bytes: 1 << 20, compressible: false, prefix: "shared", seed: 0xF00D,
             message: "shared history")
@@ -3477,7 +3480,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func keyGenerationChangeStartsAFullLane() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         _ = try captured(try await captureHistory(f, snapshotter(store), keyGeneration: 1))
         try await commitBlobs(
             f, count: 1, bytes: 4096, compressible: true, prefix: "gen", message: "next gen")
@@ -3498,7 +3501,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func reseedProducesParentlessFullGroupAboveTheOldSeq() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let first = try captured(try await captureHistory(f, snapshotter(store)))
 
         let reseeded = try captured(try await captureHistory(f, snapshotter(store), reseed: true))
@@ -3523,7 +3526,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aReseedRestartsTheBranchCacheRatherThanLeavingSeveredNegatives() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0xA11CE,
             message: "base history")
@@ -3614,7 +3617,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aSeveredCacheEntryLeftByAnEarlierBuildIsNotTrusted() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 2, bytes: 1 << 20, compressible: false, prefix: "base", seed: 0x5EED,
             message: "base history")
@@ -3794,7 +3797,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aPreparedFullGroupAndCurrentBranchDeltaApplyIntoAnEmptyRepository() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 3, bytes: 512 << 10, compressible: false, prefix: "hist", seed: 0x1234,
             message: "project history")
@@ -3846,7 +3849,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aCorruptShardMidstreamFailsTheApplyAndLeavesNoPackBehind() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await commitBlobs(
             f, count: 1, bytes: 3 << 20, compressible: false, prefix: "rot", seed: 0x5A5A,
             message: "history that needs two shards")
@@ -4069,7 +4072,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func anUnmarkedBaseIsRefusedEvenWhereTheDestinationAlreadyHoldsTheObjects() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await cloneReceiver(f)
 
         let group = try captured(try await captureHistory(f, snapshotter(store)))
@@ -4118,7 +4121,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func restoreMemoryDoesNotScaleWithHistorySize() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let chunk = HydrangeaPayload.maxShardPlaintextBytes
 
         try await commitBlobs(
@@ -4242,7 +4245,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func shardingAFileStopsAtAShardBoundaryWhenCancelled() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let crypto = HydrangeaCrypto(projectKey: key)
         let slices = 48
         let url = try Self.writeSlicedFile(
@@ -4276,7 +4279,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func decryptedChunksStopsAtAShardBoundaryWhenCancelled() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let crypto = HydrangeaCrypto(projectKey: key)
         let refs = try await HydrangeaPayload.shard(
             randomish(3 * HydrangeaPayload.maxShardPlaintextBytes, seed: 0xC0FFEE),
@@ -4463,7 +4466,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRootCaptureRecordsBothTreesUnderTheWritersOwnLane() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         try await dirtyRoot(f)
         let tip = try await f.sh(["rev-parse", "HEAD"], in: f.repoA)
@@ -4532,7 +4535,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aQuietProjectsNextRootTickRebuildsNoFreshValidationTree() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         try await dirtyRoot(f)
 
@@ -4574,7 +4577,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRootSnapshotReplaysStagedUnstagedUntrackedAndDeletedStateExactly() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         try await dirtyRoot(f)
         let before = try await f.fingerprint(of: f.repoA, branch: "main")
         let readmeBefore = try Data(
@@ -4613,7 +4616,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aContentChangeInvisibleToPorcelainIsCaughtByTheIndependentTreeBuild() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
 
         // The filter lives outside the repository so it is not itself part of the snapshot.
         let filter = f.root.appendingPathComponent("nonce-filter.sh")
@@ -4706,7 +4709,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aMidStepGitOperationRefusesTheRootCaptureUnderItsOwnName() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         let base = try await forkConflictingBranches(f)
 
@@ -4774,7 +4777,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aLinkedRootResolvesAndCapturesThroughItsOwnGitDirectory() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         let linked = f.root.appendingPathComponent("linked-root", isDirectory: true).path
         try await f.sh(["worktree", "add", "-q", linked, "-b", "linked-root", "main"], in: f.repoA)
@@ -4819,7 +4822,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func twoLinkedRootsOfOneRepositoryKeepDistinctProjectAnchors() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         let second = UUID(uuidString: "B2C3D4E5-F6A7-4890-9BCD-EF0123456789")!
         #expect(second != projectUUID)
@@ -4866,7 +4869,7 @@ struct HydrangeaSnapshotRestoreTests {
     @Test func aRootLaneCheckpointsAtTheCadenceAndClassifiesAsAProjectRoot() async throws {
         let f = try await makeFixture()
         defer { try? FileManager.default.removeItem(at: f.root) }
-        let store = makeStore(f)
+        let store = await makeStore(f)
         let snap = snapshotter(store)
         let cadence = HydrangeaSnapshotter.checkpointSegmentDepth
 

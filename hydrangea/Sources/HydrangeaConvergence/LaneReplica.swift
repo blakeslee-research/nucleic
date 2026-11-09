@@ -559,6 +559,10 @@ public final class LaneReplica: @unchecked Sendable {
     public private(set) var resetsRejected = 0
     /// Every chunk this replica received in a frame, counted once per frame it rode in.
     public private(set) var chunksReceived = 0
+    /// Told, just before a reset's second phase changes the tree, every path (relative to
+    /// `treeRoot`) it will remove or write, so a tree watch can drop the events those writes cause
+    /// (canary 1037: a 736-root reset read as a storm of external changes).
+    public var announcesWrites: (@Sendable (_ paths: [String]) -> Void)?
     private var touched: [String: String?] = [:]
     private var backedUp: [String] = []
     /// Paths taken by digest only since the frame began (`LaneReceipt.partial`).
@@ -1511,6 +1515,9 @@ public final class LaneReplica: @unchecked Sendable {
                     reason: "the reset's apply intent could not be written", reset: true), &receipt)
                 return
             }
+        }
+        if let announcesWrites, !removals.isEmpty || !writes.isEmpty {
+            announcesWrites(removals + writes)
         }
         resetPrepared = prepared
         defer { resetPrepared = nil }

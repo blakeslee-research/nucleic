@@ -121,7 +121,7 @@ find_backup_dir() {
   on "$1" 'find "$HOME/Library/Application Support" "$HOME/.nucleic" -maxdepth 7 -type d -name mirror-backup -prune 2>/dev/null | head -1'
 }
 logs() { # logs HOST SINCE OUTFILE: the com.nucleic lines the drill reads
-  on "$1" "/usr/bin/log show --predicate 'subsystem == \"com.nucleic\"' --style compact --start $(printf '%q' "$2") 2>/dev/null | grep -E 'process footprint:|large frame:|nodeStart laps:|[Aa]dopt|worktree add|mirror|LANE' || true" > "$3"
+  on "$1" "/usr/bin/log show --predicate 'subsystem == \"com.nucleic\"' --style compact --start $(printf '%q' "$2") 2>/dev/null | grep -E 'process footprint|large frame:|nodeStart laps:|[Aa]dopt|worktree add|mirror|LANE' || true" > "$3"
 }
 resets_field() { hp local resets --file "$1" --session "$SESSION" --field "$2"; }
 
@@ -158,7 +158,7 @@ pass "0 preflight (ssh, python3, git, switch on both, tree present)"
 BASE_O_TS="$(clock "$OWNER")"; BASE_M_TS="$(clock "$MIRROR")"
 for side in owner mirror; do
   if [ $side = owner ]; then h="$OWNER"; else h="$MIRROR"; fi
-  on "$h" "/usr/bin/log show --predicate 'subsystem == \"com.nucleic\"' --style compact --last 10m 2>/dev/null | grep -E 'process footprint:|large frame:|nodeStart laps:|mirror' || true" > "$WORK/baseline-$side.log"
+  on "$h" "/usr/bin/log show --predicate 'subsystem == \"com.nucleic\"' --style compact --last 10m 2>/dev/null | grep -E 'process footprint|large frame:|nodeStart laps:|mirror' || true" > "$WORK/baseline-$side.log"
   ev "$side ($h) baseline log: $(wc -l < "$WORK/baseline-$side.log" | tr -d ' ') lines, resets: $(resets_field "$WORK/baseline-$side.log" samples) samples sent=$(resets_field "$WORK/baseline-$side.log" sent) footprintBytes=$(resets_field "$WORK/baseline-$side.log" footprint)"
   ev "$side nodeStart: $(hp local laps --file "$WORK/baseline-$side.log")"
 done

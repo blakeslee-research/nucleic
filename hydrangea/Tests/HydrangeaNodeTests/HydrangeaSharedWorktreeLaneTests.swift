@@ -713,20 +713,20 @@ actor SharedLaneMirrorGate {
         let alone = solo("alone", "/owner/other", created: 3)
         let standby = standbyOnly(group + [alone])
         defer { try? FileManager.default.removeItem(atPath: standby.container) }
-        func shares() -> [String] { standby.log.starting("lanes: session w-") }
+        func shares() -> [String] {
+            standby.log.starting("lanes: ").filter { $0.contains(" sessions share ") }
+        }
         func peers() -> [String] { standby.log.starting("lanes: session lanes for ") }
         for _ in 0..<3 { await standby.lanes.tick() }
-        #expect(shares() == [
-            "lanes: session w-1 shares lead's lane for wt", "lanes: session w-2 shares lead's lane for wt",
-        ])
+        #expect(shares() == ["lanes: 2 sessions share lead's lane for wt (w-1, w-2)"])
         #expect(peers() == ["lanes: session lanes for \(ownerMac): 2 lanes, 4 sessions"])
 
         // A third worker joins: its line, and the count's, once.
         let third = solo("w-3", "/owner/wt", created: 4, parent: "lead")
         standby.delegate.setCandidates(group + [third, alone])
         for _ in 0..<2 { await standby.lanes.tick() }
-        #expect(shares().count == 3)
-        #expect(shares().last == "lanes: session w-3 shares lead's lane for wt")
+        #expect(shares().count == 2)
+        #expect(shares().last == "lanes: 3 sessions share lead's lane for wt (w-1, w-2, w-3)")
         #expect(peers().last == "lanes: session lanes for \(ownerMac): 2 lanes, 5 sessions")
         #expect(peers().count == 2)
 
@@ -738,7 +738,7 @@ actor SharedLaneMirrorGate {
         for _ in 0..<2 { await standby.lanes.tick() }
         #expect(peers().last == "lanes: session lanes for \(ownerMac): 0 lanes, 0 sessions")
         #expect(peers().count == 4)
-        #expect(shares().count == 3)
+        #expect(shares().count == 2)
     }
 
     @Test func anOwnerTurnsAwayAStandbyAskingForASharerOrALanelessSessionAndSaysWhyOnce() async throws {
@@ -1629,6 +1629,22 @@ actor SharedLaneMirrorGate {
         standby.delegate.setCandidates([old, busy])
         await standby.lanes.tick()
         #expect(await standby.lanes.replica(lane("old")) != nil)
+    }
+
+    /// Canary 1037: atlas logged 604 `session X shares Y's lane` lines in 3.5 minutes, 288 per
+    /// standby flip, because the memory of what was logged went when the lane flipped.
+    @Test func manySessionsSharingALaneLogOneLineAndAnUnchangedSetLogsNothing() async throws {
+        let workers = (1...6).map { solo("w-\($0)", "/owner/wt", created: Double($0), parent: "lead") }
+        let group = [solo("lead", "/owner/wt", created: 0)] + workers
+        let standby = standbyOnly(group)
+        defer { try? FileManager.default.removeItem(atPath: standby.container) }
+        func shares() -> [String] {
+            standby.log.starting("lanes: ").filter { $0.contains(" sessions share ") }
+        }
+        for _ in 0..<3 { await standby.lanes.tick() }
+        #expect(shares() == ["lanes: 6 sessions share lead's lane for wt (w-1, w-2, w-3, +3 more)"])
+        for _ in 0..<3 { await standby.lanes.tick() }
+        #expect(shares().count == 1)
     }
 }
 

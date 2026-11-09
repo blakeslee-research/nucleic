@@ -792,7 +792,11 @@ extension HydrangeaNode {
         // for 1, 2, 4 and 8 minutes, then 15 (`garbageCollectionRetryDelay(busySkips:)`), and any
         // other outcome returns it to the hourly interval.
         garbageCollectionState.lastConsideredProjectUUID = due.projectUUID
-        garbageCollectionState.reportsByProject[due.projectUUID] = report
+        // A pass that found the project unchanged since the last completed one carries no figures
+        // of its own: the diagnostics keep the report of the pass that actually looked.
+        if report.outcome != .skippedUnchanged || garbageCollectionState.reportsByProject[due.projectUUID] == nil {
+            garbageCollectionState.reportsByProject[due.projectUUID] = report
+        }
         garbageCollectionState.lastAttemptByProject[due.projectUUID] = now
         if report.outcome == .skippedBusy {
             garbageCollectionState.busySkipsByProject[due.projectUUID, default: 0] += 1
@@ -1306,10 +1310,31 @@ public extension HydrangeaNode {
         _ sessionID: String, project: HydrangeaService.ProjectInput, repoPath: String,
         allowStaging: Bool
     ) async -> HydrangeaCompactionJudgement {
-        await withSessionStreamsClaim(sessionID, projectUUID: project.uuid) { runtime in
+        // The claim steps are inlined (rather than `withSessionStreamsClaim`) so each refusal names
+        // its own reason instead of collapsing into `other` (canary 1037).
+        let transferSessionID = SessionID(rawValue: sessionID)
+        let projectLease = await projectMutationFence.tryAcquireReaders(
+            projectUUIDs: [project.uuid])
+        guard projectLease.projectUUIDs.contains(project.uuid) else {
+            await projectMutationFence.releaseReader(projectLease)
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .fenceHeld)
+        }
+        let capture = await transferClaimAuthority.acquireDurabilityCapture(
+            sessionIDs: [transferSessionID])
+        guard capture.sessionIDs.contains(transferSessionID) else {
+            await transferClaimAuthority.releaseDurabilityCapture(capture)
+            await projectMutationFence.releaseReader(projectLease)
+            return HydrangeaCompactionJudgement(verdict: .skipped, reason: .claimHeld)
+        }
+        let judged = await durabilityRuntimeBox.withProducingRuntime { runtime in
             await runtime.judgeSessionHistoryCompaction(
                 sessionID, project: project, repoPath: repoPath, allowStaging: allowStaging)
-        } ?? .skipped
+        }
+        await transferClaimAuthority.releaseDurabilityCapture(capture)
+        await projectMutationFence.releaseReader(projectLease)
+        // nil: production is not accepting, the owner is unresolved, or no runtime is installed.
+        return judged
+            ?? HydrangeaCompactionJudgement(verdict: .skipped, reason: .notAdmitted)
     }
 
     /// Delete a session's Hydrangea data — its streams this device heads, advanced to tombstones

@@ -192,7 +192,7 @@ final class ProcessFootprintAttributionTests: XCTestCase {
     func testMinuteLineCarriesHighWaterByAndTheTaskVMInfoSplit() {
         let registry = HydrangeaActiveTasks()
         let gc = registry.begin("gc project=39E59D6F")
-        let (reporter, _) = makeReporter(
+        let (reporter, lines) = makeReporter(
             [
                 ProcessFootprintSample(
                     footprintBytes: 2_000, residentBytes: 3_000, threadCount: 40, openDescriptors: 120,
@@ -205,16 +205,20 @@ final class ProcessFootprintAttributionTests: XCTestCase {
         XCTAssertTrue(
             line.hasPrefix("process footprint: footprintBytes=2000 rssBytes=3000 threads=40 fds=120 | queues=unavailable"),
             line)
-        XCTAssertTrue(
-            line.contains(
-                " | footprintSplit physFootprintBytes=2000 internalBytes=1500 externalBytes=300 "
-                    + "reusableBytes=70 compressedBytes=90 highWaterBy=gc project=39E59D6F | highWater "),
-            line)
+        // `highWaterBy` stays on the core line, just before the marks (1037 K).
+        XCTAssertTrue(line.contains(" | highWaterBy=gc project=39E59D6F | highWater "), line)
+        XCTAssertFalse(line.contains("footprintSplit"), line)
         // The existing marks stay the line's tail, byte for byte.
         XCTAssertTrue(
             line.hasSuffix(
                 "| highWater footprintBytes=2000 rssBytes=3000 threads=40 fds=120 queuedBytes=0 "
                     + "outboxBytes=0 connBacklogBytes=0 transportBufferedBytes=0"), line)
+        // The task-VM split moved to the detail line, which is always the second one.
+        XCTAssertEqual(lines.all.count, 2, lines.all.joined(separator: "\n"))
+        XCTAssertEqual(
+            lines.all[1],
+            "process footprint detail: footprintSplit physFootprintBytes=2000 internalBytes=1500 "
+                + "externalBytes=300 reusableBytes=70 compressedBytes=90")
     }
 
     func testHighWaterByIsTheTaskActiveWhenTheMarkWasSetNotWhenItIsPrinted() {
@@ -242,12 +246,12 @@ final class ProcessFootprintAttributionTests: XCTestCase {
     }
 
     func testSplitReadsZeroWhereThereIsNoTaskVMInfo() {
-        let (reporter, _) = makeReporter([reading(footprint: 1_000, rss: 900)])
-        let line = reporter.report(queues: nil)
+        let (reporter, lines) = makeReporter([reading(footprint: 1_000, rss: 900)])
+        reporter.report(queues: nil)
         XCTAssertTrue(
-            line.contains(
+            lines.all.last?.contains(
                 "footprintSplit physFootprintBytes=0 internalBytes=0 externalBytes=0 "
-                    + "reusableBytes=0 compressedBytes=0"), line)
+                    + "reusableBytes=0 compressedBytes=0") == true, lines.all.joined(separator: "\n"))
     }
 
     // MARK: Malloc pressure relief

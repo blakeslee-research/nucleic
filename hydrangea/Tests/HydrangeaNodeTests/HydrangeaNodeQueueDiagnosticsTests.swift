@@ -254,13 +254,27 @@ import HydrangeaProtocol
         #expect(snapshot.summary.hasPrefix(healthy.summary + " laneResets=["))
 
         // Bounded like the other top lists.
-        let many = (0..<9).map {
+        let many = (0..<15).map {
             HydrangeaLaneResetSnapshot(
                 lane: "session:0000000\($0)", peer: "peer", serving: true, resetsSent: 2 + $0)
         }
         let capped = HydrangeaQueueDiagnostics.make(outboxes: [], connections: [], laneResets: many)
-        #expect(capped.laneResets.count == HydrangeaQueueDiagnostics.defaultTopCount)
-        #expect(capped.laneResets.first?.resetsSent == 10)
+        #expect(capped.laneResets.count == HydrangeaQueueDiagnostics.laneResetsKept)
+        #expect(capped.laneResets.first?.resetsSent == 16)
+
+        // Launch-time refusals (nothing but `refused`) sort behind every lane that did something,
+        // however much they weigh, so the cap never keeps them over a live lane (1037 K).
+        let stale = (0..<12).map {
+            HydrangeaLaneResetSnapshot(
+                lane: "session:1111111\($0 % 10)", peer: "peer\($0)", serving: true, refused: 50,
+                lastEnd: "refused:notDesignated:standby")
+        }
+        let live = HydrangeaLaneResetSnapshot(
+            lane: "session:CAAF084B", peer: "peer", serving: true, resetsSent: 1)
+        let ranked = HydrangeaQueueDiagnostics.make(
+            outboxes: [], connections: [], laneResets: stale + [live])
+        #expect(ranked.laneResets.count == HydrangeaQueueDiagnostics.laneResetsKept)
+        #expect(ranked.laneResets.first?.lane == "session:CAAF084B")
     }
 
     /// The 1035 soak's CAAF084B lane lived two minutes and was gone, so no follower record was

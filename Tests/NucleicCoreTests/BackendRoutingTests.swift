@@ -8,7 +8,7 @@ import Testing
 /// "Reasoning"/"Effort" label. Lock the mapping.
 @Suite struct BackendRoutingTests {
     @Test func claudeModelsRouteToClaudeCode() {
-        #expect(BackendID.forModel("claude-fable-5-1") == .claudeCode)
+        #expect(BackendID.forModel("claude-fable-5-2") == .claudeCode)
         #expect(BackendID.forModel("claude-opus-4-8[1m]") == .claudeCode)
         #expect(BackendID.forModel("claude-opus-4-8") == .claudeCode)
         #expect(BackendID.forModel("claude-sonnet-4-6") == .claudeCode)

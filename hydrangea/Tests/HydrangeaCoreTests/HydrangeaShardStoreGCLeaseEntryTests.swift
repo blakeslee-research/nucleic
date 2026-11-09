@@ -43,9 +43,12 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         func record(_ reason: String) { lock.withLock { reasons.append(reason) } }
     }
 
-    private func makeStore(root: URL) -> HydrangeaShardStore {
+    private func makeStore(root: URL) async -> HydrangeaShardStore {
         let held = key
-        return HydrangeaShardStore(root: root, keyProvider: { _ in held })
+        let store = HydrangeaShardStore(root: root, keyProvider: { _ in held })
+        // 1038 Q: record no unchanged mark here, so no later pass in these multi-pass tests is skipped.
+        await store.setGarbageCollectionUnchangedSettle(seconds: .infinity)
+        return store
     }
 
     private func tempRoot() throws -> URL {
@@ -84,7 +87,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aHeldLeaseSkipsThePassBeforeAnyManifestIsListedOrDecoded() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let held = key
         await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
         for index in 0..<6 {
@@ -128,7 +131,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func theSkippedPassLineNamesTheLeaseHolderAndItsAge() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         try await putManifest(store, sessionID: "aged", seq: 1)
 
         let (release, leaseTask) = await holdLease(on: store)
@@ -154,7 +157,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func theOldestOfSeveralLeasesIsTheOneReported() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         try await putManifest(store, sessionID: "two", seq: 1)
 
         let first = await holdLease(on: store)
@@ -191,7 +194,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aLeaseTurnedPassWantsAWindowAndAPassThatGetsThroughEndsIt() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         try await putManifest(store, sessionID: "wanted", seq: 1)
         #expect(await store.gcWanted(project: projectUUID) == false)
 
@@ -212,7 +215,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aMarkedProjectIsClearedByAPassThatGetsThrough() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         try await putManifest(store, sessionID: "marked", seq: 1)
 
         await store.markGCWanted(project: projectUUID)
@@ -228,7 +231,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aLeaseOpeningMidWarmIsStillFoundPostWarmAndWantsAWindow() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let held = key
         await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
         for index in 0..<6 {
@@ -284,7 +287,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aPassTurnedAwayAtEntryNamesTheEntryPhaseAndReadsNothing() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         for index in 0..<4 {
             try await putManifest(store, sessionID: "entry-\(index)", seq: 1)
         }
@@ -317,7 +320,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aLeaseOpeningMidWarmAbortsBetweenDecodeBatches() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let held = key
         await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
         let total = 12
@@ -378,7 +381,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aYoungLeaseDoesNotAbortTheWarmPhaseButIsFoundPostWarm() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         let held = key
         await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
         for index in 0..<6 {
@@ -418,7 +421,7 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
     @Test func aCompletedPassReportsItsManifestCountAndPeakFootprint() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let store = makeStore(root: root)
+        let store = await makeStore(root: root)
         for index in 0..<5 {
             try await putManifest(store, sessionID: "figures-\(index)", seq: 1)
         }

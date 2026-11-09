@@ -14975,7 +14975,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Control projects, where Orchestra actually runs (`orchestraActive`); the supervisor
         // default falls back to the ordinary model if unset.
         let resolvedModel: String?
-        // The supervisor's *effort* is configurable alongside its model ("Fable 5.1 (Max)"), so an
+        // The supervisor's *effort* is configurable alongside its model ("Fable 5.2 (Max)"), so an
         // Orchestra chat is stored with the qualified sentinel rather than the bare one. `xhigh`
         // still stores bare, so the default selection produces the same value it always did.
         var resolvedEffort = effort
@@ -15575,7 +15575,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     ///
     /// The fan-out's cost story only holds if the expensive model *supervises* — a worker on the
     /// supervisor's SKU is the supervisor's price paid twice for work that didn't ask for it. It is
-    /// also quota contention: on Claude, `claude-fable-5-1` is metered in its own weekly window, so a
+    /// also quota contention: on Claude, `claude-fable-5-2` is metered in its own weekly window, so a
     /// long fan-out on Fable can starve the conductor running it.
     ///
     /// `parent.model` is the truth of what is conducting; `defaultSupervisorModel` covers a
@@ -18768,11 +18768,17 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// Chats a pass has judged at least once this launch. A pass whose candidates are all in here
     /// (a cooled-down skip, a deferred chat) is a retry, not new work, for the backoff.
     private var hydrangeaCompactionJudgedOnce: Set<SessionID> = []
+    /// Sessions the previous sweep saw in the pending-retirement list: only ones not in here are
+    /// new work (a retirement that keeps failing is the same one every pass).
+    private var hydrangeaCompactionSeenRetirements: Set<SessionID> = []
 
     /// Feeds the backoff the outcome of a pass (or of finding nothing to offer) and logs a change.
-    private func noteCompactionSweep(startedAt: Date, compacted: Int, newWork: Int) {
+    private func noteCompactionSweep(
+        startedAt: Date, compacted: Int,
+        work: HydrangeaCompactionSweepPolicy.NewWork = .init()
+    ) {
         if let change = hydrangeaCompactionSweepPolicy.noteSweep(
-            startedAt: startedAt, compacted: compacted, newWork: newWork)
+            startedAt: startedAt, compacted: compacted, work: work)
         {
             Self.compactionSweepLog.notice("\(change.line, privacy: .public)")
         }
@@ -18861,16 +18867,21 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             if batch.isEmpty, pendingRetirements.isEmpty, gate != .deferPass,
                 hydrangeaCompactionTask == nil, !hydrangeaCompactionExclusive
             {
-                noteCompactionSweep(startedAt: sweepWallStart, compacted: 0, newWork: 0)
+                noteCompactionSweep(startedAt: sweepWallStart, compacted: 0)
             }
             return
         }
-        // Sessions this launch has not judged before are new work for the backoff; a retry of a
-        // cooled-down skip or a deferred chat is not, and nor is a pass of nothing but those.
-        let firstLooks = batch.filter {
+        // A session this launch has not judged before is new work for the backoff only when its
+        // verdict is new information (`firstLooksNew`); a ledger hit, noOwnedHead or refusal on a
+        // first look is not, nor is a retry of a cooled-down skip, a deferred chat, or a candidate
+        // past the per-pass cap (`untouched`). A pending retirement counts once.
+        let firstLookIDs = Set(batch.filter {
             $0.kind == .compact && !hydrangeaCompactionJudgedOnce.contains($0.sessionID)
-        }.count
+        }.map(\.sessionID))
         let deletions = batch.filter { $0.kind == .deleted }.count
+        let pendingIDs = Set(pendingRetirements.map(\.sessionID))
+        let newRetirements = pendingIDs.subtracting(hydrangeaCompactionSeenRetirements).count
+        hydrangeaCompactionSeenRetirements = pendingIDs
         for entry in batch {
             hydrangeaCompactionOfferedSessions.insert(entry.sessionID)
             hydrangeaCompactionJudgedOnce.insert(entry.sessionID)
@@ -18883,6 +18894,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             var untouched: [SessionID] = []
             var deferred: [SessionID] = []
             var skipped: [SessionID] = []
+            var firstLookTally = HydrangeaCompactionSweepTally()
             let sweepStartedAt = ContinuousClock.now
             for entry in batch {
                 if entry.kind == .deleted {
@@ -18900,6 +18912,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                     entry.sessionID.rawValue, project: entry.project, repoPath: entry.repoPath,
                     allowStaging: budget.allowsStaging)
                 budget.note(judgement)
+                // A first look is new work only when its verdict is new information.
+                if firstLookIDs.contains(entry.sessionID) { firstLookTally.add(judgement) }
                 if judgement.deferred {
                     deferred.append(entry.sessionID)
                 } else if judgement.verdict == .skipped {
@@ -18911,6 +18925,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
             if let self {
                 self.hydrangeaCompactionOfferedSessions.subtract(untouched)
+                // Never judged, so still a first look when a later pass reaches them.
+                self.hydrangeaCompactionJudgedOnce.subtract(firstLookIDs.intersection(untouched))
                 self.hydrangeaCompactionDeferredSessions.formUnion(deferred)
                 self.recordCompactionSkips(skipped, at: self.now())
                 // One line a pass, not one per session; those stay at debug in the service.
@@ -18923,12 +18939,16 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                 if let reasons = budget.tally.reasonsLine {
                     Self.compactionSweepLog.notice("\(reasons, privacy: .public)")
                 }
-                // Idle unless it compacted, learned something, retired chats or left candidates
-                // unlooked-at for the next pass.
+                // Idle unless it compacted, judged something new (a new-information verdict or a
+                // chat for the first time this launch), deleted, or met a new pending retirement.
+                // `untouched` (past the per-pass cap) and re-offers of skips are not new work.
                 self.noteCompactionSweep(
                     startedAt: sweepWallStart, compacted: budget.tally.compacted,
-                    newWork: budget.tally.newInformation + untouched.count + firstLooks + deletions
-                        + pendingRetirements.count)
+                    work: .init(
+                        newInfo: budget.tally.newInformation,
+                        firstLooksNew: firstLookTally.newInformation,
+                        deletions: deletions, retirements: newRetirements,
+                        untouched: untouched.count))
                 self.hydrangeaCompactionTask = nil
             }
         }
@@ -31386,26 +31406,73 @@ extension AppStore: SyncHostBridge {
     /// failed.
     nonisolated static func nodeRunnerPresenceSnapshotTimed(
         castStore: (any CastPersisting)?
-    ) async -> (presence: [String: RunnerPresence], sqlMilliseconds: Int?) {
-        guard let castStore else { return ([:], nil) }
+    ) async -> (
+        presence: [String: RunnerPresence], sqlMilliseconds: Int?,
+        enteredAt: ContinuousClock.Instant?, deliveredAt: ContinuousClock.Instant?
+    ) {
+        guard let castStore else { return ([:], nil, nil, nil) }
         var result: [String: RunnerPresence] = [:]
         // One bounded read of the runner-presence channel only (never the table-wide `castTips()`
         // scan the 1034 launch paid ~3 s for), in (origin, seq) order so a later seq wins.
+        // Through the store's reader queue (GRDB `asyncRead`): the read, and the stamps that split
+        // the launch laps' schedule/acquire/read/wait, never queue behind the cooperative pool.
         var casts: [WireCast] = []
         var sqlMilliseconds: Int?
-        if let read = try? await castStore.castStateSnapshotTimed(
+        var enteredAt: ContinuousClock.Instant?
+        var deliveredAt: ContinuousClock.Instant?
+        if let read = try? await castStore.castStateSnapshotOnReaderQueue(
             channel: MeshCastChannel.runnerPresence)
         {
             casts = read.casts
             sqlMilliseconds = read.readMilliseconds
+            enteredAt = read.enteredAt
+            deliveredAt = read.deliveredAt
         }
+        result = nodeRunnerPresence(decoding: casts)
+        return (result, sqlMilliseconds, enteredAt, deliveredAt)
+    }
+
+    /// The cards in a runner-presence snapshot, a later seq winning per host (tombstones dropped).
+    nonisolated static func nodeRunnerPresence(decoding casts: [WireCast]) -> [String: RunnerPresence] {
+        var result: [String: RunnerPresence] = [:]
         for cast in casts where !cast.deleted {
             guard let hostID = cast.key, let presence = RunnerPresence.decode(cast) else {
                 continue
             }
             result[hostID] = presence
         }
-        return (result, sqlMilliseconds)
+        return result
+    }
+
+    /// The launch seed's read, started SYNCHRONOUSLY on the store's reader queue (GRDB `asyncRead`)
+    /// and delivered from it: nothing here awaits, so the read begins at once whatever the
+    /// cooperative pool is doing (the 1037 launch's seed took 17.5 s for a 0 ms SQL while the
+    /// durability pass held the pool). `deliver` runs once, on the reader's queue, with the read's
+    /// own stamps; a missing store or a failed read delivers an empty snapshot without
+    /// `enteredAt`/`sqlMilliseconds`.
+    nonisolated static func nodeRunnerPresenceSnapshotOnReaderQueue(
+        castStore: (any CastPersisting)?,
+        deliver: @escaping @Sendable (HydrangeaRunnerPresenceSeedRead) -> Void
+    ) {
+        guard let castStore else {
+            deliver(HydrangeaRunnerPresenceSeedRead(
+                presence: [:], sqlMilliseconds: nil, enteredAt: nil,
+                deliveredAt: ContinuousClock.now))
+            return
+        }
+        castStore.castStateSnapshotOnReaderQueue(channel: MeshCastChannel.runnerPresence) { result in
+            switch result {
+            case let .success(read):
+                deliver(HydrangeaRunnerPresenceSeedRead(
+                    presence: AppStore.nodeRunnerPresence(decoding: read.casts),
+                    sqlMilliseconds: read.readMilliseconds,
+                    enteredAt: read.enteredAt, deliveredAt: read.deliveredAt))
+            case .failure:
+                deliver(HydrangeaRunnerPresenceSeedRead(
+                    presence: [:], sqlMilliseconds: nil, enteredAt: nil,
+                    deliveredAt: ContinuousClock.now))
+            }
+        }
     }
 
     // MARK: Live composer streaming (the "composer.typing" state channel)

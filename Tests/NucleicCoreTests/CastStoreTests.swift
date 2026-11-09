@@ -178,4 +178,32 @@ struct CastStoreTests {
         #expect(viaAppStore.sqlMilliseconds != nil)
         #expect(await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: nil).sqlMilliseconds == nil)
     }
+
+    /// The reader-queue read (GRDB `asyncRead`, delivered from the reader's own queue) returns
+    /// exactly the plain read's rows, with the read body's entry stamped no later than the
+    /// delivery, and it is the path the app-side seed takes (its stamps are non-nil).
+    @Test func readerQueueChannelSnapshotMatchesThePlainRead() async throws {
+        let store = try makeStore()
+        _ = try await store.ingestCasts(
+            [streamCast(1, origin: origin, channel: "wanted"),
+             streamCast(2, origin: origin, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "other")])
+        let plain = try await store.castStateSnapshot(channel: "wanted")
+        let requested = ContinuousClock.now
+        let queued = try await store.castStateSnapshotOnReaderQueue(channel: "wanted")
+        #expect(queued.casts == plain)
+        #expect(queued.casts.count == 3)
+        #expect(queued.readMilliseconds >= 0)
+        #expect(queued.enteredAt >= requested)
+        #expect(queued.deliveredAt >= queued.enteredAt)
+        #expect(try await store.castStateSnapshotOnReaderQueue(channel: "absent").casts.isEmpty)
+
+        let viaAppStore = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: store)
+        #expect(viaAppStore.sqlMilliseconds != nil)
+        #expect(viaAppStore.enteredAt != nil)
+        #expect(viaAppStore.deliveredAt != nil)
+        let noStore = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: nil)
+        #expect(noStore.enteredAt == nil && noStore.deliveredAt == nil)
+    }
 }

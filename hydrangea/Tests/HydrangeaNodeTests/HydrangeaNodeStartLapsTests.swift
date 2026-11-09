@@ -569,7 +569,7 @@ struct HydrangeaNodeStartLapsTests {
         }
     }
 
-    @Test("In source the seed read is a detached task spawned before the first await, timed through the port's timed read, and the client start never waits for it")
+    @Test("In source the seed read is kicked synchronously on the port's reader queue before the first await, its delivery callback only yields to a one-shot stream, the node hop is a detached task awaiting that stream, and the client start never waits for it or applies it inline")
     func clientLifecycleSourceOrder() throws {
         let source = try String(
             contentsOf: Self.nodeSourceRoot.appendingPathComponent(
@@ -583,15 +583,25 @@ struct HydrangeaNodeStartLapsTests {
 
         let firstAwait = try #require(body.range(
             of: "await server.transports.startRendezvousPublisher"))
-        let read = try #require(body.range(
+        // The kick: a synchronous call on the port, before the node-hop task and before any await.
+        let kick = try #require(body.range(of: "castPort.runnerPresenceSnapshotOnReaderQueue {"))
+        let yield = try #require(body.range(of: "seedDelivery.yield(read)"))
+        let hopTask = try #require(body.range(
             of: "presenceSeedTask = Task.detached(priority: .userInitiated)"))
-        let timedRead = try #require(body.range(of: "castPort.runnerPresenceSnapshotTimed()"))
+        let awaitsStream = try #require(body.range(of: "await reads.next()"))
         let apply = try #require(body.range(of: "self.applyPresenceSeed(read.presence"))
         let runtimeStart = try #require(body.range(of: "presenceStream = try await runtime.start()"))
         let commit = try #require(body.range(of: "migrationHook.nodeClientDidCommit("))
-        #expect(read.lowerBound < firstAwait.lowerBound)
-        #expect(timedRead.lowerBound > read.lowerBound && timedRead.lowerBound < firstAwait.lowerBound)
-        #expect(apply.lowerBound < firstAwait.lowerBound)
+        #expect(kick.lowerBound < firstAwait.lowerBound)
+        #expect(yield.lowerBound > kick.lowerBound && yield.lowerBound < hopTask.lowerBound)
+        #expect(hopTask.lowerBound < firstAwait.lowerBound)
+        #expect(awaitsStream.lowerBound > hopTask.lowerBound && awaitsStream.lowerBound < firstAwait.lowerBound)
+        #expect(apply.lowerBound > awaitsStream.lowerBound && apply.lowerBound < firstAwait.lowerBound)
+        // The read itself is never awaited from the start's own context, nor started from a task.
+        #expect(!body.contains("castPort.runnerPresenceSnapshotTimed()"))
+        #expect(!body.contains("await castPort"))
+        // Between the kick and the hop task nothing awaits (the kick returns at once).
+        #expect(!body[kick.lowerBound..<hopTask.lowerBound].contains("await "))
         #expect(runtimeStart.lowerBound < commit.lowerBound)
         // Nothing in the start awaits the seed or applies it inline.
         #expect(!body.contains("presenceSeedTask?.value"))
@@ -723,7 +733,9 @@ struct HydrangeaNodeStartLapsTests {
         #expect(afterFallback.laps.count == 1)
         #expect(afterFallback.laps.first?.contains(" presenceSeed=pending ") == true)
         #expect(afterFallback.late.count == 1)
-        #expect(afterFallback.late.first?.hasPrefix("presence seed landed: read=4 ms wait=6 ms hop=") == true)
+        // A recorder fed no schedule/acquire stamps (a port that cannot tell) prints them n/a.
+        #expect(afterFallback.late.first?.hasPrefix(
+            "presence seed landed: schedule=n/a acquire=n/a read=4 ms wait=6 ms hop=") == true)
         #expect(afterFallback.late.first?.contains(" after=") == true)
 
         // In time: the held laps line carries the hop and there is no late line.
@@ -777,5 +789,120 @@ struct HydrangeaNodeStartLapsTests {
         #expect(await port.published().last?.activeSessionCount == 7)
         await runtime.serverCommitGate.release()
         await node.stop()
+    }
+
+    // MARK: - Schedule / acquire / read / wait / hop (1037: SQL 0 ms, wait 17.5 s)
+
+    @Test("A read parked inside the store shows a near-zero client.presenceSeedSchedule (the synchronous kick) and a small client.presenceSeedAcquire while client.presenceSeedWait carries the park, in keys order")
+    func scheduleStaysNearZeroWhileTheStoreIsParked() async throws {
+        let port = NodeTestCastMigrationPort(seededPresence: ["peer-b": Self.presence("peer-b")])
+        await port.reportSQLMilliseconds(7)
+        let gate = await port.holdSnapshot()
+        let runtime = NodeTestRuntime(castMigrationPort: port)
+        let node = runtime.makeNode(enabled: [.lan])
+        let log = StartLapsLog()
+        await node.setServerRecoveryPolicy(Self.policy(log))
+        await node.startDetachingServerCommitFollowUp()
+        try? await Task.sleep(for: .milliseconds(600))
+        await gate.release()
+        let printed = await pollUntil { !log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).isEmpty }
+        let line = try #require(log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).first)
+
+        func figure(_ key: String) throws -> Int {
+            let range = try #require(line.range(of: " \(key)="), "\(key) missing in: \(line)")
+            let digits = line[range.upperBound...].prefix(while: \.isNumber)
+            return try #require(Int(digits), "\(key) has no figure in: \(line)")
+        }
+        #expect(printed)
+        // The spawn to the kick returning (synchronous), and the kick to the read starting (this
+        // port's default stamps the detached task body): neither is the park.
+        #expect(try figure("client.presenceSeedSchedule") < 300)
+        #expect(try figure("client.presenceSeedAcquire") < 300)
+        #expect(try figure("client.presenceSeedWait") >= 500)
+        #expect(try figure("client.presenceSeedRead") == 7)
+        let names = ["client.presenceSeed", "client.presenceSeedSchedule",
+                     "client.presenceSeedAcquire", "client.presenceSeedRead",
+                     "client.presenceSeedWait", "client.presenceSeedHop"]
+        let positions = names.compactMap { line.range(of: " \($0)=")?.lowerBound }
+        #expect(positions.count == names.count, "\(line)")
+        #expect(positions == positions.sorted(), "\(line)")
+        await node.stop()
+    }
+
+    @Test("The port protocol's default reader-queue read returns at once, delivers exactly once with the timed read's presence and ordered stamps, and keeps a port-reported SQL time")
+    func defaultReaderQueueReadFallsBackToTheDetachedTimedRead() async throws {
+        let port = NodeTestCastMigrationPort(seededPresence: ["peer-b": Self.presence("peer-b")])
+        await port.reportSQLMilliseconds(9)
+        let gate = await port.holdSnapshot()
+        let deliveries = NodeTestCounterSignal()
+        let box = StartLapsLog()
+        let beforeKick = ContinuousClock.now
+        // The call itself is synchronous: it returns while the read is still parked.
+        port.runnerPresenceSnapshotOnReaderQueue { read in
+            box.append("\(read.presence.keys.sorted()) sql=\(read.sqlMilliseconds ?? -1)"
+                + " stamped=\(read.enteredAt != nil && read.deliveredAt != nil)"
+                + " ordered=\(read.enteredAt.map { $0 >= beforeKick } ?? false)"
+                + " ends=\(read.enteredAt.flatMap { entered in read.deliveredAt.map { entered <= $0 } } ?? false)")
+            Task { await deliveries.record() }
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(box.all.isEmpty)
+        await gate.release()
+        await deliveries.waitUntilCount()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(await deliveries.value() == 1)
+        #expect(box.all == ["[\"peer-b\"] sql=9 stamped=true ordered=true ends=true"])
+    }
+
+    @Test("The recorder places Schedule and Acquire between client.presenceSeed and Read whatever order they land in, and the late line names schedule, acquire, read, wait, hop and after with wait still the total")
+    func recorderSplitsTheWaitIntoScheduleAndAcquire() {
+        let recorder = HydrangeaNodeStartLaps()
+        let printed = NSLock()
+        nonisolated(unsafe) var lateLines: [String] = []
+        let sink: @Sendable (String) -> Void = { text in
+            printed.lock()
+            defer { printed.unlock() }
+            if text.hasPrefix(HydrangeaNodeStartLaps.lateLinePrefix) { lateLines.append(text) }
+        }
+        recorder.lap("client.handlers")
+        recorder.expectPresenceSeed()
+        // The read lands before the seed lap and the later laps: its entries move to the anchor.
+        let deliveredEarlier = ContinuousClock.now - .milliseconds(5)
+        recorder.presenceSeedReturned(
+            readMilliseconds: 3, waitMilliseconds: 40,
+            scheduleMilliseconds: 11, acquireMilliseconds: 22, returnedAt: deliveredEarlier)
+        recorder.lap("client.presenceSeed")
+        recorder.lap("client.observer")
+        let line = recorder.line()
+        let names = ["client.handlers", "client.presenceSeed", "client.presenceSeedSchedule",
+                     "client.presenceSeedAcquire", "client.presenceSeedRead",
+                     "client.presenceSeedWait", "client.observer"]
+        let positions = names.compactMap { line.range(of: " \($0)=")?.lowerBound }
+        #expect(positions.count == names.count, "\(line)")
+        #expect(positions == positions.sorted(), "\(line)")
+        #expect(line.contains(" client.presenceSeedSchedule=11 ms "))
+        #expect(line.contains(" client.presenceSeedAcquire=22 ms "))
+
+        // The late line (the fallback printed first): schedule+acquire are parts of wait.
+        let late = HydrangeaNodeStartLaps()
+        late.expectPresenceSeed()
+        late.lap("client.presenceSeed")
+        _ = late.emitWhenSeedLands(sink)
+        late.emitFallback()
+        late.presenceSeedReturned(
+            readMilliseconds: 3, waitMilliseconds: 40,
+            scheduleMilliseconds: 11, acquireMilliseconds: 22, returnedAt: deliveredEarlier)
+        late.presenceSeedEnteredNode()
+        late.presenceSeedLanded()
+        printed.lock()
+        defer { printed.unlock() }
+        #expect(lateLines.count == 1)
+        let text = lateLines.first ?? ""
+        #expect(text.hasPrefix(
+            "presence seed landed: schedule=11 ms acquire=22 ms read=3 ms wait=40 ms hop="))
+        #expect(text.contains(" after="))
+        // The hop runs from the store's delivery stamp (5 ms in the past), not from "now".
+        let hop = text.range(of: " hop=").map { text[$0.upperBound...].prefix(while: \.isNumber) }
+        #expect((hop.flatMap { Int($0) } ?? -1) >= 5, "\(text)")
     }
 }

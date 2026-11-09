@@ -279,7 +279,7 @@ public enum SubscriptionUsageFetcher {
                     let label = (model["display_name"] as? String)
                         ?? (model["id"] as? String)
                     guard let label = label?.lowercased() else { continue }
-                    // Collapse versioned labels ("Fable 5.1", "Claude Fable 5.1") into one
+                    // Collapse versioned labels ("Fable 5.2", "Claude Fable 5.2") into one
                     // family so duplicate migration-era entries can be ranked together.
                     let family = ["fable", "opus", "sonnet"].first(where: label.contains)
                         ?? label

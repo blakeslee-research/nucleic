@@ -161,7 +161,7 @@ extension HydrangeaNode {
         startingClientGenerationID = generationID
         let diagnosticsLog = self.diagnosticsLog
         let nodeClock = serverDependencies.clock
-        // The durable runner-presence read starts now, DETACHED from the node actor, and nothing
+        // The durable runner-presence read starts now, OFF the node actor and the pool, and nothing
         // in this start waits for it: the 1035 launch's read took 16.3 s while it queued behind
         // the node actor and the cooperative pool, and `runtime.start()` (the dial) sat behind
         // it. It lands through `applyPresenceSeed`, a newer-wins merge (`seedRunnerPresence`), and
@@ -174,18 +174,45 @@ extension HydrangeaNode {
         presenceSeedGenerationID = generationID
         let laps = nodeStartLaps
         laps?.expectPresenceSeed()
+        // The read is KICKED here, synchronously and before any await, on the store's own reader
+        // queue (the port's `runnerPresenceSnapshotOnReaderQueue`, GRDB `asyncRead`): it begins
+        // whatever the cooperative pool is doing. The 1037 launch's detached task never started
+        // for 17.5 s while the durability pass held the pool (SQL 0 ms). The store's `deliver`
+        // callback, on that queue, only yields the result into a one-shot stream; the task below
+        // awaits the stream, so the pool's one step is the hop after the data exists.
+        let (seedReads, seedDelivery) = AsyncStream.makeStream(
+            of: HydrangeaRunnerPresenceSeedRead.self)
         let spawned = ContinuousClock().now
+        castPort.runnerPresenceSnapshotOnReaderQueue { read in
+            seedDelivery.yield(read)
+            seedDelivery.finish()
+        }
+        let kicked = ContinuousClock().now
         presenceSeedTask = Task.detached(priority: .userInitiated) { [weak self] in
-            // `client.presenceSeedRead` is the SQL inside the store's read closure;
-            // `client.presenceSeedWait` is the rest of the time from the spawn to the read's
-            // return (queueing for the cooperative pool and the store's executor). Both are
-            // taken, and the landing instant stamped, before the hop onto the node, so the node
-            // actor's own queue is in neither; `applyPresenceSeed` measures it as
+            // The read's time is split by stamps taken on the store's reader queue:
+            // `client.presenceSeedSchedule` is the spawn to the kick returning (the synchronous
+            // dispatch: near 0 whatever the load, by construction), `client.presenceSeedAcquire`
+            // the kick returning to the store's read closure starting (the dispatch and the
+            // reader acquisition), `client.presenceSeedRead` the SQL inside it, and
+            // `client.presenceSeedWait` the total beyond the SQL (the spawn to the read's
+            // delivery, minus the SQL). The landing instant is the store's delivery stamp, so
+            // `applyPresenceSeed` measures the cooperative hop and the node actor's own queue as
             // `client.presenceSeedHop`.
-            let read = await castPort.runnerPresenceSnapshotTimed()
-            let elapsed = HydrangeaNodeStartLaps.milliseconds(from: spawned, to: ContinuousClock().now)
+            var reads = seedReads.makeAsyncIterator()
+            let read = await reads.next()
+                ?? HydrangeaRunnerPresenceSeedRead(presence: [:], sqlMilliseconds: nil)
+            let delivered = read.deliveredAt ?? ContinuousClock().now
+            func milliseconds(_ from: ContinuousClock.Instant, _ to: ContinuousClock.Instant) -> Int {
+                max(0, HydrangeaNodeStartLaps.milliseconds(from: from, to: to))
+            }
+            let elapsed = milliseconds(spawned, delivered)
             let sql = min(read.sqlMilliseconds ?? elapsed, elapsed)
-            laps?.presenceSeedReturned(readMilliseconds: sql, waitMilliseconds: elapsed - sql)
+            laps?.presenceSeedReturned(
+                readMilliseconds: sql,
+                waitMilliseconds: elapsed - sql,
+                scheduleMilliseconds: milliseconds(spawned, kicked),
+                acquireMilliseconds: read.enteredAt.map { milliseconds(kicked, $0) },
+                returnedAt: delivered)
             if let self {
                 await self.applyPresenceSeed(read.presence, generationID: generationID, laps: laps)
             } else {

@@ -268,4 +268,54 @@ struct HydrangeaGCScheduleTests {
         #expect(HydrangeaGCProjectSchedule.Change(intervalSeconds: 86_400, reason: .lowYield)
             .line(project: project) == "gc schedule: project=39E59D6F interval=1440 min reason=low-yield")
     }
+
+    // MARK: - skippedUnchanged is neutral (1038)
+
+    @Test("An unchanged skip is neither a low-yield pass nor a reset: the interval does not move")
+    func unchangedSkipsLeaveTheScheduleAlone() {
+        let state = Fixture(project)
+        // Two low-yield passes: one short of a backoff.
+        #expect(state.feed(observation(freed: 0), passes: 2).isEmpty)
+
+        // Any number of unchanged skips neither completes the streak...
+        #expect(state.feed(observation(.skippedUnchanged, manifests: nil, peak: nil), passes: 10).isEmpty)
+        #expect(state.interval == Self.hour)
+        #expect(state.value.scheduleByProject[project]?.lowYieldScore == 2)
+        #expect(state.value.lowYieldBackoffs == 0)
+
+        // ...nor clears it: the next real low-yield pass is the third and backs off.
+        #expect(state.feed(observation(freed: 0)).map(\.reason) == [.lowYield])
+        #expect(state.interval == 2 * Self.hour)
+
+        // Backed off, skips leave the widened interval where it is and log nothing.
+        #expect(state.feed(observation(.skippedUnchanged, manifests: nil, peak: nil), passes: 5).isEmpty)
+        #expect(state.interval == 2 * Self.hour)
+        #expect(state.value.freedResets == 0 && state.value.growthResets == 0)
+    }
+
+    @Test("Unchanged skips are counted in gcUnchangedSkips and nowhere else")
+    func unchangedSkipsAreCounted() {
+        let state = Fixture(project)
+        #expect(state.value.gcUnchangedSkips == 0)
+        state.feed(observation(.skippedUnchanged, manifests: nil, peak: nil), passes: 4)
+        #expect(state.value.gcUnchangedSkips == 4)
+        // A project that only ever skipped has no schedule record to widen or reset.
+        #expect(state.value.scheduleByProject[project] == nil)
+        #expect(state.value.heavyLowYieldPasses == 0 && state.value.keyMissingBackoffs == 0)
+
+        // Real passes do not count as skips.
+        state.feed(observation(freed: 0))
+        #expect(state.value.gcUnchangedSkips == 4)
+    }
+
+    @Test("An unchanged skip does not stand in for a missing-key return or a growth reset")
+    func unchangedSkipsDoNotSpendTheKeyOrGrowthEvidence() {
+        let state = Fixture(project)
+        #expect(state.feed(observation(.skippedKeyMissing, manifests: nil)).map(\.reason) == [.keyMissing])
+        #expect(state.feed(observation(.skippedUnchanged, manifests: nil, peak: nil)).isEmpty)
+        #expect(state.interval == 6 * Self.hour)
+        // The key is still owed its return notice by the first pass that actually runs.
+        #expect(state.feed(observation(freed: 0)).map(\.reason) == [.resetKey])
+        #expect(state.interval == Self.hour)
+    }
 }

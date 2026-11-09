@@ -3487,6 +3487,8 @@ actor HydrangeaNodeLanes {
             standbyCandidateSessions = Set(candidates.map(\.sessionID))
             standbyCandidateOwners = Dictionary(
                 candidates.map { ($0.sessionID, $0.ownerDeviceID) }, uniquingKeysWith: { a, _ in a })
+            standbyCandidateGenerations = Dictionary(
+                candidates.map { ($0.sessionID, $0.ownerGeneration) }, uniquingKeysWith: { a, _ in a })
             for (candidate, group) in await planSessionLanes(candidates, local: local, pin: pin) {
                 guard let projectUUID = candidate.projectUUID else { continue }
                 let repo = projects.first { $0.namespaces.contains(projectUUID) }?.rootPath
@@ -3526,6 +3528,7 @@ actor HydrangeaNodeLanes {
         await collectEarlierLanes(desired)
         // Canary 1036: a hold for a reset in flight lasts only while the lane stays unwanted.
         unwantedHeldSince = unwantedHeldSince.filter { desired[$0.key] == nil && followed[$0.key] != nil }
+        unwantedCompleteHeld = unwantedCompleteHeld.filter { unwantedHeldSince[$0] != nil }
         mirrorEndedSinceAttach = mirrorEndedSinceAttach.filter { followed[$0] != nil }
         standbyEndedSinceAttach = standbyEndedSinceAttach.filter { followed[$0] != nil }
         for (subject, follow) in followed {
@@ -3583,15 +3586,29 @@ actor HydrangeaNodeLanes {
             // stopping then threw the reset's tree and state away (`discard`), and the re-election
             // started over at `reset:first-attach` (octopus, every 12 min 02 s).
             if wanted == nil {
-                if follow.role == .mirror || follow.role == .standby, resetInFlight(subject, follow),
+                let inFlight = resetInFlight(subject, follow)
+                if follow.role == .mirror || follow.role == .standby, inFlight,
                     keepsUnwantedMidReset(subject, now: now)
                 {
                     continue
                 }
+                // Canary 1037: a standby whose replica is complete is held the same way (the
+                // election set atlas aside 66 s after its reset was acked and named nobody for a
+                // pass; the stop threw 59 MB away and the re-election reset it all again). A
+                // staged lane is set down instead, which keeps its tree as it is.
+                if follow.role == .standby, !inFlight, follow.staging == nil,
+                    follow.replica.cursor != nil,
+                    keepsUnwantedMidReset(subject, now: now, complete: true)
+                {
+                    continue
+                }
                 let held = unwantedHeldSince[subject].map {
-                    " (kept \(Int(now.timeIntervalSince($0))) s for its reset in flight)"
+                    unwantedCompleteHeld.contains(subject)
+                        ? " (kept \(Int(now.timeIntervalSince($0))) s)"
+                        : " (kept \(Int(now.timeIntervalSince($0))) s for its reset in flight)"
                 } ?? ""
                 unwantedHeldSince[subject] = nil
+                unwantedCompleteHeld.remove(subject)
                 logLaneLine(
                     "lanes: stop \(Self.describe(subject)) unwanted: \(unwantedReason(subject, follow))"
                         + held)
@@ -3754,29 +3771,57 @@ actor HydrangeaNodeLanes {
     /// follows (a session that moved owner is not held). Logs `lanes: keep <lane> for its reset in
     /// flight, though unwanted: <reason>` once a hold; kept, it sends no stop and keeps its tree,
     /// state and attach, so a re-election carries on where the reset is.
-    private func keepsUnwantedMidReset(_ subject: LaneSubject, now: Date) -> Bool {
+    ///
+    /// Canary 1037, `complete`: a standby whose replica is complete (a cursor, no reset in flight)
+    /// is held on the same terms and the same clock (one held mid-reset that completes carries
+    /// its hold on), logging `lanes: keep <lane> for its complete replica, though unwanted:
+    /// <reason>` once; a re-election then resumes it by cursor instead of resetting it again.
+    /// Mirrors keep their own rules.
+    private func keepsUnwantedMidReset(
+        _ subject: LaneSubject, now: Date, complete: Bool = false
+    ) -> Bool {
         guard case .session(let id) = subject,
             standbyCandidateSessions?.contains(id) == true, let follow = followed[subject]
         else { return false }
         if follow.role == .mirror {
-            guard mirrorSwitch == true else { return false }
+            guard !complete, mirrorSwitch == true else { return false }
         } else if follow.role == .standby {
             // Left out by this host's own bound (`maxSessionLanesPerPeer`): set down at once, as
             // before 1036b; the hold is for the owner's election naming nobody for a pass.
-            guard standbyCandidateOwners[id] == follow.owner, !boundLeftOutSessions.contains(id)
+            // 1038: nor a session that now rides another session's lane (its worktree's
+            // summaries name it a sharer): its own lane goes on both sides, as before the hold.
+            guard standbyCandidateOwners[id] == follow.owner, !boundLeftOutSessions.contains(id),
+                sharedLanes[id] == nil
             else { return false }
         } else {
             return false
         }
         if let since = unwantedHeldSince[subject] {
-            return now.timeIntervalSince(since) <= Self.unwantedResetHoldLimit
+            guard now.timeIntervalSince(since) <= Self.unwantedResetHoldLimit else { return false }
+            if complete, unwantedCompleteHeld.insert(subject).inserted {
+                logLaneLine(
+                    "lanes: keep \(Self.describe(subject)) for its complete replica, though "
+                        + "unwanted: " + unwantedReason(subject, follow))
+            }
+            return true
         }
         unwantedHeldSince[subject] = now
-        logLaneLine(
-            "lanes: keep \(Self.describe(subject)) for its reset in flight, though unwanted: "
-                + unwantedReason(subject, follow))
+        if complete {
+            unwantedCompleteHeld.insert(subject)
+            logLaneLine(
+                "lanes: keep \(Self.describe(subject)) for its complete replica, though unwanted: "
+                    + unwantedReason(subject, follow))
+        } else {
+            logLaneLine(
+                "lanes: keep \(Self.describe(subject)) for its reset in flight, though unwanted: "
+                    + unwantedReason(subject, follow))
+        }
         return true
     }
+
+    /// Canary 1037: the standbys held unwanted for their complete replica (`keepsUnwantedMidReset`
+    /// with `complete`), so the hold's stop line reads `(kept N s)`.
+    private var unwantedCompleteHeld: Set<LaneSubject> = []
 
     /// Why a followed lane is no longer wanted here, as far as this host can tell.
     private func unwantedReason(_ subject: LaneSubject, _ follow: Followed) -> String {
@@ -4126,6 +4171,14 @@ actor HydrangeaNodeLanes {
         let ready: (LaneAcceptedCheckpoint) -> Bool = { accepted in
             guard streaming, let wanted = accepted.transcriptSeq else { return true }
             return heldNow >= wanted
+        }
+        // The registry drops the events this apply's own writes cause (a reset can rewrite
+        // hundreds of roots); a source that is not the shared registry has nothing to tell.
+        if let registry = source as? HydrangeaTreeWatchRegistry {
+            let treeRoot = follow.replica.treeRoot.path
+            follow.replica.announcesWrites = { paths in
+                registry.expectSelfWrites(root: treeRoot, paths: paths, for: 120)
+            }
         }
         let listedOnlyBefore = follow.replica.seededListingOnly
         var receipt = follow.replica.receive(frame, sealer: sealer, ready: ready)
@@ -4699,8 +4752,16 @@ actor HydrangeaNodeLanes {
         for (subject, follow) in followed where follow.role != .lease && follow.role != .mirror {
             if case .session(let id) = subject { held.insert(id) }
         }
-        for (id, shared) in sharedLanes where sharedLaneFollow(shared) != nil { held.insert(id) }
-        return HydrangeaLaneCoverageState(covered: laneCoverage, held: held)
+        // Canary 1037: and which of them ride another session's lane, so the registry publishes
+        // every lane owner first under the card's bound.
+        var sharing = Set<SessionID>()
+        for (id, shared) in sharedLanes where sharedLaneFollow(shared) != nil {
+            held.insert(id)
+            if followed[.session(sessionID: id)].map({ $0.role == .lease }) ?? true {
+                sharing.insert(id)
+            }
+        }
+        return HydrangeaLaneCoverageState(covered: laneCoverage, held: held, shared: sharing)
     }
 
     /// When a frame of each served standby's reset last left its lane, by peer (the owner's half of
@@ -4754,12 +4815,40 @@ actor HydrangeaNodeLanes {
                     }
                     resetProgressSent[key] = (outbox.generation, outbox.sentBytes)
                 }
+                // Canary 1037: a reset in flight has no ack yet; one that finished (begun, no
+                // longer in flight, nothing left in the outbox) is acked from the first sample
+                // that finds it so, once per reset begun.
+                if inFlight {
+                    resetAckSeen[key] = nil
+                } else if follower.resetsBegun > 0, (outboxes[key]?.pending ?? 0) == 0,
+                    resetAckSeen[key]?.resets != follower.resetsBegun
+                {
+                    resetAckSeen[key] = (follower.resetsBegun, now)
+                }
                 if let seen = resetProgressSeen[key] { result[id, default: [:]][peer] = seen }
             }
         }
         for key in resetProgressSeen.keys where !live.contains(key) { resetProgressSeen[key] = nil }
         for key in resetProgressSent.keys where !live.contains(key) { resetProgressSent[key] = nil }
         for key in resetBytesSeenAt.keys where !live.contains(key) { resetBytesSeenAt[key] = nil }
+        for key in resetAckSeen.keys where !live.contains(key) { resetAckSeen[key] = nil }
+        return result
+    }
+
+    /// Canary 1037: per served standby, the resets begun for it when its last one was seen acked,
+    /// and when (sampled by `servedResetProgress`).
+    private var resetAckSeen: [OutboxKey: (resets: Int, at: Date)] = [:]
+
+    /// Owner, Canary 1037: when each served standby's reset was last seen acked, per session lane
+    /// and peer, as `servedResetProgress` last sampled it (read right after it by every election
+    /// pass): the elector then waits `HydrangeaStandbyElector.coverageSettleSeconds` for the
+    /// coverage the standby publishes once it applied the reset.
+    func servedResetAcks() -> [SessionID: [String: Date]] {
+        var result: [SessionID: [String: Date]] = [:]
+        for (key, ack) in resetAckSeen {
+            guard case .session(let id) = key.subject else { continue }
+            result[id, default: [:]][key.peer] = ack.at
+        }
         return result
     }
 
@@ -4809,10 +4898,79 @@ actor HydrangeaNodeLanes {
     }
 
     private func publishReadiness() async {
+        noteCoverageDiagnostics(now: environment.clock.now())
         let current = laneCoverage
         guard current != lastReady else { return }
         lastReady = current
         await environment.readinessChanged()
+    }
+
+    /// Canary 1037: each session the ledger offered on the last pass, and its owner generation
+    /// then (what the standby registry matches a lane's coverage against).
+    private var standbyCandidateGenerations: [SessionID: UInt64] = [:]
+    /// Canary 1037: the coverage line last logged per standby lane, and when a "not covering"
+    /// line last went out for it.
+    private var coverageNoted: [SessionID: String] = [:]
+    private var coverageMissLoggedAt: [SessionID: Date] = [:]
+    /// The least time between two "not covering" lines of one session.
+    static let coverageMissLogInterval: TimeInterval = 60
+
+    /// Canary 1037: whether this host's own standby lane of a session counts as coverage, as the
+    /// standby registry will judge it (`laneCoverage`, then the ledger's owner and generation),
+    /// and if not, why. Nil for a lane that is no standby (a lease, a mirror, a root).
+    func coverageDiagnosis(_ id: SessionID) -> String? {
+        let subject = LaneSubject.session(sessionID: id)
+        guard let follow = followed[subject], follow.role == .standby else { return nil }
+        if follow.replica.cursor == nil && !follow.frozen {
+            return "not covering session \(id.rawValue): cursor nil"
+                + (follow.replica.isResetting ? " (reset in flight)" : " (first reset not applied)")
+        }
+        guard let generation = follow.ownerGeneration else {
+            return "not covering session \(id.rawValue): owner generation unknown"
+        }
+        guard standbyCandidateSessions?.contains(id) != false else {
+            return "not covering session \(id.rawValue): the session left the ledger"
+        }
+        if let owner = standbyCandidateOwners[id], owner != follow.owner {
+            return "not covering session \(id.rawValue): owner \(follow.owner) != \(owner)"
+        }
+        if let expected = standbyCandidateGenerations[id], expected != generation {
+            return "not covering session \(id.rawValue): owner generation \(generation) != \(expected)"
+        }
+        if let since = unwantedHeldSince[subject] {
+            return "not covering session \(id.rawValue): no longer named its standby here "
+                + "(held \(Int(environment.clock.now().timeIntervalSince(since))) s)"
+        }
+        return "covering session \(id.rawValue) gen=\(generation)"
+    }
+
+    /// Canary 1037: logs `standby: covering session <id> gen=<n>` when a standby lane comes to
+    /// count as coverage, and `standby: not covering session <id>: <why>` when it does not, each
+    /// once per change, the second at most once per `coverageMissLogInterval` per session.
+    private func noteCoverageDiagnostics(now: Date) {
+        var live = Set<SessionID>()
+        for (subject, follow) in followed where follow.role == .standby {
+            guard case .session(let id) = subject, let diagnosis = coverageDiagnosis(id) else {
+                continue
+            }
+            live.insert(id)
+            // The held time moves every pass: the line changes with its reason, not its count.
+            let reason = diagnosis.hasPrefix("not covering")
+                ? diagnosis.components(separatedBy: " (held ").first ?? diagnosis : diagnosis
+            guard coverageNoted[id] != reason else { continue }
+            if reason.hasPrefix("not covering") {
+                if let last = coverageMissLoggedAt[id],
+                    now.timeIntervalSince(last) < Self.coverageMissLogInterval
+                {
+                    continue
+                }
+                coverageMissLoggedAt[id] = now
+            }
+            coverageNoted[id] = reason
+            logLaneLine("standby: " + diagnosis)
+        }
+        coverageNoted = coverageNoted.filter { live.contains($0.key) }
+        coverageMissLoggedAt = coverageMissLoggedAt.filter { live.contains($0.key) }
     }
 
     private func discard(_ subject: LaneSubject) async {
@@ -5220,16 +5378,23 @@ actor HydrangeaNodeLanes {
         _ lanes: [PlannedLane], leftOut: [String: [PlannedLane]], cap: Int
     ) async {
         var lines: [String] = []
+        // One line per lane, keyed by the lane owner's session; the value is the full membership
+        // (not the printed line, which names only three) so an unchanged set logs nothing.
         var shares: [SessionID: String] = [:]
         for lane in lanes.sorted(by: { $0.candidate.sessionID.rawValue < $1.candidate.sessionID.rawValue }) {
             guard let group = lane.group else { continue }
-            for member in lane.sessions.dropFirst() {
-                let line = "lanes: session \(member.sessionID.rawValue) shares "
-                    + "\(lane.candidate.sessionID.rawValue)'s lane for "
-                    + HydrangeaSessionLaneGroups.basename(group.key.worktreePath)
-                shares[member.sessionID] = line
-                if loggedShares[member.sessionID] != line { lines.append(line) }
-            }
+            let sharing = lane.sessions.dropFirst().map(\.sessionID.rawValue).sorted()
+            guard !sharing.isEmpty else { continue }
+            let owner = lane.candidate.sessionID
+            let worktree = HydrangeaSessionLaneGroups.basename(group.key.worktreePath)
+            let signature = worktree + "|" + sharing.joined(separator: ",")
+            shares[owner] = signature
+            guard loggedShares[owner] != signature else { continue }
+            var named = Array(sharing.prefix(3))
+            if sharing.count > named.count { named.append("+\(sharing.count - named.count) more") }
+            lines.append(
+                "lanes: \(sharing.count) sessions share \(owner.rawValue)'s lane for \(worktree) ("
+                    + named.joined(separator: ", ") + ")")
         }
         loggedShares = shares
         var peers: [String: String] = [:]
