@@ -2100,6 +2100,28 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
 `nucleicd` in favour of `hydrangead` as a runner. Track V's V4 depends on Track T's `headless` kind and
 `credentials.receive` grant for headless delivery.
 
+**Placement (2026-11-09).** The waves are interleaved with existing items, not run after them (owner,
+2026-11-09). Each rides with the item it shares work or a prerequisite with:
+- T0 (3): now, beside the B9 W4 two-Mac drill and the 1036 soak; small and independent. Its first Darwin
+  launchd run is D2's launchd item, counted once (0.5).
+- T1 (5): with D1's open items, beside moving the runner control plane to the v1 verbs.
+- T2 (7): after T1 and before D2's runner image switch, so the runner boxes get `node.kind = cloud` when D2
+  rebuilds them, before any T2 build reaches them.
+- T3 (6): after T2, landing before D2 closes because Stage 2 reuses T1-T3; its S1, S2 and S3 guest rules
+  follow those items' app waves.
+- T4 (4): with the Track S S2 and S3 follow-ups, since `meshValues` and `meshProjectSettings` serve S2's
+  values map and S3's project settings.
+- T5 (6): with D2, because its delegate split is T7's prerequisite.
+- T6 (5): with S1's `mcp-secret-bundle` kind (Macs only, so the guest recipient filter excludes it) and
+  Open question 8, which sets its rotation default; its vault part follows Track V's V2.
+- T7 (10): is D2's runner switch, counted once (2.5 of D2's baseline 5).
+- T8 (3): any time after T1, beside T2 and T3.
+- T9 (3): with D2's acceptance (M4); drills A to D share its Linux two-node setup and Darwin `make test`.
+- Stage 2 (T10-T15, 44): starts after D2 and T1-T3 and overlaps the conversion. T10-T14 run in the
+  conversion's owner-step tail with `nucleic.hydrangea.nodeHost` left at `inProcess`, so the M1 and M2
+  drills still measure the in-process node; T15's canary soak with `daemon` on both Macs follows the
+  conversion, because the node host flip is judged against the converted build.
+
 **Acceptance.** The drills of the design doc §8. Stage 1: drill A (two processes on one Mac), B
 (third-party device), C (old-build floor), D (two products on one daemon), run in T9. Stage 2: drill E
 (the app as a client, including `kill -9` of the daemon mid-turn and the flip back to in-process) and
@@ -2156,12 +2178,37 @@ builds a minimal relay of computer-use actions for drill D1 (3 eng-days, counted
 C5 carries computer-use frames first. V5, V5b, V7 and the drills need the macOS VM and Darwin
 `make test`.
 
+**Placement (2026-11-09).** The waves are interleaved with existing items, not run after them (owner,
+2026-11-09). Each rides with the item it shares work or a prerequisite with:
+- V0 (2): now, beside the B9 W4 two-Mac drill and the 1036 soak; a measurement spike on the current bases.
+- V1 (5): with the Track S S5 follow-up, since `EnumerableSecretStore` is the presence-only Keychain query
+  and retires S5's 60 s presence cache.
+- V2 (6): after V1 and T2, with S1's sealed `mcp-secret-bundle` kind, reusing S2's held-entry machinery.
+- V3 (6): with A3 (approvals and session control in the SDK), which carries the per-use approval path the
+  broker uses.
+- V4 (3): with D2, after T2's `headless` kind and grants; its control verbs and corpus additions join T1's
+  control tags.
+- V5 (6): with C5's remaining VM lease items (the guest-agent feed and kernel facets), which also change
+  `HydrangeaVMAgent`, so there is one agent protocol bump and one clone re-cut.
+- V5b (4): with the UAMDM base build under provisioning recipe 21 (a C1 owner step), so one base-build
+  round produces both bases; it needs V0's profile results.
+- V6 (3): right after V5, whose executor contract and conformance suite it reuses. No tracker item touches
+  the Linux desktop guest agent; C1's Linux microVM rungs boot headless hydrangeaOS guests.
+- V7 (8): with the next app-surface slice (the rest of B9 W3 and S3's held-entry UI), which shares the
+  Mesh Viewer, Settings and held-arrival surfaces.
+- V8 (6): with D2's acceptance and C5's VM lease acceptance (M4, M5), since drill D1 is a Linux
+  `hydrangead` driving a macOS VM on the Mac; the relay (3) stays counted unless C5 carries computer-use
+  frames first.
+- Optional, outside the core: vault E2 with Open question 8 (host-side refresh under
+  `CredentialRefreshLease`), vault E3 with the S5 follow-up (the same Managed Git credential code as V1),
+  vault E4 with C3's A5 DNS wiring (its tracing default); vault E1 and V9 after V8.
+
 **Acceptance.** The drills of the design doc §5, run in V8: D1 headless fill, D2 plain-field misfill,
 D3 show password, D4 wrong origin, D5 revocation and audit, D6 widening held, D7 Tier C.
 
 ---
 
-## Hardening and incidents (2026-10-21 to 2026-11-08)
+## Hardening and incidents (2026-10-21 to 2026-11-09)
 
 Fixes that cut across the tracks, driven by canary soaks and two incident write-ups
 ([INCIDENT_2026-10-23_CANARY_JETSAM.md](../../docs/INCIDENT_2026-10-23_CANARY_JETSAM.md),
@@ -3102,19 +3149,266 @@ Follow-ups (carry forward):
 - Agent image rebuild for the inode cap.
 - `TraceVMEndpointSecurityWiringTests` load flake.
 
+**2026-11-09 Canary 1036 launch soak, 1037 slices (`d2f5c36ac`, `727766e79`, `dc5298c3a`, `fb890eda9`, `9831192db`,
+`621ceb06e`).** What 1036 showed in its launch phase (both Macs on 1036, captured about five minutes after launch,
+2026-11-08 17:04 local; a steady-state host capture at 3 h 57 m, with atlas unreachable then because the host's ssh
+agent refused to sign), then what the two 1037 waves did about it (the first three commits answer the launch findings,
+the last three the steady-state findings). The commits are on `nucleic/tidy-coral-lynx-jkxd`; dev gets them through
+the owner's squash flow:
+
+- Node start: pass on the laps. `nodeStart` 2,591 ms on the host (1035: 18,557) and 1,538 ms on atlas;
+  `client.presenceSeed` 0 ms on both (1035: 15,700); mesh started 9,532 ms host / 3,202 ms atlas; durability started
+  8,534 / 2,305 ms. Fail on two lines: the host printed `presenceSeed=pending` at the 5 s fallback (the seed had not
+  landed about 7 s after spawn; atlas read 0 ms, wait 1 ms), and `startSyncServer phases: presence=2079 ms` was the 2 s
+  publish bound expiring inside `startSyncServer` (fixed by 1037 B).
+- Compaction sweep: pass for CPU, with zero compaction frames in the host sample (1035: about 1.2 cores). Host lines
+  were `judged=16 compacted=0 declined=1 skipped=15`, then `declined=0 skipped=16`, then `declined=16 skipped=0` (16
+  declines with no estimate and no real pass, consistent with ledger or size-floor hits); atlas `judged=6 declined=5
+  skipped=1`. `estimated=` is still 0 (needs at least 8 samples across launches). Bookkeeping gap: plain skipped
+  judgements were never re-offered until relaunch (31 of 48 host candidates) and the tally had no timing (1037 A).
+- GC window and `gc pass`: not yet at T+5 min. The atlas 1035 baseline the window must fix: 59 `gc pass:
+  project=39E59D6F outcome=skippedBusy busy=activityLease leaseHolder=HydrangeaSyncCoordinator.swift:876` from 02:16 to
+  16:50, none completed, `leaseAgeMs` up to 11,469,242.
+- Lanes: atlas re-attached every followed lane twice with `last=stall` between 17:06:57 and 17:07:48 while the host's
+  connection was paused (`queuedBytes=28045486 connBacklogBytes=5670254 outboxesParked=2`) behind two 11.2 MB settled
+  one-shot session lanes (owner serves once, at most 2 at once). The re-attaches came back as `attach=resume`, cursor
+  kept. Session CAAF084B took a stale-cursor reset that atlas applied and then stopped as `stop-sent:unwanted` (11 MB
+  wasted). 1035 baseline: about 14.8 stall re-attaches per hour per lane on atlas (1037 D). The 12-minute cycle is not
+  yet judged at T+5 min (the bursts were catch-up only).
+- Observability gap: the standby grace, lane switch, transfer, tombstone and backups-held lines went through
+  `convergenceDidLog` = `print(line)` and never reached the unified log; `durability storage measured` reached only the
+  in-memory diagnostics ring; the host footprint line was truncated by the unified log after `laneResets`
+  (`strictHeadsMemoMissBy`, `footprintSplit`, `highWater`, `fdBreakdown` lost) (1037 A).
+- Footprint: the log showed host threads 15-21 and fds 173-200, atlas 11-12 threads and 82-85 fds. Host `lsof` showed
+  397 real descriptors (1035: 204), with 213 `transcript.jsonl` open for write across 211 sessions, opened in one batch
+  of 162 after 17:08:12. Cause: the Workers panel hydrated one `SessionController` per worker row through
+  `workerLockEvents`, the only `ensureController(prioritizing: false)` caller (pre-existing since 10-29, exposed by a
+  supervisor lineage of about 160 workers; fixed by 1037 C). Open: the 82 tree-watch ancestor DIR fds are unchanged.
+- Memo misses: pass. `closureMemoMissBy` host `[keyMiss=20,shardsUnverified=36]` (`shardsUnverified` dominant), atlas
+  `[keyMiss=8,shardsUnverified=4]`; `strictHeadsMemoMissBy` host `[key=9,noEntry=15]`, atlas `[key=5,noEntry=13]`;
+  `zoneReleasedBytes` only the first zero logged.
+- Usage walk 39E59D6F: fail on the host at 68,721 ms (1035: 44.2 s) because it started at T+27 s inside the first
+  durability pass (`launchWindowPrefixes` excluded `durability-pass` by the 1033 decision); atlas 26,209 ms (1037 A).
+- CPU: host 148% at T+5 min. `runDurabilityProducerPass` 0.63 core, of which `HydrangeaShardStore.publishOne` 0.53
+  (`commitMetadataTransaction` encode and fsync 531 samples, `openMetadataTransaction` heads and ledger decode 450);
+  main thread CA/SwiftUI 0.45; projection fold 0.18; transcript serving to a peer 0.15; 35 `gitrunner.waitpid` threads
+  (about 7 git spawns/s). Atlas 54% on 14 threads (usage walk 26 s, lane catch-up of about 94 frames of 1.5-2.8 MB,
+  TREEWATCH 22,853 events, a 26 s converge-marker fence wait). `publishOne` is the 1037 E target.
+- Errors: the host logged one `peer disconnected: atlas` at the atlas upgrade. Atlas 1035 logged `Main thread
+  unresponsive for 1.2s` and `recovered after 13.5s hang` at 17:04:32-45 while connected to the 1036 host just before
+  its own upgrade (report `hang-2026-11-09T01-04-32Z.txt` on atlas, not yet pulled). No relaunches. Pre-existing on
+  atlas: `LOCKTRACE fence refused layer=chain-not-held project=3E0B091D` x29 per hour since 06:26.
+
+What the 4 h steady state showed (host only; host `octopus`, Canary 1036, pid 87752, capture at 3 h 57 m, atlas
+unreachable because the host's ssh agent refused to sign for the atlas key):
+
+- Healthy: footprint flat at about 1.75 GB (RSS 0.95-3.6 GB with compression), fds plateaued at 388-438 (222
+  transcript writers; the 1037 C fix is not in this build), threads 15-27, no relaunch. CPU 0.21 core at the capture
+  (main thread 0.16 core in CA display and SwiftUI; producer pass and `publishOne` 0 against 0.63 core at launch).
+  Closure memo 93% hit rate (misses per hour: `shardsUnverified` about 325, `keyMiss` about 82, `epochBumped` 11). One
+  `activity_lease` exhausted at 17:26:45 (CAAF084B, `modelStreamOpen`) and resumed 48 s later. No usage walks after
+  launch.
+- Fail, the 12-minute cycle persisted: large `laneFrame` bursts to atlas every 12 min 02 s from launch (17:07:27 to
+  20:57:24, drifting about 2 s per cycle), 31-41 frames over 1 MiB each, the first always 1,522,321 bytes. Session
+  CAAF084B>291d146d re-attached each cycle as `attach=reset:first-attach` (sometimes a second `reset:stale-cursor`) and
+  ended about 2 min later with `end=stop-by-follower`; its `ended=` count rose one per cycle (3 to 20). Estimated 50-100
+  MB resent per cycle over awdl0. Mechanism, from code (1037 F): the owner's elector set atlas aside at
+  `coverageGraceSeconds` 120 s and re-elected it `setAsideSeconds` 600 s later (720 s plus 2 s pass quantisation). The
+  1036 G extension never fired because `servedResetProgress()` counted a reset as in flight only while `isResetting`
+  (`pendingReset != nil`), which `LanePublisher` clears as soon as the last listing part is produced inside the attach,
+  so the chunk fill carrying the bulk counted as silence. The follower saw `wanted == nil`, sent `stop-sent:unwanted`,
+  and discard deleted its state and tree, hence first-attach again. The 1037 D hold covered mirrors only.
+- Fail, main-thread hangs: 16 `Main thread recovered after 1.2-3.6s hang` lines at 20:01:10-20:04:48 and 4 more at
+  20:26-20:28, with TREEWATCH events 130,134 to 269,596 (busy 0.77 to 9.29 s, maxCall 2982.7 ms) and 272,197 to
+  353,830 over the same windows. Cause: a Linux build worker wrote scratch output into `hydrangea/.build` inside this
+  watched worktree (`LANELIST ... could not open directory 'hydrangea/.build/w5/...'` at 19:58). The hang samples
+  (`hang-2026-11-09T04-01-{10,13,20}Z.txt`) show the main thread in CoreAnimation gradient rendering (`ripc_DrawShading`,
+  vImage) and SwiftUI `NSHostingView.layout` (`OrchestraHalo` `TimelineView`), with three cooperative threads saturated
+  in `HydrangeaNodeLanes.flushDue` to `LaneCapturer.list` enumerate and the `hydrangea.gitrunner.spawn` queue in
+  `posix_spawn`. `noteChanges` put every `.build` path into pending, so each served lane re-captured every second, and
+  a 5-6k-path scope exceeded `maxPathspecChunks` (8) and fell back to a full unscoped `git ls-files`.
+- GC costly: 49 `gc pass` lines, one round per hour. 39E59D6F at 17:15:02 `skippedBusy busy=activityLease
+  leaseHolder=HydrangeaSnapshotter.swift:219 leaseAgeMs=541`, but only after decoding 284,800 manifests
+  (`elapsedMs=164354`, `peakFootprintDeltaBytes=1,093,911,008`); later passes 96 s / 407 MB / freed 105 KB, 103 s / 604
+  MB / 467 KB, 102 s / 897 MB / 103 KB, 37 s / 800 MB / 0. 5AE5DAAD 16-55 s, 250-390 MB, 22-85 KB. Total 681 s of GC in
+  4 h. E4EF3E1D and F73E7191 always `skippedKeyMissing`. No `gc window:` on the host (expected on atlas).
+- Compaction churn: 163 sweeps (36-50 per hour), every one `compacted=0 freedBytes=0`. `judged=16 declined=14-16`
+  until 19:17, then every sweep `judged=16 skipped=16` from 19:19 (the ledger stopped growing at 19:19:39). Ledger
+  analysis of 1,383 judgements: 1,291 `belowMinimum` (chains 60 B to 4.28 MB, none near the 8 MiB floor), 76 estimated
+  and 15 real passes on 0.63-1.5 GB chains that each netted at most 0 bytes (for example `freed=2707809
+  added=2707811`) because the base history shards are shared across sessions; the 1,045 skipped were candidates with no
+  owned history head once the judgeable pool ran out. Verdict: nothing is compactable, the estimator is right, and the
+  sweep had to stop churning (1037 H/I).
+- Noise: `LOCKTRACE reconcile still-held session=CAAF084B` 2,023 lines (every 7 s); `managed-git: peer=...` 353 lines
+  (once a minute, `lastSeal` changing each seal).
+- Follow-ups seen: durability-pass footprint spikes to 3.2-3.6 GB at 18:21 and 19:01 (pass durations not logged);
+  lanes and convergence timers doing `AppStore` work on the main thread (`serveTick` to `sessionWorktree` and
+  `hydrangeaSessionLanes`, `refreshStandby` to `standbySessions`, 31 samples) and
+  `SessionController.locateNativeTranscript` stat calls each tick (40 samples).
+
+What landed (six commits, two waves):
+
+- `d2f5c36ac` hydrangea storage (1037 A/E). Publication paths take the snapshot from the strict-heads memo when both
+  fingerprints match and the memo holds the ledger; the writer-lane link check still runs, and GC, retirement, eviction
+  and reconcile keep strict reads. `heads.json` is encoded incrementally from cached per-entry bytes, byte-identical.
+  Counters `headsCommits`, `headsCoalesced`, `memoSnapshots`, `headsEntriesEncoded`, `headsEntriesReused`; the
+  footprint summary ends with `headsCommits=N headsCoalesced=M snapshotMemoHits=K`. Three tests moved from the
+  always-fresh-read contract to 0 decodes. Launch window: `durability-pass` holds `isLaunchWindowQuiet` only for the
+  first 300 s after the registry is created (clock injected), the usage quiet cap goes 120 to 300 s, and each scheduled
+  pass logs `usage walk: deferred <n> s for <tasks>` once. `durability storage measured in <n> ms (stale cleared)` is
+  also logged (category gc). Cross-session commit coalescing is deliberately not built: the announce follows each
+  advance, and deferring would need non-durable reads and holding the activity lease against GC.
+- `727766e79` hydrangea lanes (1037 D). The owner defers a new first or stale-cursor reset while the peer's connection
+  backlog exceeds `resetBacklogThreshold` 2 MiB (tree-only resets exempt) and resumes held resets one at a time per
+  peer (30 s bound). Settled one-shots wait for the launch window and go one at a time while the owner delivers bulk;
+  a mirror mid-reset when its group settles becomes the group's one-shot. A follower takes no stall strike while a
+  sibling lane from the same owner delivered bulk, and `ownerBulkAt` is re-stamped after a bulk apply. An unwanted
+  mirror with a reset in flight is kept up to 300 s while in the ledger, and every unwanted stop logs its reason.
+  Lines: `lanes: deferred reset for <peer16>: connection backlog <n> B`, `lanes: resumed reset for <peer16> after
+  backlog hold`, `lanes: deferred one-shot for <owner16>: launch window busy`, `lanes: deferred one-shot for
+  <owner16>: owner delivering bulk, one at a time`, `lanes: stop <lane> unwanted: <reason>`, `lanes: keep <lane> for
+  its reset in flight, though unwanted: <reason>`. Two bugs found by the Linux pass: an owner `end` landing during
+  `attach()`'s await was overwritten by `attached = sent` (`mirrorEndedSinceAttach`), and the connection's control
+  admission charged a lane frame's own outbox reservation twice, so a slow follower was closed as a slow consumer with
+  `backlog 0 bytes` (`OutboundByteBudget` hand-off).
+- `dc5298c3a` node and app (1037 B/C/A). The presence seed read and wait are recorded before the node-actor hop, and
+  the hop is `client.presenceSeedHop`; a late line `presence seed landed: read= wait= hop= after=`; `startSyncServer`
+  publishes with `publishPresenceNow(waitingForSeed: false)`; the cast store logs `presence seed read slow: sql=
+  rows=` past 1 s. `workerLockEvents` never hydrates (a live controller, or a one-shot off-main `TranscriptReader`
+  read); `ensureController` has a hydration budget of 4 background per minute with `controllers: hydrated <n> for
+  <reason>` and `controllers: refused background hydration for <reason>: 4 a minute already hydrated`.
+  `convergenceDidLog` now goes to `Logger(com.nucleic, convergence)` at notice. Footprint line: `laneResets` last,
+  capped at 4 plus `+N more`, and a second line `process footprint lanes:` past 900 chars. Compaction sweep: skipped
+  re-offered after 30 min, `elapsedMs=` in the tally, and `compaction sweep: deferred (<tasks>)` while the launch
+  window is busy or a usage walk runs.
+- `fb890eda9` hydrangea lanes (1037 F/G). `servedResetProgress` counts a reset in flight while `isResetting` or
+  `resetOpSeq` is set, and counts outbox `sentBytes` growth as progress; `servedResetFacts` feeds the notices. The
+  unwanted mid-reset hold now covers standby lanes (300 s, the ledger must name the owner), skipping lanes the owner
+  already ended (`standbyEndedSinceAttach`) and lanes the per-peer bound left out. Lines: `standby: reset to <dev> for
+  session <id> seen going out, last frame N s ago, N s into its grace`, the set-aside line carries `lane reset:` facts,
+  and `lanes: stop <lane> unwanted: <reason> (kept N s for its reset in flight)`. `LaneCapturer` skips `.git`,
+  `.build`, `node_modules`, `.swiftpm` and `DerivedData` and filters them from the scope; `noteChanges` drops them;
+  `HydrangeaTreeWatchRegistry` drops such events before buffering and uses a 0.25 s flush window during a storm, with
+  `treewatch: storm <n> events in <s> s, coalesced to <m> roots` (`stormThreshold` 2000, `stormQuiet` 2 s).
+  `HydrangeaLaneMirrorTests.aParkedMirrorNeverDefersTheStandbysNativeFile` now settles before reading (a pre-existing
+  race at HEAD).
+- `9831192db` hydrangea storage (1037 H/I). The GC warm loop re-checks the lease (`gcWarmLeaseGrace` 2 s) and aborts
+  with `skippedBusy abortedBusy=true abortedAt=warm` (`entry` or `postWarm` on other skips), keeping the decoded
+  manifests for the retry. `HydrangeaGCProjectSchedule`: three low-yield passes (under 1 MiB freed; a peak over 512 MiB
+  counts double) double the interval from 1 h to a 24 h cap; `reset:freed` (1 MiB or more) or `reset:growth` (over 10%
+  manifests) returns it to hourly; `skippedKeyMissing` goes to 6 h with one notice (`reset:key`). Line `gc schedule:
+  project=<8> interval=<n> min reason=<...>`; `HydrangeaGCProjectReport` gains optional `manifestCount` and
+  `peakFootprintDeltaBytes`. `HydrangeaCompactionSweepPolicy` doubles the sweep interval from 1 to 60 min while nothing
+  compacts and nothing new is learned, and resets on a compaction, new verdicts or a newly archived chat;
+  `HydrangeaCompactionSweepReason` rides on every verdict, with `compaction sweep reasons: <reason>=<count> ...` per
+  pass. It probes every 32nd statistical decline once a bucket has 16 zero-net samples. Lines `compaction sweep:
+  backoff <n> min (nothing compacted in <k> sweeps)` and `compaction sweep: backoff reset to 1 min (<why>)`;
+  HYDRANGEA_SHARDING.md section 6 updated.
+- `621ceb06e` app (1037 I/J). Sweep policy wiring in `sweepCompactableSessionHistories`; `LOCKTRACE reconcile
+  still-held` logs the first verdict and then at most once per 300 s per session, with `LOCKTRACE reconcile released
+  session=<id> after <n> s`; the managed-git line is deduplicated on its state key without `lastSeal`.
+
+Verification:
+
+- Linux, in a scratch container with TMPDIR on a 24 GB ext4 loop image: touched suites 568/568, Protocol 703/703,
+  Convergence 222/222, Mesh 432/432, Core 999/1001 (two `GitRunnerTimeoutTests` wall-clock bounds, pass alone). Node:
+  the slow-follower soak passes 3/3 in full runs; 14-20 remaining per-run issues all pass alone and are wall-clock
+  bounds or scheduling races under a 5-core, 3 GiB container (drill wall-clock, `NodeLanesL1` poll, lease P4/P9/P11,
+  `LeaseByteStream`, staged-lane attach, refresh-after-max-age, `NodeServer` interactive open). check-convergence
+  553/0; purity 180/8; protocol-abi 545/545.
+- Finding: the scratch container's root disk (0.8 GB free) is below the mirror's 10 GiB floor and fails about 70
+  mirror tests; TMPDIR on the ext4 loop image fixes it.
+- Darwin (octopus, serial): root package 4565 tests green apart from the known
+  `TraceVMEndpointSecurityWiringTests` load flake (passes alone, the second run in a row); hydrangea package 4949 tests
+  / 531 suites green.
+- Second wave, Linux (container, TMPDIR on a 24 GB ext4 loop image): touched Core 261/261, Convergence 41/41, Node
+  232/232 across 15 suites; full Core 1015 (1 `GitRunnerTimeoutTests` wall-clock), Convergence 233, Node 1232 (14
+  issues, all pass alone 3/3 and also fail at a clean HEAD in a full-module run: GitRunner, PeerDiscovery and drill
+  wall-clock bounds, lease P4/P9/P11, NodeMirror interactive open, `NodeLanesStaging`, `ServeTickWorktreeCache`,
+  `NodeLanesL1` poll deadlines), Mesh 432 (1 PeerDiscovery bound), Mirror 31, Protocol 703; check-convergence 553/0;
+  purity 180/8; protocol-abi 545/545. Linux found and fixed one real bug in the new standby hold (it kept lanes the
+  owner had ended or the per-peer bound had left out).
+- Second wave, Darwin (octopus, serial): root 4565 green apart from the `TraceVMEndpointSecurityWiringTests` load flake
+  (third run in a row, passes alone); hydrangea 4993 tests / 536 suites green.
+- Not yet verified live: none of the second wave has run on a Mac; the watch list below is the check.
+
+What to watch in the 1037 soak (both waves; both Macs on 1037):
+
+- `startSyncServer phases: presence=` in the tens of ms, and no `presenceSeed=pending`; if the seed is slow, a
+  `presence seed landed:` line whose read, wait and hop say which.
+- `lanes: deferred reset` and `resumed reset` lines during launch catch-up, with atlas reattach counts near zero per
+  hour (1035: about 14.8 per lane per hour), and no `stop-sent:unwanted` after an applied reset.
+- `usage walk: deferred` at launch and the walk itself under 40 s.
+- `compaction sweep:` with `elapsedMs` and skipped judgements re-offered after 30 min.
+- `headsCommits= headsCoalesced= snapshotMemoHits=` on the footprint line, with `snapshotMemoHits` close to
+  `headsCommits`, and `publishOne` well under 0.5 core in a T+5 min sample.
+- `lsof` `transcript.jsonl` near 34 even with a large Workers panel open.
+- The convergence lines now in the unified log (`standby:`, `lane switch:`, `lane transfer:`, `lane tombstone:`), and
+  the footprint line no longer truncated.
+- `gc window:` lines on atlas, and the atlas hang report `hang-2026-11-09T01-04-32Z.txt` still to pull.
+
+Second wave, added for the steady-state findings:
+
+- Owner: `standby: reset to <atlas> for session CAAF084B seen going out` within seconds of the attach and `standby:
+  grace extended ... reset in flight` near 120 s, and no `standby: set aside <atlas>` (or one carrying `lane reset:`
+  facts). CAAF084B `ended=` flat, one first-attach and then resumes, no 12 min 02 s cadence, no repeating 1,522,321
+  byte frame.
+- Atlas: no `lanes: stop session CAAF084B... unwanted` (a `lanes: keep ... for its reset in flight` instead if a pass
+  names nobody); watch `stop-sent:switching` if atlas has mirrors on.
+- `compaction sweep reasons:` naming the former skips (expect `noOwnedHead` or `notAdmitted`), then `backoff
+  2/4/8/16/32/60 min` and about 8 sweep lines in 4 h instead of 163.
+- `gc pass ... abortedAt=warm` stays cheap when a lease opens mid-pass; `gc schedule: ... interval=120 min
+  reason=low-yield` for 39E59D6F and 5AE5DAAD, one `interval=360 min reason=key-missing` each for E4EF3E1D and
+  F73E7191; GC time in 4 h well under 681 s.
+- `LOCKTRACE reconcile still-held` about 12 per hour per held session, with a `released` line; managed-git silent at
+  steady state.
+- `treewatch: storm` at most once per build in a watched worktree, with no `Main thread recovered` lines.
+
+Follow-ups (carry forward):
+
+- Tree-watch ancestor DIR fds (82).
+- 2-3 NSThreads per git child, and about 7 git spawns/s during the producer pass.
+- Main-thread CA/SwiftUI at 0.45 core at launch.
+- Purpose ML preload.
+- `routineDeclineLog` and `stagedSession` dead code.
+- Orphaned standby kept slots.
+- S3 gate restore; S4 repo config.
+- The redial ladder is still unobserved.
+- `shared-state: preference` needs an owner preference change.
+- The two-Mac drill (owner-run).
+- A `lane busy` hint would need a `LaneFrame` wire field (design option recorded, not built).
+- `TraceVMEndpointSecurityWiringTests` load flake.
+- Atlas `LOCKTRACE` chain-not-held x29/h for 3E0B091D.
+- `OrchestraHalo` `TimelineView` gradient rendering cost on the main thread in an active window (check the 1034
+  `AmbientMotionGate`).
+- The occasional `reset:stale-cursor sent=2` on CAAF084B (the live chat ring could not replay the cursor).
+- Durability-pass footprint spikes (3.2-3.6 GB at 18:21 and 19:01) and unlogged pass durations.
+- Lanes and convergence timers doing `AppStore` work on the main thread (`serveTick` to `sessionWorktree` and
+  `hydrangeaSessionLanes`, `refreshStandby` to `standbySessions`), and `SessionController.locateNativeTranscript` stat
+  calls each tick.
+- A shard-set fingerprint in the compaction ledger, so one decline stands for every session sharing identical shards.
+- GC decode cost itself is unchanged: the schedule is the mitigation, it is in memory and resets to hourly on relaunch.
+- The Linux full-module load failures list (see Verification).
+- The atlas ssh agent (1Password) must be unlocked on the host for the next two-Mac capture.
+
 ---
 
 ## Order and milestones
 
 ```
-F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3, A4→A5 ──┬─ B2 ── B6/B7 ── B10
-    ├─ F3, F4, F5     │   B1 ── B3          │   B4 ──┘
-    └─ C2 (in app)    │   B5 ───────────────┘
-                      ├─ C1 → C3 → C4 → C5;  C6 research in parallel
-                      └─ D1 → D2;  D3 when needed (Phase 12 → B8)
+F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3 [+V3], A4→A5 ──┬─ B2 ── B6/B7 ── B10
+    ├─ F3, F4, F5     │   B1 ── B3                │   B4 ──┘
+    └─ C2 (in app)    │   B5 ─────────────────────┘
+                      │   B9 W4 drill, 1036 soak [+T0, V0];  rest of B9 W3 [+V7]
+                      ├─ C1 → C3 → C4 → C5 [+V5 → V6];  recipe 21 base build [+V5b];  C6 research in parallel
+                      └─ D1 open items [+T1 → T2 → T3;  T8 after T1] → D2 [+T5 → T7 (= D2 runner), V4]
+                            → D2 acceptance with C5's VM lease (M4, M5) [+T9, V8];  D3 when needed (Phase 12 → B8)
+                            D2 + T1-T3 → T10 … T14 in the conversion's owner-step tail → T15 after the conversion
                                     E-a with B1, E-b with B8;  E1–E4 last
-T (96):  T0, T1 → T2 → T3 … T9 (Stage 1, 52; T7 shared with D2);  D2 + T1-T3 → T10 … T15 (Stage 2, 44)
-V (49):  D1 + T2 → V0 … V8 with V5b (core);  V9 browser executor (6) and vault companion E1-E4 (17) optional
+S:  S5 presence follow-up [+V1] → S1 mcp-secret-bundle [+V2 after T2, T6];  S2/S3 follow-ups [+T4];  S3 held UI [+V7]
+[+X]: Track T or V wave X rides with that item (T 96 + V 49, 3 counted once with D2; see each track's Placement).
+Optional, not in the total: vault E2 with Open question 8, vault E3 with the S5 follow-up, vault E4 with C3's A5
+DNS wiring;  V9 (6) and vault E1 after V8.
 ```
 
 | Milestone | Proves (video beat) | Status |
@@ -3144,14 +3438,32 @@ has not been re-sampled against the throughput since. B9 and S add no owner-side
 existing list, except the Metal toolchain on octopus (already a critical-path owner step), which B9 W4
 needs for Darwin acceptance.
 
-*Revised 2026-11-08 (Tracks T and V).* Track T (96 eng-days) and Track V's core (49) add 145, so the
-remaining total is 161 + 96 + 49 = **306 eng-days excluding M6** (336 with M6); Track V's optional V9
-browser executor (6) and its companion E1-E4 (17) would add 23 more if taken. At 6 eng-days per day,
-engineering for everything is done about 2026-12-20 (306 / 6 = 51 days from 2026-10-30). Neither track
-gates a milestone M0-M6: if they run before the conversion, it moves by 145 / 6 = 24.2 days, to about
-2026-12-29 (best about 2026-12-21); if they run after it, the conversion stays at about 2026-12-05.
-T7 (10) is shared with D2, which the 2026-10-30 baseline already sizes, so the true addition may be
-up to 10 lower. Not re-sampled against throughput.
+*Revised 2026-11-09 (Tracks T and V interleaved; replaces the 2026-11-08 before-or-after variants).* The
+owner asked on 2026-11-09 that Tracks T and V be inserted where they align with existing work instead of
+waiting for everything else. Each wave now rides with an existing item (the diagram above, and the
+Placement paragraphs of Tracks T and V), so there is one estimate. Track T (96 eng-days) and Track V's core
+(49) add 145, less 3 counted once with D2: T7 (10) closes the dispatch runner gap of D2's runner switch,
+which the baseline holds as half of D2's M (2.5 of 5), and T0's first Darwin launchd run is D2's launchd
+item (0.5). D2 keeps the other 2 for the store migration, the apt publish and `amd64`, the real systemd run
+and the removal of `control.legacyV0`. No other wave overlaps a sized item: V1 also closes Track S S5's
+presence-only follow-up, which the baseline never sized, and V8's computer-use relay (3) stays counted
+because C5's computer-use phase is not scheduled before V8. The remaining total is 161 + 145 - 3 =
+**303 eng-days excluding M6** (333 with M6).
+- Before the conversion: Stage 1 (52) and Track V's core (49) ride items on the way to M4 and M5, adding
+  52 + 49 - 3 = 98 eng-days. Engineering before the conversion is 161 + 98 = 259 eng-days, done about
+  2026-12-12 (259 / 6 = 43.2 days from 2026-10-30), and the conversion moves by 98 / 6 = 16.3 days:
+  **2026-12-05 + 16.3 days = about 2026-12-21** (best 2026-11-27 + 16.3 days = about 2026-12-13).
+- Stage 2 (44) overlaps the conversion's tail: it starts once D2 and T1-T3 are on dev, and T10-T14 (39)
+  run in the nine owner-step days between 2026-12-12 and 2026-12-21 (39 / 6 = 6.5 days), with
+  `nucleic.hydrangea.nodeHost` left at `inProcess` so the conversion's drills run on the in-process node.
+  T15 (5) follows the conversion, since its canary soak with `daemon` on both Macs is judged against the
+  converted build.
+- **Completion (excluding M6): about 2026-12-22** (2026-12-21 + 5 / 6 = 0.8 days) plus T15's one canary
+  soak. Best case: with the owner steps done by about 2026-12-13 there is no tail to fill, and Stage 2
+  follows engineering from 2026-12-12 to about 2026-12-20 (44 / 6 = 7.3 days). Appending both tracks
+  before the conversion would have put it at about 2026-12-29.
+Track V's optional V9 (6) and vault E1-E4 (17) would add 23, or 3.8 days, if taken; M6's 30 follow as
+before. Not re-sampled against throughput.
 
 ## Validation (applies to every item)
 

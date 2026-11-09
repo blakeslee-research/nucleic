@@ -71,15 +71,32 @@ struct HydrangeaShardMetadataMemoSeedingTests {
         let decodesBefore = await decodes(store)
         try await store.advanceHeadWithRetention(
             f.checkpoint(c, retaining: [f.retained(b, successor: c.manifestID)]))
-        // Mutation authority (M5): the transaction's snapshot reads both files, memo or not.
+        // 1037 E moved this invariant: a publication whose files still fingerprint as the seeded
+        // memo's is served from it — no decode of either file (the M5 fresh read remains the
+        // fallback whenever a fingerprint differs, below).
         let counters = await store.metadataCounters
-        #expect(counters.strictHeadsReads - countersBefore.strictHeadsReads == 1)
-        #expect(counters.strictLedgerReads - countersBefore.strictLedgerReads == 1)
-        #expect((await decodes(store)).ledger - decodesBefore.ledger == 1)
+        #expect(counters.strictHeadsReads == countersBefore.strictHeadsReads)
+        #expect(counters.strictLedgerReads == countersBefore.strictLedgerReads)
+        #expect(counters.memoSnapshots - countersBefore.memoSnapshots == 1)
+        #expect(await decodes(store) == decodesBefore)
+        #expect(try f.durable().heads.contains { $0.manifestID == c.manifestID })
         // ...and the commit seeded the memo for the read that follows.
         let afterPublish = await decodes(store)
         _ = try await store.strictWriterHeads(projectUUID: f.project)
         #expect(await decodes(store) == afterPublish)
+
+        // Same bytes, new inode (another process replaced the file): the next publication cannot
+        // vouch for it and takes exactly one fresh strict snapshot.
+        try Data(contentsOf: f.headsURL).write(to: f.headsURL, options: .atomic)
+        let d = try await f.put(
+            store, stream: .worktreeSnapshot, sessionID: nil, owner: "host-A", seq: 4)
+        let beforeFresh = await store.metadataCounters
+        try await store.advanceHeadWithRetention(
+            f.checkpoint(d, retaining: [f.retained(c, successor: d.manifestID)]))
+        let fresh = await store.metadataCounters
+        #expect(fresh.strictHeadsReads - beforeFresh.strictHeadsReads == 1)
+        #expect(fresh.strictLedgerReads - beforeFresh.strictLedgerReads <= 1)
+        #expect(fresh.memoSnapshots == beforeFresh.memoSnapshots)
     }
 
     @Test func epochFloorAndSnapshotterStyleReadsAfterAPublishDecodeNoLedger() async throws {

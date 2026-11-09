@@ -608,4 +608,174 @@ struct HydrangeaNodeStartLapsTests {
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/HydrangeaNode")
     }
+
+    // MARK: - Where a late seed's time went (landing stamped off the node actor)
+
+    @Test("A seed that lands in time adds client.presenceSeedHop to the laps line, right after client.presenceSeedWait, and prints no late line")
+    func lapsLineCarriesTheHopWhenTheSeedLandsInTime() async throws {
+        let port = NodeTestCastMigrationPort(seededPresence: ["peer-b": Self.presence("peer-b")])
+        await port.reportSQLMilliseconds(5)
+        let gate = await port.holdSnapshot()
+        let runtime = NodeTestRuntime(castMigrationPort: port)
+        let node = runtime.makeNode(enabled: [.lan])
+        let log = StartLapsLog()
+        await node.setServerRecoveryPolicy(Self.policy(log))
+        await node.startDetachingServerCommitFollowUp()
+        await gate.release()
+        let printed = await pollUntil { !log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).isEmpty }
+        try? await Task.sleep(for: .milliseconds(50))
+        let lines = log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix)
+
+        #expect(printed)
+        #expect(lines.count == 1)
+        let line = try #require(lines.first)
+        let wait = try #require(line.range(of: " client.presenceSeedWait="), "wait missing in: \(line)")
+        let hop = try #require(line.range(of: " client.presenceSeedHop="), "hop missing in: \(line)")
+        let observer = try #require(line.range(of: " client.observer="), "observer missing in: \(line)")
+        #expect(wait.upperBound <= hop.lowerBound)
+        #expect(hop.upperBound <= observer.lowerBound)
+        let digits = line[hop.upperBound...].prefix(while: \.isNumber)
+        #expect(Int(digits) != nil, "hop has no figure in: \(line)")
+        #expect(!line.contains("presenceSeed=pending"))
+        // Landing in time: the one laps line is the whole report.
+        #expect(log.lines(withPrefix: HydrangeaNodeStartLaps.lateLinePrefix).isEmpty)
+        await node.stop()
+    }
+
+    @Test("A seed that lands after the fallback line prints one late line with read, wait, hop and after, and no second laps line")
+    func lateLandingLineFiresOnceAfterTheFallback() async throws {
+        let fallback = HydrangeaNode.presenceSeedLapsFallback
+        let clock = NodeTestClockProbe()
+        let port = NodeTestCastMigrationPort(seededPresence: ["peer-b": Self.presence("peer-b")])
+        await port.reportSQLMilliseconds(3)
+        let gate = await port.holdSnapshot()
+        let runtime = NodeTestRuntime(
+            timeoutClock: clock, probedSleepDurations: [fallback], castMigrationPort: port)
+        let node = runtime.makeNode(enabled: [.lan])
+        let log = StartLapsLog()
+        await node.setServerRecoveryPolicy(Self.policy(log))
+        await node.startDetachingServerCommitFollowUp()
+        await clock.waitUntilSleeping(duration: fallback)
+        // Wake every probed sleeper until the fallback's own has fired and printed the line.
+        let fallbackPrinted = await pollUntil {
+            if !log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).isEmpty { return true }
+            await clock.releaseAll()
+            return false
+        }
+        let lateBeforeLanding = log.lines(withPrefix: HydrangeaNodeStartLaps.lateLinePrefix)
+        await gate.release()
+        let late = await pollUntil { !log.lines(withPrefix: HydrangeaNodeStartLaps.lateLinePrefix).isEmpty }
+        _ = await pollUntil { await node.presenceSeedTask == nil }
+        try? await Task.sleep(for: .milliseconds(50))
+        let lateLines = log.lines(withPrefix: HydrangeaNodeStartLaps.lateLinePrefix)
+
+        #expect(fallbackPrinted)
+        #expect(lateBeforeLanding.isEmpty)
+        #expect(late)
+        #expect(lateLines.count == 1)
+        let line = try #require(lateLines.first)
+        var searchFrom = line.startIndex
+        for key in ["read", "wait", "hop", "after"] {
+            let range = try #require(
+                line.range(of: " \(key)=", range: searchFrom..<line.endIndex),
+                "\(key) missing or out of order in: \(line)")
+            let digits = line[range.upperBound...].prefix(while: \.isNumber)
+            #expect(Int(digits) != nil, "\(key) has no figure in: \(line)")
+            searchFrom = range.upperBound
+        }
+        #expect(line.hasSuffix(" ms"))
+        #expect(line.contains(" read=3 ms "))
+        // The laps line stayed the one printed at the fallback.
+        #expect(log.lines(withPrefix: HydrangeaNodeStartLaps.linePrefix).count == 1)
+        await node.stop()
+    }
+
+    @Test("The recorder prints the late line once, only after the fallback printed, with the landing stamped before the hop")
+    func recorderLateLineIsOnceAndOnlyAfterTheFallback() {
+        func run(fallbackFirst: Bool) -> (laps: [String], late: [String]) {
+            let recorder = HydrangeaNodeStartLaps()
+            let printed = NSLock()
+            nonisolated(unsafe) var lapsLines: [String] = []
+            nonisolated(unsafe) var lateLines: [String] = []
+            let sink: @Sendable (String) -> Void = { text in
+                printed.lock()
+                defer { printed.unlock() }
+                if text.hasPrefix(HydrangeaNodeStartLaps.lateLinePrefix) {
+                    lateLines.append(text)
+                } else {
+                    lapsLines.append(text)
+                }
+            }
+            recorder.expectPresenceSeed()
+            recorder.lap("client.presenceSeed")
+            _ = recorder.emitWhenSeedLands(sink)
+            if fallbackFirst { recorder.emitFallback() }
+            recorder.presenceSeedReturned(readMilliseconds: 4, waitMilliseconds: 6)
+            recorder.presenceSeedEnteredNode()
+            recorder.presenceSeedLanded()
+            recorder.presenceSeedLanded()
+            printed.lock()
+            defer { printed.unlock() }
+            return (lapsLines, lateLines)
+        }
+
+        let afterFallback = run(fallbackFirst: true)
+        #expect(afterFallback.laps.count == 1)
+        #expect(afterFallback.laps.first?.contains(" presenceSeed=pending ") == true)
+        #expect(afterFallback.late.count == 1)
+        #expect(afterFallback.late.first?.hasPrefix("presence seed landed: read=4 ms wait=6 ms hop=") == true)
+        #expect(afterFallback.late.first?.contains(" after=") == true)
+
+        // In time: the held laps line carries the hop and there is no late line.
+        let inTime = run(fallbackFirst: false)
+        #expect(inTime.late.isEmpty)
+        #expect(inTime.laps.count == 1)
+        #expect(inTime.laps.first?.contains(" client.presenceSeedHop=") == true)
+        #expect(inTime.laps.first?.contains("presenceSeed=pending") == false)
+    }
+
+    @Test("publishPresenceNow(waitingForSeed: false) publishes at once while the seed is parked: no bound sleep, no parked waiter, and the seed's landing republishes once")
+    func publishNotWaitingForTheSeedReturnsWhileItIsParked() async {
+        let port = NodeTestCastMigrationPort(seededPresence: ["peer-b": Self.presence("peer-b")])
+        let gate = await port.holdSnapshot()
+        let delegate = FakeDispatchDelegate(card: Self.presence("self-device"))
+        let runtime = NodeTestRuntime(castMigrationPort: port, dispatchDelegate: delegate)
+        runtime.holdServerCommitFold()
+        let node = runtime.makeNode(enabled: [.lan])
+        runtime.ownerDeviceIDProvider.install("self-device")
+        let start = Task { await node.startDetachingServerCommitFollowUp() }
+        _ = await pollUntil { runtime.snapshot().committedClientGenerationIDs == [1] }
+        _ = await pollUntil { await port.snapshotReadCount() == 1 }
+
+        let done = NodeTestCounterSignal()
+        let publish = Task {
+            await node.publishPresenceNow(waitingForSeed: false)
+            await done.record()
+        }
+        // Well inside the 2 s bound the waiting variant spends on the same parked seed.
+        let returned = await pollUntil(seconds: 1) { await done.value() == 1 }
+        let publishedWhileParked = await port.published()
+        let waiters = await node.presenceSeedWaiters.count
+        let seedStillPending = await node.presenceSeedTask != nil
+        let flagged = await node.presencePublishedBeforeSeed
+        // The card changes before the seed lands so the repeat is observable.
+        await delegate.setCard(Self.presence("self-device", active: 7))
+        await gate.release()
+        let landed = await pollUntil { await node.presenceSeedTask == nil }
+        let republished = await pollUntil { await port.published().count == 2 }
+        await publish.value
+        await start.value
+
+        #expect(returned)
+        #expect(publishedWhileParked.count == 1)
+        #expect(waiters == 0)
+        #expect(seedStillPending)
+        #expect(flagged)
+        #expect(landed)
+        #expect(republished)
+        #expect(await node.presencePublishedBeforeSeed == false)
+        #expect(await port.published().last?.activeSessionCount == 7)
+        await runtime.serverCommitGate.release()
+        await node.stop()
+    }
 }

@@ -66,9 +66,12 @@ struct HydrangeaShardMetadataPublicationTests {
         let counters = await store.metadataCounters
         #expect(counters.ledgerEncodes == countersBefore.ledgerEncodes)
         #expect(counters.headsEncodes == countersBefore.headsEncodes + 1)
-        // One strict snapshot: heads read once, ledger read at most once.
-        #expect(counters.strictHeadsReads == countersBefore.strictHeadsReads + 1)
+        // At most one strict snapshot: heads read at most once, ledger read at most once. 1037 E:
+        // here the checkpoint's commit seeded the memo, so the snapshot is served from it (none).
+        #expect(counters.strictHeadsReads <= countersBefore.strictHeadsReads + 1)
         #expect(counters.strictLedgerReads <= countersBefore.strictLedgerReads + 1)
+        #expect(counters.strictHeadsReads == countersBefore.strictHeadsReads)
+        #expect(counters.strictLedgerReads == countersBefore.strictLedgerReads)
     }
 
     @Test func adoptionWritesTheLedgerWithoutRewritingUnchangedHeads() async throws {
@@ -93,9 +96,14 @@ struct HydrangeaShardMetadataPublicationTests {
         try await store.advanceHeadWithRetention(
             f.checkpoint(b, retaining: [f.retained(a, successor: b.manifestID)]))
         let after = await store.metadataCounters
-        // Before phase 1 a writer-discriminated checkpoint decoded the ledger three times.
-        #expect(after.strictHeadsReads - before.strictHeadsReads == 1)
-        #expect(after.strictLedgerReads - before.strictLedgerReads == 1)
+        // Before phase 1 a writer-discriminated checkpoint decoded the ledger three times. The
+        // bound stays at most once each; 1037 E serves this one from the memo the first
+        // checkpoint's commit seeded, so it reads neither file.
+        #expect(after.strictHeadsReads - before.strictHeadsReads <= 1)
+        #expect(after.strictLedgerReads - before.strictLedgerReads <= 1)
+        #expect(after.strictHeadsReads == before.strictHeadsReads)
+        #expect(after.strictLedgerReads == before.strictLedgerReads)
+        #expect(after.memoSnapshots - before.memoSnapshots == 1)
         #expect(after.transactions - before.transactions == 1)
     }
 

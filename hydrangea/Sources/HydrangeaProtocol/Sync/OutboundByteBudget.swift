@@ -387,18 +387,35 @@ public final class OutboundByteAccount: @unchecked Sendable {
     /// Control admission: whether `n` more bytes fit under the *full* limits. Synchronous, does
     /// not charge, and ignores the queue — control traffic is never parked. A `false` means the
     /// caller drops the send and sheds the connection, which is what keeps the cap strict.
+    ///
+    /// A frame whose bulk reservation the current task is handing off
+    /// (``ByteReservation/handingOff``, on this account) is admitted against the charge without
+    /// that reservation: the reservation is the frame's own bytes, released as soon as the send
+    /// counts them in flight, so they are counted once, not twice. Canary 1036: counted twice, a
+    /// lane frame near the control budget closed a slow consumer with `backlog 0 bytes` the moment
+    /// a held reset's chunk fill resumed.
     public func admitsControl(_ n: Int) -> Bool {
         let n = max(0, n)
+        let handOff = ByteReservation.handingOff
         return budget.lock.withLock {
-            n <= budget.peerLimit - chargedLocked && n <= budget.processLimit - budget.processCharged
+            let credit = handOff.map { $0.account === self ? $0.heldLocked : 0 } ?? 0
+            return n <= budget.peerLimit - (chargedLocked - credit)
+                && n <= budget.processLimit - (budget.processCharged - credit)
         }
     }
 
     /// Bytes handed to a transport and not yet written/acknowledged. Used by
     /// ``OutboundBacklog``; charged unconditionally (the data already exists).
+    ///
+    /// The frame whose reservation the current task is handing off (``ByteReservation/handingOff``,
+    /// on this account) moves out of that reservation in the same step: its bytes are charged
+    /// once, as in flight, never reserved and in flight at once (canary 1036: the soak's slow
+    /// peer peaked past its limit by that overlap).
     public func addInFlight(_ n: Int) {
         guard n > 0 else { return }
+        let handOff = ByteReservation.handingOff
         budget.mutate {
+            if let handOff, handOff.account === self { handOff.moveIntoFlightLocked(upTo: n) }
             inFlight += n
             budget.processInFlight += n
             budget.notePeakLocked(self)
@@ -435,8 +452,25 @@ public final class ByteReservation: @unchecked Sendable {
 
     deinit { release() }
 
+    /// The bulk reservation of the frame the current task is handing to a transport (a lane
+    /// outbox's frame on its way through a connection's sink), or nil. Control admission of that
+    /// frame credits it back (``OutboundByteAccount/admitsControl(_:)``).
+    @TaskLocal public static var handingOff: ByteReservation?
+
     /// Bytes currently held.
     public var bytes: Int { account.budget.lock.withLock { held } }
+
+    /// ``bytes`` for a caller already holding `account.budget.lock`.
+    fileprivate var heldLocked: Int { held }
+
+    /// Gives up to `n` held bytes back to the account as they are charged in flight instead
+    /// (caller holds `account.budget.lock`, and charges the in-flight bytes in the same step).
+    fileprivate func moveIntoFlightLocked(upTo n: Int) {
+        let moved = min(held, max(0, n))
+        guard moved > 0 else { return }
+        account.budget.releaseReservedLocked(account, moved)
+        held -= moved
+    }
 
     /// Shrinks the claim to `actual` once the real size is known. Never grows: an `actual` at or
     /// above the held amount changes nothing (use ``grow(by:)`` when the estimate was low).

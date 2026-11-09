@@ -565,6 +565,11 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     /// it had been open when the pass was turned away.
     var leaseHolder: String?
     var leaseAgeMs: Int?
+    /// The phase a `skippedBusy` pass stopped in: `entry` (turned away before anything was listed
+    /// or decoded), `warm` (a lease or an eviction found between two decode batches; `decoded=`
+    /// says how far it got and what it read stays cached) or `postWarm` (the check where the pass
+    /// stops suspending). Nil for a pass that was not turned away.
+    var abortedAt: String?
     var manifests = 0
     /// Manifests read and verified this pass (the rest the cache vouched for).
     var manifestsDecoded = 0
@@ -591,6 +596,7 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
             + " refs=\(shardRefs) graphBytes=\(graphBytes) bytesFreed=\(bytesFreed)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
             + " elapsedMs=\(Int((elapsedSeconds * 1000).rounded()))"
+            + (abortedAt.map { " abortedAt=\($0)" } ?? "")
     }
 
     func emit() {

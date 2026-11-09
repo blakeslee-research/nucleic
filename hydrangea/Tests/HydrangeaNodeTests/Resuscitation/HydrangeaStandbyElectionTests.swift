@@ -331,3 +331,70 @@ extension HydrangeaStandbyElectionTests {
             == pinned)
     }
 }
+
+/// Canary 1036b (octopus, CAAF084B to atlas, every 12 min 02 s): a standby's reset is a listing
+/// part or two, then tens of MB of chunk frames over a slow link; the owner's lanes report each
+/// frame leaving, and the elector keeps the standby through every grace while they do.
+extension HydrangeaStandbyElectionTests {
+    @Test func aSlowFortyFrameResetOverTheGraceIsNeverSetAsideAndSaysSo() {
+        var elector = HydrangeaStandbyElector()
+        // A frame leaves every 4 s: 40 frames take 160 s, past the 120 s grace. The owner's lanes
+        // sample the outbox each 2 s pass, so progress is the pass that saw the last bytes leave.
+        let frameEvery: TimeInterval = 4
+        let frames = 40
+        let finished = Double(frames) * frameEvery
+        let covered = finished + 10   // the standby applies the reset and publishes coverage
+        let coverage = [HydrangeaStandbyCoverage(
+            sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
+        var progressNotices = 0
+        var pass: TimeInterval = 0
+        while pass <= covered + 240 {
+            var progress: [String: Date] = [:]
+            if pass > 0 {
+                // The newest frame that had left by this pass (kept after the last one).
+                let sent = min(Double(frames), (pass / frameEvery).rounded(.down))
+                progress["atlas"] = epoch + sent * frameEvery
+            }
+            let card = pass >= covered ? Self.card(coverage: coverage) : Self.card()
+            let result = elector.run(
+                sessions: [session], inputs: graceInputs([peer("atlas", card)], progress: progress),
+                now: epoch + pass)
+            #expect(result[session.sessionID] == "atlas", "pass at \(Int(pass)) s")
+            progressNotices += elector.notices.filter { $0.key.hasPrefix("progress|") }.count
+            #expect(!elector.notices.contains { $0.key.hasPrefix("aside|") }, "pass at \(Int(pass)) s")
+            pass += 2
+        }
+        #expect(elector.setAsideCount == 0)
+        #expect(elector.graceExtensions >= 1)
+        // Said once for the assignment: the progress keys match the elected peer.
+        #expect(progressNotices == 1)
+    }
+
+    @Test func aSetAsideOfAPeerWhoseResetWasGoingOutCarriesTheProgressFacts() {
+        var elector = HydrangeaStandbyElector()
+        let peers = [peer("atlas")]
+        _ = elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
+        // Frames left until 30 s in, then stopped (the connection wedged): stale at the grace.
+        let stale = graceInputs(peers, progress: ["atlas": epoch + 30])
+        #expect(elector.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == nil)
+        let aside = elector.notices.first { $0.key.hasPrefix("aside|") }
+        #expect(aside?.line.contains(
+            "reset progress: stale, last frame 90 s ago; extension 0 s of 1800 s granted, "
+                + "120 s since elected") == true)
+        #expect(aside?.line.hasSuffix("held out 0 s") == true)
+        // The caller appends what the owner's lane holds for the peer.
+        #expect(aside?.resetSession == session.sessionID)
+        #expect(aside?.resetPeer == "atlas")
+        // The progress line comes after it, once.
+        #expect(elector.notices.last?.line
+            == "standby: reset to atlas for session chat-1 seen going out, last frame 90 s ago, "
+                + "120 s into its grace")
+        // A peer that never showed a reset names none: the caller adds nothing.
+        var silent = HydrangeaStandbyElector()
+        _ = silent.run(sessions: [session], inputs: graceInputs(peers), now: epoch)
+        _ = silent.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 120)
+        #expect(silent.notices.count == 1)
+        #expect(silent.notices.first?.resetSession == nil)
+        #expect(silent.notices.first?.resetPeer == nil)
+    }
+}

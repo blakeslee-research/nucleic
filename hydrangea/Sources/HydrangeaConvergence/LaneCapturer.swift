@@ -192,6 +192,11 @@ public struct LaneCapturer: Sendable {
         root: String, scope: Set<String>? = nil, git: GitRunner = GitRunner(),
         timeout: TimeInterval = gitListTimeout
     ) async -> LaneListing {
+        // Build and VCS output (`.build`, `node_modules`, ...) is never listed by a scope: a build in
+        // a watched worktree reports thousands of paths a minute there, and each used to become a
+        // pathspec (a git spawn per 64 KiB chunk, then an unscoped `ls-files` once past the cap),
+        // or a stat in the walk. Canary 1036: three captures ran together for minutes.
+        let scope = scope.map(withoutExcludedDirectories)
         var narrowed: [String] = []
         if let scope {
             narrowed = scope.filter { !$0.isEmpty }.sorted()
@@ -400,7 +405,7 @@ public struct LaneCapturer: Sendable {
             next.makeContiguousUTF8()
             // On Darwin, `skipDescendants()` after a regular file ends the rest of that directory's
             // enumeration, so it is only called for a directory.
-            if isGitInternal(next) {
+            if isGitInternal(next) || isExcludedDirectoryName(lastComponent(of: next)) {
                 if enumerator.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
                     enumerator.skipDescendants()
                 }
@@ -426,6 +431,30 @@ public struct LaneCapturer: Sendable {
 
     static func isGitInternal(_ path: String) -> Bool {
         path == ".git" || path.hasPrefix(".git/") || path.contains("/.git/")
+    }
+
+    /// Directory names a listing's scope and the disk walk leave out wherever they sit in a path:
+    /// build output and package caches no lane carries (`.git`, `.build`, `node_modules`,
+    /// `.swiftpm`, `DerivedData`). Git's own unscoped listing stays the authority on what is tracked.
+    static func isExcludedDirectoryName(_ name: Substring) -> Bool {
+        switch name {
+        case ".git", ".build", "node_modules", ".swiftpm", "DerivedData": return true
+        default: return false
+        }
+    }
+
+    private static func lastComponent(of path: String) -> Substring {
+        path.split(separator: "/", omittingEmptySubsequences: true).last ?? Substring(path)
+    }
+
+    /// Whether any component of the relative `path` is one of `excludedDirectoryNames`.
+    public static func isInExcludedDirectory(_ path: String) -> Bool {
+        path.split(separator: "/", omittingEmptySubsequences: true).contains(where: isExcludedDirectoryName)
+    }
+
+    /// `scope` without the paths inside an excluded directory.
+    static func withoutExcludedDirectories(_ scope: Set<String>) -> Set<String> {
+        scope.filter { !isInExcludedDirectory($0) }
     }
 
     // MARK: - Capture

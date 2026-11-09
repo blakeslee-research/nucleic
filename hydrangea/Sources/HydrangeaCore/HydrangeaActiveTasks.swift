@@ -44,7 +44,21 @@ public final class HydrangeaActiveTasks: @unchecked Sendable {
     /// Begin order is the entry order: ids only grow.
     private var entries: [UInt64: String] = [:]
 
-    public init() {}
+    /// When this registry was created: the launch the ``launchPassWindow`` counts from. The
+    /// process-wide ``shared`` registry is created in the first moments of the launch.
+    private let launchedAt: Date
+    private let clock: @Sendable () -> Date
+
+    public init() {
+        self.clock = { Date() }
+        self.launchedAt = Date()
+    }
+
+    /// A registry on an injected `clock`, whose launch is `clock()` now. Tests.
+    public init(clock: @escaping @Sendable () -> Date) {
+        self.clock = clock
+        self.launchedAt = clock()
+    }
 
     /// Registers `name` and returns the token that clears it.
     public func begin(_ name: String) -> Token {
@@ -78,21 +92,53 @@ public final class HydrangeaActiveTasks: @unchecked Sendable {
     /// durability install and the pass's GC, node start, transcript fetches, lane seeds and
     /// captures, and the transcript sidecar rebuilds. A walk's own `usage-walk` is not among them.
     ///
-    /// The periodic `durability-pass` is deliberately **not** among them (canary 1033): it is
-    /// registered for the whole of every producer turn, which on the host came due every ~10 s, so
-    /// gating on it paused the host's nucleic usage walk for most of its 120 s cap and stretched a
-    /// walk that takes ~25 s into 61 s with a 540 MB footprint delta. What is heavy inside a pass
-    /// registers itself under its own name (`durability-gc`, `gc project=`, `transcript-fetch`,
-    /// `lane-seed`, `lane-capture`), and those still pause the walk.
+    /// The periodic `durability-pass` is **not** among them, but it holds the window busy for the
+    /// first ``launchPassWindow`` after launch (see ``isLaunchWindowQuiet``). Canary 1033: a pass
+    /// is registered for the whole of every producer turn, which on the host came due every ~10 s,
+    /// so gating on it for good paused the host's nucleic usage walk for most of its 120 s cap and
+    /// stretched a walk that takes ~25 s into 61 s with a 540 MB footprint delta. 1036, the other
+    /// way: the host's walk started at T+27 s inside the first durability pass (the launch one,
+    /// which reads the same disk) and took 68.7 s. So the pass counts while the launch is young
+    /// and not after. What is heavy inside a pass registers itself under its own name
+    /// (`durability-gc`, `gc project=`, `transcript-fetch`, `lane-seed`, `lane-capture`), and those
+    /// pause the walk at any age.
     public static let launchWindowPrefixes = [
         "durability-install", "node-start", "durability-gc", "gc project=",
         "transcript-fetch", "lane-seed", "lane-git-seed", "lane-capture", "settled-backfill",
         "render-index", "sidebar-index",
     ]
 
-    /// Whether none of the ``launchWindowPrefixes`` tasks is running: the quiet the deferred usage
-    /// re-measure waits for (canary 1032).
-    public var isLaunchWindowQuiet: Bool { !hasActive(prefixes: Self.launchWindowPrefixes) }
+    /// The periodic producer turn, which holds the launch window busy only while the launch is young.
+    public static let launchPassPrefix = "durability-pass"
+
+    /// How long after launch a `durability-pass` holds the window busy: 5 minutes, the same bound
+    /// the usage walk's quiet cap has.
+    public static let launchPassWindow: TimeInterval = 300
+
+    /// Whether the launch is still young enough for a `durability-pass` to hold the window.
+    public var isWithinLaunchPassWindow: Bool {
+        clock().timeIntervalSince(launchedAt) < Self.launchPassWindow
+    }
+
+    /// Whether none of the ``launchWindowPrefixes`` tasks is running — and no `durability-pass`
+    /// either, in the first ``launchPassWindow`` after launch: the quiet the deferred usage
+    /// re-measure and the compaction sweep wait for (canary 1032, 1036).
+    public var isLaunchWindowQuiet: Bool { launchWindowBusyNames.isEmpty }
+
+    /// The active tasks holding the launch window busy, oldest first: the fragment of the
+    /// `usage walk: deferred` and `compaction sweep: deferred` lines. Empty when it is quiet.
+    public var launchWindowBusyNames: [String] {
+        var prefixes = Self.launchWindowPrefixes
+        if isWithinLaunchPassWindow { prefixes.append(Self.launchPassPrefix) }
+        return lock.withLock {
+            entries.keys.sorted().compactMap { entries[$0] }.filter { name in
+                prefixes.contains { name.hasPrefix($0) }
+            }
+        }
+    }
+
+    /// ``launchWindowBusyNames`` as one fragment for a log line, `none` when quiet.
+    public var launchWindowBusySummary: String { Self.summary(of: launchWindowBusyNames) }
 
     /// Every active task's name, oldest first.
     public var names: [String] {

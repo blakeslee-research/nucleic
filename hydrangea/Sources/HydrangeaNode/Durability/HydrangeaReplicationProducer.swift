@@ -4,6 +4,14 @@ import HydrangeaMesh
 import HydrangeaCore
 import HydrangeaTransfer
 
+// os.Logger on Darwin; the stderr shim in Support/PortableLogging.swift elsewhere.
+#if canImport(os)
+import os
+#endif
+
+/// Same subsystem and category as the shard store's `gc pass` / `gc window:` lines.
+private let durabilityStorageMeasuredLog = Logger(subsystem: "com.nucleic", category: "gc")
+
 private actor HydrangeaStorageEvictionSchedule {
     static let shared = HydrangeaStorageEvictionSchedule()
     private var lastAttemptByNode: [ObjectIdentifier: Date] = [:]
@@ -454,10 +462,14 @@ extension HydrangeaNode {
         // The 1035 soak could not see this publish land; one line says that the carried-over
         // figures were replaced and what the walk cost.
         if clearsStale {
+            let line = "durability storage measured in \(measuredMs) ms (stale cleared)"
             diagnosticsLog.append(
                 subsystem: .durability,
-                message: "durability storage measured in \(measuredMs) ms (stale cleared)",
+                message: line,
                 at: serverDependencies.clock.now())
+            // The ring is in memory only: the same line goes to the unified log, next to the
+            // `gc pass` and `gc window:` lines, so the soak can grep it.
+            durabilityStorageMeasuredLog.notice("\(line, privacy: .public)")
         }
     }
 
@@ -726,8 +738,8 @@ extension HydrangeaNode {
         }.filter { row in
                 guard let lastAttempt = garbageCollectionState.lastAttemptByProject[row.projectUUID]
                 else { return true }
-                return now.timeIntervalSince(lastAttempt) >= Self.garbageCollectionRetryDelay(
-                    busySkips: garbageCollectionState.busySkipsByProject[row.projectUUID, default: 0])
+                return now.timeIntervalSince(lastAttempt)
+                    >= garbageCollectionState.retryDelay(for: row.projectUUID)
             }
         // A window a chain sync is parked in waits on this pass, so its project goes first, past
         // the busy backoff and the cursor. A request for a project the inventory no longer lists
@@ -789,6 +801,24 @@ extension HydrangeaNode {
         }
         if report.outcome == .completed || report.outcome == .reportOnly {
             garbageCollectionState.diagnosticLastCompletedAt = report.completedAt
+        }
+        // The project's adaptive interval (1037): widened while its passes keep finding nothing
+        // (or its key is missing), returned to the hour by a pass that frees something or a
+        // project that grew. One line per change of interval, not one per pass.
+        let freedBytes = report.mode == .reportOnly
+            ? report.manifestBytesEligible + report.shardBytesEligible
+                + report.quarantineBytesEligible
+            : report.manifestBytesRemoved + report.shardBytesRemoved + report.quarantineBytesRemoved
+        if let change = garbageCollectionState.observeSchedule(
+            project: due.projectUUID,
+            .init(
+                outcome: report.outcome, bytesFreed: freedBytes,
+                manifestCount: report.manifestCount,
+                peakFootprintDeltaBytes: report.peakFootprintDeltaBytes))
+        {
+            let line = change.line(project: due.projectUUID)
+            Logger(subsystem: "com.nucleic", category: "gc").notice("\(line, privacy: .public)")
+            diagnosticsLog.append(subsystem: .garbageCollection, message: line, at: now)
         }
         await publishGarbageCollectionDiagnostics(
             fullModePolicy: authorization.status(

@@ -267,4 +267,170 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         #expect(finished.outcome == .reportOnly)
         #expect(await store.gcWanted(project: projectUUID) == false)
     }
+
+    // MARK: - Re-checked between decode batches (1037)
+    //
+    // Canary 1036, octopus: `gc pass: project=39E59D6F outcome=skippedBusy busy=activityLease
+    // leaseAgeMs=541 … decoded=284800 … peakFootprintDeltaBytes=1093911008 elapsedMs=164354`. The
+    // lease was taken during the warm phase; the pass found it only after the last manifest.
+
+    private final class Ticker: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: UInt64 = 0
+        func next() -> UInt64 { lock.withLock { value += 4096; return value } }
+    }
+
+    /// The entry check names its phase, reads nothing, and leaves the report's figures nil.
+    @Test func aPassTurnedAwayAtEntryNamesTheEntryPhaseAndReadsNothing() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        for index in 0..<4 {
+            try await putManifest(store, sessionID: "entry-\(index)", seq: 1)
+        }
+        let warmed = Count()
+        await store.setGarbageCollectionWarmHook(every: 1) { _, _ in warmed.increment() }
+
+        let (release, leaseTask) = await holdLease(on: store)
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+
+        #expect(skipped.outcome == .skippedBusy)
+        #expect(skipped.manifestCount == nil)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.abortedAt == "entry")
+        #expect(stats.manifestsDecoded == 0)
+        #expect(warmed.value == 0)
+        #expect(stats.line.hasSuffix(" abortedAt=entry"))
+
+        await release.open()
+        await leaseTask.value
+        // A pass that was not turned away carries no phase.
+        await store.setGarbageCollectionWarmHook(nil)
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        let finished = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(finished.abortedAt == nil)
+        #expect(finished.line.contains("abortedAt=") == false)
+    }
+
+    /// A lease that opens mid-pass stops the warm phase at the next batch: `decoded=` shows how
+    /// far it got, the rest was never read, and what it did read stays cached for the retry.
+    @Test func aLeaseOpeningMidWarmAbortsBetweenDecodeBatches() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        let held = key
+        await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
+        let total = 12
+        for index in 0..<total {
+            try await putManifest(store, sessionID: "mid-\(index)", seq: 1)
+        }
+        await store.setGCWarmLeaseGrace(.zero)
+        let once = Once()
+        let acquired = Latch()
+        let release = Latch()
+        await store.setGarbageCollectionWarmHook(every: 1) { project, decoded in
+            guard decoded >= 3, once.claim() else { return }
+            Task {
+                await store.withProjectActivity(project: project) {
+                    await acquired.open()
+                    await release.wait()
+                }
+            }
+            await acquired.wait()
+        }
+
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+
+        #expect(skipped.outcome == .skippedBusy)
+        #expect(skipped.manifestCount == total)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.busy == .activityLease)
+        #expect(stats.abortedAt == "warm")
+        #expect(stats.abortedBusy)
+        #expect(stats.leaseHolder?.contains("HydrangeaShardStoreGCLeaseEntryTests.swift:") == true)
+        #expect(stats.leaseAgeMs != nil)
+        #expect(stats.manifests == total)
+        // Aborted at the first batch boundary after the lease: well short of the listing.
+        #expect(stats.manifestsDecoded >= 3)
+        #expect(stats.manifestsDecoded < total)
+        #expect(stats.line.hasSuffix(" abortedAt=warm"))
+        let cached = try #require(await store.cachedManifestGraph(project: projectUUID))
+        #expect(cached.presentCount == stats.manifestsDecoded)
+        #expect(await store.gcWanted(project: projectUUID))
+
+        // Lease closed: the retry finds the first batches cached and finishes the rest.
+        await store.setGarbageCollectionWarmHook(nil)
+        await release.open()
+        while await store.oldestActivityLease(project: projectUUID) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let finished = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(finished.outcome == .reportOnly)
+        #expect(finished.manifestCount == total)
+        let retry = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(retry.manifestsDecoded + stats.manifestsDecoded == total)
+        #expect(retry.abortedAt == nil)
+    }
+
+    /// The default grace leaves a young lease to close, so a short read does not end a pass over
+    /// a big project; the post-warm check still turns the pass away if the lease is then open,
+    /// and says so.
+    @Test func aYoungLeaseDoesNotAbortTheWarmPhaseButIsFoundPostWarm() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        let held = key
+        await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
+        for index in 0..<6 {
+            try await putManifest(store, sessionID: "young-\(index)", seq: 1)
+        }
+        let once = Once()
+        let acquired = Latch()
+        let release = Latch()
+        await store.setGarbageCollectionWarmHook(every: 1) { project, _ in
+            guard once.claim() else { return }
+            Task {
+                await store.withProjectActivity(project: project) {
+                    await acquired.open()
+                    await release.wait()
+                }
+            }
+            await acquired.wait()
+        }
+
+        let skipped = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+
+        #expect(skipped.outcome == .skippedBusy)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(stats.abortedAt == "postWarm")
+        #expect(stats.abortedBusy == false)
+        #expect(stats.manifestsDecoded == 6)
+        #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 6)
+
+        await store.setGarbageCollectionWarmHook(nil)
+        await release.open()
+        while await store.oldestActivityLease(project: projectUUID) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// The figures the node's adaptive schedule reads ride on the report.
+    @Test func aCompletedPassReportsItsManifestCountAndPeakFootprint() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = makeStore(root: root)
+        for index in 0..<5 {
+            try await putManifest(store, sessionID: "figures-\(index)", seq: 1)
+        }
+        let ticker = Ticker()
+        await store.setGarbageCollectionFootprintReader { ticker.next() }
+
+        let report = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+
+        #expect(report.outcome == .reportOnly)
+        #expect(report.manifestCount == 5)
+        #expect((report.peakFootprintDeltaBytes ?? 0) > 0)
+        let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
+        #expect(report.peakFootprintDeltaBytes == stats.peakFootprintDeltaBytes)
+    }
 }

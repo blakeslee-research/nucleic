@@ -642,3 +642,407 @@ import HydrangeaProtocol
         #expect(await mesh.mirror.formerOwnerBackups().isEmpty)
     }
 }
+
+/// Canary 1036 (atlas, 17:04-17:09): the host's one connection to atlas sat paused behind 28 MB
+/// of lane frames, every quiet lane re-attached twice (`reattach=2 last=stall`), and the live
+/// supervisor chat took an 11 MB stale-cursor reset only to be stopped as `unwanted`. The owner
+/// starts no new bulk reset into a backlogged connection, a follower takes no stall strike while
+/// the owner is delivering other lanes' bulk, settled one-shot follows wait for the launch window
+/// and go one at a time while the owner is busy, and a mirror is not stopped mid-reset.
+@Suite(.serialized) struct HydrangeaNodeLanesBacklogTests {
+    private typealias Mesh = LaneTestMesh
+    private typealias Mirrors = HydrangeaLaneMirrorTests
+
+    /// A switch a test flips while the services read it.
+    final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: Bool
+        init(_ value: Bool) { stored = value }
+        var value: Bool { lock.withLock { stored } }
+        func set(_ value: Bool) { lock.withLock { stored = value } }
+    }
+
+    private static func lane(_ raw: String) -> LaneSubject {
+        .session(sessionID: SessionID(rawValue: raw))
+    }
+
+    /// The owner holds a cold attach in its peer's first-reset line while that peer's connection
+    /// backlog is past `resetBacklogThreshold`, sends it nothing of the reset, and starts the
+    /// reset on the serve tick after the backlog drains.
+    @Test func aColdAttachWaitsWhileItsPeersConnectionIsBacklogged() async throws {
+        let mesh = try await Mesh.make()
+        defer { mesh.cleanup() }
+        // A peer of its own: the process budget is shared with the suites running alongside.
+        let peer = "backlogged-mac-1036"
+        mesh.ownerDelegate.setLeaseHolders([peer], for: Mesh.session)
+        let account = OutboundByteBudget.process.account(peer: peer)
+        let backlog = HydrangeaNodeLanes.resetBacklogThreshold + 1_000_000
+        account.addInFlight(backlog)
+        var drained = false
+        defer { if !drained { account.removeInFlight(backlog) } }
+
+        let sink = MirrorFrameSink()
+        await mesh.owner.serve(
+            LaneFollowRequest(subject: Mesh.subject, role: .lease),
+            from: SyncLanePeer(deviceID: peer, grantedScope: .control), sink: sink.sink)
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await sink.frames.allSatisfy { $0.reset == nil })
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting == [Mesh.subject])
+
+        // Serve ticks while it stays backlogged: still waiting, still nothing of the reset.
+        for _ in 0..<3 {
+            mesh.clock.advance(by: .seconds(2))
+            await mesh.owner.tick()
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        #expect(await sink.frames.allSatisfy { $0.reset == nil })
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting == [Mesh.subject])
+
+        // Drained: the next serve tick gives it the slot and its reset goes out.
+        account.removeInFlight(backlog)
+        drained = true
+        mesh.clock.advance(by: .seconds(2))
+        await mesh.owner.tick()
+        await sink.untilFrames(1)
+        #expect(await sink.frames.contains { $0.reset != nil })
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting.isEmpty)
+    }
+
+    /// Two cold attaches a backlog held come back one at a time once it drains: one reset starts
+    /// on the first serve tick, the other only once that one has sent its first part, each
+    /// release said once. Released together they refilled the connection that had just emptied
+    /// (the soak's slow follower, closed as a slow consumer right after its drain).
+    @Test func resetsHeldByABacklogResumeOneAtATime() async throws {
+        let mesh = try await Mirrors.Mesh.make(worktrees: ["alpha", "beta"])
+        defer { mesh.cleanup() }
+        // A peer of its own: the process budget is shared with the suites running alongside.
+        let peer = "stagger-mac-1036"
+        mesh.knobs.setEligible([Mirrors.mirrorID, peer])
+        mesh.publish([
+            Mirrors.Member("alpha-lead", mesh.path("alpha"), created: 0),
+            Mirrors.Member("beta-lead", mesh.path("beta"), created: 1),
+        ])
+        let account = OutboundByteBudget.process.account(peer: peer)
+        let backlog = HydrangeaNodeLanes.resetBacklogThreshold + 1_000_000
+        account.addInFlight(backlog)
+        var drained = false
+        defer { if !drained { account.removeInFlight(backlog) } }
+
+        let alpha = MirrorFrameSink()
+        let beta = MirrorFrameSink()
+        await mesh.owner.serve(
+            Mirrors.mirrorRequest("alpha-lead"), from: Mirrors.peer(peer), sink: alpha.sink)
+        await mesh.owner.serve(
+            Mirrors.mirrorRequest("beta-lead"), from: Mirrors.peer(peer), sink: beta.sink)
+        try? await Task.sleep(for: .milliseconds(30))
+        func started(_ sink: MirrorFrameSink) async -> Bool {
+            await sink.frames.contains { $0.reset != nil }
+        }
+        let heldAlpha = await started(alpha)
+        let heldBeta = await started(beta)
+        #expect(!heldAlpha && !heldBeta)
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting.count == 2)
+
+        let resumed = "lanes: resumed reset for \(peer.prefix(16)) after backlog hold"
+        account.removeInFlight(backlog)
+        drained = true
+        mesh.clock.advance(by: .seconds(2))
+        await mesh.owner.tick()
+        try? await Task.sleep(for: .milliseconds(30))
+        let firstAlpha = await started(alpha)
+        let firstBeta = await started(beta)
+        #expect(firstAlpha != firstBeta, "not exactly one reset started on the drain")
+        #expect(mesh.ownerLog.starting(resumed).count == 1)
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting.count == 1)
+
+        // That one sent its first part: the next serve tick lets the other go.
+        mesh.clock.advance(by: .seconds(2))
+        await mesh.owner.tick()
+        try? await Task.sleep(for: .milliseconds(30))
+        let nowAlpha = await started(alpha)
+        let nowBeta = await started(beta)
+        #expect(nowAlpha && nowBeta)
+        #expect(mesh.ownerLog.starting(resumed).count == 2)
+        #expect(await mesh.owner.firstResetState(peer: peer).waiting.isEmpty)
+    }
+
+    /// Another lane's bulk frames arriving 20 s apart (one 2.8 MB frame at a time over a paused
+    /// connection) while this lane hears nothing: the old 15 s age rule lapsed between them and
+    /// the lane re-attached at 15 s, then 30 s. Bulk arriving during its silence holds it to the
+    /// ceiling, and the re-attach at the ceiling takes no strike: the next silence, with no bulk
+    /// flowing, is allowed 15 s again, not 30.
+    @Test func noStallStrikeWhileASiblingLaneOfTheOwnerIsDeliveringBulk() async throws {
+        let mesh = try await Mesh.make()
+        defer { mesh.cleanup() }
+        await mesh.advance(0)
+        #expect(await mesh.standbyMatchesOwner())
+        await mesh.link.setFrameFilter { _ in [] }
+        let other = Self.lane("other-lane-1036")
+        var sequence: UInt64 = 0
+        func deliverOtherLanesBulk() async {
+            sequence += 1
+            await mesh.standby.receive(
+                LaneFrame(subject: other, epoch: 1, frameSeq: sequence, sealedOps: Data([1])),
+                from: Mesh.ownerID)
+        }
+        await deliverOtherLanesBulk()
+        for round in 1...20 {   // 100 s, the other lane's bulk every 20 s
+            await mesh.advance(5)
+            if round % 4 == 0 { await deliverOtherLanesBulk() }
+        }
+        #expect(await mesh.standby.stats.stallReattaches == 0)
+        for _ in 0..<6 { await mesh.advance(5) }   // to 130 s: past the ceiling, no more bulk
+        #expect(await mesh.standby.stats.stallReattaches == 1)
+        // 15 s after that re-attach, not 30: the ceiling's re-attach took no strike.
+        for _ in 0..<3 { await mesh.advance(5) }   // to 145 s
+        #expect(await mesh.standby.stats.stallReattaches == 2)
+    }
+
+    /// A settled group's one-shot follow waits while the launch window is busy, and starts once
+    /// it is quiet; the wait is said once.
+    @Test func aSettledOneShotWaitsForTheLaunchWindow() async throws {
+        let quiet = Flag(false)
+        let mesh = try await Mirrors.Mesh.make(worktrees: ["alpha"], tune: { id, environment in
+            if id == Mirrors.mirrorID { environment.launchWindowQuiet = { quiet.value } }
+        })
+        defer { mesh.cleanup() }
+        let lane = Self.lane("alpha-lead")
+        mesh.publish([Mirrors.Member("alpha-lead", mesh.path("alpha"), created: 0, status: .finished)])
+        for _ in 0..<4 { await mesh.advance(1) }
+        #expect(await mesh.link.followsFrom(Mirrors.mirrorID).filter { $0.subject == lane }.isEmpty)
+        #expect(await mesh.mirror.followedRole(lane) == nil)
+        #expect(mesh.mirrorLog.starting(
+            "lanes: deferred one-shot for \(Mirrors.ownerLabel): launch window busy").count == 1)
+
+        quiet.set(true)
+        await mesh.advance(1)
+        await mesh.advance(1)
+        #expect(await mesh.link.followsFrom(Mirrors.mirrorID)
+            .contains { $0.subject == lane && !$0.stop })
+    }
+
+    /// Two settled groups of one owner: with the owner delivering bulk to this host, one one-shot
+    /// starts and the other waits for it (the cap is one), and the wait is said.
+    @Test func settledOneShotsGoOneAtATimeWhileTheOwnerDeliversBulk() async throws {
+        let mesh = try await Mirrors.Mesh.make(worktrees: ["alpha", "beta"])
+        defer { mesh.cleanup() }
+        mesh.publish([
+            Mirrors.Member("alpha-lead", mesh.path("alpha"), created: 0, status: .finished),
+            Mirrors.Member("beta-lead", mesh.path("beta"), created: 1, status: .finished),
+        ])
+        // Another lane's reset part from the owner just landed here: its connection is busy.
+        await mesh.mirror.receive(
+            LaneFrame(subject: Self.lane("noise-1036"), epoch: 1, frameSeq: 1, sealedOps: Data([1])),
+            from: Mirrors.ownerID)
+        mesh.clock.advance(by: .seconds(1))
+        await mesh.mirror.tick()
+        await mesh.settle()
+        let asked = Set(await mesh.link.followsFrom(Mirrors.mirrorID).filter { !$0.stop }.map(\.subject))
+        #expect(asked.count == 1, "\(asked)")
+        #expect(mesh.mirrorLog.starting(
+            "lanes: deferred one-shot for \(Mirrors.ownerLabel): owner delivering bulk").count == 1)
+    }
+
+    /// The CAAF084B waste: a mirror whose reset is in flight when its group settles (a live chat
+    /// between turns) is not stopped as unwanted, even with no new one-shot allowed; it finishes
+    /// as the group's one-shot. A session that leaves the ledger is still stopped, and says why.
+    @Test func aMirrorMidResetIsNotStoppedAsUnwanted() async throws {
+        let quiet = Flag(true)
+        let ownerBudget = OutboundByteBudget()
+        let mesh = try await Mirrors.Mesh.make(worktrees: ["alpha"], tune: { id, environment in
+            if id == Mirrors.ownerID { environment.outboundBudget = ownerBudget }
+            if id == Mirrors.mirrorID { environment.launchWindowQuiet = { quiet.value } }
+        })
+        defer { mesh.cleanup() }
+        let lane = Self.lane("alpha-lead")
+        // The owner's connection to the mirror is backlogged: its first reset is held, so the
+        // mirror stays attached with no cursor, its reset in flight.
+        let backlog = HydrangeaNodeLanes.resetBacklogThreshold + 1_000_000
+        let account = ownerBudget.account(peer: Mirrors.mirrorID)
+        account.addInFlight(backlog)
+        defer { account.removeInFlight(backlog) }
+        mesh.publish([Mirrors.Member("alpha-lead", mesh.path("alpha"), created: 0)])
+        await mesh.advance(1)
+        await mesh.advance(1)
+        #expect(await mesh.mirror.followedRole(lane) == .mirror)
+        #expect(await mesh.mirror.replica(lane)?.cursor == nil)
+        #expect(mesh.ownerLog.starting(
+            "lanes: deferred reset for \(Mirrors.mirrorID): connection backlog \(backlog) B").count == 1)
+
+        // The chat finishes its turn, and no new one-shot may start: the mirror is kept.
+        quiet.set(false)
+        mesh.publish([Mirrors.Member("alpha-lead", mesh.path("alpha"), created: 0, status: .finished)])
+        for _ in 0..<3 {
+            mesh.clock.advance(by: .seconds(1))
+            await mesh.mirror.tick()
+        }
+        await mesh.settle()
+        #expect(await mesh.mirror.followedRole(lane) == .mirror)
+        #expect(await mesh.link.followsFrom(Mirrors.mirrorID)
+            .filter { $0.subject == lane && $0.stop }.isEmpty)
+        #expect(mesh.mirrorLog.starting("lanes: stop session alpha-lead unwanted").isEmpty)
+
+        // Archived (gone from the ledger): stopped, reset or not, and the reason is logged.
+        mesh.publish([], gone: [SessionID(rawValue: "alpha-lead")])
+        mesh.clock.advance(by: .seconds(1))
+        await mesh.mirror.tick()
+        await mesh.settle()
+        #expect(await mesh.mirror.followedRole(lane) == nil)
+        #expect(await mesh.link.followsFrom(Mirrors.mirrorID)
+            .contains { $0.subject == lane && $0.stop })
+        #expect(mesh.mirrorLog.starting(
+            "lanes: stop session alpha-lead unwanted: the session left the ledger").count == 1)
+    }
+}
+
+/// Canary 1036b (octopus, `session:CAAF084B>291d146d`, every 12 min 02 s): the elected standby's
+/// reset was a 1.5 MB listing and then the chunk fill, minutes of it over AWDL. The owner's lanes
+/// reported progress only while listing parts were left, so the election set the standby aside at
+/// its 120 s grace; the standby, no longer named, stopped as unwanted and threw tree and state away,
+/// and its re-election started over at `reset:first-attach`. The owner now reports the chunk fill
+/// as progress, and a standby mid-reset is kept through a pass that names nobody.
+@Suite(.serialized) struct HydrangeaNodeLanesStandbyResetHoldTests {
+    private typealias Mesh = LaneTestMesh
+
+    /// The slow link: the reset's listing and header-only frames cross; every frame carrying chunk
+    /// bytes waits here until the test lets it land.
+    final class HeldChunkFrames: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: [LaneFrame] = []
+        private var holding = true
+        func filter(_ frame: LaneFrame) -> [LaneFrame] {
+            lock.withLock {
+                guard holding, frame.reset == nil, frame.sealedOps != nil else { return [frame] }
+                held.append(frame)
+                return []
+            }
+        }
+        var count: Int { lock.withLock { held.count } }
+        /// Stops holding, and hands back what was held, in order.
+        func release() -> [LaneFrame] {
+            lock.withLock {
+                holding = false
+                defer { held.removeAll() }
+                return held
+            }
+        }
+    }
+
+    private static func candidate(standby: String?) -> HydrangeaStandbyCandidate {
+        HydrangeaStandbyCandidate(
+            sessionID: Mesh.session, ownerDeviceID: Mesh.ownerID, ownerGeneration: 1, complete: true,
+            projectUUID: Mesh.projectUUID, branch: "nucleic/lane-chat", standbyDeviceID: standby)
+    }
+
+    /// The owner's election names nobody for one pass at the 120 s grace (its only peer set aside
+    /// for the pass) and the standby again on the next: what the owner's summary said every 12
+    /// minutes. Forty files make the chunk fill, which stays in flight past the grace.
+    private func setAsideForOnePass(_ mesh: Mesh) async {
+        mesh.standbyDelegate.setCandidates([Self.candidate(standby: nil)])
+        mesh.ownerDelegate.setWorktree(
+            HydrangeaSessionWorktree(
+                sessionID: Mesh.session, path: mesh.worktree, branch: "nucleic/lane-chat",
+                projectUUID: Mesh.projectUUID, ownerGeneration: 1, standbyDeviceID: nil),
+            for: Mesh.session)
+        await mesh.advance(2)
+        mesh.standbyDelegate.setCandidates([Self.candidate(standby: Mesh.standbyID)])
+        mesh.ownerDelegate.setWorktree(
+            HydrangeaSessionWorktree(
+                sessionID: Mesh.session, path: mesh.worktree, branch: "nucleic/lane-chat",
+                projectUUID: Mesh.projectUUID, ownerGeneration: 1, standbyDeviceID: Mesh.standbyID),
+            for: Mesh.session)
+        await mesh.advance(2)
+    }
+
+    private static func fortyFiles() -> [String: Data] {
+        var files: [String: Data] = [:]
+        for index in 0..<40 {
+            files["parts/part-\(index).bin"] = Data((0..<8_192).map {
+                UInt8(truncatingIfNeeded: $0 &* (index * 2 + 3) &+ index)
+            })
+        }
+        return files
+    }
+
+    @Test func aSlowStandbyResetIsKeptThroughAOnePassSetAsideAndResumesWithoutAFirstAttach()
+        async throws
+    {
+        let mesh = try await Mesh.make(files: Self.fortyFiles(), pin: nil, elected: Mesh.standbyID)
+        defer { mesh.cleanup() }
+        let held = HeldChunkFrames()
+        await mesh.link.setFrameFilter { held.filter($0) }
+        await mesh.advance(0)
+        await mesh.advance(1)
+        // The listing landed and the standby asked for the chunks; they are on the slow link.
+        let replica = try #require(await mesh.standby.replica(Mesh.subject))
+        let tree = replica.treeRoot
+        #expect(replica.cursor == nil)
+        #expect(held.count >= 1)
+
+        // The owner reports the standby's reset as progressing during the chunk fill, though no
+        // listing part is left (the 1036 owner reported nothing here).
+        let progress = await mesh.owner.servedResetProgress()
+        #expect(progress[Mesh.session]?[Mesh.standbyID] != nil)
+        let facts = await mesh.owner.servedResetFacts(Mesh.session, peer: Mesh.standbyID) ?? ""
+        #expect(facts.contains("lane reset: listing out, chunk fill until applied"), "\(facts)")
+        #expect(facts.contains("resets begun 1"), "\(facts)")
+
+        // To the grace: keepalives keep crossing, the chunks do not.
+        for _ in 0..<30 { await mesh.advance(4) }
+        #expect(await mesh.standby.replica(Mesh.subject)?.cursor == nil)
+        #expect(await mesh.standby.stats.stallReattaches == 0)
+
+        // The owner names nobody for a pass, then the standby again: it is kept, tree and state,
+        // and sends no stop.
+        await setAsideForOnePass(mesh)
+        let kept = try #require(await mesh.standby.replica(Mesh.subject))
+        #expect(kept === replica)
+        #expect(FileManager.default.fileExists(atPath: tree.path))
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+
+        // The chunks land: the same reset completes, no second reset and no second first attach.
+        for frame in held.release() { await mesh.standby.receive(frame, from: Mesh.ownerID) }
+        for _ in 0..<3 { await mesh.advance(2) }
+        #expect(await mesh.standbyMatchesOwner())
+        #expect(await mesh.owner.servedStats(Mesh.subject)?.resets == 1)
+        let follows = await mesh.link.follows.filter { !$0.stop }
+        #expect(follows.filter { $0.cursor == nil }.count == 1, "\(follows.map(\.cursor))")
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+    }
+
+    /// The hold is bounded: a standby nobody names again is stopped after
+    /// `unwantedResetHoldLimit`, and one whose session left the ledger at once.
+    @Test func anUnnamedStandbyMidResetIsStoppedAfterTheHoldOrWhenItsSessionGoes() async throws {
+        let mesh = try await Mesh.make(files: Self.fortyFiles(), pin: nil, elected: Mesh.standbyID)
+        defer { mesh.cleanup() }
+        let held = HeldChunkFrames()
+        await mesh.link.setFrameFilter { held.filter($0) }
+        await mesh.advance(0)
+        await mesh.advance(1)
+        #expect(await mesh.standby.replica(Mesh.subject)?.cursor == nil)
+        mesh.standbyDelegate.setCandidates([Self.candidate(standby: nil)])
+        await mesh.advance(2)
+        #expect(await mesh.standby.replica(Mesh.subject) != nil)
+        // Held while unnamed, up to the limit, then stopped and discarded.
+        let limit = Int(HydrangeaNodeLanes.unwantedResetHoldLimit)
+        for _ in 0..<(limit / 10 - 1) { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Mesh.subject) != nil)
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        for _ in 0..<3 { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Mesh.subject) == nil)
+        #expect(await mesh.link.follows.contains { $0.stop })
+
+        // Gone from the ledger: no hold at all.
+        let other = try await Mesh.make(files: Self.fortyFiles(), pin: nil, elected: Mesh.standbyID)
+        defer { other.cleanup() }
+        let otherHeld = HeldChunkFrames()
+        await other.link.setFrameFilter { otherHeld.filter($0) }
+        await other.advance(0)
+        await other.advance(1)
+        #expect(await other.standby.replica(Mesh.subject)?.cursor == nil)
+        other.standbyDelegate.setCandidates([])
+        await other.advance(2)
+        #expect(await other.standby.replica(Mesh.subject) == nil)
+        #expect(await other.link.follows.contains { $0.stop })
+    }
+}

@@ -348,3 +348,177 @@ struct HydrangeaCompactionLedgerTests {
         #expect(tally.judged == 6)
     }
 }
+
+/// Canary 1036: 163 sweeps in four hours, every one `compacted=0`, and 1,045 sessions `skipped` for
+/// a reason nothing printed. The settled-bucket probe interval, the per-pass reasons line and the
+/// sweep's backoff.
+@Suite("Hydrangea compaction sweep backoff, reasons and settled probes")
+struct HydrangeaCompactionSweepPolicyTests {
+    private let project = UUID(uuidString: "D1E2F3A4-B5C6-4789-8ABC-DEF012345678")!
+    private let mib: UInt64 = 1 << 20
+    private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+    // MARK: - Settled probe interval
+
+    private func probes(after samples: Int, netted: UInt64, declines: Int) -> [Int] {
+        var ledger = HydrangeaCompactionLedger()
+        for _ in 0..<samples {
+            ledger.recordSample(
+                projectUUID: project, shape: .singleLink, chainDistinctBytes: 1_000 * mib,
+                freedBytes: netted, addedBytes: 0)
+        }
+        var at: [Int] = []
+        for index in 1...declines {
+            if case .probe = ledger.estimate(
+                projectUUID: project, shape: .singleLink, chainDistinctBytes: 1_000 * mib,
+                minimumSavings: 64 * mib, rechunk: false)
+            {
+                at.append(index)
+            }
+        }
+        return at
+    }
+
+    @Test func aBucketThatNeverSavedAnythingProbesOneDeclineInThirtyTwo() {
+        // 1036's bucket: 15 samples, best ratio 0 -> still the short interval (fewer than 16).
+        #expect(probes(after: 15, netted: 0, declines: 64) == [8, 16, 24, 32, 40, 48, 56, 64])
+        // 16 zero samples: settled.
+        #expect(HydrangeaCompactionEstimator.settledProbeEvery == 32)
+        #expect(probes(after: 16, netted: 0, declines: 64) == [32, 64])
+    }
+
+    @Test func aBucketThatHasSavedSomethingKeepsTheShortInterval() {
+        // 1 MiB of 1,000 MiB is a nonzero best ratio: the bucket may yet pay, so probe at 8.
+        #expect(probes(after: 20, netted: mib, declines: 16) == [8, 16])
+    }
+
+    // MARK: - Reasons
+
+    @Test func theReasonsLineAggregatesByReasonLargestFirst() {
+        var tally = HydrangeaCompactionSweepTally()
+        #expect(tally.reasonsLine == nil)
+        for _ in 0..<5 {
+            tally.add(HydrangeaCompactionJudgement(verdict: .declined, reason: .belowMinimum))
+        }
+        for _ in 0..<3 {
+            tally.add(HydrangeaCompactionJudgement(
+                verdict: .declined, estimated: true, reason: .estimated))
+        }
+        tally.add(HydrangeaCompactionJudgement(verdict: .declined, reason: .ledgerHit))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, reason: .noOwnedHead))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, reason: .inFlight))
+        #expect(tally.reasonsLine
+            == "compaction sweep reasons: belowMinimum=5 estimated=3 inFlight=1 ledgerHit=1 noOwnedHead=1")
+        // The main line keeps its documented format, with skipped still meaning "not judged".
+        #expect(tally.line
+            == "compaction sweep: judged=11 compacted=0 declined=9 (estimated=3) skipped=2 freedBytes=0")
+    }
+
+    @Test func aJudgementWithNoReasonIsTalliedFromItsVerdict() {
+        var tally = HydrangeaCompactionSweepTally()
+        tally.add(HydrangeaCompactionJudgement(verdict: .compacted(supersededBytes: 9)))
+        tally.add(HydrangeaCompactionJudgement(verdict: .declined, estimated: true))
+        tally.add(HydrangeaCompactionJudgement(verdict: .declined))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, deferred: true))
+        tally.add(.skipped)
+        #expect(tally.reasons == [
+            .compacted: 1, .estimated: 1, .other: 2, .deferred: 1,
+        ])
+    }
+
+    @Test func onlyFirstTimeJudgementsAreNewInformation() {
+        var tally = HydrangeaCompactionSweepTally()
+        tally.add(HydrangeaCompactionJudgement(verdict: .declined, reason: .ledgerHit))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, reason: .noOwnedHead))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, deferred: true, reason: .deferred))
+        tally.add(HydrangeaCompactionJudgement(verdict: .skipped, reason: .failed))
+        #expect(tally.newInformation == 0)
+        tally.add(HydrangeaCompactionJudgement(verdict: .declined, reason: .belowMinimum))
+        tally.add(HydrangeaCompactionJudgement(
+            verdict: .declined, ranRealPass: true, reason: .insufficientSavings))
+        #expect(tally.newInformation == 2)
+    }
+
+    // MARK: - Backoff
+
+    @Test func idleSweepsDoubleTheIntervalUpToAnHour() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        #expect(policy.isDue(at: t0))
+        var clock = t0
+        var lines: [String] = []
+        for _ in 0..<10 {
+            if let change = policy.noteSweep(startedAt: clock, compacted: 0, newWork: 0) {
+                lines.append(change.line)
+            }
+            clock = clock.addingTimeInterval(policy.intervalSeconds)
+        }
+        #expect(lines == [
+            "compaction sweep: backoff 2 min (nothing compacted in 1 sweeps)",
+            "compaction sweep: backoff 4 min (nothing compacted in 2 sweeps)",
+            "compaction sweep: backoff 8 min (nothing compacted in 3 sweeps)",
+            "compaction sweep: backoff 16 min (nothing compacted in 4 sweeps)",
+            "compaction sweep: backoff 32 min (nothing compacted in 5 sweeps)",
+            "compaction sweep: backoff 60 min (nothing compacted in 6 sweeps)",
+        ])
+        // Capped: further idle sweeps change nothing and log nothing.
+        #expect(policy.intervalSeconds == 3600 && policy.idleSweeps == 10)
+    }
+
+    @Test func aPassIsDueOnlyOnceTheWaitHasElapsed() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        policy.noteSweep(startedAt: t0, compacted: 0, newWork: 0)  // 2 min
+        policy.noteSweep(startedAt: t0, compacted: 0, newWork: 0)  // 4 min
+        #expect(!policy.isDue(at: t0.addingTimeInterval(239)))
+        #expect(policy.isDue(at: t0.addingTimeInterval(240)))
+        // A clock that jumped far backwards cannot hold the sweep off for good.
+        #expect(policy.isDue(at: t0.addingTimeInterval(-7_200)))
+    }
+
+    @Test func compactingOrNewWorkResetsTheBackoffAndLogsIt() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        for _ in 0..<4 { policy.noteSweep(startedAt: t0, compacted: 0, newWork: 0) }
+        #expect(policy.intervalSeconds == 16 * 60)
+        let compacted = policy.noteSweep(startedAt: t0, compacted: 2, newWork: 0)
+        #expect(compacted?.line == "compaction sweep: backoff reset to 1 min (compacted 2)")
+        #expect(policy.intervalSeconds == 60 && policy.idleSweeps == 0)
+        #expect(policy.isDue(at: t0))
+
+        for _ in 0..<2 { policy.noteSweep(startedAt: t0, compacted: 0, newWork: 0) }
+        let work = policy.noteSweep(startedAt: t0, compacted: 0, newWork: 16)
+        #expect(work?.line == "compaction sweep: backoff reset to 1 min (new work)")
+        // Productive passes at the base interval log nothing.
+        #expect(policy.noteSweep(startedAt: t0, compacted: 1, newWork: 0) == nil)
+    }
+
+    @Test func aNewlyArchivedChatBringsTheSweepBackAtOnce() {
+        var policy = HydrangeaCompactionSweepPolicy()
+        // The first count only seeds the baseline.
+        #expect(policy.noteArchivedCount(120) == nil)
+        for _ in 0..<5 { policy.noteSweep(startedAt: t0, compacted: 0, newWork: 0) }
+        #expect(!policy.isDue(at: t0.addingTimeInterval(60)))
+        // Same count, or fewer (a chat unarchived or deleted): still backed off.
+        #expect(policy.noteArchivedCount(120) == nil)
+        #expect(policy.noteArchivedCount(118) == nil)
+        #expect(!policy.isDue(at: t0.addingTimeInterval(60)))
+        // One more archived chat: reset.
+        let change = policy.noteArchivedCount(119)
+        #expect(change?.line == "compaction sweep: backoff reset to 1 min (new candidate)")
+        #expect(policy.isDue(at: t0.addingTimeInterval(60)))
+        // Growth with no backoff in force has nothing to reset and logs nothing.
+        #expect(policy.noteArchivedCount(125) == nil)
+    }
+
+    @Test func the1036SoakSettlesAtAnHourlyCadence() {
+        // 163 passes in four hours at a minute each; once nothing new turns up the same four
+        // hours hold a handful, not 163.
+        var policy = HydrangeaCompactionSweepPolicy()
+        var runs = 0
+        for minute in 0..<240 {
+            let now = t0.addingTimeInterval(Double(minute) * 60)
+            guard policy.isDue(at: now) else { continue }
+            runs += 1
+            policy.noteSweep(startedAt: now, compacted: 0, newWork: 0)
+        }
+        #expect(runs <= 12)
+    }
+}

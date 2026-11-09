@@ -529,4 +529,69 @@ struct LanePublisherAdmissionTests {
         Self.pump(frames, &rig, gate: gate)
         Self.expectSameTree(rig)
     }
+
+    // MARK: - Canary 1036: no new bulk reset into a backlogged connection
+
+    /// A cold attach whose connection is backlogged (`resetStartHeld`) begins its reset but sends
+    /// nothing of it: no admission is asked, nothing is listed or recorded, and no keepalive goes
+    /// out ahead of it. Once the backlog drains, a catch-up starts it and the follower converges.
+    @Test func aNewResetIsHeldWhileItsFollowersConnectionIsBacklogged() async throws {
+        var rig = try await Self.rig { repo in try repo.write("f.txt", "held\n") }
+        defer { rig.repo.cleanup() }
+        let gate = Gate()
+        rig.publisher.resetStartHeld = ["standby"]
+        let held = rig.publisher.attach(
+            peer: "standby", request: Stream.request(cursor: nil), now: Stream.at,
+            admit: gate.admit)
+        #expect(held.isEmpty)
+        #expect(rig.publisher.stats.resetStartsHeld == 1)
+        #expect(gate.asks.isEmpty)
+        #expect(rig.publisher.resetEvents.isEmpty)
+        #expect(rig.publisher.isParked("standby"))
+        #expect(rig.publisher.followers["standby"]?.isResetting == true)
+        #expect(rig.publisher.keepalives(now: Stream.at.addingTimeInterval(60))["standby"] == nil)
+
+        // Still backlogged: a catch-up holds it again.
+        #expect(rig.publisher.catchUp(peer: "standby", now: Stream.at, admit: gate.admit).isEmpty)
+        #expect(rig.publisher.stats.resetStartsHeld == 2)
+
+        // Drained: the reset starts, and the follower takes the tree.
+        rig.publisher.resetStartHeld = []
+        let frames = rig.publisher.catchUp(peer: "standby", now: Stream.at, admit: gate.admit)
+        #expect(frames.first?.reset != nil)
+        #expect(rig.publisher.resetEvents.count == 1)
+        Self.pump(frames, &rig, gate: gate)
+        Self.expectSameTree(rig)
+    }
+
+    /// The hold is per peer: another follower of the same lane on a clear connection resets at
+    /// once, and a reset already under way for the held peer is not stopped by it.
+    @Test func aBacklogHoldsOnlyItsOwnPeersNewReset() async throws {
+        var rig = try await Self.rig(peers: ["standby", "mirror"]) { repo in
+            try repo.write("f.txt", "one\n")
+        }
+        defer { rig.repo.cleanup() }
+        let gate = Gate()
+        rig.publisher.resetStartHeld = ["standby"]
+        let clear = rig.publisher.attach(
+            peer: "mirror", request: Stream.request(cursor: nil), now: Stream.at,
+            admit: gate.admit)
+        #expect(clear.first?.reset != nil)
+        let held = rig.publisher.attach(
+            peer: "standby", request: Stream.request(cursor: nil), now: Stream.at,
+            admit: gate.admit)
+        #expect(held.isEmpty)
+        #expect(rig.publisher.stats.resetStartsHeld == 1)
+        Self.pump(clear, &rig, peer: "mirror", gate: gate)
+        Self.expectSameTree(rig, peer: "mirror")
+
+        // The mirror's connection backlogs after its reset went out: what it is owed still goes.
+        rig.publisher.resetStartHeld = ["standby", "mirror"]
+        try rig.repo.write("g.txt", "two\n")
+        let published = await Self.publish(&rig, gate: gate)
+        #expect(published["mirror"]?.isEmpty == false)
+        #expect(published["standby"]?.isEmpty ?? true)
+        Self.pump(published["mirror"] ?? [], &rig, peer: "mirror", gate: gate)
+        Self.expectSameTree(rig, peer: "mirror")
+    }
 }

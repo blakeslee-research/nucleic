@@ -115,14 +115,39 @@ public enum ProcessFootprintLineFormat {
     ///     kinds=[kind=BYTES,…] | footprintSplit physFootprintBytes=… internalBytes=… externalBytes=…
     ///     reusableBytes=… compressedBytes=… highWaterBy=<task> | highWater footprintBytes=… rssBytes=…
     ///     threads=… fds=… queuedBytes=… outboxBytes=… connBacklogBytes=… transportBufferedBytes=…
+    ///
+    /// The growing `laneResets=[…]` list is the line's last field (1036: it pushed
+    /// `strictHeadsMemoMissBy`, `footprintSplit`, `highWater` and `fdBreakdown` past the unified
+    /// log's limit, `<…>`), capped to ``laneResetsShown`` entries and `+N more`. When the whole line
+    /// would pass ``lineLimit`` it moves to a second line, `process footprint lanes: laneResets=[…]`
+    /// (see ``renderLines(sample:queues:highWater:)``).
     public static func render(
         sample: ProcessFootprintSample, queues: HydrangeaQueueDiagnostics?,
         highWater: ProcessFootprintHighWater
     ) -> String {
+        renderLines(sample: sample, queues: queues, highWater: highWater)[0]
+    }
+
+    /// How many `laneResets` entries the minute line keeps before `+N more`.
+    public static let laneResetsShown = 4
+    /// The length past which `laneResets` leaves the minute line for a second line.
+    public static let lineLimit = 900
+    /// The second line's prefix.
+    public static let lanesLinePrefix = "process footprint lanes:"
+
+    /// The minute line, and, when `laneResets` does not fit within ``lineLimit``, the second line
+    /// that carries it. One or two lines; the first is what ``render(sample:queues:highWater:)``
+    /// returns.
+    public static func renderLines(
+        sample: ProcessFootprintSample, queues: HydrangeaQueueDiagnostics?,
+        highWater: ProcessFootprintHighWater
+    ) -> [String] {
         func value<T>(_ number: T?) -> String { number.map { "\($0)" } ?? "n/a" }
         let process = "footprintBytes=\(value(sample.footprintBytes)) rssBytes=\(value(sample.residentBytes)) "
             + "threads=\(value(sample.threadCount)) fds=\(value(sample.openDescriptors))"
-        let queueFields = queues?.summary ?? "queues=unavailable"
+        // The node's summary puts `laneResets=[…]` mid-line; it is taken out here and appended
+        // last, so every other field (the memo miss reasons included) comes before it.
+        let (queueFields, laneResets) = splitLaneResets(queues?.summary ?? "queues=unavailable")
         // Between the queues and the high-water marks, so every earlier field and the marks' tail
         // stay byte-identical. The split reads 0 where there is no `task_vm_info`.
         let split = "footprintSplit physFootprintBytes=\(sample.physFootprintBytes ?? 0) "
@@ -134,9 +159,31 @@ public enum ProcessFootprintLineFormat {
             + "queuedBytes=\(highWater.queuedBytes) outboxBytes=\(highWater.laneOutboxBytes) "
             + "connBacklogBytes=\(highWater.connectionBacklogBytes) "
             + "transportBufferedBytes=\(highWater.transportBufferedBytes)"
-        // Last, and only above the sampler's threshold, so every earlier field keeps its place.
+        // Only above the sampler's threshold, so every earlier field keeps its place; before
+        // `laneResets`, which is the one field allowed to be cut.
         let breakdown = sample.descriptorBreakdown.map { " | fdBreakdown \($0)" } ?? ""
-        return "process footprint: \(process) | \(queueFields) | \(split) | highWater \(marks)\(breakdown)"
+        let core = "process footprint: \(process) | \(queueFields) | \(split) | highWater \(marks)\(breakdown)"
+        guard let laneResets else { return [core] }
+        let inline = "\(core) \(laneResets)"
+        if inline.count <= lineLimit { return [inline] }
+        return [core, "\(lanesLinePrefix) \(laneResets)"]
+    }
+
+    /// `summary` without its ` laneResets=[…]` field, and that field capped to
+    /// ``laneResetsShown`` entries plus `+N more` (nil when the summary has none). The field is
+    /// found by its bracket, so a summary without it comes back untouched.
+    static func splitLaneResets(_ summary: String) -> (rest: String, laneResets: String?) {
+        let key = " laneResets=["
+        guard let keyRange = summary.range(of: key),
+            let close = summary[keyRange.upperBound...].firstIndex(of: "]")
+        else { return (summary, nil) }
+        let list = summary[keyRange.upperBound..<close]
+        var rest = summary
+        rest.removeSubrange(keyRange.lowerBound...close)
+        let entries = list.split(separator: ",", omittingEmptySubsequences: true).map(String.init)
+        var shown = Array(entries.prefix(laneResetsShown))
+        if entries.count > laneResetsShown { shown.append("+\(entries.count - laneResetsShown) more") }
+        return (rest, "laneResets=[\(shown.joined(separator: ","))]")
     }
 
     /// The line logged when the footprint beats the last logged peak by a threshold. Sizes are
@@ -349,14 +396,15 @@ public final class ProcessFootprintReporter: @unchecked Sendable {
     @discardableResult
     func report(queues: HydrangeaQueueDiagnostics?) -> String {
         let sample = sampler.sample()
-        let line = lock.withLock { () -> String in
+        let lines = lock.withLock { () -> [String] in
             highWater.absorb(sample, queues, activeTasks: activeTasks.summary)
             latestQueues = queues
-            return ProcessFootprintLineFormat.render(
+            return ProcessFootprintLineFormat.renderLines(
                 sample: sample, queues: queues, highWater: highWater)
         }
-        if let emit { emit(line) } else { logLine(line) }
-        return line
+        // The minute line, then (only when `laneResets` would not fit it) `process footprint lanes:`.
+        for line in lines { if let emit { emit(line) } else { logLine(line) } }
+        return lines[0]
     }
 
     /// Takes one memory-only sample, folds it into the high-water marks (so `highWaterBy` names a

@@ -115,6 +115,10 @@ struct HydrangeaStandbyElector: Sendable {
     struct Notice: Sendable, Equatable {
         var key: String
         var line: String
+        /// Canary 1036b: a set-aside of a peer whose reset was seen going out names its session
+        /// and peer, so the caller can append what the owner's lane holds for it.
+        var resetSession: SessionID? = nil
+        var resetPeer: String? = nil
     }
 
     /// The notices of the last `run`: a grace extended, a peer set aside (and why).
@@ -196,6 +200,17 @@ struct HydrangeaStandbyElector: Sendable {
                 let progressAt = inputs.resetProgress[id]?[assigned.deviceID]
                 let progressAge = progressAt.map { now.timeIntervalSince($0) }
                 let progressing = progressAge.map { $0 <= Self.resetProgressWindow } ?? false
+                // Canary 1036b: once per assignment, the owner's lanes reporting this peer's reset
+                // (proof the progress keys match the elected peer); logged after this pass's
+                // extension or set-aside line.
+                let firstProgress = progressAt != nil && !assigned.sawProgress
+                    ? Notice(
+                        key: "progress|\(id.rawValue)|\(assigned.deviceID)",
+                        line: "standby: reset to \(assigned.deviceID) for session \(id.rawValue) "
+                            + "seen going out, last frame \(Int(progressAge ?? 0)) s ago, "
+                            + "\(Int(now.timeIntervalSince(assigned.since))) s into its grace")
+                    : nil
+                defer { if let firstProgress { notices.append(firstProgress) } }
                 if progressAt != nil { current[id]?.sawProgress = true }
                 let elapsed = now.timeIntervalSince(assigned.since)
                 if !covering, elapsed >= inputs.policy.coverageGraceSeconds {
@@ -219,15 +234,23 @@ struct HydrangeaStandbyElector: Sendable {
                         setAside[id, default: [:]][assigned.deviceID] = now.addingTimeInterval(hold)
                         setAsideCount += 1
                         current[id] = nil
-                        let why = progressAt == nil
+                        var why = progressAt == nil
                             ? (worked ? "reset progress: none now (earlier frames seen)" : "reset progress: none")
                             : (progressing ? "reset progress: cap of \(Int(Self.resetExtensionCap)) s reached"
                                 : "reset progress: stale, last frame \(Int(progressAge ?? 0)) s ago")
+                        if worked {
+                            // Canary 1036b: a reset was going out to it: say how far the grace
+                            // went, so the set-aside reads against the lane's own facts.
+                            why += "; extension \(Int(assigned.extended)) s of "
+                                + "\(Int(Self.resetExtensionCap)) s granted, "
+                                + "\(Int(assigned.extended + elapsed)) s since elected"
+                        }
                         notices.append(Notice(
                             key: "aside|\(id.rawValue)|\(assigned.deviceID)",
                             line: "standby: set aside \(assigned.deviceID) for session "
                                 + "\(id.rawValue) after \(Int(elapsed)) s without coverage "
-                                + "(\(why)), held out \(Int(hold)) s"))
+                                + "(\(why)), held out \(Int(hold)) s",
+                            resetSession: worked ? id : nil, resetPeer: worked ? assigned.deviceID : nil))
                     }
                 } else if covering {
                     // Covering restarts the grace: a later stall is judged from here.

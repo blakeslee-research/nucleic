@@ -331,6 +331,72 @@ import Testing
         _ = held
     }
 
+    /// Canary 1036: a lane frame's own bulk reservation is still held when the connection's
+    /// control admission checks that very frame. Counted twice, a frame near the control budget
+    /// closed a slow consumer whose real backlog was zero; handed off, it counts once.
+    @Test func aFrameHandedOffIsAdmittedAgainstTheChargeWithoutItsOwnReservation() {
+        let budget = makeBudget(process: 1000, peer: 120, peerHeadroom: 50)
+        let account = budget.account(peer: "A")
+        let other = budget.account(peer: "B")
+        let frame = account.tryReserve(60)!  // the frame's own reservation
+        let neighbour = account.tryReserve(10)!  // another lane's frame, bulk limit 70
+        // The real post-send charge is 10 + 60 = 70, well under 120; counted twice it is 130.
+        #expect(!account.admitsControl(60))
+        #expect(ByteReservation.$handingOff.withValue(frame) { account.admitsControl(60) })
+        // Only the handed-off reservation is credited, and only on its own account.
+        #expect(!ByteReservation.$handingOff.withValue(frame) { account.admitsControl(111) })
+        #expect(ByteReservation.$handingOff.withValue(frame) { account.admitsControl(110) })
+        #expect(ByteReservation.$handingOff.withValue(frame) { account.admitsControl(61) })
+        #expect(!ByteReservation.$handingOff.withValue(neighbour) { account.admitsControl(61) })
+        let foreign = other.tryReserve(60)!
+        #expect(!ByteReservation.$handingOff.withValue(foreign) { account.admitsControl(60) })
+        // A released reservation credits nothing, and admission never charges.
+        frame.release()
+        #expect(ByteReservation.$handingOff.withValue(frame) { account.admitsControl(110) })
+        #expect(!ByteReservation.$handingOff.withValue(frame) { account.admitsControl(111) })
+        #expect(account.charged == 10)
+        _ = (neighbour, foreign)
+    }
+
+    /// Sent, the handed-off frame's bytes move from its reservation into flight in one step: never
+    /// both at once, so the peak stays the real charge, and the reservation's later release (the
+    /// outbox's, once the sink returns) gives back only what the send did not take.
+    @Test func aHandedOffFrameMovesFromItsReservationIntoFlightInOneStep() {
+        let budget = makeBudget(process: 1000, peer: 120, peerHeadroom: 50)
+        let account = budget.account(peer: "A")
+        let frame = account.tryReserve(64)!  // an estimate a little over the frame
+        let neighbour = account.tryReserve(6)!
+        ByteReservation.$handingOff.withValue(frame) { account.addInFlight(60) }
+        #expect(frame.bytes == 4)
+        #expect(account.reservedBytes == 10 && account.inFlightBytes == 60)
+        #expect(budget.snapshot().peer("A")?.peakCharged == 70)
+        frame.release()
+        #expect(account.charged == 66)
+        // Without a hand-off (or another account's), in-flight bytes are charged on top.
+        let other = budget.account(peer: "B")
+        let foreign = other.tryReserve(10)!
+        ByteReservation.$handingOff.withValue(foreign) { account.addInFlight(5) }
+        account.addInFlight(5)
+        #expect(account.charged == 76 && foreign.bytes == 10)
+        _ = neighbour
+    }
+
+    /// The hand-off reaches the connection the way a lane outbox's sink call reaches it: in a task
+    /// started inside the scope, through an actor hop.
+    @Test func theHandOffFollowsTheSinkTaskThroughAnActorHop() async {
+        let budget = makeBudget(process: 1000, peer: 120, peerHeadroom: 50)
+        let account = budget.account(peer: "A")
+        let frame = account.tryReserve(60)!
+        let held = account.tryReserve(10)!
+        let connection = HandOffTestConnection(account)
+        let task = ByteReservation.$handingOff.withValue(frame) {
+            Task { await connection.admits(60) }
+        }
+        #expect(await task.value)
+        #expect(!(await connection.admits(60)))
+        _ = (frame, held)
+    }
+
     // MARK: Kill switch
 
     @Test func killSwitchLiftsLimitsButKeepsAccounting() {
@@ -584,4 +650,11 @@ private final class LockedBox<Value>: @unchecked Sendable {
     init(_ value: Value) { stored = value }
     var value: Value { lock.withLock { stored } }
     func mutate(_ body: (inout Value) -> Void) { lock.withLock { body(&stored) } }
+}
+
+/// A connection's control admission behind an actor, as `ConnectionHandler.sendChecked` runs it.
+private actor HandOffTestConnection {
+    let account: OutboundByteAccount
+    init(_ account: OutboundByteAccount) { self.account = account }
+    func admits(_ n: Int) -> Bool { account.admitsControl(n) }
 }

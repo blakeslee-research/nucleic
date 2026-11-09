@@ -141,6 +141,14 @@ public actor HydrangeaShardStore {
     /// Reads, encodes, and bytes of the two metadata files (`HydrangeaShardMetadataStore.swift`).
     /// Test and benchmark observability; never consulted by production logic.
     private(set) var metadataCounters = HydrangeaShardMetadataCounters()
+    /// Per project, the encoded bytes of every `heads.json` entry the last heads write produced,
+    /// and the order it wrote them in (``encodedHeads(_:projectUUID:)``). A pure function of head
+    /// *values* — never of what is on disk — so a failed write or an external edit cannot make it
+    /// wrong: an entry is reused only when its head is equal to the one it was encoded from, and
+    /// the order only while the key set is exactly the one it was sorted from. Bounded to
+    /// ``headsEncodingCacheLimit`` projects; anything evicted is simply re-encoded next time.
+    private var headsEncodingCache: [UUID: HeadsEncodingCache] = [:]
+    private static let headsEncodingCacheLimit = 16
     /// Exact per-project usage: measured by one directory walk, then kept current by every
     /// mutation this actor makes (see ``accounted(_:body:)``). Absent means "not measured yet" —
     /// the next query walks. Re-measured after ``usageReconcileInterval`` regardless, so an edit
@@ -430,6 +438,10 @@ public actor HydrangeaShardStore {
             do {
                 try commitMetadataTransaction(batch.transaction)
                 for index in batch.accepted { results[index] = .published }
+                // Every accepted publication after the first saved one commit (and its fsync).
+                let coalesced = max(0, batch.accepted.count - 1)
+                metadataCounters.headsCoalesced += coalesced
+                HydrangeaStrictHeadsMemoStats.recordHeads(coalesced: coalesced)
                 return true
             } catch {
                 for index in batch.accepted { results[index] = .failed(error) }
@@ -548,15 +560,24 @@ public actor HydrangeaShardStore {
     }
 
     /// The single-call path: one snapshot, one publication, one commit.
+    ///
+    /// Canary 1036: this was 0.53 core on a busy producer — every history advance decoded both
+    /// metadata files on open and re-encoded every head on commit. The snapshot is now served
+    /// from a verified strict-heads memo entry when the files are exactly the ones it stands for
+    /// (``publicationSnapshotFromMemo(_:prospectiveHead:)``), and the commit re-encodes only the
+    /// entries that changed (``encodedHeads(_:projectUUID:)``). The commit itself — one durable
+    /// rename, `fsync` included, before this returns — is unchanged.
     @discardableResult
     private func publishOne(
         _ publication: HydrangeaHeadPublication
     ) throws -> HydrangeaRetentionStreamLedger? {
         let prepared = try preparePublication(publication)
         // Mutations always start from the durable map. A convenience-read cache entry must never
-        // authorize replacing a heads file that is currently unreadable or malformed.
+        // authorize replacing a heads file that is currently unreadable or malformed — and the
+        // memo is only used when the files on disk are still the very ones it was proven against.
         var transaction = try openMetadataTransaction(
-            publication.projectUUID, prospectiveHead: prepared.prospectiveHead)
+            publication.projectUUID, prospectiveHead: prepared.prospectiveHead,
+            publication: true)
         let page = try apply(prepared, to: &transaction)
         try commitMetadataTransaction(transaction)
         return page
@@ -1068,6 +1089,17 @@ public actor HydrangeaShardStore {
         return (lease.holder, Int(max(0, ms)))
     }
 
+    /// How long an activity lease must have been open before the GC warm phase, which re-checks
+    /// between decode batches, gives up on its pass because of it (see `collectGarbagePass`).
+    private var gcWarmLeaseGraceMs = 2_000
+
+    /// Test seam: `.zero` makes the warm phase turn a pass away at the first batch boundary after
+    /// any lease opens.
+    func setGCWarmLeaseGrace(_ grace: Duration) {
+        let parts = grace.components
+        gcWarmLeaseGraceMs = Int(max(0, parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000))
+    }
+
     // MARK: GC window (1036)
     //
     // Canary 1034, atlas: one project skipped by GC 12 of 12 times in three hours, because chain
@@ -1213,6 +1245,29 @@ public actor HydrangeaShardStore {
         now: Date = Date(),
         fullModePolicy: HydrangeaGCFullModePolicy? = nil
     ) async -> HydrangeaGCProjectReport {
+        let sequenceBefore = gcPassSequence[project, default: 0]
+        var report = await collectGarbagePass(
+            project: project, policy: policy, mode: mode, now: now, fullModePolicy: fullModePolicy)
+        // The pass's `defer` hands its figures to `lastPass` after the report is returned, so the
+        // two figures the node's adaptive schedule reads are copied here. A pass turned away at
+        // the door (eviction pending, another pass in flight) never reaches that `defer`: the
+        // sequence has not moved, `lastPass` is an older pass's, and the fields stay nil.
+        if gcPassSequence[project, default: 0] != sequenceBefore,
+           let stats = manifestGraphCache.lastPass[project]
+        {
+            report.manifestCount = stats.manifests > 0 ? stats.manifests : nil
+            report.peakFootprintDeltaBytes = stats.peakFootprintDeltaBytes
+        }
+        return report
+    }
+
+    private func collectGarbagePass(
+        project: UUID,
+        policy: HydrangeaRetention,
+        mode: HydrangeaGCMode,
+        now: Date,
+        fullModePolicy: HydrangeaGCFullModePolicy?
+    ) async -> HydrangeaGCProjectReport {
         var report = HydrangeaGCProjectReport(
             projectUUID: project, mode: mode, outcome: mode == .reportOnly ? .reportOnly : .completed,
             startedAt: now, completedAt: now)
@@ -1341,6 +1396,7 @@ public actor HydrangeaShardStore {
         // GC should wait for it (when GC may run is unchanged: never under a lease).
         if let busy = busyReason() {
             stats.busy = busy
+            stats.abortedAt = "entry"
             if busy == .activityLease, let lease = oldestActivityLease(project: project) {
                 stats.leaseHolder = lease.holder
                 stats.leaseAgeMs = lease.ageMs
@@ -1398,7 +1454,30 @@ public actor HydrangeaShardStore {
                 }
                 if pendingEvictions[project] != nil {
                     stats.abortedBusy = true
+                    stats.abortedAt = "warm"
                     stats.busy = .evictionPending
+                    stats.manifests = warmURLs.count
+                    report.outcome = .skippedBusy
+                    return report
+                }
+                // A lease taken during the warm phase turns the pass away here, between two
+                // decode batches, instead of after the last manifest: on 1036 a pass over a
+                // 284,800-manifest project decoded all of them (164 s, 1.09 GB at peak) and was
+                // then skipped by a lease 541 ms old. Free lease: one dictionary read per batch.
+                // A lease younger than `gcWarmLeaseGrace` is left to close — a short read (the
+                // lock fold) would otherwise end every pass over a big project, and the post-warm
+                // check still turns the pass away if it is open when the warm phase ends. What
+                // the batches decoded stays cached for the retry.
+                if projectActivityCounts[project, default: 0] > 0,
+                   let lease = oldestActivityLease(project: project),
+                   lease.ageMs >= gcWarmLeaseGraceMs
+                {
+                    samplePeakFootprint()
+                    stats.abortedBusy = true
+                    stats.abortedAt = "warm"
+                    stats.busy = .activityLease
+                    stats.leaseHolder = lease.holder
+                    stats.leaseAgeMs = lease.ageMs
                     stats.manifests = warmURLs.count
                     report.outcome = .skippedBusy
                     return report
@@ -1423,6 +1502,7 @@ public actor HydrangeaShardStore {
         // retried by the producer, and the retry finds what this warm phase recorded still cached.
         if let busy = busyReason() {
             stats.busy = busy
+            stats.abortedAt = "postWarm"
             stats.manifests = warmListed
             if busy == .activityLease, let lease = oldestActivityLease(project: project) {
                 stats.leaseHolder = lease.holder
@@ -3391,8 +3471,10 @@ public actor HydrangeaShardStore {
 
     /// The most one scheduled pass waits, in total, for the launch window to go quiet (see
     /// ``waitForUsageQuiet()``). A pass that has waited this long walks regardless, so a transcript
-    /// fetch that never ends cannot keep a restored account unverified for good.
-    static let defaultUsageVerificationQuietCap: Duration = .seconds(120)
+    /// fetch that never ends cannot keep a restored account unverified for good. 300 s since 1036:
+    /// the launch durability pass now holds the window for its first five minutes
+    /// (``HydrangeaActiveTasks/launchPassWindow``), and the walk has to be able to wait it out.
+    static let defaultUsageVerificationQuietCap: Duration = .seconds(300)
     /// ``defaultUsageVerificationQuietCap``, replaced only by a test.
     var usageVerificationQuietCap: Duration = HydrangeaShardStore.defaultUsageVerificationQuietCap
 
@@ -3402,6 +3484,12 @@ public actor HydrangeaShardStore {
     var usageVerificationQuietGate: @Sendable () -> Bool = {
         HydrangeaActiveTasks.shared.isLaunchWindowQuiet
     }
+    /// The tasks holding the window, for the `usage walk: deferred` line; a test replaces it.
+    var usageVerificationQuietHolders: @Sendable () -> String = {
+        HydrangeaActiveTasks.shared.launchWindowBusySummary
+    }
+    /// Whether the running scheduled pass has logged its `usage walk: deferred` line.
+    private var usageQuietDeferralLogged = false
     /// How often a pass that is waiting for the quiet looks again.
     var usageVerificationQuietPoll: Duration = .seconds(1)
     /// Set while a scheduled pass runs: only it waits for the quiet. The periodic walk and the
@@ -3430,13 +3518,27 @@ public actor HydrangeaShardStore {
     /// so a heavy task that starts mid-walk pauses it too.
     private func waitForUsageQuiet() async {
         guard usageVerificationGated else { return }
+        // A scheduled pass starts with `usageQuietWaited` at zero: its deferral line is due again.
+        if usageQuietWaited == .zero { usageQuietDeferralLogged = false }
+        var heldBy: String?
+        let waitedBefore = usageQuietWaited
         while usageQuietWaited < usageVerificationQuietCap, !usageVerificationQuietGate() {
+            if heldBy == nil { heldBy = usageVerificationQuietHolders() }
             let poll = usageVerificationQuietPoll
             do { try await Task.sleep(for: poll) } catch {
                 usageQuietWaited = usageVerificationQuietCap
                 return
             }
             usageQuietWaited += poll
+        }
+        // One line per scheduled pass, when its first wait ends (1036: the host's walk started at
+        // T+27 s inside the first durability pass and took 68.7 s, with nothing in the log to say
+        // it had not been held back).
+        if let heldBy, !usageQuietDeferralLogged {
+            usageQuietDeferralLogged = true
+            let waited = (usageQuietWaited - waitedBefore).components.seconds
+            Self.usageWalkLog.notice(
+                "usage walk: deferred \(waited, privacy: .public) s for \(heldBy, privacy: .public)")
         }
     }
 
@@ -4059,15 +4161,23 @@ public actor HydrangeaShardStore {
         var migrationPending = false
     }
 
-    /// The single-call transaction snapshot. Never answered from the memo: a fingerprint is not
-    /// a single-writer proof, so mutation authority is always a fresh strict read.
+    /// The single-call transaction snapshot: a fresh strict read of both files, except for a head
+    /// *publication* whose files are provably the ones a strict-heads memo entry stands for
+    /// (``publicationSnapshotFromMemo(_:prospectiveHead:)``, 1037 E). GC, retirement, eviction,
+    /// adoption and reconciliation never pass `publication` and so always read the files.
     ///
     /// - Parameter knownLedger: A strict ledger read the caller has just made, used instead of a
-    ///   second read of the same file.
+    ///   second read of the same file. A caller that has one never gets the memo.
+    /// - Parameter publication: The caller is ``publishOne(_:)``: the memo may serve the snapshot.
     private func openMetadataTransaction(
         _ uuid: UUID, prospectiveHead: HydrangeaHead? = nil,
-        knownLedger: RetentionLedgerState? = nil
+        knownLedger: RetentionLedgerState? = nil, publication: Bool = false
     ) throws -> HydrangeaShardMetadataTransaction {
+        if publication, knownLedger == nil,
+           let served = publicationSnapshotFromMemo(uuid, prospectiveHead: prospectiveHead)
+        {
+            return served
+        }
         let read = try loadStrictMetadata(
             uuid, prospectiveHead: prospectiveHead, consultMemo: false, knownLedger: knownLedger)
         return HydrangeaShardMetadataTransaction(
@@ -4081,6 +4191,11 @@ public actor HydrangeaShardStore {
     private func openBatchTransaction(
         _ uuid: UUID, prospectiveHead: HydrangeaHead?
     ) throws -> HydrangeaShardMetadataTransaction? {
+        // A memo entry is only ever eligible for metadata with nothing left to migrate, so a
+        // served snapshot is exactly the non-nil answer the strict branch below would give.
+        if let served = publicationSnapshotFromMemo(uuid, prospectiveHead: prospectiveHead) {
+            return served
+        }
         let read = try loadStrictMetadata(
             uuid, prospectiveHead: prospectiveHead, consultMemo: false, migrate: false)
         guard !read.migrationPending else { return nil }
@@ -4090,6 +4205,80 @@ public actor HydrangeaShardStore {
         }
         return HydrangeaShardMetadataTransaction(
             projectUUID: uuid, projectKey: read.projectKey, heads: read.heads, ledger: ledger)
+    }
+
+    /// A publication snapshot built from the project's strict-heads memo entry instead of a decode
+    /// of `heads.json` and `retention-roots.json`, or nil — and then the caller reads both files
+    /// exactly as before. 1037 E: Canary 1036 spent 0.27 core in the open of every history advance
+    /// decoding two files the previous commit had just written and seeded.
+    ///
+    /// Served only when all of these hold, each re-checked now, at open:
+    /// - Both files fingerprint (device, inode, size, mtime) exactly as the entry recorded. Every
+    ///   write this store makes is a rename, so any rewrite — ours or another process's — changes
+    ///   the inode; our own failed or interrupted writes dropped the entry before they began
+    ///   (``accounted(_:body:)``), and a commit re-seeds only after every write returned.
+    /// - The entry holds the ledger the ledger file stands for, or there is no ledger file. An
+    ///   entry that never held it (a read that did not need it) is not completed by a partial
+    ///   read here: the strict path runs, and its commit seeds an entry that does hold it.
+    /// - Same project key; nothing a strict load would migrate (`manifestSensitive == false`, no
+    ///   keyless writer-lane page); no eviction pending.
+    /// - The strict load's one remaining check — the writer-lane link check over the heads plus the
+    ///   prospective head — passes against the entry. If it throws, nothing is served and the
+    ///   strict path reproduces (or disproves) the refusal from the files themselves.
+    ///
+    /// Why this is still sound mutation authority: the strict path's guarantee was never "no other
+    /// writer" (there is no cross-process lock) but "the transaction starts from what the files
+    /// held when it opened". A fingerprint equal to the one taken right after our own rename names
+    /// the same file, unrewritten, so its content is the entry's. The window between this open and
+    /// the commit's rename is the same synchronous one the strict path has.
+    private func publicationSnapshotFromMemo(
+        _ uuid: UUID, prospectiveHead: HydrangeaHead?
+    ) -> HydrangeaShardMetadataTransaction? {
+        guard pendingEvictions[uuid] == nil, let memo = strictHeadsMemo[uuid],
+              !memo.manifestSensitive
+        else { return nil }
+        let projectKey = keyProvider(uuid)
+        guard memo.projectKey == projectKey,
+              let headsFile = fileFingerprint(headsURL(uuid)), headsFile == memo.headsFile,
+              let ledgerFile = fileFingerprint(retentionLedgerURL(uuid)),
+              ledgerFile == memo.ledgerFile
+        else { return nil }
+        let ledger: RetentionLedgerState
+        if let held = memo.ledger {
+            ledger = .present(held)
+        } else if ledgerFile == .absent {
+            ledger = .absent
+        } else {
+            return nil
+        }
+        guard !HydrangeaShardMetadataTransaction.requiresLegacyMigration(ledger.ledger) else {
+            return nil
+        }
+        let transaction = HydrangeaShardMetadataTransaction(
+            projectUUID: uuid, projectKey: projectKey, heads: memo.heads, ledger: ledger)
+        var overlay: (key: HydrangeaStoredHeadKey, value: HydrangeaHead)?
+        if let prospectiveHead,
+           HydrangeaStoredHeadKey.isWriterDiscriminated(prospectiveHead.key)
+        {
+            overlay = (HydrangeaStoredHeadKey(head: prospectiveHead), prospectiveHead)
+        }
+        if overlay != nil || transaction.hasWriterDiscriminatedHeads, let present = ledger.ledger {
+            // With no keyless page nothing is rewritten here (and no manifest opened); only the
+            // refusals matter, exactly as in ``revalidateLoad(for:in:)``.
+            do {
+                _ = try migratedRetentionLedger(
+                    present, heads: memo.heads, overlaying: overlay, project: uuid,
+                    projectKey: projectKey)
+            } catch {
+                return nil
+            }
+        }
+        // What the commit's seed compares against — the stat above, taken before anything is read.
+        transactionSnapshotFingerprints[uuid] = TransactionSnapshotFingerprints(
+            headsFile: headsFile, ledgerFile: ledgerFile)
+        metadataCounters.memoSnapshots += 1
+        HydrangeaStrictHeadsMemoStats.recordHeads(memoSnapshots: 1)
+        return transaction
     }
 
     /// What a fresh strict load would check for this publication, run against the batch's
@@ -4526,15 +4715,89 @@ public actor HydrangeaShardStore {
     private func encodedHeads(
         _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
     ) throws -> Data {
+        try Self.fullyEncodedHeads(heads)
+    }
+
+    /// The canonical `heads.json` bytes, encoded whole: every head, sorted by stored key, as one
+    /// compact `.sortedKeys` JSON array. The reference the incremental encoder must equal byte for
+    /// byte (`HydrangeaShardStoreCoalescingTests`).
+    static func fullyEncodedHeads(
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead]
+    ) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return try encoder.encode(heads.sorted(by: Self.headEntrySort).map(\.value))
     }
 
+    /// What ``headsEncodingCache`` holds for one project.
+    private struct HeadsEncodingCache {
+        /// The stored keys in the order they were written — a function of the key set alone
+        /// (``headEntrySort`` only breaks ties on equal keys, which a map cannot hold).
+        var order: [HydrangeaStoredHeadKey]
+        /// Each entry's encoded bytes, with the head they were encoded from.
+        var entries: [HydrangeaStoredHeadKey: (head: HydrangeaHead, bytes: Data)]
+    }
+
+    /// ``fullyEncodedHeads(_:)``, byte for byte, re-encoding only the entries whose head differs
+    /// from the one the project's last heads write encoded (1037 E: Canary 1036 spent 0.05 core
+    /// re-encoding every head of a large `heads.json` per history advance).
+    ///
+    /// The array form is what makes this exact: a compact `JSONEncoder` array is `[`, the elements'
+    /// own encodings joined by `,`, then `]`, and each element's encoding is independent of its
+    /// neighbours. The sort is skipped too while the key set is unchanged (the common advance moves
+    /// an existing stream). Nothing here depends on disk state, so no failure can make it stale.
+    /// Internal (not private) only so the byte-identity tests can drive add/update/remove
+    /// sequences the public publication API cannot produce.
+    func encodedHeads(
+        _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
+    ) throws -> Data {
+        let cached = headsEncodingCache.removeValue(forKey: projectUUID)
+        let order: [HydrangeaStoredHeadKey]
+        if let cached, cached.order.count == heads.count,
+           cached.order.allSatisfy({ heads[$0] != nil })
+        {
+            order = cached.order
+        } else {
+            order = heads.sorted(by: Self.headEntrySort).map(\.key)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var entries: [HydrangeaStoredHeadKey: (head: HydrangeaHead, bytes: Data)] = [:]
+        entries.reserveCapacity(order.count)
+        var data = Data()
+        data.append(UInt8(ascii: "["))
+        var first = true
+        var encodedCount = 0
+        var reusedCount = 0
+        for key in order {
+            guard let head = heads[key] else { continue }
+            let bytes: Data
+            if let hit = cached?.entries[key], hit.head == head {
+                bytes = hit.bytes
+                reusedCount += 1
+            } else {
+                bytes = try encoder.encode(head)
+                encodedCount += 1
+            }
+            if !first { data.append(UInt8(ascii: ",")) }
+            first = false
+            data.append(bytes)
+            entries[key] = (head, bytes)
+        }
+        data.append(UInt8(ascii: "]"))
+        metadataCounters.headsEntriesEncoded += encodedCount
+        metadataCounters.headsEntriesReused += reusedCount
+        if headsEncodingCache.count >= Self.headsEncodingCacheLimit {
+            headsEncodingCache.removeAll(keepingCapacity: true)
+        }
+        headsEncodingCache[projectUUID] = HeadsEncodingCache(order: order, entries: entries)
+        return data
+    }
+
     private func persistHeads(
         _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
     ) throws {
-        let data = try encodedHeads(heads)
+        let data = try encodedHeads(heads, projectUUID: projectUUID)
         metadataCounters.headsEncodes += 1
         metadataCounters.headsBytesWritten += UInt64(data.count)
         lastWrittenHeadsSize = UInt64(data.count)
@@ -5037,6 +5300,11 @@ public actor HydrangeaShardStore {
         }
         headsCache[projectUUID] = transaction.heads
         if let ledger = plan.committedLedger { retentionLedgerCache[projectUUID] = ledger }
+        if plan.writesHeads {
+            // One durable heads replacement (and one fsync) landed for this whole transaction.
+            metadataCounters.headsCommits += 1
+            HydrangeaStrictHeadsMemoStats.recordHeads(commits: 1)
+        }
         seedStrictMemo(after: transaction, plan: plan, snapshot: snapshotFingerprints)
     }
 
@@ -6083,6 +6351,13 @@ public struct HydrangeaGCProjectReport: Codable, Sendable, Equatable {
     /// Present only for `.full` passes (Stage 2b), and additive: an older report decodes with it
     /// nil, and `reportOnly`/`orphanOnly` never set it.
     public var fullMode: HydrangeaGCFullModeDetail?
+    /// Manifests the pass listed, for the node's adaptive schedule (a project that grew is worth
+    /// collecting again at the base interval). Nil where the pass never listed them (turned away
+    /// at entry, key missing, a refusal before the warm phase) and for an older payload.
+    public var manifestCount: Int?
+    /// Highest footprint seen during the pass minus the footprint at its start, as on the
+    /// `gc pass` line; nil where the footprint cannot be read and for an older payload.
+    public var peakFootprintDeltaBytes: UInt64?
 
     public init(
         projectUUID: UUID,
