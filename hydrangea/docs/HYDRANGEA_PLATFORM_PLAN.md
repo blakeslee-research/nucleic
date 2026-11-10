@@ -3628,8 +3628,10 @@ Follow-ups (carry forward, in addition to the 1037 list above):
 
 **2026-11-09 Canary 1039 soak, 1040 slices, Track T T0 (`334c021ff`, `165e27b1d`, `c159b0e91`, `329882d98`, `76d28513e`).**
 What 1039 showed in its first 76 minutes on both Macs (host pid 25269 launched 15:38:22 local, atlas pid 86128 launched
-15:38:50; build 1038 was never installed, so 1039 is the first build with the whole 1038 wave; an earlier launch of the same
-build ran 15:02-15:38 on both Macs with the same standby pattern), what its 3.5 h steady state showed on the host, then what
+15:38:50; build 1038 was never installed, so 1039 is the first build with the whole 1038 wave (correction 2026-11-10: 'never installed' holds for the host, octopus, at most; atlas ran build 1038 from about 15:02 to 15:38 PST, so 1039 is still the first build both Macs ran with the whole 1038 wave); an earlier launch of the same
+build ran 15:02-15:38 on both Macs with the same standby pattern; correction 2026-11-10: the atlas hang report
+`hang-2026-11-09T23-38-44Z.txt` names `0.10.20 (1038)` for the 15:02:37 launch, so atlas did run build 1038 from about 15:02 to
+15:38, and 1038 and 1039 share marketing version 0.10.20), what its 3.5 h steady state showed on the host, then what
 the 1040 slices and Track T's first wave did about it. The commits are on `nucleic/tidy-coral-lynx-jkxd`; dev gets them
 through the owner's squash flow:
 
@@ -3672,17 +3674,18 @@ through the owner's squash flow:
   longer on the clock.
 - Fail, relaunch: atlas removed all eight standby lane states at its first pass (`removed session <id>'s staged lane from an
   earlier run` four times and `... lane from an earlier run` four times), forcing about 75 MB of first-attach resets. Its
-  previous process hung 5.2 s on exit (`hang-2026-11-09T23-38-44Z.txt`). Two atlas tree-watch storms followed during the
+  previous process hung 5.2 s on exit (`hang-2026-11-09T23-38-44Z.txt`; 2026-11-10: this is a Sparkle authorization wait during the
+update, not an exit hang, see '2026-11-10 atlas capture with a dedicated key (Canary 1040)'). Two atlas tree-watch storms followed during the
   resets (`8829 events in 24.6 s`, `15750 events in 48.1 s`), and the 2,785,323 byte `sessionList` frame was sent twice.
 - Other: the host CPU sample's top item was `AppStore.refreshSystemsSnapshots` at 106 of 486 samples (a store snapshot over
   389k refs; pane visibility during the capture is unknown). Atlas logged `LOCKTRACE fence refused layer=chain-not-held
   project=3E0B091D` 29 times at 15:39 and 29 times at 16:39. The atlas hang reports cannot be read from the host login
   because the app on atlas runs as user `services` (`Permission denied` for `/Users/services/Library/Application
-  Support/Nucleic/hang-reports`). Since 2026-11-10 captures sign in as `services@atlas`, and the three reports were pulled that day.
+  Support/Nucleic/hang-reports`). Since 2026-11-10 captures sign in as `services@atlas`, and the three reports were pulled that day. Correction 2026-11-10: the ten atlas hang reports (builds 1030 to 1039) are Sparkle authorization waits on the main queue at update install, not exit hangs (see '2026-11-10 atlas capture with a dedicated key (Canary 1040)').
 
 What the 3.5 h steady state showed (host only; host pid 25269 from 15:38:22 to the capture at 19:08:48, 3 h 31 m, 7,007
 lines of which 3,061 are `CMDTRACE` echoes of this supervisor's own shell commands; the atlas capture failed again because
-the host's ssh agent refused to sign, `sign_and_send_pubkey: signing failed for ED25519`):
+the host's ssh agent refused to sign, `sign_and_send_pubkey: signing failed for ED25519`; correction 2026-11-10: the agent did not refuse, each sign request waited 60 s and then failed, see '2026-11-10 atlas capture with a dedicated key (Canary 1040)'):
 
 - Fail, standby cause still live but its cost gone: 102 `standby: set aside 291d... for session CAAF084B` lines from 15:43:20
   to 19:08:04, spaced 113-156 s (median 120.9 s, 10th to 90th percentile 120.1-121.8 s, one gap of 155.9 s), about one per 2
@@ -3829,7 +3832,7 @@ Follow-ups (carry forward, in addition to the 1038 list above):
 - `HydrangeaProjectMaterialization` writes are not announced to the tree watcher.
 - `AppStore.refreshSystemsSnapshots` cost (106 of 486 host CPU samples).
 - The atlas exit hang (5.2 s). Its hang reports and every atlas capture are pulled as user `services`, not from the host login
-  (owner, 2026-11-10).
+  (owner, 2026-11-10). Correction 2026-11-10: it is not an exit hang. The ten atlas hang reports (builds 1030 to 1039) are Sparkle `AuthorizationCopyRights` waits on the main queue at update install, because `/Applications` on atlas is not writable by the `services` account (see '2026-11-10 atlas capture with a dedicated key (Canary 1040)').
 - The 2.79 MB `sessionList` frame per connect.
 - Atlas `chain-not-held` bursts hourly for 3E0B091D.
 - T0 owner step: run `hydrangead install --user` on a Mac beside Nucleic and capture `--check`. App-side T0 gaps: a refused app
@@ -3838,7 +3841,7 @@ Follow-ups (carry forward, in addition to the 1038 list above):
 - Track V wave V0 is a measurement spike that needs a macOS VM and a Linux desktop VM. The owner lifted the no-VM rule once
   (2026-11-10): the supervisor runs it from the Orchestra session after the 1040 wave, once 1040 is deployed and its soak
   fixes are committed so nothing is in flight, accepting the crash risk.
-- The host's ssh agent intermittently refuses to sign for atlas, which made both steady-state captures host-only.
+- The host's ssh agent intermittently refuses to sign for atlas, which made both steady-state captures host-only. Correction 2026-11-10: the agent does not refuse. The 1Password agent cannot prompt for the app's background helper shells, so each sign request waits exactly 60 s and fails with `communication with agent failed`, with 1Password unlocked and the owner present; captures now use a dedicated key with the agent bypassed (see '2026-11-10 atlas capture with a dedicated key (Canary 1040)').
 - S3 `canShareState` gate restore: decided for the wave after 1040 (due since 1034, owner 2026-11-10).
 - The stray knowledge-store move-aside command (open question 7), planned for the wave after 1040.
 - F6, the audit of upstream licence obligations across the app and the hydrangea packages, then the break-out of any code that
@@ -3876,7 +3879,7 @@ What 1040 showed on the host at launch and over its 4 h 34 m steady state (host 
 captured at 2026-11-10 01:08:53), then what the 1041 slices, Track T's
 second wave and the S3 and stray-store items did about it. Atlas was unreachable for every capture of this wave: the host's
 ssh agent refused to sign for both logins (`sign_and_send_pubkey: signing failed ... communication with agent failed`), so
-every atlas item is not observable. The atlas hang reports were pulled once as `services` on 2026-11-10 and lost with the
+every atlas item is not observable. Correction 2026-11-10: the agent did not refuse. Each sign request waited 60 s and failed with `communication with agent failed`, because the 1Password agent cannot prompt for the app's background helper shells (see '2026-11-10 atlas capture with a dedicated key (Canary 1040)'). The atlas hang reports were pulled once as `services` on 2026-11-10 and lost with the
 scratch folder before anyone read them. The commits are on `nucleic/tidy-coral-lynx-jkxd`; dev gets them through the
 owner's squash flow:
 
@@ -3918,7 +3921,11 @@ owner's squash flow:
   `reset:stale-cursor` for them, 20BA640D twice). The two byte counts equal the project-root reset sizes. The `lanes: resets
   for` windows total 3,925,077 B (2,028,672 at 20:36:47, 19,423 at 20:37:57, 1,876,982 at 20:39:00) and undercount the
   traffic: 63 laneFrames over 1 MiB, outboxes to 11.2 MB, queued peak 16.2 MB, connection paused about 2 minutes. Atlas's
-  side is needed to say why those two cursors were lost.
+  side is needed to say why those two cursors were lost. Correction 2026-11-10 (atlas capture): atlas did relaunch. Its process
+  (pid 17357) was launched 20:36:54.925, the second the host logged `peer disconnected: atlas`, so the reconnect was atlas's own
+  update relaunch from 1039 to 1040, not a network event. 0DF65D06 is explained (the first 1040 launch staged it at its final path,
+  and a new replica has no cursor); CAAF084B is still open, with two candidates and the lines that decide them. See '2026-11-10
+  atlas capture with a dedicated key (Canary 1040)'.
 
 What the 4.5 h steady state showed (host only; the log is the host's unified log from 2026-11-09 20:08:55 to 2026-11-10
 01:08:53, 21,607 lines; pid 29393 has 15,222 of them, of which 2,522 are `CMDTRACE` echoes of this supervisor's own shell
@@ -3949,7 +3956,8 @@ commands, leaving 12,700). Capture stats at 4 h 34 m: CPU 13-30%, RSS 2.09 GB, `
   one after 20:38:37 is `resume` (zero reset bytes): the sessionList resends and lane re-attach bursts at 21:13:47 and
   21:13:57 (10 lanes each, 7 sessions and 3 roots), 22:08 (4), 22:28 (10), 00:15 (1), 00:18 (10) and 00:33:47 to 00:34:26 (15).
   None has a `peer disconnected` line (the only E-level one is 20:36:54), so what dropped the peer connection is not visible
-  from the host; the last burst starts 29 s after the first hang of the build burst below.
+  from the host; the last burst starts 29 s after the first hang of the build burst below. Added 2026-11-10: atlas's process has not
+  changed since 20:36:54, so these bursts are not atlas relaunches.
 - Warn, GC: 50 `gc pass` lines: 15 `completed`, 33 `skippedUnchanged`, 2 `skippedKeyMissing`, 0 `skippedBusy`, 0 `timedOut`; total
   elapsed 459.3 s (completed 457.9 s, skippedUnchanged 1.4 s in all; 1039: 559.8 s in 3.5 h with 6 `skippedBusy`). All 50 show
   `tailWaitMs=0` (the lease never made a pass wait). No `gc:` could-not-get line and no `gc window` line. For 39E59D6F, 321.3 s of
@@ -4058,23 +4066,33 @@ What to watch in the 1041 soak (both Macs on 1041):
 - `ledgerRecordsEncoded` growing by about one per checkpoint, and `publishOne`'s share of launch CPU in single digits (1040: 30%).
 - The 39E59D6F usage walk's active time (1040: 56.2 s; 1039: 71.4 s).
 - Owner-side standby: still no set-asides (1040: none in 4 h 34 m).
-- Atlas (needs the capture): `coverage card capped at 256, dropped <n> sharers` with n near 68, `lanes: retained` and `lanes: resumed session` after a relaunch, why 0DF65D06 and CAAF084B
-  lost their cursors at the 20:36:54 reconnect, 39E59D6F GC completing with `tailWaitMs>0`, and no storm during applies. `project settings: peer ... does not advertise
+- Atlas (each item below needs atlas's log, so it needs admin-group log access on atlas; open question 11): `coverage card capped at 256, dropped <n> sharers` with n near 68,
+  `lanes: retained` and `lanes: resumed session` after a relaunch, 39E59D6F GC completing with `tailWaitMs>0`, and no storm during applies. `project settings: peer ... does not advertise
   canShareState` must NOT appear between two 1041 Macs.
+- Atlas first-attach (updated 2026-11-10): 0DF65D06 is explained (staged at its final path by the first 1040 launch). On the next atlas relaunch with the host up, look for `lanes:
+  resumed session` for 0DF65D06 and CAAF084B or a `stale-cursor` reset, and never `first-attach`. A `lanes: removed session CAAF084B... lane from an earlier run` line without a
+  `lanes: retained` line proves the first-pass sweep in `collectEarlierLanes` (candidate b); needs atlas's log.
+- Atlas hang reports (answered 2026-11-10): the ten reports are Sparkle authorization waits on the main thread, not exit hangs; no 1041 check. A new atlas hang report with a
+  different stack would be new.
+- Atlas git children (new 2026-11-10): the `index-pack` drip is not changed by 1041. Check the proposed `convergence: apply project=... reason=...` line once it exists, and live
+  streaming git children in the footprint line; neither is in 1041.
 - Plus whatever the steady-state check shows: the compaction reasons (`noCustodyKey` and `noOwnedHead` replacing `ledgerHit` from 22:09), the peer's lane re-attach bursts
   without a `peer disconnected` line, and the hang burst at the end of a long build.
 
 Follow-ups (carry forward, in addition to the 1040 list above):
 
-- The two first-attach resets after a reconnect with no relaunch (needs atlas).
+- The two first-attach resets after the 20:36:54 reconnect (updated 2026-11-10: it was atlas's own relaunch, not a reconnect without one). 0DF65D06 is explained and expected.
+  CAAF084B stays open: either a large reset interrupted by the 1039 stop left `apply-intent.json` or a dropped cursor, or the first 1040 pass swept the lane in
+  `collectEarlierLanes` before the ledger and candidates loaded. Atlas's log from 20:35 to 20:38 decides it (needs admin-group log access on atlas), or the lines in the 1041 watch list on the
+  next relaunch.
 - Reset window totals undercount lane traffic (3.9 MB logged against 63 laneFrames over 1 MiB and a 16.2 MB queued peak).
 - The stale `end=refused:notDesignated:standby` label on the lanes footprint line after a lane attaches.
 - Each catch-up retire still builds the whole retention inventory on the main actor (hydrangea's `retireDurabilitySession` should take the project from its caller).
 - The GC graph cache has no shutdown flush (deliberate: nothing is added to quit while the atlas exit hang is unexplained) and no node-level setting for its kill switch beyond the
-  environment variable.
+  environment variable. Correction 2026-11-10: the atlas hang is now explained and is unrelated to the quit path (a Sparkle authorization wait, see '2026-11-10 atlas capture with a dedicated key (Canary 1040)'), so the reason for leaving the flush out no longer holds. Wiring a bounded flush of the GC graph cache at quit is open again as an engineering item for the next wave; it is a proposal, not a decision.
 - The publication fold's `Set` building and record hashing remain (about 100 samples per commit); cold start still encodes each project's arrays once.
 - The two-hour hydrangea Darwin builds (7,840 s for this one).
-- The atlas hang reports must be pulled again once the ssh agent answers; every atlas item above stays not observable until then.
+- The atlas hang reports must be pulled again once the ssh agent answers; every atlas item above stays not observable until then. Correction 2026-11-10: the reports were read that day with the dedicated key (see '2026-11-10 atlas capture with a dedicated key (Canary 1040)'); the remaining atlas items are still not observable, now because the `services` account cannot read atlas's unified log (admin-group access is with the owner, open question 11).
 - `OrchestraRestartRecoveryTests.secondRelaunchBriefsNobody` joins the Darwin load-sensitive list.
 - Closed by this wave: T1 (the multi-client control socket), the S3 `canShareState` gate and the stray knowledge-store move-aside command. Still open for the owner: run `make
   move-stray-knowledge-stores` (dry run first), the two-Mac drill, and the T0 agent install and `--check`. The 1040 soak was not clean at launch, so whether 1041 is the soak that
@@ -4132,6 +4150,196 @@ for the Linux key and typing helper (Q19), redaction and the reveal toggle (Q20)
 only to code-identified browsers (Q22), a per-keystroke focus check (Q23), watch duration (Q24), and a PPPC Automation pre-deny (Q25).
 Not measured and carried into V5b, V5 and V6: Google Chrome itself, the red-team pass, a configuration profile and PPPC, real React
 and Vue, and a Linux browser popup taking the keys.
+
+**2026-11-10 atlas capture with a dedicated key (Canary 1040).** The first atlas capture since 1038, taken at about 13:20 PST
+(both Macs keep PST). It answers some of the questions the 1040 soak entry left open and corrects two statements in it and one in
+the 1039 entry. Nothing is built or committed from it; the engineering items are for the next wave.
+
+Access. The host's 1Password ssh agent cannot prompt for a background shell: sign requests from the app's helper shell waited
+exactly 60 s and failed with `communication with agent failed`, which is why every capture since 1038 was host-only. This capture
+used an ssh key the owner generated for this session, with the agent bypassed, signing in as `services@atlas` (the app on atlas
+runs as `services`).
+
+What `services` can and cannot read:
+
+- Works: the process probe, process facts, `sample`, `lsof` and the hang reports.
+- Does not work: the unified log. `/usr/bin/log show` fails with `Could not open local log store: Operation not permitted`,
+  because `/var/db/diagnostics` is `root:admin` 0750 and `services` is not in `admin`. No atlas log line exists for the 1040 run.
+- What would open it: a login in the `admin` group on atlas, or an admin running `sudo log collect --last 24h --output
+  <dir>/atlas.logarchive` and making the archive readable to `services`. This is with the owner.
+- So not observable here: standby set-asides and the coverage cap lines, `lanes: retained` and `lanes: resumed`, GC pass and
+  schedule lines, launch laps and `db read waited`, footprint lines, and compaction reasons.
+
+Process facts at 13:20. Atlas runs Canary 0.10.21 (1040), pid 17357, launched 2026-11-09 20:36:54.925 (the bundle was installed at
+20:36:53). It is not on 1041. RSS 944,704 KB, footprint 827 MB (peak 1.9 GB), 16 threads at the probe, 156 open files, lifetime
+CPU 17.3%, load average 4.30. A hang report header (`hang-2026-11-09T23-38-44Z.txt`) names `0.10.20 (1038)` for the launch at
+15:02:37 on 2026-11-09, so atlas ran build 1038 from about 15:02 to 15:38 that day (1038 and 1039 share marketing version 0.10.20).
+
+Relaunch correction. Atlas's launch time is the same second the host logged `peer disconnected: atlas` (20:36:54). The 20:36:54
+reconnect was atlas's own update relaunch from 1039 to 1040, not a network event, so the 1040 soak entry's 'no sign atlas
+relaunched' was wrong. The atlas process has not changed since, so the later re-attach bursts on the host (21:13 onward) are not
+atlas relaunches; what caused them is still not known.
+
+The two `reset:first-attach` lanes. How the protocol decides: the owner answers `first-attach` only when the follower's attach
+request carries no cursor (`LanePublisher.attach`). A follower persists `epoch`, `appliedOpSeq` and `entries` in `lane.json`
+(`LaneReplica.persist()`) and reads them back in `LaneReplica.init`. The cursor is nil when there is no `lane.json`, its subject
+differs, `apply-intent.json` is found (a reset stopped half-way), a destructive replica had a pending reconcile, or `dropCursor()`
+ran. On-disk evidence on atlas, from names, sizes and dates only:
+
+- The five sibling lanes that got `stale-cursor` have state from the 1039 run, with `lane.json` rewritten between 20:37:10 and
+  20:37:59.
+- Lane 0DF65D06 is explained, and it is the expected one-time result of the first 1040 launch. It is new at 20:37:07 to 20:37:08
+  as a staged lane under `sessions/0DF65D06-.../state`, and its unstaged `lanes/0DF65D06` directory is gone. With 1040's ranked
+  coverage atlas became the elected standby for it, `stagedReplica` staged it at its final path and removed the unstaged lane from
+  the earlier run. A new replica has no `lane.json`, so `first-attach` was the only possible answer. Not a defect.
+- Lane CAAF084B is not explained. `lanes/CAAF084B` holds a 1.5 MB `lane.json` that is rewritten continuously, but its `native`
+  directory was created at 20:38:18 while its siblings' date from 1039.
+
+For CAAF084B, kept separate:
+
+- Proven: it got `first-attach`, so its attach request had no cursor; the lane state on atlas was recreated around 20:38 and not
+  carried over like its siblings'; the 20:36:54 event was atlas's own relaunch.
+- Likely: one of two causes below. Both are consistent with the disk evidence.
+- Unknown: which one. Only atlas's log between 20:35 and 20:38 decides it.
+  - (a) The 1039 process was stopped by the update while a large reset, held behind the 6.5 MB connection backlog that followed the
+    host's own relaunch at 20:35:11, was in flight. That leaves `apply-intent.json` or a dropped cursor.
+  - (b) The first pass of 1040 swept the lane in `collectEarlierLanes` because `retainsEarlierLane` returned false before the
+    ledger and the candidate set had loaded. In that case the fix is to defer the sweep of an unfollowed lane that has a cursor
+    until `standbyCandidateSessions` is loaded and the owner has had one pass to name it.
+- What to look for on the next atlas relaunch with the host up: `lanes: resumed session` for both lanes or a `stale-cursor` reset,
+  never `first-attach`. A `lanes: removed session CAAF084B... lane from an earlier run` line without a `lanes: retained` line would
+  prove (b).
+
+The atlas hang reports are Sparkle authorization waits, not exit hangs. Atlas has ten hang reports, one per Sparkle update for
+builds 1030 to 1039, all with the same main-thread stack: `NSApplicationMain` -> main-queue block -> Sparkle ->
+`AuthorizationCopyRights` -> `xpc_connection_send_message_with_reply_sync`. Sparkle 2.10.0 (`SUInstallerLauncher.m`) asks for
+authorization on the main queue when the bundle or its parent folder is not writable by the user
+(`SPUSystemNeedsAuthorizationAccessForBundlePath`). On atlas `/Applications` is `root:admin` 775 and `services` is not an admin, so
+every update waits on authd for the `authenticate-admin` right; how it gets approved on atlas was not determined. The estimate is 2
+to 10 s per update and 6 to 15 s before the next launch. The app has not begun quitting at that point. Nothing in the 1040 or 1041
+waves touches it, and the decision to add nothing to the quit path is unrelated to this wait. The smallest fix is operational and
+with the owner: run atlas's Canary from a folder `services` can write, for example `~/Applications`, so Sparkle uses the user domain
+with no authorization call. Optional code change for a later wave: in `AppUpdater.installSidebarUpdate` and
+`installUpdateFromSettings` (`Sources/NucleicApp/AppUpdater.swift`), check that the bundle and its parent are writable before
+replying `.install`, and show that the update needs an administrator instead of blocking the main thread.
+
+The git burst. Observed: a 5 s `sample` of atlas at about 13:20 held 109 `hydrangea.gitrunner.waitpid` threads (thread count 16 to
+424). 83 of them were in `GitRunner.runStreamingInput` under `HydrangeaRestore.applyProjectHistoryWithActivity` <-
+`HydrangeaService.applyFollowedPinObjects` <- `HydrangeaNodeDurabilityPort.applyFollowedPinObjects` <-
+`HydrangeaNode.makeConvergenceEnvironment`, spawning `git index-pack --fix-thin --stdin` per history segment. Otherwise the app was
+near idle (main thread about 22% of one core in SwiftUI AttributeGraph). A follow-up investigation read the code and sampled atlas
+and the host again. Paths are under `hydrangea/Sources`.
+
+- Proven, trigger and call path. `HydrangeaNodeConvergence` runs `tick()` every 2 s (`followInterval`,
+  `HydrangeaNode/Convergence/HydrangeaNodeConvergence.swift:96`), and `tick` calls `followPass` (:192), which walks every local
+  project serially through `followOnce` (:221) into `converge` (:237). A pushed project-level history or root head also runs
+  `followHeadAdvance` (:210) on one serial head task, and `convergeBeforeIntegration` (:301) loops on `converge` before each
+  integration (its only caller is `Sources/NucleicCore/AppStore+ProjectConvergence.swift:783`). `converge` runs per namespace and
+  per foreign-writer pin, keyed `project|namespace|writer` (:245), and skips only when `applied[key]` equals `history.manifestID +
+  "/" + rootCheckout.manifestID` (:249-250). `applied` is in memory (:106) and is written only when `follow()` returned `complete`
+  (:257-259). `follow()` takes the project's integration writer lease (:317-325), and `followHoldingLease` (:332) calls
+  `applyFollowedPinObjects` through `HydrangeaNode+Convergence.swift:133`, `HydrangeaNodeDurabilityPort`,
+  `HydrangeaDurabilityRuntime.swift:850` and `HydrangeaProjectMaterialization.swift:1088`. That builds a `HydrangeaRestore` with no
+  `chainMemo`, so every chain walk re-reads every manifest. Every node runs the loop, but `followablePins` returns only writers
+  other than `ownerDeviceID()` (`HydrangeaService.swift:2100-2101`), so the Mac holding foreign writers' lanes does the work, which
+  is atlas.
+- Proven, processes per follow. `applyProjectHistoryWithActivity` (`HydrangeaRestore.swift:455-481`) walks the chain to its
+  parentless start (`chain`, :924), calls `missingShards` for every manifest, then `apply` for every segment of every capture group
+  (:468-476). `apply` (:966-985) spawns `git index-pack --fix-thin --stdin` through `runStreamingInput` (:971) unless the manifest
+  has no shards. `applyRootCheckoutObjectsWithActivity` (:505) then calls `apply` for every manifest in the root-lane chain (:532).
+  Then `verifyPromisedTips` (:480) runs one `cat-file -e` per distinct tip and one `rev-list --objects --missing=print`, and
+  `verifyPinnedCheckoutObjects` runs `cat-file`. One follow therefore spawns H + R `index-pack` children one at a time (H history
+  segments with shards, R root-chain packs) plus about B + 1 verification children (B distinct branch tips). Nothing remembers an
+  applied segment or manifest per repository and there is no `cat-file` pre-check. The result is idempotent, but each segment
+  still costs a spawn, a shard fetch and decrypt, and a pack hash. The reusable probe `pinRemainsApplied`
+  (`HydrangeaRestore.swift:601`) is used only by the materialization path.
+- Proven, the host git cap does not cover it. `runStreamingInput` (`Support/GitRunner.swift:400`) never takes a spawn slot
+  (documented at :139; there is no `acquire` in the body), so neither `HydrangeaHostGitCap` nor the 6-slot in-process gate
+  (`maxConcurrentSpawns`, :140) applies to `index-pack`, although the cap is installed (`BackgroundService.swift:263-267`, limit 6,
+  `maxWait: 2`). Where it does apply the cap is soft: `HydrangeaHostGitCap.acquire` returns nil after `maxWait`
+  (`HydrangeaHostGitCap.swift`, about lines 100-115) and the caller proceeds on the in-process gate alone. 1040 already had the cap
+  installed, so `maxWait` plays no part in this path.
+- Proven, the thread arithmetic. A streaming child costs 4 threads (waitpid, two drains, `stream-stdin`) and a `run` child costs
+  3; 83 x 4 + 26 x 3 + 16 is about 426 against the sample's 424. So the sample did hold about 83 live streaming children, and
+  nothing in the process limits them.
+- Measured on atlas (1040, pid 17357), 13:37 to 13:52. Loop 1 13:37:01-13:40:02 at 2 s (90 samples): threads 11-18, 0 or 1 live
+  git children (about 45% of samples had 1), `index-pack` only. Loop 2 13:40:15-13:50:17 at 5 s (119 samples): threads 11-20, 0
+  children in 64 samples and 1 in 55, never 2. A 0.2 s probe at 13:52:19-13:52:23 saw 12 consecutive `index-pack` children in about
+  4 s. No burst in 13 minutes: the maximum was 1 child and 20 threads, and each child lived 1 s or less. Every sampled child ran in
+  `/Users/services/.nucleic/control/nucleic` with `index-pack --fix-thin --stdin` and no `GIT_OBJECT_DIRECTORY`, so it is the
+  restore apply and not the compaction staging. No `cat-file` or `rev-list` child appeared in any sample. The 5 s loop saw 55
+  distinct pids (at least 5.5 per minute); at about 45% duty and about 3 per second while active, the estimate is on the order of
+  80 per minute, which is an estimate and not a count. The repository's object store holds 624 packs (735 MB) and the newest
+  `.pack` is dated 13:02, so re-applying creates content-addressed duplicates and adds no files. App CPU moved 19.2 to 30.1% over
+  loop 1 and 62.0 to 71.9% over loop 2, RSS about 1 GB, load average 4.4 to 5.1.
+- Measured on the host (1040, pid 29393), 13:40:37-13:42:38 at 2 s: 0 git children in 60 of 61 samples (one `git add` for 2 s),
+  threads 16-21, app CPU 84.5 then 61.0%. In the last 2 h of its log, excluding `CMDTRACE`, 1762 lines, 51 in the `convergence`
+  category (lane attach, standby and archived notes only), and 0 matches each for `converge-follow`, `writer waiting`, `objects not
+  applied`, `follow failed` and `git host cap`. The 1040 build emits no line for a pinned-history apply. The host's log does show
+  atlas re-attaching as standby for about 8 sessions at 13:17:50, 13:18:37 and 13:19:18 with `outcome=resume`, in the minutes
+  before the sample.
+- Does 1041 change it: no. The only 1041 change on this path is the `git host cap: waited ...` notice sink, which stays silent for
+  ungated calls, so 1041 behaves like 1040 here.
+- Likely, the steady drip is a defect. On atlas, a pin whose identity keeps changing, or whose follow keeps returning incomplete,
+  is retried every 2 s with a full re-apply. The strongest code evidence is the comment at :350 ('a deferred root is retried every
+  pass') together with `applied[key]` being set only on `complete`. The pattern of about 12 consecutive children per 4 to 5 s fits.
+  The cost is roughly 80 `index-pack` processes per minute on atlas, each decrypting and streaming a shard, against zero on the
+  host. The identity memo does skip an unchanged complete pin, so 'every follow re-applies every segment' holds only when the pin
+  changed or the follow came back incomplete; there is no per-segment memo.
+- Not established. The 83-way burst was not reproduced and the code gives no path to 83 concurrent `applyFollowedPinObjects`:
+  within a follow the children are sequential, follows are serialised per project by the writer lease, and the loop and head task
+  are serial. Swift async frames are not on thread stacks, so the sample's attribution to `applyFollowedPinObjects` cannot be
+  confirmed from code. A candidate is the per-session callers, which share no project-level limit and each walk the history through
+  the same ungated `index-pack`: `restoreWorktree` (`HydrangeaReplicationProducer.swift:1211`, `HydrangeaDurabilityRuntime.swift:905`),
+  resuscitation (`HydrangeaSessionResuscitator.swift:545`) and `redirtyExistingWorktree` (`AppStore.swift:7360`). Atlas re-attached
+  about 8 standby sessions in the minutes before the sample, which fits, but this is a hypothesis; a thread-name dump taken during
+  a burst would separate it from the follow path. It is also not known whether the apply never reaches the verify step or throws
+  first and is retried (no `cat-file` or `rev-list` child was seen); atlas's `objects not applied: ...` note would settle it.
+  The queued callers can also re-apply an identical pin one after another, because the identity check at :250 runs before the
+  lease and is not repeated after it.
+
+Proposed patch, an item for the next wave, not implemented. Do not put `index-pack` under the 6-slot gate: `GitRunner.swift:139`
+documents why, and the host cap is soft after `maxWait`.
+
+1. `HydrangeaNodeConvergence.swift`: keep objects separately from completeness. Add `appliedObjects[key] = (identity,
+   HydrangeaPinnedCheckoutObjects)`, set when `applyFollowedPinObjects` succeeds and not only when the follow is complete. In
+   `followHoldingLease`, when the stored identity matches, skip the apply and run one probe first, through a new environment
+   closure `pinObjectsPresent(pin, objects, path)` that wraps `pinRemainsApplied` or one `git cat-file --batch-check` over the
+   three objects and the tips. Re-read `applied[key]` after the lease is taken so queued callers do not re-apply the same pin.
+   This alone should end the retry-every-2-s drip.
+2. `HydrangeaRestore.swift`: in `applyProjectHistoryWithActivity`, start with `pinRemainsApplied` and return without spawning packs
+   if it passes. Keep a per-repository memo of applied manifest ids, keyed by the repository's resolved path, so a root chain that
+   only grew re-applies just its new suffix. Give `applyFollowedPinObjects` the `chainMemo` it lacks.
+3. Invalidation: drop the memo when the repository path or its resolved path changes or `.git` is recreated, when the pin's
+   `keyGeneration` or `ownerGeneration` changes, when `store.contentRemovalGeneration` moves, on app restart (the memo is in
+   memory), and when the probe fails (a tip missing after a gc or prune), in which case the full apply runs.
+4. Failure mode: `verifyPromisedTips` and `verifyPinnedCheckoutObjects` stay unconditional, so a wrong memo can only cost a retry.
+   On `promisedTipMissing` or `connectivityCheckFailed`, clear the memo and run the full apply once. Correctness rests on git's own
+   connectivity check and not on the memo.
+5. Optional hard limit: a separate small streaming gate (about 2, in-process, first in first out, no fallback) around
+   `runStreamingInput` when `args.first == "index-pack"` in `GitRunner.swift`, so any future fan-out is bounded without touching
+   the 6-slot gate.
+6. Tests: `Tests/HydrangeaNodeTests/Convergence/HydrangeaNodeLanesWave4Tests.swift` and
+   `Tests/NucleicCoreTests/AppStoreProjectConvergenceDelegateTests.swift` for `followPass` (every node test fakes
+   `applyFollowedPinObjects` as `{ _, _ in nil }`, so none can see a repeat apply; add a counting fake with a deferred pin across
+   several ticks and assert one apply); `Tests/HydrangeaCoreTests/HydrangeaSnapshotRestoreTests.swift` for the memo, the skip path
+   and invalidate-then-full-apply; `Tests/HydrangeaCoreTests/HydrangeaServiceTests.swift` for `followablePins`;
+   `Tests/HydrangeaConvergenceTests/ProjectConvergenceFollowerTests.swift` for deferred roots; and
+   `Tests/HydrangeaCoreTests/GitSpawnGateTests.swift` for the optional gate.
+
+Log line for the next soak, from `followHoldingLease`, throttled to one per 10 s per project like `GitHostCapWaitNotices`:
+`convergence: apply project=<name> writer=<id8> history=<manifest8> root=<manifest8> segments=<n> packs=<spawned> skipped=<k>
+reason=<applied|memo|probe-failed|deferred-retry> ms=<elapsed> pass=<n> (+<m> more in 10s, packs=<p>, maxPacks=<q>)`. Add live
+streaming git children and total git children to the footprint line, so a burst shows directly without sampling.
+
+Open after this capture:
+
+- Owner: log access on atlas for this session's key (open question 11a); moving atlas's Canary to a user-writable folder (11b).
+- Engineering, next wave: the pinned-apply memo and probe above (items 1 to 4, with tests), and optionally the streaming gate
+  (item 5); the CAAF084B cause, decided from atlas's log on the next relaunch and, if (b), the deferred sweep in
+  `collectEarlierLanes`; the optional `AppUpdater` writability check; the per-session `index-pack` callers if a thread dump shows
+  them as the 83-way source; and what caused the host's later lane re-attach bursts, which were not atlas relaunches.
+- Engineering, next wave: a bounded flush of the GC graph cache at quit (open again: the atlas hang is explained and unrelated to the quit path; a proposal, not a decision).
 
 ---
 
@@ -4287,3 +4495,10 @@ before. Not re-sampled against throughput.
     the Linux agent's user, redaction and the reveal toggle, browser password managers, code-identity restriction, the per-keystroke
     focus check, watch duration, PPPC Automation pre-deny). The proposed core estimate is 52 eng-days against the approved 49. See
     [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) and the entry in Hardening and incidents.
+11. **Atlas access for diagnostics (OWNER-GATED 2026-11-10):** two owner items from the 2026-11-10 atlas capture. (a) Log access:
+    `services` is not in `admin`, so `/usr/bin/log show` fails on atlas (`Could not open local log store: Operation not
+    permitted`) and no atlas log line exists for the 1040 run. Either put the capture login in the `admin` group on atlas or have an
+    admin run `sudo log collect --last 24h --output <dir>/atlas.logarchive` and make it readable to `services`. (b) Install
+    location: atlas's Canary sits in `/Applications` (`root:admin` 775) and `services` is not an admin, so every Sparkle update makes
+    the main thread wait on an authorization call (the ten hang reports). Run atlas's Canary from a folder `services` can write, for
+    example `~/Applications`. See '2026-11-10 atlas capture with a dedicated key (Canary 1040)' in Hardening and incidents.
