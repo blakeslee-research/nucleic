@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaCore
 import HydrangeaNode
 import HydrangeaProtocol
 import HydrangeaRuntime
@@ -215,9 +216,28 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     /// sockets.
     public func start() async throws {
         let fm = FileManager.default
+        // A socket path past `sun_path` would fail to bind with a bare EINVAL; say why up front.
+        if let problem = configuration.socketPathProblems.first {
+            throw HydrangeadStartError.socketPathTooLong(problem)
+        }
         try fm.createDirectory(
             atPath: configuration.stateDirectory, withIntermediateDirectories: true)
+        // The store-root claim (node tenancy §3.11, T0), before anything below the state
+        // directory is read or written: a second node on this root fails here, naming the holder.
+        // Held for the process's lifetime; the node's own rooted runtime reuses it.
+        let storeClaim = try HydrangeaStoreRootLock.claimForProcess(
+            storeRoot: configuration.nodeStoreRoot,
+            holder: .current(program: "hydrangead", version: Self.version))
+        // The host id is resolved under the claim (two openers can no longer both create one),
+        // and a root last claimed under another host id is another node's store (§3.11).
+        let hostID = try resolveHostID()
+        try storeClaim.recordHostID(hostID)
         try fm.createDirectory(atPath: configuration.workdir, withIntermediateDirectories: true)
+        // The host git cap shared with the app and other same-user hosts, when configured on.
+        if let directory = configuration.hostGitCapDirectory {
+            HydrangeaHostGitCap.configureShared(
+                HydrangeaHostGitCap(directory: directory, limit: configuration.git.hostCapLimit))
+        }
         // The runtime directory is the daemon's alone unless a group may use the control socket,
         // which then needs to traverse it (0710) but not list or write it.
         let authorizer = try HydrangeadControlAuthorizer.system(
@@ -245,7 +265,6 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         // Run leases install their backend factory before the node can admit one.
         try await leaseLending?.install(host: backendHostFactory, settings: configuration.plugins)
 
-        let hostID = try resolveHostID()
         let node = try HydrangeadNodeFactory.make(
             configuration, hostID: hostID, control: nodeControl, sessions: sessionController,
             credentials: HydrangeadCredentialDelegate(
@@ -473,4 +492,16 @@ final class HydrangeadEventCounter: @unchecked Sendable {
     func add(_ amount: Int) { lock.withLock { count += amount } }
 
     var value: Int { lock.withLock { count } }
+}
+
+/// Why ``HydrangeadDaemon/start()`` refused before opening anything (node tenancy T0). The
+/// store-root claim's own refusal is `HydrangeaStoreRootLockError`.
+public enum HydrangeadStartError: Error, Sendable, Equatable, CustomStringConvertible {
+    case socketPathTooLong(String)
+
+    public var description: String {
+        switch self {
+        case .socketPathTooLong(let problem): return problem
+        }
+    }
 }

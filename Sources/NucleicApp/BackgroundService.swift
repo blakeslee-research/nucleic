@@ -1,4 +1,5 @@
 import AppKit
+import HydrangeaCore
 import NucleicCore
 import Observation
 import OSLog
@@ -248,6 +249,13 @@ final class NucleicAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The host-wide git cap (node tenancy §3.11, T0): the app and a same-user `hydrangead`
+        // share one budget of gated git children through `~/.hydrangea/run/git-slots`. Real app
+        // only (tests never run this delegate), and before the launch handler starts any git work.
+        HydrangeaHostGitCap.configureShared(
+            HydrangeaHostGitCap(
+                directory: HydrangeaHostGitCap.defaultDirectory(),
+                limit: GitRunner.maxConcurrentSpawns))
         BackgroundPresence.shared.start()
         Self.launchHandler?()
         Self.launchHandler = nil

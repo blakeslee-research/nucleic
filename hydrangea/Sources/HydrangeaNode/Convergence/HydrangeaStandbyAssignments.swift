@@ -107,8 +107,10 @@ struct HydrangeaStandbyElector: Sendable {
         var since: Date
         /// When the keep line was last logged.
         var notedAt: Date
-        /// Its set-asides overridden so far.
-        var overrides = 0
+        /// Canary 1039: graces it ran out without coverage since the keep began. Each is judged
+        /// as a set-aside (so a peer that qualifies takes over), but neither logged as one nor
+        /// counted in `setAsideCount` / `keepsWithoutAlternative` while the keep is in force.
+        var graces = 0
     }
 
     /// Canary 1037: how long the owner waits, from a standby's reset ack, for the coverage its
@@ -136,10 +138,12 @@ struct HydrangeaStandbyElector: Sendable {
     private var current: [SessionID: Assignment] = [:]
     private var setAside: [SessionID: [String: Date]] = [:]
     private var kept: [SessionID: Kept] = [:]
-    /// Peers set aside so far, for the log and tests.
+    /// Peers set aside so far, for the log and tests. Canary 1039: a kept standby's later graces
+    /// (see `Kept.graces`) are not counted again.
     private(set) var setAsideCount = 0
     /// Canary 1037: set-asides of a standby that worked overridden because no other peer
-    /// qualified (it stays named rather than nobody), for the log, the soak and tests.
+    /// qualified (it stays named rather than nobody), for the log, the soak and tests. Canary
+    /// 1039: one per keep begun, not one per grace the keep then runs through.
     private(set) var keepsWithoutAlternative = 0
 
     /// Canary 1037: each session named on a set-aside standby for want of another, with the peer
@@ -232,8 +236,12 @@ struct HydrangeaStandbyElector: Sendable {
             // Canary 1037: a peer that worked and was set aside this pass, with why, for the
             // keep below when no other peer qualifies.
             var asideWorked: (deviceID: String, elapsed: TimeInterval)?
+            // Canary 1039: the set-aside of a standby already kept for want of another, logged
+            // and counted only if the keep does not go on (another peer, or nobody, is named).
+            var repeatAside: (notice: Notice, peer: String)?
             if let assigned = current[id] {
-                let covering = inputs.peers.first { $0.deviceID == assigned.deviceID }.map {
+                let assignedPeer = inputs.peers.first { $0.deviceID == assigned.deviceID }
+                let covering = assignedPeer.map {
                     HydrangeaStandbyEvidence.covers(
                         $0.presence.standbyCoverage, sessionID: id,
                         ownerDeviceID: inputs.localDeviceID, generation: session.ownerGeneration)
@@ -290,7 +298,6 @@ struct HydrangeaStandbyElector: Sendable {
                         let worked = assigned.sawProgress || progressAt != nil
                         let hold = inputs.policy.setAsideSeconds
                         setAside[id, default: [:]][assigned.deviceID] = now.addingTimeInterval(hold)
-                        setAsideCount += 1
                         current[id] = nil
                         if worked { asideWorked = (assigned.deviceID, assigned.extended + elapsed) }
                         var why = ackAge != nil
@@ -310,12 +317,26 @@ struct HydrangeaStandbyElector: Sendable {
                             why += "; coverage never published within "
                                 + "\(Int(Self.coverageSettleSeconds)) s of the reset ack"
                         }
-                        notices.append(Notice(
+                        // Canary 1039: what the owner holds of the peer's card, so the line
+                        // tells a card that never arrived from an entry that does not match.
+                        why += "; " + Self.peerCardFacts(
+                            assignedPeer, sessionID: id, ownerDeviceID: inputs.localDeviceID,
+                            generation: session.ownerGeneration, now: now)
+                        let aside = Notice(
                             key: "aside|\(id.rawValue)|\(assigned.deviceID)",
                             line: "standby: set aside \(assigned.deviceID) for session "
                                 + "\(id.rawValue) after \(Int(elapsed)) s without coverage "
                                 + "(\(why)), held out \(Int(hold)) s",
-                            resetSession: worked ? id : nil, resetPeer: worked ? assigned.deviceID : nil))
+                            resetSession: worked ? id : nil, resetPeer: worked ? assigned.deviceID : nil)
+                        if kept[id]?.deviceID == assigned.deviceID {
+                            // Kept for want of another: its set-aside was logged once, when the
+                            // keep began; this grace is judged again but said only by the keep
+                            // line (at most every `keepNoticeInterval`), unless the keep ends.
+                            repeatAside = (aside, assigned.deviceID)
+                        } else {
+                            setAsideCount += 1
+                            notices.append(aside)
+                        }
                     }
                 } else if covering {
                     // Covering restarts the grace: a later stall is judged from here.
@@ -338,6 +359,12 @@ struct HydrangeaStandbyElector: Sendable {
                 session, inputs: inputs, asideWorked: asideWorked, now: now)
             {
                 choice = keep
+            }
+            if let repeatAside, choice?.deviceID != repeatAside.peer {
+                // Canary 1039: the keep is over (another peer qualifies, or none does): the
+                // set-aside stands on its own and is logged and counted as one.
+                setAsideCount += 1
+                notices.append(repeatAside.notice)
             }
             guard let choice else {
                 current[id] = nil
@@ -384,22 +411,52 @@ struct HydrangeaStandbyElector: Sendable {
         let previous = kept[id].flatMap { $0.deviceID == peer ? $0 : nil }
         let since = previous?.since ?? now.addingTimeInterval(-(asideWorked?.elapsed ?? 0))
         var entry = previous ?? Kept(deviceID: peer, since: since, notedAt: .distantPast)
-        if asideWorked?.deviceID == peer {
+        // Canary 1039: one keep counted per keep begun; each later grace it runs out is a
+        // grace of the keep, not another set-aside overridden.
+        if previous == nil {
             keepsWithoutAlternative += 1
-            entry.overrides += 1
+        } else if asideWorked?.deviceID == peer {
+            entry.graces += 1
         }
         if previous == nil || now.timeIntervalSince(entry.notedAt) >= Self.keepNoticeInterval {
             entry.notedAt = now
             let despite = asideWorked.map { "no coverage after \(Int($0.elapsed)) s" }
                 ?? "its set-aside"
+            let card = Self.peerCardFacts(
+                inputs.peers.first { $0.deviceID == peer }, sessionID: id,
+                ownerDeviceID: inputs.localDeviceID, generation: session.ownerGeneration, now: now)
             notices.append(Notice(
                 key: "keep|\(id.rawValue)|\(peer)",
                 line: "standby: keeping \(peer) for session \(id.rawValue) despite \(despite) "
                     + "(no alternative); named \(Int(now.timeIntervalSince(since))) s without "
-                    + "coverage, \(entry.overrides) set-asides overridden"))
+                    + "coverage, \(entry.graces) graces since its set-aside; \(card)"))
         }
         kept[id] = entry
         return again
+    }
+
+    /// Canary 1039: what the owner holds of a standby's presence card for session `sessionID`,
+    /// for its set-aside and keep lines: `peer card: <n> coverage entries, session absent, card
+    /// age <s> s`, or with the session present `..., session present, entry owner=<8> gen=<g> vs
+    /// expected owner=<8> gen=<g>, card age <s> s` (owner device IDs cut to 8 characters), or
+    /// `peer card: none` when the owner holds no card for the peer. The card's age reads its
+    /// `updatedAt` (the peer's clock when it composed the card) against `now`.
+    static func peerCardFacts(
+        _ peer: HydrangeaStandbyElection.Peer?, sessionID: SessionID, ownerDeviceID: String,
+        generation: UInt64, now: Date
+    ) -> String {
+        guard let peer else { return "peer card: none" }
+        let coverage = peer.presence.standbyCoverage
+        var facts = "peer card: \(coverage.count) coverage entries"
+        if let entry = coverage.first(where: { $0.sessionID == sessionID }) {
+            facts += ", session present, entry owner=\(entry.ownerDeviceID.prefix(8)) "
+                + "gen=\(entry.ownerGeneration) vs expected owner=\(ownerDeviceID.prefix(8)) "
+                + "gen=\(generation)"
+        } else {
+            facts += ", session absent"
+        }
+        let age = now.timeIntervalSince(peer.presence.updatedAt)
+        return facts + ", card age \(age.isFinite ? Int(age.rounded(.down)) : 0) s"
     }
 
     /// B9 W4, the election tie-break: a ranked choice (no pin, incumbent or covering peer decided

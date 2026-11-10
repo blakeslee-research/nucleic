@@ -2,6 +2,7 @@ import Foundation
 import GRDB
 import Testing
 import HydrangeaProtocol
+import HydrangeaContinuity
 
 @testable import NucleicCore
 
@@ -205,5 +206,172 @@ struct CastStoreTests {
         #expect(viaAppStore.deliveredAt != nil)
         let noStore = await AppStore.nodeRunnerPresenceSnapshotTimed(castStore: nil)
         #expect(noStore.enteredAt == nil && noStore.deliveredAt == nil)
+    }
+
+    /// An on-disk (WAL pool) store in its own directory; the caller removes `directory`.
+    func makeDiskStore() throws -> (store: GRDBMetadataStore, directory: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cast-store-\(UUID().uuidString)", isDirectory: true)
+        let store = try GRDBMetadataStore(path: directory.appendingPathComponent("meta.sqlite").path)
+        return (store, directory)
+    }
+
+    /// Parks one pool reader per label inside a long read until `gate.releaseAll()`.
+    func parkPoolReaders(
+        _ store: GRDBMetadataStore, gate: ParkedReaderGate, labels: [String]
+    ) -> [Task<Int, Error>] {
+        labels.map { label in
+            Task { try await store.writer.read(label: label) { _ in gate.park(); return 1 } }
+        }
+    }
+
+    func waitUntil(_ condition: () -> Bool, seconds: Double = 10) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            if Date() > deadline { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    /// The dedicated launch reader returns the pool's rows even with every pool reader (all five)
+    /// parked in a long read — the case a pool read cannot survive — and sees a commit made while
+    /// they stay parked (WAL: a write never blocks a reader, a reader never blocks the write).
+    @Test func launchReaderMatchesThePoolWhileFivePoolReadersAreParked() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try await store.ingestCasts(
+            [streamCast(1, origin: origin, channel: "wanted"),
+             streamCast(2, origin: origin, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "wanted"),
+             streamCast(1, origin: peer, channel: "other")])
+        let pooled = try await store.castStateSnapshot(channel: "wanted")
+        #expect(pooled.count == 3)
+
+        let gate = ParkedReaderGate()
+        let parked = parkPoolReaders(store, gate: gate, labels: ["a", "b", "c", "d", "e"])
+        #expect(await waitUntil { gate.parkedCount == 5 })
+        #expect(store.readMonitor.inFlightLabels().count == 5)
+
+        // Run the read off the test's task so a regression (a read that waits for a pool reader)
+        // fails by timeout instead of hanging the suite.
+        let outcome = ReadOutcomeBox()
+        store.castStateSnapshotOnReaderQueue(channel: "wanted") { outcome.set($0) }
+        let finished = await waitUntil({ outcome.value != nil }, seconds: 5)
+        if !finished { gate.releaseAll(5) }
+        try #require(finished, "the launch read must not wait for a pool reader")
+        let seed = try #require(outcome.value).get()
+        #expect(seed.casts == pooled)
+        #expect(seed.readMilliseconds >= 0)
+        #expect(seed.deliveredAt >= seed.enteredAt)
+
+        _ = try await store.ingestCasts([streamCast(3, origin: origin, channel: "wanted")])
+        let later = ReadOutcomeBox()
+        store.castStateSnapshotOnReaderQueue(channel: "wanted") { later.set($0) }
+        #expect(await waitUntil({ later.value != nil }, seconds: 5))
+        #expect(try #require(later.value).get().casts.map(\.castSeq) == [1, 2, 3, 1])
+
+        gate.releaseAll(5)
+        for task in parked { _ = try await task.value }
+        let afterRelease = try await store.castStateSnapshot(channel: "wanted")
+        #expect(afterRelease == (try #require(later.value).get().casts))
+        #expect(store.readMonitor.inFlightLabels().isEmpty)
+    }
+
+    /// A read that waits more than the threshold for a reader logs exactly one notice, naming its
+    /// own label and the labels of the reads holding the readers; reads that start at once do not.
+    @Test func slowReaderAcquireLogsOneNoticeNamingTheLabels() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let notices = NoticeBox()
+        store.readMonitor.configure(thresholdMilliseconds: 50, sink: { notices.add($0) })
+
+        let gate = ParkedReaderGate()
+        let holders = ["hold-1", "hold-2", "hold-3", "hold-4", "hold-5"]
+        let parked = parkPoolReaders(store, gate: gate, labels: holders)
+        #expect(await waitUntil { gate.parkedCount == 5 })
+        #expect(notices.all.isEmpty)  // the parked reads themselves started at once
+
+        let waiter = Task { try await store.writer.read(label: "waiting-read") { _ in 7 } }
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(notices.all.isEmpty)  // still waiting: the notice is logged when the read starts
+        gate.releaseAll(5)
+        #expect(try await waiter.value == 7)
+        for task in parked { _ = try await task.value }
+
+        let lines = notices.all
+        #expect(lines.count == 1, "notices: \(lines)")
+        let line = try #require(lines.first)
+        #expect(line.hasPrefix("db read waited "), "notice: \(line)")
+        #expect(line.contains(" ms for a reader (label=waiting-read, inFlight="), "notice: \(line)")
+        for label in holders { #expect(line.contains(label), "notice: \(line)") }
+        let waited = line.dropFirst("db read waited ".count).prefix { $0.isNumber }
+        #expect((Int(waited) ?? 0) >= 50, "notice: \(line)")
+
+        _ = try await store.castStateSnapshot(channel: "wanted")
+        #expect(notices.all.count == 1)  // an unqueued read adds nothing
+        #expect(StoreReadMonitor.noticeText(waited: 1_200, label: "x", inFlight: [])
+            == "db read waited 1200 ms for a reader (label=x, inFlight=none)")
+        #expect(StoreReadMonitor.noticeText(
+            waited: 1_200, label: "x", inFlight: ["1", "2", "3", "4", "5", "6", "7"])
+            == "db read waited 1200 ms for a reader (label=x, inFlight=1, 2, 3, 4, 5 (+2 more))")
+    }
+}
+
+/// Holds readers: each `park()` signals that it is inside its read and blocks until released.
+final class ParkedReaderGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var parked = 0
+    private let release = DispatchSemaphore(value: 0)
+
+    func park() {
+        lock.lock()
+        parked += 1
+        lock.unlock()
+        _ = release.wait(timeout: .now() + 30)
+    }
+
+    var parkedCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return parked
+    }
+
+    func releaseAll(_ count: Int) {
+        for _ in 0..<count { release.signal() }
+    }
+}
+
+final class ReadOutcomeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Result<CastStateSnapshotRead, Error>?
+
+    func set(_ result: Result<CastStateSnapshotRead, Error>) {
+        lock.lock()
+        stored = result
+        lock.unlock()
+    }
+
+    var value: Result<CastStateSnapshotRead, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}
+
+final class NoticeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func add(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        lock.unlock()
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines
     }
 }

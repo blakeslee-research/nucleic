@@ -128,3 +128,43 @@ private final class LaneCoverageBox: @unchecked Sendable {
         set { lock.withLock { stored = newValue } }
     }
 }
+
+/// Canary 1039 (atlas, 15:40:49): seven lane owners and 28 sharers were published when
+/// CAAF084B's first reset applied and its 288 sharers became covered with it, all at once. The
+/// lanes' list (`HydrangeaStandbyRegistry.uncapped`, what `HydrangeaNodeLanes.laneCoverage` now
+/// returns) carries every one of them, so the ranking, not the session ID, decides the cut.
+extension HydrangeaStandbyRegistryTests {
+    @Test func aLaneOwnerCoveredWithItsSharersAfterACardWasPublishedTakesItsPlaceUnderTheCap() {
+        let early = (0..<30).map { String(format: "S%03d", $0) }
+        let late = (0..<300).map { String(format: "T%03d", $0) }
+        var candidates = [Self.candidate("A-EARLY-OWNER", standby: Self.local)]
+        candidates += early.map { Self.candidate($0, standby: nil) }
+        var registry = HydrangeaStandbyRegistry()
+        let first = ["A-EARLY-OWNER"] + early
+        _ = registry.update(
+            isStandby: true, localDeviceID: Self.local, candidates: candidates,
+            lanes: HydrangeaLaneCoverageState(
+                covered: HydrangeaStandbyRegistry.uncapped(first.map(Self.entry)),
+                held: Set(first.map(Self.sid)), shared: Set(early.map(Self.sid))))
+        #expect(registry.coverage.count == 31)
+        #expect(registry.capLine == nil)
+        // The lane owner sorting last comes in with 300 sharers of its own, in one pass.
+        candidates.append(Self.candidate("ZZ-LATE-OWNER", standby: Self.local))
+        candidates += late.map { Self.candidate($0, standby: nil) }
+        let all = first + ["ZZ-LATE-OWNER"] + late
+        let changed = registry.update(
+            isStandby: true, localDeviceID: Self.local, candidates: candidates,
+            lanes: HydrangeaLaneCoverageState(
+                covered: HydrangeaStandbyRegistry.uncapped(all.map(Self.entry)),
+                held: Set(all.map(Self.sid)), shared: Set((early + late).map(Self.sid))))
+        #expect(changed)
+        #expect(registry.coverage.count == HydrangeaStandbyCoverage.maxEntries)
+        #expect(registry.coverage.contains(Self.entry("A-EARLY-OWNER")))
+        #expect(registry.coverage.contains(Self.entry("ZZ-LATE-OWNER")))
+        // 332 covered, 256 published: the 76 highest sharers go, and the line counts them all.
+        #expect(registry.droppedByCap.count == 76)
+        #expect(registry.droppedSharers == 76)
+        #expect(registry.droppedByCap.first == Self.sid("T224"))
+        #expect(registry.capLine == "standby: coverage card capped at 256, dropped 76 sharers")
+    }
+}

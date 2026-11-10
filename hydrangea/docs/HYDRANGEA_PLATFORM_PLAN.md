@@ -2078,7 +2078,7 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08) |
+| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac) |
 | Stage 2 (T10-T15): control v2 and delegate bridge, node host switch, lock table in the daemon, mirror store, durability, custody and lanes, identity and lifecycle, acceptance and soak | 44 eng-days | planned (2026-11-08); starts after D2 and T1-T3 |
 
 Design: `hydrangea/docs/HYDRANGEA_NODE_TENANCY_PLAN.md` (§12 holds the tracker summary).
@@ -2153,7 +2153,7 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 6, Tier B base image 4, Linux AT-SPI executor 3, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 49 eng-days | planned (2026-11-08) |
+| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 6, Tier B base image 4, Linux AT-SPI executor 3, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 49 eng-days | planned (2026-11-08); wave V0: not started, needs VM access outside an Orchestra session |
 | V9 Browser executor (optional) | 6 eng-days | planned (2026-11-08); not in the core total |
 | Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | planned (2026-11-08); not in the core total |
 
@@ -3598,6 +3598,218 @@ Follow-ups (carry forward, in addition to the 1037 list above):
 - The atlas ssh agent (host 1Password agent) refuses to sign intermittently, which blocks two-Mac captures.
 - `headsCoalesced` is informational only: it stayed 0 while `headsCommits` went 2 to 1202, because there is no
   cross-session coalescing by design.
+
+**2026-11-09 Canary 1039 soak, 1040 slices, Track T T0 (`334c021ff`, `165e27b1d`, `c159b0e91`, `329882d98`, `76d28513e`).**
+What 1039 showed in its first 76 minutes on both Macs (host pid 25269 launched 15:38:22 local, atlas pid 86128 launched
+15:38:50; build 1038 was never installed, so 1039 is the first build with the whole 1038 wave; an earlier launch of the same
+build ran 15:02-15:38 on both Macs with the same standby pattern), what its 3.5 h steady state showed on the host, then what
+the 1040 slices and Track T's first wave did about it. The commits are on `nucleic/tidy-coral-lynx-jkxd`; dev gets them
+through the owner's squash flow:
+
+- Pass, lanes and traffic: the chat lane flap is gone. CAAF084B attached once (`15:39:31.311 ...
+  outcome=reset:first-attach`), `ended=0`, large laneFrames only between 15:38:56 and 15:40:57 (76 frames), none for the next
+  75 minutes, 0 `on no host`, and atlas logged 0 `unwanted` stops. Atlas logged `standby: coverage card capped at 256,
+  dropped 9 sharers` once and `standby: covering session CAAF084B... gen=1` at 15:40:50. Queued bytes were back to 0 after
+  the first four minutes. Atlas logged `lanes: 288 sessions share CAAF084B...` and `28 sessions share 0DF65D06...` once
+  each.
+- Pass, launch and durability: `startSyncServer phases: presence=45 ms` host / 10 ms atlas (1037: 164 ms); `nodeStart` 2,711
+  / 1,571 ms; mesh started 9,714 / 3,047 ms. The usage walk was deferred (`deferred 527 s for large-project-window`, started
+  at T+10:07) and its footprint peak was 1.2 MB instead of 605 MB. The host's compaction backoff began from the first sweep
+  (6 sweeps in 76 min, 2/4/8/16/32/60 min) with reasons `ledgerHit=16` and no `other`; atlas reached 60 min by 16:42 with
+  `ledgerHit=5 fenceHeld=1`. GC of small projects ended `skippedUnchanged` in 0-50 ms (8 on the host, 3 on atlas). The three
+  footprint line shapes peaked at 665 / 557 / 489 characters, none truncated. `publishOne`, `persistRetentionLedger` and git
+  spawns were absent from the T+76 min CPU sample (0.19 core in total). No hangs, no relaunch, no `CPU sustained` on the 1039
+  pids in that window.
+- Fail, coverage still not seen by the host: 36 `standby: set aside 291d... for session CAAF084B` lines in 76 minutes, one
+  every 120-127 s, each `...; coverage never published within 120 s of the reset ack), held out 600 s`, overridden by 8
+  `standby: keeping 291d... despite its set-aside (no alternative); named 4448 s without coverage, 35 set-asides
+  overridden`. Cause (1040 A): `HydrangeaNodeLanes.laneCoverage` ended with `HydrangeaStandbyCoverage.normalized`, which
+  sorts by session id and cuts at 256 before `HydrangeaStandbyRegistry.next` ranks lane owners ahead of sharers. Atlas held
+  324 entries once the chat lane's 288 sharers were covered, the id-sorted cut dropped the top 68 including the chat's lane
+  owner (id prefix `0xCA`), and the registry's `dropped 9 sharers` counted only what it had carried over. The 1038 registry
+  tests fed the registry directly and never exercised the cut.
+- Fail, presence seed: `15:38:49.524 presence seed landed: schedule=0 ms acquire=17375 ms read=0 ms wait=17375 ms hop=1 ms
+  after=17376 ms` (1037: 17,514 ms; both land at launch + 27 s). The 1038 hand-off removed the schedule wait, and `acquire`
+  shows where the time went. Cause (1040 C): GRDB's async `DatabasePool.read` acquires and releases its reader across hops
+  onto the Swift cooperative pool, so while the launch durability pass saturates that pool every in-flight read keeps its
+  reader after its SQL finished, and five of them exhaust the reader pool. The launch reads include `loadAllSessions` about
+  ten times, `allActiveTransfers`, `castTips` and `resuscitationCandidates`, all decoding inside the read closure.
+- Fail, atlas GC never completes for 39E59D6F: 38 `skippedBusy abortedBusy=true ... leaseHolder=
+  HydrangeaProjectMaterialization.swift:1108 leaseAgeMs=2000 ... abortedAt=warm` (8-17 s each, peaks to 537 MB), four `gc
+  window: project=39E59D6F yielded 300028 ms, pass outcome=timedOut`, 417 s of GC in 76 minutes and nothing collected. The
+  standby's converge-follow takes the activity lease about every 2.5 minutes, and each attempt re-listed 275,190 paths and
+  re-stat'ed every cached manifest before decoding anything new. The host had three warm aborts (51.5 s at 530 MB, 28 s, 31 s)
+  and then one completed pass of 108 s at 634 MB.
+- Fail, usage walk slower: host 94,377 ms elapsed with 23,000 ms paused (71.4 s active; 1037: 61.4 s), atlas 45,394 ms (39.4
+  s active; 1037: 27.4 s), `chunks=515` (one per fan-out directory). The pacing made the walk gentler on the system and
+  longer on the clock.
+- Fail, relaunch: atlas removed all eight standby lane states at its first pass (`removed session <id>'s staged lane from an
+  earlier run` four times and `... lane from an earlier run` four times), forcing about 75 MB of first-attach resets. Its
+  previous process hung 5.2 s on exit (`hang-2026-11-09T23-38-44Z.txt`). Two atlas tree-watch storms followed during the
+  resets (`8829 events in 24.6 s`, `15750 events in 48.1 s`), and the 2,785,323 byte `sessionList` frame was sent twice.
+- Other: the host CPU sample's top item was `AppStore.refreshSystemsSnapshots` at 106 of 486 samples (a store snapshot over
+  389k refs; pane visibility during the capture is unknown). Atlas logged `LOCKTRACE fence refused layer=chain-not-held
+  project=3E0B091D` 29 times at 15:39 and 29 times at 16:39. The atlas hang reports cannot be read from the host login
+  because the app on atlas runs as user `services` (`Permission denied` for `/Users/services/Library/Application
+  Support/Nucleic/hang-reports`).
+
+What the 3.5 h steady state showed (host only; host pid 25269 from 15:38:22 to the capture at 19:08:48, 3 h 31 m, 7,007
+lines of which 3,061 are `CMDTRACE` echoes of this supervisor's own shell commands; the atlas capture failed again because
+the host's ssh agent refused to sign, `sign_and_send_pubkey: signing failed for ED25519`):
+
+- Fail, standby cause still live but its cost gone: 102 `standby: set aside 291d... for session CAAF084B` lines from 15:43:20
+  to 19:08:04, spaced 113-156 s (median 120.9 s, 10th to 90th percentile 120.1-121.8 s, one gap of 155.9 s), about one per 2
+  minutes as expected. All 102 carry `coverage never published within 120 s of the reset ack`, `held out 600 s` and `resets
+  begun 2`, and the count of resets begun never moved, so the 1038 hold and keep rules stop the set-aside from becoming a
+  stand-by flip. 21 `standby: keeping 291d... despite its set-aside (no alternative)` lines followed about every 10 minutes
+  (15:43:20, then 15:53:21 to 19:03:42; the first at 242 s without coverage, the last `named 12264 s without coverage, 99
+  set-asides overridden`). Nothing on the host names the card the peer sent, which is what 1040 A adds.
+- Pass, traffic: the 1037 flap cost (1.7 GB/h) did not return. Large frames after 15:41 were one laneFrame of 1,741,919 bytes at
+  16:56:26, 32 seconds after session 8CDD0BDB first stood by on the host (16:55:54), so most likely that new session's first
+  attach (the log line names no lane); a second new session (57418EA9, 17:10:03) produced none. Over the whole window the
+  `large frame` lines are 2 `sessionList` (2,785,323 bytes, at connect) and 4 `laneFrame` (two of them with 44 and 29 more
+  suppressed at 15:39-15:41). CAAF084B `ended=0` and `sent=2 refused=2 end=refused:notDesignated:standby attach=resume` at the
+  last `process footprint lanes:` line. Queued bytes peaked at 2.3 MB and the connection backlog at 1.2 MB (1037: 20 MB and
+  9.9 MB). 0 `unwanted`. 10 `on no host` lines, none for CAAF084B: they are sessions that were archived (17:10:09, 17:32:59
+  to 17:34:15, 18:12:19 to 18:12:38), matching the three `compaction sweep: backoff reset` lines below. 8 `attach ...
+  first-attach` lines, all 15:39:23-15:40:59, and 0 `lanes: <n> sessions share` lines after launch.
+- Warn, GC: 46 `gc pass` lines: 13 `completed`, 25 `skippedUnchanged` (0-80 ms for the small projects, 89 ms with a 1.6 MB
+  delta for 39E59D6F at 16:55:20), 6 `skippedBusy`, 2 `skippedKeyMissing`. Total elapsed 559.8 s (1037: 519 s for 4 h). For
+  39E59D6F, in order:
+  - 15:47:16 `skippedBusy` `abortedAt=warm` (`HydrangeaSnapshotter.swift:692`, `leaseAgeMs=2000`), decoded 135,419, 51,539 ms,
+    peak delta 529,858,896.
+  - 15:49:28 `skippedBusy` warm, decoded 24,263, 28,053 ms, peak 45,514,776.
+  - 15:51:33 `skippedBusy` warm, decoded 17,324, 31,399 ms, peak 28,229,656.
+  - 15:56:55 `completed`, manifests 291,441, decoded 114,435, `refs=389681 graphBytes=99015660`, 108,389 ms, peak 633,766,272.
+  - 16:55:20 `skippedUnchanged`, decoded 0, 89 ms, `abortedAt=entry`, peak 1,589,248.
+  - 17:57:27 `skippedBusy` `abortedAt=postWarm` (`leaseAgeMs=1264`), decoded 739, 121,940 ms, peak 311,377,968, then a second
+    `skippedBusy` `abortedAt=entry` 83 ms later (manifests=0).
+  - 18:01:16 `completed manifests=292182 decoded=2 ... bytesFreed=0 peakFootprintDeltaBytes=917766144 elapsedMs=100107`. It
+    is not `skippedUnchanged` because the project keeps changing (manifests 291,441 to 292,182), and the completing tail
+    still lists everything at a peak of about 0.9 GB. No further 39E59D6F pass by 19:08 (interval 120 min).
+  Other projects: 5AE5DAAD completed at 15:49:52 (23.8 s, freed 50,524 B), 16:49:58 (20.9 s, peak 478 MB, decoded 310, freed
+  92,875 B) and 17:50:12 (24.9 s, peak 474 MB, decoded 288, freed 81,730 B), with one `skippedBusy` `abortedAt=postWarm` at
+  15:47:48 (31.9 s); B2A98674 12.1 s once; the rest sub-3 s. `gc schedule:` lines: `interval=360 min reason=key-missing` for
+  E4EF3E1D and F73E7191 (15:48:38 and 15:48:49), `interval=120 min reason=low-yield` for 5AE5DAAD (17:50:12) and 39E59D6F
+  (18:01:16). No `gc window` or `could not get` lines (this build has neither the join nor the hourly notice).
+- Warn, compaction: 25 sweeps in 3.5 h (`judged=16 compacted=0` each; elapsed 229-986 ms except 8,449 ms at 17:49:56) and 4
+  `deferred` lines, against 131 on 1037 over 4 h. The backoff progression was 2/4/8/16/32/60 min from the first sweep (15:39:53
+  to 16:45:14), then three resets: 17:10:23 `backoff reset to 1 min (new candidate: archived 2238 -> 2239)`, 17:33:38 `(new
+  candidate: archived 2239 -> 2244)` and 18:12:19 `(new candidate: archived 2245 -> 2246)`. Each was followed at once by
+  `holding 1 min (newInfo=1 firstLooksNew=1 deletions=0 retirements=0 untouched=0)` (`newInfo=5 firstLooksNew=5` the second
+  time) and a fresh 2/4/8/16 climb (32 in the first and third episode, the third ending with `backoff 32 min` at 18:44:48,
+  so the 19:16 sweep was still pending at capture). Reasons across all sweeps: `ledgerHit=360`, `noOwnedHead=20`,
+  `noCustodyKey=10`, never `other`, `fenceHeld`, `claimHeld` or `notAdmitted`. Each archived session restarts the climb, which
+  is the intended trigger.
+- Pass, footprint lines: 210 lines of each of the three shapes, longest 665 / 561 / 489 characters (after the logger prefix),
+  none truncated. Last `headsCommits=1290 headsCoalesced=0 snapshotMemoHits=1291 ledgerWrites=947`.
+- Pass on counts, warn on peaks: fds 156-249 (median 206), threads 12-42. Footprint 1.22-3.30 GB with hourly means 1.56, 1.46,
+  1.85, 1.87 and 1.75 GB; RSS 0.94-3.29 GB (1.48 GB at the capture). Footprint stepped up with the GC passes (2.3-2.7 GB from
+  17:50 to 18:00 around the 5AE5DAAD and 39E59D6F passes, 3.30 GB at 18:01-18:03 after the completing 39E59D6F pass, 2.98 GB
+  at 18:04-18:06) and fell to 1.75 GB at 18:07. 7 of 210 samples were above 2.5 GB.
+- Warn, hangs: 14 `Main thread recovered after 1.3-3.0s hang` lines (18:07:25, 18:07:42, 18:07:48, 18:08:13, 18:08:19,
+  18:08:20, then 18:09:00 to 18:09:25 eight more) and 3 samples (`hang-2026-11-10T02-07-{25,41,48}Z.txt`, not analysed). All 14
+  fall in the first Darwin build window (about 18:06-18:12). `treewatch: storm` has 7 lines: 18:06:25 (5,471 events in 5.6 s),
+  18:06:45, 18:08:42 (81,825 in 114.2 s, 17 roots), 18:09:47, 18:12:00 (7,866 in 99.8 s), 18:28:36 and 18:32:16 (86,662 in
+  204.5 s). The five before 18:13 coincide with the first window; the storms at 18:28 and 18:32 (the 18:28-19:04 build) and
+  the 18:13-18:28 and 19:05-19:07 builds produced no hang lines. No hang before 18:07 and none after 18:09:25.
+- Errors (24 E-level lines apart from `CMDTRACE`): the 15:38:57 `peer disconnected: atlas` at the atlas relaunch, one
+  `activity_lease exhausted` (17:09:12, CAAF084B, `resumed` 17:10:01), two `file_table pressure_relieve` (17:10:32 at 22%,
+  17:11:40 at 16%), and the 20 hang lines above. One `CPU sustained: 1.1 cores for 604s with idle mesh` at 17:20:09 with
+  `(unnamed)x10` at 1.07 cores (the window began at 17:10, the cause was not found). No F lines, no relaunch.
+- `LOCKTRACE reconcile still-held` 21 lines from 17:16:08 to 19:05:07, all CAAF084B, held sets of one to about 20 files that
+  always include `.build/soak-1039/h.tmp` (a capture scratch file listed as never written); `released` 0. Besides these: 1
+  `completion release-landed`, 1 `completion skip(turn-in-flight)`, 2 `project-fence writer`, 10 `observed-git` at 19:08.
+- Usage walk: no `usage walk` line after the launch set (15:38:59 to 15:50:14, the 39E59D6F walk 94.4 s as above).
+- Capture stats (3 h 31 m): CPU 51-68%, RSS 1.48 GB, `lsof` 281 lines with 29 `transcript.jsonl` (1037: 25), 0
+  `gitrunner.waitpid` threads, load 3.84.
+
+What landed (five commits):
+
+- `334c021ff` tests. `ModelSuccessionTests` passes `Session`'s required dates: a compile error on dev from the Fable 5.2
+  succession change that blocked the root test build.
+- `165e27b1d` hydrangea lanes (1040 A/D). `laneCoverage` returns `HydrangeaStandbyRegistry.uncapped`, so the ranking decides
+  what the cap drops and the notice reports the true count (expect `dropped 68 sharers` on atlas's shape). Set-aside and keep
+  lines carry `peer card: <n> coverage entries, session <present|absent>[, entry owner=<8> gen=<g> vs expected owner=<8>
+  gen=<g>], card age <s> s`, or `peer card: none`; one set-aside line and count per keep episode; `sent <B> B in <n> payload
+  frames (<m> frames in all)`. The follower retains standby lane state with a cursor across a relaunch until the owner names
+  it again (resume by cursor), or 10 minutes after the owner is seen (30 if it never is), or the session leaves the ledger:
+  `lanes: retained session <id>'s <staged lane|lane> from an earlier run, awaiting its owner`, `lanes: resumed session <id>
+  from the state an earlier run left (cursor <e>/<s>)`, and removal lines with a reason. Self-write announcements now cover
+  applied ops, the `.lane-<uuid>` temp files and both root spellings (not lease lanes).
+- `c159b0e91` hydrangea storage (1040 B/E). The GC warm phase is never aborted by a lease; it lists and decodes one
+  `manifests` fan-out directory per batch and records settled directory stamps (`HydrangeaGCWarmState`), so a retry costs
+  about 256 directory stats. At the tail door the pass waits for the lease to clear (90 s under the producer; chain syncs
+  yield to a waiting pass) and runs the unchanged tail in the same actor turn as the last lease check; `skippedBusy
+  abortedAt=tail` keeps the cache; the GC window joins a pass in flight. `gc pass` gains `warmMs= tailWaitMs= resumed=
+  decodedThisPass=`, and `gc: project=<8> could not get <n> s without activity in <k> attempts (holder <file:line>)` is
+  logged at most hourly. `abortedAt=postWarm` no longer exists. The usage walk lists with `opendir`/`readdir` and `fstatat`
+  on the open descriptor (`d_type` for directories), with identical totals.
+- `329882d98` app (1040 C). The store's reads go through `InstrumentedWriter.read` on GRDB `asyncRead` (reader acquired, run
+  and released on dispatch queues; the result is delivered by continuation). A dedicated read-only `LaunchReader`
+  connection serves the presence seed. `db read waited <n> ms for a reader (label=<label>, inFlight=<labels>)` (category
+  `db`) logs past 1 s.
+- `76d28513e` Track T T0. `HydrangeaStoreRootLock` (`<root>/hydrangea/owner.lock` plus `owner.json`; a second process fails
+  closed naming the holder, and a foreign host id is refused) is taken by `HydrangeaPersistenceRuntime.live(root:)`,
+  `HydrangeadDaemon.start()` and the app's `hydrangeaNodeForStart` (never under tests). A refusal leaves the mesh off with
+  `Hydrangea store in use by <program> (pid <n>) since <time>; the mesh is off until it exits`, logs `mesh: store root held
+  by <program> pid=<n>; node not started`, and retries every 30 s. `HydrangeaHostGitCap` (slot lock files under
+  `~/.hydrangea/run/git-slots`, limit 6, opt-in; `GitSpawnGate` takes its own slot, then a host slot; the app opts in at
+  launch). Agent-mode `hydrangead` (`hydrangead install --user [--print] [--no-load]` and `uninstall --user`, a per-user
+  LaunchAgent plist, state in `~/Library/Application Support/Hydrangea/hydrangead`, runtime in `~/.hydrangea/run`, and a
+  `--check` coexistence block). `node.lanPort` and `node.serviceName`, a strict bind on Darwin (43770 by default in agent
+  mode) and the Bonjour instance `<host> (hydrangead)`. No wire change.
+
+Verification:
+
+- Linux (`swift:6.3-noble` container, 16 GB ext4 loop image under the shared `.git` mount): the build is clean with no source
+  fixes. Every module ran in its own process: Core 1075 (4 `GitRunnerTimeout` wall-clock), Convergence 239, Continuity 33,
+  Mirror 31, Mesh 432, Node 1258 (13 issues, all on the documented load list, each passing alone 3 of 3), Protocol 703,
+  HydrangeadCore 168, HydrangeadControl 10, plus HostSensing 48, the plugin modules, ProjectionStore 47, RemoteProjection
+  49, Runtime 132, ToolServer 23, Trace 68, Transfer 91 and the Workspaces modules. `check-convergence` 553/0; purity
+  180/8 (no delta from the new T0 files); protocol-abi 545/545.
+- Darwin (octopus, serial): hydrangea 5107 tests / 545 suites green. Root 4572 tests green apart from the
+  `TraceVMEndpointSecurityWiringTests` load flake (passes alone), after two fixes the run found: the dev test compile error
+  above, and a GRDB connection label `nucleic.launch-reader` that the shared-preferences registry test read as an
+  unclassified preference key, renamed `com.nucleic.metadata.launch-reader`.
+- One worker run was cut short by an API failure and resumed on its own work.
+- Not yet verified live: none of the 1040 slices or T0 has run on a Mac; the watch list below is the check.
+
+What to watch in the 1040 soak (both Macs on 1040):
+
+- Atlas: `standby: coverage card capped at 256, dropped <n> sharers` with n near 68 and never a lane owner. Host: no
+  `standby: set aside 291d...` and no `standby: keeping` after atlas covers; if one appears it must carry `peer card:` facts.
+- After relaunching either Mac: `lanes: retained ...` then `lanes: resumed ... (cursor e/s)`, no `reset:first-attach` for lanes
+  that were complete, and reset bytes near zero. No `treewatch: storm` on the follower during applies.
+- `presence seed landed` absent, or with `acquire` near 0. Any `db read waited` lines name the launch reads; if `inFlight`
+  repeats `loadAllSessions`, decoding has to move out of the read closures.
+- Atlas 39E59D6F: `gc pass ... outcome=completed` at least once (expect `tailWaitMs>0`), then `skippedUnchanged` or
+  `resumed=true decodedThisPass` near 0, no `yielded 300028 ms ... timedOut`, and GC seconds well under 417 per 76 minutes.
+  Host: a changed 39E59D6F still peaks near 0.9 GB in the completing tail until streaming `synchronise` lands, so check the
+  pass count and `tailWaitMs`, not the peak.
+- Host usage walk active time (`elapsedMs` minus `pausedMs`) well under 40 s for 39E59D6F with identical files and bytes.
+- `hydrangead --check` coexistence block, if the owner installs the agent.
+- Still open from the 1039 steady state: compaction backoff restarting at each archived session (expected, check it stays
+  cheap), `CPU sustained` (one at 17:20, cause unknown), the `LOCKTRACE still-held` rows naming a capture scratch file, hang
+  bursts only during builds in a watched worktree with `treewatch: storm` naming them, and the footprint stepping to 3.3 GB
+  after a completing 39E59D6F pass.
+
+Follow-ups (carry forward, in addition to the 1038 list above):
+
+- The completing GC pass's tail still lists every manifest and object in one step (0.6-0.9 GB peak, about 100 s on the host's
+  active project each time it has changed): streaming `synchronise` per fan-out is the next GC step.
+- Decoding inside read closures on the launch path (`loadAllSessions` and friends).
+- `HydrangeaProjectMaterialization` writes are not announced to the tree watcher.
+- `AppStore.refreshSystemsSnapshots` cost (106 of 486 host CPU samples).
+- The atlas exit hang (5.2 s; reports need the `services` user).
+- The 2.79 MB `sessionList` frame per connect.
+- Atlas `chain-not-held` bursts hourly for 3E0B091D.
+- T0 owner step: run `hydrangead install --user` on a Mac beside Nucleic and capture `--check`. App-side T0 gaps: a refused app
+  still builds a node object that `startTailnetNode` and `stopTailnetNode` can touch, and `AppStore.init` reads the dispatch
+  store before the claim.
+- Track V wave V0 is a measurement spike that needs a macOS VM and a Linux desktop VM, so it cannot run inside an Orchestra
+  session under the no-VM rule (owner-run, or a separate session).
+- The host's ssh agent intermittently refuses to sign for atlas, which made both steady-state captures host-only.
 
 ---
 

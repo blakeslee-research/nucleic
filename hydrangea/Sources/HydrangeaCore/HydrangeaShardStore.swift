@@ -1089,15 +1089,42 @@ public actor HydrangeaShardStore {
         return (lease.holder, Int(max(0, ms)))
     }
 
-    /// How long an activity lease must have been open before the GC warm phase, which re-checks
-    /// between decode batches, gives up on its pass because of it (see `collectGarbagePass`).
-    private var gcWarmLeaseGraceMs = 2_000
+    /// Retired (1040). The warm phase used to give up on its pass once a lease had been open this
+    /// long; on 1039 that ended every attempt over atlas's 275k-manifest project two seconds
+    /// after the standby's converge-follow lease opened. The warm phase only reads, and what it
+    /// reads is kept, so a lease no longer stops it: the pass waits for the leases at the door of
+    /// its exclusive tail instead (`setGCTailLeaseWait`). Kept so old callers compile; no effect.
+    func setGCWarmLeaseGrace(_ grace: Duration) {}
 
-    /// Test seam: `.zero` makes the warm phase turn a pass away at the first batch boundary after
-    /// any lease opens.
-    func setGCWarmLeaseGrace(_ grace: Duration) {
-        let parts = grace.components
-        gcWarmLeaseGraceMs = Int(max(0, parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000))
+    // MARK: GC tail wait (1040)
+
+    /// How long the exclusive tail of the pass waits, by default, for the project's activity
+    /// leases to close before it ends `skippedBusy abortedAt=tail`. The node's producer sets it:
+    /// on 1039 the standby's converge-follow lease opened every ~2.5 min for 0.4-2 s, so 90 s
+    /// sees several gaps, and a chain sync reaching its boundary meanwhile yields to the pass.
+    public static let defaultGCTailLeaseWait: Duration = .seconds(90)
+
+    /// Zero on a store nobody configured (the trace root's, tests): its pass is turned away at the
+    /// tail's door at once, as the post-warm check did. A caller of such a store may hold the
+    /// project's lease around the pass; the producer that sets a wait never does.
+    private var gcTailLeaseWait: Duration = .zero
+    /// The lease count is one dictionary read on this actor, so polling it is cheap.
+    private var gcTailPollInterval: Duration = .milliseconds(100)
+    /// Projects whose pass is waiting at the tail's door right now: a chain-sync boundary yields
+    /// to it (`gcWindowWanted`), whatever the cooldown says.
+    private var gcTailWaitingProjects: Set<UUID> = []
+
+    public func setGCTailLeaseWait(_ wait: Duration, poll: Duration = .milliseconds(100)) {
+        gcTailLeaseWait = max(.zero, wait)
+        gcTailPollInterval = max(.milliseconds(1), poll)
+    }
+
+    /// Whether a pass over `project` is waiting for its leases to close at the tail's door.
+    public func gcTailWaiting(project: UUID) -> Bool { gcTailWaitingProjects.contains(project) }
+
+    /// The gap the tail waits for, in whole seconds, for the `could not get … s` notice.
+    private var gcTailLeaseWaitSeconds: Int {
+        Int((Double(HydrangeaGCPassStats.milliseconds(gcTailLeaseWait)) / 1000).rounded())
     }
 
     // MARK: GC window (1036)
@@ -1166,9 +1193,11 @@ public actor HydrangeaShardStore {
 
     /// Whether a chain-sync boundary should yield to a pass over `project`: it is wanted *and* a
     /// producer is installed to run one. A store nobody asks for passes (the trace root's) would
-    /// otherwise hold its syncs for the whole bound, to no end.
+    /// otherwise hold its syncs for the whole bound, to no end. A pass waiting at its tail's door
+    /// (1040) wants the boundary too: the gap it waits for is exactly what the yield gives it.
     public func gcWindowWanted(project: UUID) -> Bool {
-        gcWindowHandler != nil && gcWantedProjects.contains(project)
+        gcWindowHandler != nil
+            && (gcWantedProjects.contains(project) || gcTailWaitingProjects.contains(project))
     }
 
     /// Ask for a window on `project`: the next chain-sync boundary yields to a pass.
@@ -1185,6 +1214,12 @@ public actor HydrangeaShardStore {
     /// A pass turned away again by a lease some other caller took in the gap is asked for again
     /// while time remains. Takes no lease itself, and logs exactly one
     /// `gc window: project=<id> yielded <n> ms, pass outcome=<…>` line when it ends.
+    ///
+    /// 1040: a pass no longer stops in its warm phase for a lease; it waits for the leases at
+    /// its exclusive tail. So the window joins a pass already in flight instead of asking for
+    /// another, `maxWait` never cuts a pass while it waits at its tail's door, and a pass that
+    /// waited that wait out ends the window (`pass outcome=skippedBusy`) rather than being asked
+    /// for again until `maxWait` — on 1039 four windows each yielded 300 s and timed out.
     public func runGCWindow(project: UUID, maxWait: Duration) async -> GCWindowResult {
         let clock = ContinuousClock()
         let start = clock.now
@@ -1203,34 +1238,53 @@ public actor HydrangeaShardStore {
             return result
         }
         func pause() async {
+            // Past the deadline only while a pass waits at its tail's door: the usual interval.
             let remaining = clock.now.duration(to: deadline)
-            try? await Task.sleep(for: min(gcWindowPollInterval, remaining))
+            try? await Task.sleep(
+                for: remaining > .zero ? min(gcWindowPollInterval, remaining) : gcWindowPollInterval)
         }
         func passEnded() -> GCWindowResult.Ended {
             .pass(manifestGraphCache.lastPass[project]?.outcome ?? .unknown)
         }
 
         while true {
-            // The leases of syncs already in flight close on their own; this window never cuts one.
-            while projectActivityCounts[project, default: 0] > 0 {
+            let requested: UInt64
+            if manifestGraphCache.collecting.contains(project) {
+                // A pass already in flight — the producer's own, or one asked for earlier — is
+                // waited for, not asked for again (1040): past its warm phase, its own tail wait
+                // bounds it, and this window is the gap that wait is looking for.
+                requested = gcPassSequence[project, default: 0]
+            } else {
+                // The leases of syncs already in flight close on their own; this window never
+                // cuts one.
+                while projectActivityCounts[project, default: 0] > 0 {
+                    if !gcWantedProjects.contains(project) { return finish(passEnded()) }
+                    if Task.isCancelled { return finish(.cancelled) }
+                    if clock.now >= deadline { return finish(.timedOut) }
+                    await pause()
+                }
+                // The producer's own pass got through meanwhile: nothing left to wait for.
                 if !gcWantedProjects.contains(project) { return finish(passEnded()) }
-                if Task.isCancelled { return finish(.cancelled) }
-                if clock.now >= deadline { return finish(.timedOut) }
-                await pause()
+                requested = gcPassSequence[project, default: 0]
+                gcWindowHandler?(project)
             }
-            // The producer's own pass got through meanwhile: nothing left to wait for.
-            if !gcWantedProjects.contains(project) { return finish(passEnded()) }
-            let requested = gcPassSequence[project, default: 0]
-            gcWindowHandler?(project)
             while gcPassSequence[project, default: 0] == requested {
                 if Task.isCancelled { return finish(.cancelled) }
-                if clock.now >= deadline { return finish(.timedOut) }
+                // The deadline never cuts a pass waiting at its tail's door (1040): that wait has
+                // its own bound, and timing out here would only re-open the gap it waits for.
+                if clock.now >= deadline && !gcTailWaitingProjects.contains(project) {
+                    return finish(.timedOut)
+                }
                 await pause()
             }
             guard let stats = manifestGraphCache.lastPass[project], stats.outcome == .skippedBusy
             else { return finish(passEnded()) }
             if let holder = stats.leaseHolder { skippedHolder = holder }
-            if clock.now >= deadline { return finish(.pass(.skippedBusy)) }
+            // A pass that waited its tail wait out is not asked for again inside this window: the
+            // producer's busy backoff retries it, and starts at the tail.
+            if stats.abortedAt == "tail" || clock.now >= deadline {
+                return finish(.pass(.skippedBusy))
+            }
         }
     }
 
@@ -1280,8 +1334,9 @@ public actor HydrangeaShardStore {
         /// the pass stops suspending. On 1027 that lease aborted every warm phase of a
         /// 246,725-manifest project, which then re-listed and re-sorted itself on every producer
         /// pass, 14-20 s each. A lease already open when the pass is called turns it away before
-        /// the warm phase (1033: 11 such passes in 2 h cost 8-69 s each); one that opens during
-        /// the warm phase is still found at the post-warm check.
+        /// the warm phase (1033: 11 such passes in 2 h cost 8-69 s each; the caller may be the
+        /// lease's own holder, so the pass must not wait for it); one that opens during the warm
+        /// phase is waited for, bounded, at the door of the exclusive tail (1040).
         func busyReason() -> HydrangeaGCBusyReason? {
             if pendingEvictions[project] != nil { return .evictionPending }
             if projectActivityCounts[project, default: 0] > 0 { return .activityLease }
@@ -1314,8 +1369,15 @@ public actor HydrangeaShardStore {
             peakFootprint = max(peakFootprint ?? sample, sample)
         }
         var stats = HydrangeaGCPassStats(projectUUID: project, outcome: report.outcome)
+        /// The warm phase began (its state is this pass's to hand on) / the pass got through the
+        /// tail's door. A pass that warmed and then ended short of its tail leaves the warm state
+        /// marked for the next pass to resume.
+        var warmBegan = false
+        var reachedTail = false
         defer {
             manifestGraphCache.collecting.remove(project)
+            gcTailWaitingProjects.remove(project)
+            if warmBegan { manifestGraphCache.warmStates[project]?.pendingResume = !reachedTail }
             samplePeakFootprint()
             stats.outcome = report.outcome
             stats.bytesFreed = report.manifestBytesRemoved + report.shardBytesRemoved
@@ -1423,16 +1485,22 @@ public actor HydrangeaShardStore {
         }
 
         // An open activity lease turns the pass away here, before anything is listed, decoded or
-        // sorted: the pass would be skipped at the post-warm check below anyway, and on 1033 that
-        // late skip cost 8-69 s and a 340-507 MB footprint delta for nothing, 11 times in 2 h.
-        // The line says who holds the lease and for how long, so the owner can decide whether
-        // GC should wait for it (when GC may run is unchanged: never under a lease).
+        // sorted (1033: a late skip cost 8-69 s and a 340-507 MB footprint delta, 11 times in
+        // 2 h). The caller may itself hold that lease, so this check never waits; the GC window
+        // gives the retry its gap. A lease that opens once the pass is under way is waited for,
+        // bounded, at the tail's door (1040). The line says who holds the lease and for how long
+        // (when GC may run is unchanged: never under a lease).
         if let busy = busyReason() {
             stats.busy = busy
             stats.abortedAt = "entry"
             if busy == .activityLease, let lease = oldestActivityLease(project: project) {
                 stats.leaseHolder = lease.holder
                 stats.leaseAgeMs = lease.ageMs
+            }
+            if busy == .activityLease, gcTailLeaseWait > .zero {
+                _ = manifestGraphCache.noteGapMissed(
+                    project, tailExhausted: false, waitedSeconds: gcTailLeaseWaitSeconds,
+                    holder: stats.leaseHolder, now: manifestGraphCache.clock())
             }
             report.outcome = .skippedBusy
             return report
@@ -1452,98 +1520,175 @@ public actor HydrangeaShardStore {
             return keyed.map(\.url)
         }
 
-        // Warm phase: bring the project's compact graph up to date one manifest at a time, yielding
-        // the store actor between them. It runs under activity leases and stops — as `skippedBusy`,
-        // which the producer retries — only for a pending eviction (see `busyReason()`) or a
-        // cancelled caller. It is purely an accelerator: the synchronous phase below re-lists and
+        // Warm phase (1040: one fan-out directory at a time, resumable, never stopped by a lease):
+        // bring the project's compact graph up to date, yielding the store actor between decodes.
+        // It only reads manifests into the cache, so it runs under activity leases and stops — as
+        // `skippedBusy`, which the producer retries — only for a pending eviction or a cancelled
+        // caller. It is purely an accelerator: the exclusive tail below re-lists and
         // re-synchronizes without suspending, so what this pass plans against is exactly the store
         // as it stands at that point, the same atomic snapshot the dictionary pass read. A
-        // manifest that fails verification here just ends the warm phase; the synchronous phase
-        // reports it in listing order. Whatever it recorded stays cached, whatever the pass's
-        // outcome.
+        // manifest that fails verification here just ends the warm phase; the tail reports it in
+        // listing order. Whatever it recorded stays cached, whatever the pass's outcome, and a
+        // fan-out it walked to the end is skipped by the next pass until its directory changes:
+        // a pass that ended at the tail's door (or for an eviction) is resumed, not started over.
+        // Each batch is one fan-out's listing (~1/256 of the project), released with the batch;
+        // on 1039 the whole-project listing was the 270-537 MB peak of every first attempt.
+        let warmStart = passClock.now
         var warmListed = 0
-        if let warmURLs = try? listingOrder(garbageCollectionBlobFiles(in: manifestsDir(project))) {
-            warmListed = warmURLs.count
+        if manifestGraphCache.graphs[project]?.key != key
+            || manifestGraphCache.warmStates[project]?.key != key
+        {
+            manifestGraphCache.warmStates[project] = HydrangeaGCWarmState(key: key)
+        }
+        warmBegan = true
+        stats.resumed = manifestGraphCache.warmStates[project]?.pendingResume ?? false
+        if let fanouts = HydrangeaGCWarmState.fanouts(in: manifestsDir(project)) {
             let crypto = HydrangeaCrypto(projectKey: key)
             manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
                 .adopt(key: key)
             var sinceYield = 0
             var yields = 0
-            for url in warmURLs {
-                let outcome = manifestGraphCache.graphs[
-                    project, default: HydrangeaManifestGraph(key: key)
-                ].refresh(url, project: project, crypto: crypto).outcome
-                if outcome == .unreadable { break }
-                if outcome == .decoded { stats.manifestsDecoded += 1 }
-                sinceYield += 1
-                guard outcome == .decoded || sinceYield >= manifestGraphCache.warmYieldEvery
-                else { continue }
-                sinceYield = 0
-                yields += 1
-                if yields % 64 == 0 { samplePeakFootprint() }
-                await Task.yield()
-                if let hook = manifestGraphCache.warmYieldHook {
-                    await hook(project, stats.manifestsDecoded)
+            var warmStopped = false
+            var listedFanouts = Set<String>()
+            for fanout in fanouts {
+                let name = fanout.lastPathComponent
+                listedFanouts.insert(name)
+                let trust = manifestGraphCache.graphs[project]?.stampTrust
+                    ?? HydrangeaManifestStampTrust()
+                // Read before the stat, as for a manifest's stamp: a later change is later than it.
+                let observedAtNs = trust.nowNs()
+                guard let directoryStamp = HydrangeaGCDirectoryStamp(path: fanout.path) else {
+                    continue
                 }
-                if pendingEvictions[project] != nil {
-                    stats.abortedBusy = true
-                    stats.abortedAt = "warm"
-                    stats.busy = .evictionPending
-                    stats.manifests = warmURLs.count
-                    report.outcome = .skippedBusy
-                    return report
-                }
-                // A lease taken during the warm phase turns the pass away here, between two
-                // decode batches, instead of after the last manifest: on 1036 a pass over a
-                // 284,800-manifest project decoded all of them (164 s, 1.09 GB at peak) and was
-                // then skipped by a lease 541 ms old. Free lease: one dictionary read per batch.
-                // A lease younger than `gcWarmLeaseGrace` is left to close — a short read (the
-                // lock fold) would otherwise end every pass over a big project, and the post-warm
-                // check still turns the pass away if it is open when the warm phase ends. What
-                // the batches decoded stays cached for the retry.
-                if projectActivityCounts[project, default: 0] > 0,
-                   let lease = oldestActivityLease(project: project),
-                   lease.ageMs >= gcWarmLeaseGraceMs
+                if let walked = manifestGraphCache.warmStates[project]?.walked[name],
+                   walked.stamp == directoryStamp
                 {
-                    samplePeakFootprint()
-                    stats.abortedBusy = true
-                    stats.abortedAt = "warm"
-                    stats.busy = .activityLease
-                    stats.leaseHolder = lease.holder
-                    stats.leaseAgeMs = lease.ageMs
-                    stats.manifests = warmURLs.count
-                    report.outcome = .skippedBusy
-                    return report
+                    warmListed += walked.manifests
+                    continue
                 }
-                // Cancelled: the producer is stopping and waits for this pass, so stop here, as
-                // `skippedBusy`, which a later pass retries. Safe at any yield — the warm phase
-                // only fills the cache, and what it recorded stays.
-                if Task.isCancelled {
-                    stats.manifests = warmURLs.count
-                    report.outcome = .skippedBusy
-                    return report
+                guard let batch = HydrangeaGCWarmState.batch(in: fanout) else { continue }
+                warmListed += batch.count
+                for url in batch {
+                    let outcome = manifestGraphCache.graphs[
+                        project, default: HydrangeaManifestGraph(key: key)
+                    ].refresh(url, project: project, crypto: crypto).outcome
+                    if outcome == .unreadable {
+                        warmStopped = true
+                        break
+                    }
+                    if outcome == .decoded { stats.manifestsDecoded += 1 }
+                    sinceYield += 1
+                    guard outcome == .decoded || sinceYield >= manifestGraphCache.warmYieldEvery
+                    else { continue }
+                    sinceYield = 0
+                    yields += 1
+                    if yields % 64 == 0 { samplePeakFootprint() }
+                    await Task.yield()
+                    if let hook = manifestGraphCache.warmYieldHook {
+                        await hook(project, stats.manifestsDecoded)
+                    }
+                    if pendingEvictions[project] != nil {
+                        stats.abortedBusy = true
+                        stats.abortedAt = "warm"
+                        stats.busy = .evictionPending
+                        stats.manifests = warmListed
+                        stats.warmMs = HydrangeaGCPassStats.milliseconds(
+                            warmStart.duration(to: passClock.now))
+                        report.outcome = .skippedBusy
+                        return report
+                    }
+                    // A lease opening here no longer stops the warm phase (1040): it only reads.
+                    // The lease is waited for, bounded, at the tail's door below.
+                    //
+                    // Cancelled: the producer is stopping and waits for this pass, so stop here,
+                    // as `skippedBusy`, which a later pass retries. Safe at any yield — the warm
+                    // phase only fills the cache, and what it recorded stays.
+                    if Task.isCancelled {
+                        stats.manifests = warmListed
+                        stats.warmMs = HydrangeaGCPassStats.milliseconds(
+                            warmStart.duration(to: passClock.now))
+                        report.outcome = .skippedBusy
+                        return report
+                    }
+                    // Another adopter may have re-keyed the shared graph while this one yielded;
+                    // what was walked under the old key then vouches for nothing.
+                    if manifestGraphCache.graphs[project]?.key != key {
+                        manifestGraphCache.warmStates[project] = HydrangeaGCWarmState(key: key)
+                    }
+                    manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
+                        .adopt(key: key)
                 }
-                // Another adopter may have re-keyed the shared graph while this one yielded.
-                manifestGraphCache.graphs[project, default: HydrangeaManifestGraph(key: key)]
-                    .adopt(key: key)
+                if warmStopped { break }
+                // Walked to the end: a settled directory stamp vouches for the fan-out until an
+                // entry is created, removed or renamed in it.
+                if directoryStamp.changedNs <= observedAtNs &- trust.settleNs {
+                    manifestGraphCache.warmStates[project]?.walked[name] = HydrangeaGCWarmState
+                        .Walked(stamp: directoryStamp, manifests: batch.count)
+                }
+                samplePeakFootprint()
+            }
+            if !warmStopped, let walked = manifestGraphCache.warmStates[project]?.walked {
+                for name in walked.keys where !listedFanouts.contains(name) {
+                    manifestGraphCache.warmStates[project]?.walked[name] = nil
+                }
             }
         }
         samplePeakFootprint()
+        stats.warmMs = HydrangeaGCPassStats.milliseconds(warmStart.duration(to: passClock.now))
 
-        // The pass's one activity-lease check, made where it stops suspending: from here to its
-        // end nothing suspends, so no lease can open before it returns. A project busy now is
-        // retried by the producer, and the retry finds what this warm phase recorded still cached.
-        if let busy = busyReason() {
-            stats.busy = busy
-            stats.abortedAt = "postWarm"
-            stats.manifests = warmListed
-            if busy == .activityLease, let lease = oldestActivityLease(project: project) {
-                stats.leaseHolder = lease.holder
-                stats.leaseAgeMs = lease.ageMs
+        // The door of the exclusive tail (1040). From the moment it is passed to the pass's end
+        // nothing suspends, so it is passed only with no activity lease open and no eviction
+        // pending — the same check, at the same place, as the post-warm check it replaces, which
+        // turned the pass away at the first look. It now waits for open leases to close, bounded
+        // by `gcTailLeaseWait`, re-reading the count on this actor every `gcTailPollInterval`;
+        // while it waits, a chain sync reaching its boundary yields to it (`gcWindowWanted`).
+        // The loop's last read of the count and the tail's first statement share one turn of
+        // the actor, so no lease, and no call of a publication outside one, can start between
+        // them or anywhere in the tail; a publication that begins meanwhile runs after the pass.
+        // If the bound passes, the pass ends `skippedBusy abortedAt=tail` with the warm phase's
+        // work kept, so the next pass (the producer's busy backoff) starts at the tail.
+        if pendingEvictions[project] == nil, projectActivityCounts[project, default: 0] > 0 {
+            let waitStart = passClock.now
+            let waitDeadline = waitStart + gcTailLeaseWait
+            var holder = oldestActivityLease(project: project)
+            gcTailWaitingProjects.insert(project)
+            while projectActivityCounts[project, default: 0] > 0,
+                  pendingEvictions[project] == nil, !Task.isCancelled,
+                  passClock.now < waitDeadline
+            {
+                if let current = oldestActivityLease(project: project) { holder = current }
+                try? await Task.sleep(
+                    for: min(gcTailPollInterval, passClock.now.duration(to: waitDeadline)))
             }
+            gcTailWaitingProjects.remove(project)
+            stats.tailWaitMs = HydrangeaGCPassStats.milliseconds(
+                waitStart.duration(to: passClock.now))
+            if pendingEvictions[project] == nil, projectActivityCounts[project, default: 0] > 0 {
+                let lease = oldestActivityLease(project: project) ?? holder
+                stats.busy = .activityLease
+                stats.abortedAt = "tail"
+                stats.manifests = warmListed
+                stats.leaseHolder = lease?.holder
+                stats.leaseAgeMs = lease?.ageMs
+                if gcTailLeaseWait > .zero, !Task.isCancelled {
+                    _ = manifestGraphCache.noteGapMissed(
+                        project, tailExhausted: true,
+                        waitedSeconds: gcTailLeaseWaitSeconds, holder: lease?.holder,
+                        now: manifestGraphCache.clock())
+                }
+                report.outcome = .skippedBusy
+                return report
+            }
+        }
+        if pendingEvictions[project] != nil {
+            stats.busy = .evictionPending
+            stats.abortedAt = "tail"
+            stats.manifests = warmListed
             report.outcome = .skippedBusy
             return report
         }
+        reachedTail = true
+        manifestGraphCache.noteTailReached(project)
 
         // The warm phase yields, so the fleet snapshot the admission gate accepted can have aged
         // out since. Full mode deletes on the strength of that snapshot, so it is judged again at
@@ -3037,10 +3182,6 @@ public actor HydrangeaShardStore {
             var new: AccountedFileState
         }
 
-        // The enumerator reports a failure through its handler and then stops; the walk rethrows
-        // it, as `contentsOfDirectory` threw before.
-        private final class EnumerationFailure: @unchecked Sendable { var error: Error? }
-
         /// The directory enumerators — each holding a descriptor — this walk holds open now, and the
         /// most it has held at once. It lists one directory at a time, so the peak is never above
         /// 1, however many directories there are. Test seam; nothing in production reads it.
@@ -3078,17 +3219,60 @@ public actor HydrangeaShardStore {
         /// The directory being listed when a chunk ended before it did. Only a directory with more
         /// entries than one chunk is ever left open between steps.
         private final class DirectoryCursor {
+            #if canImport(Darwin)
+            typealias Handle = UnsafeMutablePointer<DIR>
+            #else
+            typealias Handle = OpaquePointer
+            #endif
             let position: Position
-            let enumerator: FileManager.DirectoryEnumerator
-            let failure: EnumerationFailure
+            let directory: URL
+            private let handle: Handle
             var subdirectories: [(url: URL, position: Position)] = []
-            init(
-                position: Position, enumerator: FileManager.DirectoryEnumerator,
-                failure: EnumerationFailure
-            ) {
+            init(position: Position, directory: URL, handle: Handle) {
                 self.position = position
-                self.enumerator = enumerator
-                self.failure = failure
+                self.directory = directory
+                self.handle = handle
+            }
+            // The descriptor closes when the cursor is let go (``UsageWalk/closeCursor()``).
+            deinit { closedir(handle) }
+
+            /// One directory entry as `readdir` reports it: its name and `d_type`.
+            struct Entry {
+                var name: String
+                var type: UInt8
+            }
+
+            /// The next entry other than `.` and `..`, or nil at the end of the directory. Hidden
+            /// entries are returned, as the enumerator returned them.
+            func next() throws -> Entry? {
+                while true {
+                    errno = 0
+                    guard let entry = readdir(handle) else {
+                        if errno != 0 {
+                            throw HydrangeaStoreError.io(
+                                "usage directory cannot be listed: \(directory.path)")
+                        }
+                        return nil
+                    }
+                    let type = entry.pointee.d_type
+                    let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                        String(cString: UnsafeRawPointer($0).assumingMemoryBound(to: CChar.self))
+                    }
+                    if name == "." || name == ".." { continue }
+                    return Entry(name: name, type: type)
+                }
+            }
+
+            /// `st_mode` and `st_size` of an entry, read relative to the open directory without
+            /// following a symlink: what `URLResourceValues` reports for `isDirectory`,
+            /// `isRegularFile` and the logical `fileSize`.
+            func status(of name: String) throws -> (mode: mode_t, size: Int64) {
+                var info = stat()
+                guard fstatat(dirfd(handle), name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    throw HydrangeaStoreError.io(
+                        "usage entry cannot be read: \(directory.appendingPathComponent(name).path)")
+                }
+                return (info.st_mode, Int64(info.st_size))
             }
         }
         private var cursor: DirectoryCursor?
@@ -3101,7 +3285,6 @@ public actor HydrangeaShardStore {
         private var files = 0
         private var directories = 0
         private var entries = 0
-        private let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]
         // Entries pulled from a directory's enumerator per autorelease pool, and between footprint
         // samples inside a directory (directories are sampled every 64 on their own).
         private let poolBatch = 2_048
@@ -3209,26 +3392,17 @@ public actor HydrangeaShardStore {
                       isDirectory.boolValue
                 else { return }
             }
-            let failure = EnumerationFailure()
-            // Foundation hands the enumerator back autoreleased, and it holds the directory's
-            // descriptor until it is freed. Created inside its own pool, the pool lets go at once
-            // and this scope's reference is the only one: the descriptor closes when the directory
-            // is done, not when some enclosing pool drains — a launch walk that never leaves one
-            // job (515 directories a project) would otherwise hold them all open.
-            let opened: FileManager.DirectoryEnumerator? = HydrangeaShardStore.autoreleasing {
-                FileManager.default.enumerator(
-                    at: directory, includingPropertiesForKeys: keys,
-                    options: [.skipsSubdirectoryDescendants],
-                    errorHandler: { _, error in
-                        failure.error = error
-                        return false
-                    })
+            // Listed with the C directory API (readdir, then fstatat on the open descriptor): no
+            // Foundation object holds the descriptor, so it closes with the cursor and not when
+            // some enclosing pool drains — a launch walk that never leaves one job (515
+            // directories a project) would otherwise hold them all open.
+            guard let handle = opendir(directory.path) else {
+                if toleratesVanishedDirectories, errno == ENOENT || errno == ENOTDIR { return }
+                throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)")
             }
-            guard let enumerator = opened
-            else { throw HydrangeaStoreError.io("usage directory cannot be listed: \(directory.path)") }
             openHandles += 1
             peakOpenHandles = max(peakOpenHandles, openHandles)
-            cursor = DirectoryCursor(position: position, enumerator: enumerator, failure: failure)
+            cursor = DirectoryCursor(position: position, directory: directory, handle: handle)
         }
 
         /// Reads up to `entryBudget` entries of the open directory. When it ends the directory, its
@@ -3237,28 +3411,36 @@ public actor HydrangeaShardStore {
         private func advance(entryBudget: Int) throws {
             guard let current = cursor else { return }
             let position = current.position
-            let keySet = Set(keys)
-            func visit(_ entry: URL) throws {
-                let values = try entry.resourceValues(forKeys: keySet)
-                if values.isDirectory == true {
-                    let name = entry.lastPathComponent
+            func visit(_ listed: DirectoryCursor.Entry) throws {
+                let name = listed.name
+                var isDirectory = listed.type == 4  // DT_DIR
+                var isRegular = false
+                var size: Int64 = -1
+                if !isDirectory, listed.type == 8 || listed.type == 0 {  // DT_REG, DT_UNKNOWN
+                    let status = try current.status(of: name)
+                    isDirectory = status.mode & S_IFMT == S_IFDIR
+                    isRegular = status.mode & S_IFMT == S_IFREG
+                    size = status.size
+                }
+                if isDirectory {
                     var child = position
                     if child.topLevel == nil { child.topLevel = name }
                     child.hidden = child.hidden || name.hasPrefix(".")
                     child.name = name
                     child.relative.append(name)
-                    current.subdirectories.append((entry, child))
-                } else if values.isRegularFile == true, let size = values.fileSize, size >= 0 {
+                    current.subdirectories.append(
+                        (current.directory.appendingPathComponent(name, isDirectory: true), child))
+                } else if isRegular, size >= 0 {
                     // The persisted account is not part of what it describes.
                     if position.relative.isEmpty,
-                       entry.lastPathComponent == HydrangeaShardStore.usageAccountFileName
+                       name == HydrangeaShardStore.usageAccountFileName
                     { return }
                     // A blob is a non-hidden file below `objects/` or `manifests/` (quarantined
                     // when its parent is `quarantine`); anything else counts toward the total only.
                     var kind = HydrangeaUsageAccount.Kind.other
                     if let topLevel = position.topLevel, !position.hidden,
                        topLevel == "objects" || topLevel == "manifests",
-                       !entry.lastPathComponent.hasPrefix(".")
+                       !name.hasPrefix(".")
                     {
                         kind = position.name == "quarantine" ? .quarantined
                             : (topLevel == "objects" ? .shard : .manifest)
@@ -3267,7 +3449,9 @@ public actor HydrangeaShardStore {
                     else { throw HydrangeaStoreError.io("project usage exceeds UInt64") }
                     files += 1
                 } else {
-                    throw HydrangeaStoreError.io("usage entry has unsupported type: \(entry.path)")
+                    throw HydrangeaStoreError.io(
+                        "usage entry has unsupported type: "
+                            + current.directory.appendingPathComponent(name).path)
                 }
             }
             var finished = false
@@ -3280,7 +3464,7 @@ public actor HydrangeaShardStore {
                     try HydrangeaShardStore.autoreleasing {
                         var batch = 0
                         while batch < poolBatch, consumed < entryBudget {
-                            guard let entry = current.enumerator.nextObject() as? URL else {
+                            guard let entry = try current.next() else {
                                 finished = true
                                 return
                             }
@@ -3291,7 +3475,6 @@ public actor HydrangeaShardStore {
                             try visit(entry)
                         }
                     }
-                    if let error = current.failure.error { throw error }
                 }
             } catch {
                 closeCursor()

@@ -76,7 +76,9 @@ enum HydrangeadNodeFactory {
             hostName: configuration.hostName,
             selfKind: PeerKind(rawValue: configuration.node.kind),
             transports: TransportSelection(
-                enabled: Set(configuration.node.transports), directPathEnabled: false),
+                enabled: Set(configuration.node.transports), directPathEnabled: false,
+                // Its own strict port and Bonjour name beside the app (node tenancy §3.11, T0).
+                lanListener: configuration.lanListenerConfiguration),
             inboundPairingPolicy: configuration.node.inboundPairingPolicy,
             durabilityStoreRoot: configuration.nodeStoreRoot,
             profile: .headless,

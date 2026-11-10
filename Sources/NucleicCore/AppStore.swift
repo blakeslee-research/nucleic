@@ -23042,6 +23042,8 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     public func startSyncServer(additionalListeners: [any SyncListener] = []) async {
         startDiscoveryDomainHealthObservation()
         let node = hydrangeaNodeForStart(additionalListeners: additionalListeners)
+        // The store root belongs to another process (tenancy §3.11): surfaced, retried, not started.
+        if hydrangeaStoreRootRefusedAtStart() { return }
         // Close before the first suspension. Node construction has already made every production
         // custody start latched; this AppStore gate keeps both capability producers closed while
         // transport preparation and node startup install that runtime.
@@ -31450,12 +31452,15 @@ extension AppStore: SyncHostBridge {
         return result
     }
 
-    /// The launch seed's read, started SYNCHRONOUSLY on the store's reader queue (GRDB `asyncRead`)
-    /// and delivered from it: nothing here awaits, so the read begins at once whatever the
-    /// cooperative pool is doing (the 1037 launch's seed took 17.5 s for a 0 ms SQL while the
-    /// durability pass held the pool). `deliver` runs once, on the reader's queue, with the read's
+    /// The launch seed's read, started SYNCHRONOUSLY on the store's dedicated read-only connection
+    /// (`GRDBMetadataStore.launchReader`, a second WAL connection outside the reader pool; the
+    /// pool's `asyncRead` only when that connection is unavailable) and delivered from its queue:
+    /// nothing here awaits and no pool reader is needed, so the read begins at once whatever the
+    /// cooperative pool or the pool's five readers are doing (the 1037 and 1039 launches' seed
+    /// took 17.4 s for a 0 ms SQL). `deliver` runs once, on the reader's queue, with the read's
     /// own stamps; a missing store or a failed read delivers an empty snapshot without
-    /// `enteredAt`/`sqlMilliseconds`.
+    /// `enteredAt`/`sqlMilliseconds`. The presence cards are decoded here, in `deliver`, after the
+    /// read transaction ended, never inside a reader's closure.
     nonisolated static func nodeRunnerPresenceSnapshotOnReaderQueue(
         castStore: (any CastPersisting)?,
         deliver: @escaping @Sendable (HydrangeaRunnerPresenceSeedRead) -> Void

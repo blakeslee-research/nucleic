@@ -433,9 +433,11 @@ struct HydrangeaShardStoreGCTests {
         try setAge(url, originalDate)
         let rewritten = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
         #expect(rewritten.outcome == .reportOnly)
-        // Read by the warm phase and again by the synchronous one: the rewrite is too young to
-        // record a stamp for, so nothing was cached in between.
-        #expect(await store.garbageCollectionPassStats(project: projectUUID)?.manifestsDecoded == 2)
+        // Read once, by the synchronous tail (1040). An in-place rewrite leaves the fan-out
+        // directory's stamp alone, so the warm phase skips the fan-out it walked on the pass above;
+        // the tail verifies every listed manifest by its own stamp and decodes the rewrite. (Before
+        // 1040 the warm phase re-listed every fan-out and read it too, for 2.)
+        #expect(await store.garbageCollectionPassStats(project: projectUUID)?.manifestsDecoded == 1)
 
         // Same id, different bytes of the same length, mtime restored, rewritten in place several
         // times in a row — on a coarse-ctime filesystem every one of them shares the previous
@@ -954,7 +956,8 @@ struct HydrangeaShardStoreGCTests {
         stats.elapsedSeconds = 1.2345
         #expect(stats.line == "gc pass: project=6A1C2D3E outcome=completed manifests=50000 "
             + "decoded=12 shards=4096 refs=1200000 graphBytes=9000000 bytesFreed=123 "
-            + "peakFootprintDeltaBytes=4000000 elapsedMs=1235")
+            + "peakFootprintDeltaBytes=4000000 elapsedMs=1235 warmMs=0 tailWaitMs=0 resumed=false "
+            + "decodedThisPass=12")
         stats.abortedBusy = true
         stats.outcome = .skippedBusy
         stats.peakFootprintDeltaBytes = nil

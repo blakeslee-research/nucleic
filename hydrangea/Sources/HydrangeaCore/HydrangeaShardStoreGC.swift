@@ -566,12 +566,31 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     var leaseHolder: String?
     var leaseAgeMs: Int?
     /// The phase a `skippedBusy` pass stopped in: `entry` (turned away before anything was listed
-    /// or decoded), `warm` (a lease or an eviction found between two decode batches; `decoded=`
-    /// says how far it got and what it read stays cached) or `postWarm` (the check where the pass
-    /// stops suspending), or `entry` for a `skippedUnchanged` pass too (nothing listed or decoded:
-    /// the project is exactly as the last completed pass left it). Nil for a pass that was not
-    /// turned away.
+    /// or decoded), `warm` (an eviction found between two decode batches, or a cancelled caller;
+    /// `decoded=` says how far it got and what it read stays cached — a lease no longer stops
+    /// the warm phase, 1040) or `tail` (the door of the exclusive tail: a lease still open when
+    /// the bounded tail wait ran out, or an eviction found there; the warm phase's work stays
+    /// cached, so the next pass starts at the tail), or `entry` for a `skippedUnchanged` pass too
+    /// (nothing listed or decoded: the project is exactly as the last completed pass left it).
+    /// Nil for a pass that was not turned away.
     var abortedAt: String?
+    /// Wall time of the warm phase (listing and decoding fan-out batches into the cache).
+    var warmMs = 0
+    /// How long the pass waited at the tail's door for the project's activity leases to close.
+    var tailWaitMs = 0
+    /// The pass picked up warm progress an earlier pass of this process left when it ended before
+    /// its exclusive tail (a tail wait that ran out, an eviction, a cancelled caller).
+    var resumed = false
+    /// Manifests this pass read and verified, warm phase and tail delta together: the same figure
+    /// as `decoded=`, named for the soak's convergence check (a pass resumed at the tail of a
+    /// project nothing has touched reads none).
+    var decodedThisPass: Int { manifestsDecoded }
+
+    /// Whole milliseconds of a non-negative duration, for the `…Ms=` fields.
+    static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(max(0, parts.seconds * 1000 + parts.attoseconds / 1_000_000_000_000_000))
+    }
     var manifests = 0
     /// Manifests read and verified this pass (the rest the cache vouched for).
     var manifestsDecoded = 0
@@ -587,7 +606,9 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     /// `gc pass: project=39E59D6F outcome=completed manifests=… decoded=… shards=… refs=…
     /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`; a busy pass adds
     /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped);
-    /// one turned away by an activity lease adds `leaseHolder=<file>:<line> leaseAgeMs=…`.
+    /// one turned away by an activity lease adds `leaseHolder=<file>:<line> leaseAgeMs=…`. Every
+    /// line then ends `warmMs=… tailWaitMs=… resumed=… decodedThisPass=…` (1040), before the
+    /// `abortedAt=` of a pass that was turned away.
     var line: String {
         "gc pass: project=\(projectUUID.uuidString.prefix(8)) outcome=\(outcome.rawValue)"
             + (abortedBusy ? " abortedBusy=true" : "")
@@ -598,6 +619,8 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
             + " refs=\(shardRefs) graphBytes=\(graphBytes) bytesFreed=\(bytesFreed)"
             + " peakFootprintDeltaBytes=\(peakFootprintDeltaBytes.map { "\($0)" } ?? "n/a")"
             + " elapsedMs=\(Int((elapsedSeconds * 1000).rounded()))"
+            + " warmMs=\(warmMs) tailWaitMs=\(tailWaitMs) resumed=\(resumed)"
+            + " decodedThisPass=\(decodedThisPass)"
             + (abortedAt.map { " abortedAt=\($0)" } ?? "")
     }
 
@@ -624,6 +647,129 @@ struct HydrangeaGCUnchangedMark: Sendable, Equatable {
     var shards = 0
     var shardRefs = 0
     var graphBytes = 0
+}
+
+// MARK: - Resumable warm phase (1040)
+//
+// Canary 1039, atlas: project 39E59D6F (275,190 manifests) was never collected. Every attempt
+// re-listed the whole project (one URL per manifest, a sort key per URL, the sorted copy) and
+// re-stat'ed every cached manifest before it reached the manifests still to decode, then stopped
+// two seconds after the standby's converge-follow lease opened: 8-17 s per attempt, of which only
+// the last seconds decoded anything new, and a 270-537 MB footprint peak on the first attempt of
+// each window that was that full listing, not the graph (graphBytes was a few MB at the time).
+// The warm phase now walks one fan-out directory at a time, remembers per fan-out what it has
+// walked, and on the next pass skips a fan-out whose directory has not changed since: a retry
+// costs 256 directory stats, not a re-listing of the project.
+
+/// A fan-out directory's identity: its mtime and ctime move whenever an entry is created,
+/// removed or renamed in it, which is all the warm phase needs to know to skip it. Only an
+/// accelerator: the exclusive tail re-lists the project and re-checks every manifest's own stamp.
+struct HydrangeaGCDirectoryStamp: Equatable, Sendable {
+    var device: UInt64
+    var size: UInt64
+    var modifiedNs: Int64
+    var changedNs: Int64
+
+    /// nil when the path cannot be stat'ed or is not a directory.
+    init?(path: String) {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else { return nil }
+        device = UInt64(truncatingIfNeeded: st.st_dev)
+        size = UInt64(truncatingIfNeeded: st.st_size)
+        #if canImport(Darwin)
+        modifiedNs = Int64(st.st_mtimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtimespec.tv_nsec)
+        changedNs = Int64(st.st_ctimespec.tv_sec) &* 1_000_000_000 &+ Int64(st.st_ctimespec.tv_nsec)
+        #else
+        modifiedNs = Int64(st.st_mtim.tv_sec) &* 1_000_000_000 &+ Int64(st.st_mtim.tv_nsec)
+        changedNs = Int64(st.st_ctim.tv_sec) &* 1_000_000_000 &+ Int64(st.st_ctim.tv_nsec)
+        #endif
+    }
+}
+
+/// What the warm phase has done for one project, kept between passes and across the tail wait
+/// so a pass that ended before its exclusive tail is resumed rather than started over.
+struct HydrangeaGCWarmState: Sendable {
+    /// One fan-out the warm phase walked to the end.
+    struct Walked: Sendable, Equatable {
+        /// Recorded only once settled (the graph's `stampTrust` rule), so a later change to the
+        /// directory always moves it.
+        var stamp: HydrangeaGCDirectoryStamp
+        /// Manifests the walk listed in it: what a skipped fan-out adds to `manifests=`.
+        var manifests: Int
+    }
+
+    /// The key the walked fan-outs were verified under; another key starts over.
+    var key: HydrangeaCrypto.ProjectKey
+    /// Per fan-out directory name.
+    var walked: [String: Walked] = [:]
+    /// Set when a pass that warmed ended before its exclusive tail; read (as `resumed=`) and
+    /// cleared by the next pass.
+    var pendingResume = false
+
+    init(key: HydrangeaCrypto.ProjectKey) {
+        self.key = key
+    }
+
+    /// The fan-out directories under a manifests root, by name: the order the tail's listing
+    /// reads them in. Empty for a missing root; nil for an unreadable one (the tail reports it).
+    static func fanouts(in dir: URL) -> [URL]? {
+        autoreleasing { () -> [URL]? in
+            let listed: [URL]
+            do {
+                listed = try FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            } catch {
+                return FileManager.default.fileExists(atPath: dir.path) ? nil : []
+            }
+            var named: [(name: String, url: URL)] = []
+            named.reserveCapacity(listed.count)
+            for url in listed where url.lastPathComponent != "quarantine" {
+                named.append((url.lastPathComponent, url))
+            }
+            named.sort { $0.name < $1.name }
+            var ordered: [URL] = []
+            ordered.reserveCapacity(named.count)
+            for entry in named { ordered.append(entry.url) }
+            return ordered
+        }
+    }
+
+    /// One fan-out's manifests in name order: the warm phase's batch. Its URLs and the
+    /// listing's temporaries are released with the batch (an autorelease pool on Darwin), so
+    /// the warm phase never holds more than one fan-out's listing — about 1/256 of a project.
+    static func batch(in fanout: URL) -> [URL]? {
+        autoreleasing { () -> [URL]? in
+            guard let listed = try? FileManager.default.contentsOfDirectory(
+                at: fanout, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
+            else { return nil }
+            var named: [(name: String, url: URL)] = []
+            named.reserveCapacity(listed.count)
+            for url in listed {
+                let name = url.lastPathComponent
+                if name.hasPrefix(".tmp-") { continue }
+                named.append((name, url))
+            }
+            named.sort { $0.name < $1.name }
+            var ordered: [URL] = []
+            ordered.reserveCapacity(named.count)
+            for entry in named { ordered.append(entry.url) }
+            return ordered
+        }
+    }
+
+    static func autoreleasing<T>(_ body: () -> T) -> T {
+        #if canImport(ObjectiveC)
+        return autoreleasepool(invoking: body)
+        #else
+        return body()
+        #endif
+    }
+}
+
+/// Consecutive passes over one project whose tail wait ran out, for the hourly notice.
+struct HydrangeaGCTailExhaustion: Sendable, Equatable {
+    var attempts = 0
+    var lastNoticeAt: Date?
 }
 
 /// The store's GC-side state: the per-project graph cache, the projects with a pass in flight,
@@ -657,6 +803,43 @@ struct HydrangeaManifestGraphCache {
     /// Hands freed heap back after a completed pass; replaced by tests.
     var pressureRelief: @Sendable (String) -> Void = { reason in
         _ = HydrangeaMallocPressureRelief.run(reason: reason)
+    }
+    /// Per project, what the warm phase has walked (1040). Dropped with the project's graph.
+    var warmStates: [UUID: HydrangeaGCWarmState] = [:]
+    /// Per project, consecutive passes whose tail wait ran out, and when the notice last went out.
+    var tailExhaustions: [UUID: HydrangeaGCTailExhaustion] = [:]
+    /// The `gc: … could not get …` notices logged, newest last. Test observability.
+    private(set) var tailNoticeLines: [String] = []
+
+    /// Counts a pass that could not get its gap and returns the notice to log, at most one per
+    /// project per hour and only from the second attempt in a row:
+    /// `gc: project=39E59D6F could not get 90 s without activity in 3 attempts (holder <file:line>)`.
+    /// A run begins with a pass whose tail wait ran out (`tailExhausted`); the passes after it
+    /// that a lease turns away at entry count too — a resumed pass with nothing left to warm
+    /// reaches the tail's door in the same turn as its entry check, so that is where it meets
+    /// the lease — while an entry turn-away outside such a run counts for nothing.
+    mutating func noteGapMissed(
+        _ project: UUID, tailExhausted: Bool, waitedSeconds: Int, holder: String?, now: Date
+    ) -> String? {
+        var exhaustion = tailExhaustions[project] ?? HydrangeaGCTailExhaustion()
+        guard tailExhausted || exhaustion.attempts > 0 else { return nil }
+        exhaustion.attempts += 1
+        defer { tailExhaustions[project] = exhaustion }
+        guard exhaustion.attempts >= 2 else { return nil }
+        if let last = exhaustion.lastNoticeAt, now.timeIntervalSince(last) < 3600 { return nil }
+        exhaustion.lastNoticeAt = now
+        let line = "gc: project=\(project.uuidString.prefix(8)) could not get \(waitedSeconds) s"
+            + " without activity in \(exhaustion.attempts) attempts (holder \(holder ?? "unknown"))"
+        tailNoticeLines.append(line)
+        if tailNoticeLines.count > 16 { tailNoticeLines.removeFirst(tailNoticeLines.count - 16) }
+        garbageCollectionLog.notice("\(line, privacy: .public)")
+        return line
+    }
+
+    /// A pass got through the tail's door: the run of exhausted waits is over. When the last
+    /// notice went out is kept, so a project that flaps still logs at most once an hour.
+    mutating func noteTailReached(_ project: UUID) {
+        tailExhaustions[project]?.attempts = 0
     }
 
     /// Logs a pass turned away before it began — `gc pass: project=39E59D6F outcome=skippedBusy
@@ -742,5 +925,16 @@ extension HydrangeaShardStore {
     /// ever vouch for the entries again; this is what keeps the cache from outliving its projects.
     func dropManifestGraph(project: UUID) {
         manifestGraphCache.graphs[project] = nil
+        manifestGraphCache.warmStates[project] = nil
+    }
+
+    /// What the warm phase has walked of `project`, if anything. Test observability.
+    func garbageCollectionWarmState(project: UUID) -> HydrangeaGCWarmState? {
+        manifestGraphCache.warmStates[project]
+    }
+
+    /// The `gc: … could not get … without activity …` notices logged. Test observability.
+    func garbageCollectionTailNotices() -> [String] {
+        manifestGraphCache.tailNoticeLines
     }
 }

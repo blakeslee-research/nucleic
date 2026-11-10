@@ -315,9 +315,12 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         #expect(finished.line.contains("abortedAt=") == false)
     }
 
-    /// A lease that opens mid-pass stops the warm phase at the next batch: `decoded=` shows how
-    /// far it got, the rest was never read, and what it did read stays cached for the retry.
-    @Test func aLeaseOpeningMidWarmAbortsBetweenDecodeBatches() async throws {
+    /// Superseded (1040): this case asserted the 1037 warm abort (`abortedAt=warm` at the first
+    /// batch boundary once a lease was `gcWarmLeaseGrace` old, `decoded` short of the listing).
+    /// On 1039 that abort was why atlas's 39E59D6F never finished. A lease opening mid-warm now
+    /// leaves the warm phase to read on to the end, even with the retired grace at zero; the pass
+    /// meets the lease at the tail's door, and the retry decodes nothing.
+    @Test func aLeaseOpeningMidWarmNoLongerAbortsTheWarmPhase() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = await makeStore(root: root)
@@ -327,7 +330,9 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         for index in 0..<total {
             try await putManifest(store, sessionID: "mid-\(index)", seq: 1)
         }
+        // The retired seam: no effect any more.
         await store.setGCWarmLeaseGrace(.zero)
+        await store.setGCTailLeaseWait(.milliseconds(50), poll: .milliseconds(5))
         let once = Once()
         let acquired = Latch()
         let release = Latch()
@@ -348,20 +353,17 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         #expect(skipped.manifestCount == total)
         let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
         #expect(stats.busy == .activityLease)
-        #expect(stats.abortedAt == "warm")
-        #expect(stats.abortedBusy)
+        #expect(stats.abortedAt == "tail")
+        #expect(stats.abortedBusy == false)
         #expect(stats.leaseHolder?.contains("HydrangeaShardStoreGCLeaseEntryTests.swift:") == true)
-        #expect(stats.leaseAgeMs != nil)
         #expect(stats.manifests == total)
-        // Aborted at the first batch boundary after the lease: well short of the listing.
-        #expect(stats.manifestsDecoded >= 3)
-        #expect(stats.manifestsDecoded < total)
-        #expect(stats.line.hasSuffix(" abortedAt=warm"))
-        let cached = try #require(await store.cachedManifestGraph(project: projectUUID))
-        #expect(cached.presentCount == stats.manifestsDecoded)
+        // Read to the end in spite of the lease.
+        #expect(stats.manifestsDecoded == total)
+        #expect(stats.line.hasSuffix(" abortedAt=tail"))
+        #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == total)
         #expect(await store.gcWanted(project: projectUUID))
 
-        // Lease closed: the retry finds the first batches cached and finishes the rest.
+        // Lease closed: the retry starts at the tail and reads nothing.
         await store.setGarbageCollectionWarmHook(nil)
         await release.open()
         while await store.oldestActivityLease(project: projectUUID) != nil {
@@ -371,14 +373,15 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         #expect(finished.outcome == .reportOnly)
         #expect(finished.manifestCount == total)
         let retry = try #require(await store.garbageCollectionPassStats(project: projectUUID))
-        #expect(retry.manifestsDecoded + stats.manifestsDecoded == total)
+        #expect(retry.decodedThisPass == 0)
+        #expect(retry.resumed)
         #expect(retry.abortedAt == nil)
     }
 
-    /// The default grace leaves a young lease to close, so a short read does not end a pass over
-    /// a big project; the post-warm check still turns the pass away if the lease is then open,
-    /// and says so.
-    @Test func aYoungLeaseDoesNotAbortTheWarmPhaseButIsFoundPostWarm() async throws {
+    /// Superseded label (1040): this case asserted `abortedAt=postWarm`. The check where the pass
+    /// stops suspending is now the tail's door; a store with no tail wait configured (the
+    /// default, as here) still turns the pass away at the first look, and says `tail`.
+    @Test func aLeaseStillOpenAtTheTailDoorWithNoWaitEndsAtTheTail() async throws {
         let root = try tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = await makeStore(root: root)
@@ -405,8 +408,9 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
 
         #expect(skipped.outcome == .skippedBusy)
         let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
-        #expect(stats.abortedAt == "postWarm")
+        #expect(stats.abortedAt == "tail")
         #expect(stats.abortedBusy == false)
+        #expect(stats.tailWaitMs < 1_000)
         #expect(stats.manifestsDecoded == 6)
         #expect(await store.cachedManifestGraph(project: projectUUID)?.presentCount == 6)
 
@@ -435,5 +439,129 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
         #expect((report.peakFootprintDeltaBytes ?? 0) > 0)
         let stats = try #require(await store.garbageCollectionPassStats(project: projectUUID))
         #expect(report.peakFootprintDeltaBytes == stats.peakFootprintDeltaBytes)
+    }
+
+    // MARK: - The tail wait (1040)
+
+    /// The four new fields close the line, after `elapsedMs=` and before `abortedAt=`, and the
+    /// keys before them keep their order.
+    @Test func thePassLineAppendsTheWarmAndTailFieldsBeforeAbortedAt() {
+        var stats = HydrangeaGCPassStats(projectUUID: projectUUID, outcome: .skippedBusy)
+        stats.busy = .activityLease
+        stats.leaseHolder = "HydrangeaCore/HydrangeaProjectMaterialization.swift:1108"
+        stats.leaseAgeMs = 91_000
+        stats.manifests = 275_190
+        stats.manifestsDecoded = 0
+        stats.elapsedSeconds = 90.25
+        stats.warmMs = 12
+        stats.tailWaitMs = 90_004
+        stats.resumed = true
+        stats.abortedAt = "tail"
+        #expect(stats.line == "gc pass: project=6A1C2D3E outcome=skippedBusy busy=activityLease"
+            + " leaseHolder=HydrangeaCore/HydrangeaProjectMaterialization.swift:1108 leaseAgeMs=91000"
+            + " manifests=275190 decoded=0 shards=0 refs=0 graphBytes=0 bytesFreed=0"
+            + " peakFootprintDeltaBytes=n/a elapsedMs=90250"
+            + " warmMs=12 tailWaitMs=90004 resumed=true decodedThisPass=0 abortedAt=tail")
+
+        var completed = HydrangeaGCPassStats(projectUUID: projectUUID, outcome: .completed)
+        completed.manifestsDecoded = 3
+        #expect(completed.line.hasSuffix(" warmMs=0 tailWaitMs=0 resumed=false decodedThisPass=3"))
+    }
+
+    /// A tail wait that runs out starts a run; the passes a lease then turns away at entry
+    /// continue it. The notice goes out from the second attempt, at most once an hour per
+    /// project, and a pass that gets through the tail's door ends the run.
+    @Test func repeatedMissedGapsLogOneNoticePerProjectPerHour() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root)
+        let held = key
+        await store.setManifestStampTrust(project: projectUUID, key: held) { Int64.max }
+        for index in 0..<4 {
+            try await putManifest(store, sessionID: "notice-\(index)", seq: 1)
+        }
+        final class TestClock: @unchecked Sendable {
+            private let lock = NSLock()
+            private var current = Date(timeIntervalSince1970: 1_800_000_000)
+            var now: Date { lock.withLock { current } }
+            func advance(_ seconds: TimeInterval) { lock.withLock { current += seconds } }
+        }
+        let clock = TestClock()
+        await store.setGarbageCollectionClock { clock.now }
+        await store.setGCTailLeaseWait(.milliseconds(40), poll: .milliseconds(5))
+
+        // Attempt 1: the lease opens mid-warm and outlasts the tail wait. No notice yet.
+        let once = Once()
+        let acquired = Latch()
+        let release = Latch()
+        let project = projectUUID
+        await store.setGarbageCollectionWarmHook(every: 1) { _, _ in
+            guard once.claim() else { return }
+            Task {
+                await store.withProjectActivity(project: project) {
+                    await acquired.open()
+                    await release.wait()
+                }
+            }
+            await acquired.wait()
+        }
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(await store.garbageCollectionPassStats(project: projectUUID)?.abortedAt == "tail")
+        #expect(await store.garbageCollectionTailNotices().isEmpty)
+        await store.setGarbageCollectionWarmHook(nil)
+
+        // Attempt 2: still leased, turned away at entry: the notice.
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(await store.garbageCollectionPassStats(project: projectUUID)?.abortedAt == "entry")
+        var notices = await store.garbageCollectionTailNotices()
+        #expect(notices.count == 1)
+        let notice = try #require(notices.first)
+        #expect(notice.hasPrefix(
+            "gc: project=6A1C2D3E could not get 0 s without activity in 2 attempts (holder "))
+        #expect(notice.contains("HydrangeaShardStoreGCLeaseEntryTests.swift:"))
+        #expect(notice.hasSuffix(")"))
+
+        // Attempt 3, within the hour: counted, not logged.
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(await store.garbageCollectionTailNotices().count == 1)
+
+        // An hour on: attempt 4 logs again, with the whole run counted.
+        clock.advance(3_601)
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        notices = await store.garbageCollectionTailNotices()
+        #expect(notices.count == 2)
+        #expect(notices.last?.contains(" in 4 attempts (holder ") == true)
+
+        // The lease closes and a pass gets through: the run is over, and a lone entry turn-away
+        // afterwards is no run at all.
+        await release.open()
+        while await store.oldestActivityLease(project: projectUUID) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let finished = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(finished.outcome == .reportOnly)
+        clock.advance(3_601)
+        let (lateRelease, lateLease) = await holdLease(on: store)
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        #expect(await store.garbageCollectionTailNotices().count == 2)
+        await lateRelease.open()
+        await lateLease.value
+    }
+
+    /// A store nobody configured a tail wait on never logs the notice, however often a lease
+    /// turns its passes away.
+    @Test func noNoticeWithoutATailWait() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root)
+        try await putManifest(store, sessionID: "quiet", seq: 1)
+        let (release, leaseTask) = await holdLease(on: store)
+        for _ in 0..<3 {
+            _ = await store.collectGarbage(project: projectUUID, mode: .reportOnly)
+        }
+        #expect(await store.garbageCollectionTailNotices().isEmpty)
+        await release.open()
+        await leaseTask.value
     }
 }

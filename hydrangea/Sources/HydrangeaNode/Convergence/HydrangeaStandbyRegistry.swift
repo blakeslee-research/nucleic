@@ -91,8 +91,7 @@ struct HydrangeaStandbyRegistry: Sendable, Equatable {
             kept.append(entry)
         }
         // One entry per session (the first after sorting, as `normalized` keeps), then by rank.
-        var seen = Set<SessionID>()
-        let unique = kept.sorted().filter { !$0.ownerDeviceID.isEmpty && seen.insert($0.sessionID).inserted }
+        let unique = uncapped(kept)
         func rank(_ entry: HydrangeaStandbyCoverage) -> Int {
             if lanes.shared.contains(entry.sessionID) { return 2 }
             guard let localDeviceID, byID[entry.sessionID]?.standbyDeviceID == localDeviceID
@@ -106,5 +105,20 @@ struct HydrangeaStandbyRegistry: Sendable, Equatable {
         let cap = HydrangeaStandbyCoverage.maxEntries
         let dropped = ranked.dropFirst(cap).map(\.sessionID).sorted { $0.rawValue < $1.rawValue }
         return (HydrangeaStandbyCoverage.normalized(Array(ranked.prefix(cap))), dropped)
+    }
+
+    /// Canary 1039: `entries` sorted, one per session (the first after sorting, as
+    /// `HydrangeaStandbyCoverage.normalized` keeps) and none with an empty owner, but NOT capped.
+    /// What the lanes hand the registry (`HydrangeaNodeLanes.laneCoverage`): the cap is the
+    /// registry's alone, after its ranking. The 1039 soak (atlas: 8 lanes, 324 sessions) lost
+    /// lane owner CAAF084B because the lanes' list was already cut to the 256 lowest session IDs
+    /// by `normalized`, so the ranking never saw it, and the cap line counted 9 of the 68 dropped.
+    static func uncapped(_ entries: [HydrangeaStandbyCoverage]) -> [HydrangeaStandbyCoverage] {
+        var seen = Set<SessionID>()
+        var result: [HydrangeaStandbyCoverage] = []
+        for entry in entries.sorted() where !entry.ownerDeviceID.isEmpty {
+            if seen.insert(entry.sessionID).inserted { result.append(entry) }
+        }
+        return result
     }
 }

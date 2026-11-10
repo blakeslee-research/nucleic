@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  hydrangead as a per-user LaunchAgent (node tenancy plan T0, agent mode). `hydrangead install
+  --user` writes this to ~/Library/LaunchAgents/xyz.blakeslee.hydrangea.hydrangead.plist with the
+  account's home in place of __HOME__ (launchd does not expand ~) and loads it into gui/<uid>.
+  See README.md. The system LaunchDaemon beside it is the other mode; load only one.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>xyz.blakeslee.hydrangea.hydrangead</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/hydrangead</string>
+        <string>--config</string>
+        <string>__HOME__/Library/Application Support/Hydrangea/hydrangead/config.json</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>__HOME__/Library/Application Support/Hydrangea/hydrangead</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>3</integer>
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__HOME__/Library/Logs/hydrangead.log</string>
+    <key>StandardErrorPath</key>
+    <string>__HOME__/Library/Logs/hydrangead.log</string>
+</dict>
+</plist>

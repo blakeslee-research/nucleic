@@ -355,4 +355,166 @@ struct HydrangeaGCWindowTests {
         #expect(lines.first?.contains(", pass outcome=reportOnly leaseHolder=\(holder)") == true)
         #expect(await store.gcWanted(project: project) == false)
     }
+
+    // MARK: - The tail wait (1040)
+    //
+    // Canary 1039, atlas: four `gc window: project=39E59D6F yielded 300028 ms, pass
+    // outcome=timedOut` lines in 76 minutes; inside each, the pass was asked for again and again
+    // and every attempt stopped in its warm phase two seconds after the converge-follow lease
+    // opened. A pass now waits for the leases at its tail's door, and the window waits with it.
+
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var claimed = false
+        func claim() -> Bool { lock.withLock { defer { claimed = true }; return !claimed } }
+    }
+
+    /// Makes the warm phase of the next pass open a lease at its first yield (held until
+    /// `release` opens), so the pass reaches its tail's door with a lease open.
+    private func leaseAtFirstWarmYield(
+        on store: HydrangeaShardStore, release: Latch
+    ) async {
+        let once = Once()
+        let acquired = Latch()
+        await store.setGarbageCollectionWarmHook(every: 1) { project, _ in
+            guard once.claim() else { return }
+            Task {
+                await store.withProjectActivity(project: project) {
+                    await acquired.open()
+                    await release.wait()
+                }
+            }
+            await acquired.wait()
+        }
+    }
+
+    /// A pass waiting at its tail's door wants the boundary, and a window joins it rather than
+    /// asking for another pass; `maxWait` running out meanwhile does not end the window, the
+    /// pass getting its gap does.
+    @Test func aWindowJoinsAPassWaitingAtItsTailAndIsNotCutByMaxWait() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root, name: "receiver")
+        _ = try await produce(on: store, session: "s1", seq: 1)
+        _ = try await produce(on: store, session: "s2", seq: 1)
+        let project = projectUUID
+        await store.setGCWindowPollInterval(.milliseconds(5))
+        await store.setGCTailLeaseWait(.seconds(30), poll: .milliseconds(5))
+        let asked = Counter()
+        await store.setGCWindowHandler { _ in asked.increment() }
+        let release = Latch()
+        await leaseAtFirstWarmYield(on: store, release: release)
+
+        let pass = Task { await store.collectGarbage(project: project) }
+        while await !store.gcTailWaiting(project: project) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(await store.gcWindowWanted(project: project))
+        let releaser = Task {
+            try await Task.sleep(for: .milliseconds(300))
+            await release.open()
+        }
+        let result = await store.runGCWindow(project: project, maxWait: .milliseconds(50))
+
+        #expect(result.ended == .pass(.reportOnly))
+        #expect(result.passRan)
+        #expect(result.yieldedMs >= 200)
+        // Joined, never asked: the pass was already in flight.
+        #expect(asked.value == 0)
+        #expect(await pass.value.outcome == .reportOnly)
+        let stats = try #require(await store.garbageCollectionPassStats(project: project))
+        #expect(stats.abortedAt == nil)
+        #expect(stats.tailWaitMs >= 200)
+        #expect(await store.gcTailWaiting(project: project) == false)
+        try await releaser.value
+        await store.setGarbageCollectionWarmHook(nil)
+    }
+
+    /// A pass whose tail wait runs out ends the window at once, `pass outcome=skippedBusy`, and is
+    /// not asked for again inside it: the producer's busy backoff retries it, from the tail.
+    @Test func aPassWhoseTailWaitRunsOutEndsTheWindowWithoutBeingAskedAgain() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await makeStore(root: root, name: "receiver")
+        _ = try await produce(on: store, session: "s1", seq: 1)
+        let project = projectUUID
+        await store.setGCWindowPollInterval(.milliseconds(5))
+        await store.setGCTailLeaseWait(.milliseconds(150), poll: .milliseconds(5))
+        let asked = Counter()
+        await store.setGCWindowHandler { requested in
+            Task {
+                asked.increment()
+                _ = await store.collectGarbage(project: requested)
+            }
+        }
+        let release = Latch()
+        await leaseAtFirstWarmYield(on: store, release: release)
+        await store.markGCWanted(project: project)
+
+        let result = await store.runGCWindow(project: project, maxWait: .seconds(30))
+
+        #expect(result.ended == .pass(.skippedBusy))
+        #expect(asked.value == 1)
+        #expect(result.yieldedMs < 30_000)
+        #expect(result.leaseHolder?.contains("HydrangeaGCWindowTests.swift:") == true)
+        let stats = try #require(await store.garbageCollectionPassStats(project: project))
+        #expect(stats.abortedAt == "tail")
+        #expect(stats.tailWaitMs >= 100)
+        #expect(await store.gcWanted(project: project))
+        let lines = await store.gcWindowLines
+        #expect(lines.count == 1)
+        #expect(lines.first?.contains(", pass outcome=skippedBusy leaseHolder=") == true)
+
+        await release.open()
+        await store.setGarbageCollectionWarmHook(nil)
+        while await store.oldestActivityLease(project: project) != nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    /// The cooldown after a window that timed out does not keep a chain sync from yielding to a
+    /// pass that is waiting at its tail's door: that wait is bounded on its own.
+    @Test func aPassWaitingAtItsTailIsYieldedToInsideTheCooldown() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = await makeStore(root: root, name: "owner")
+        let first = try await produce(on: source, session: "s1", seq: 1)
+        let second = try await produce(on: source, session: "s2", seq: 1)
+        let store = await makeStore(root: root, name: "receiver")
+        let project = projectUUID
+        let coordinator = makeCoordinator(store: store, source: source)
+        await coordinator.configureGCWindow(maxWait: .milliseconds(100), cooldown: .seconds(600))
+        await store.setGCWindowPollInterval(.milliseconds(5))
+        await store.markGCWanted(project: project)
+        await store.setGCWindowHandler { _ in }
+
+        // A window that times out: the project is now inside its cooldown.
+        await coordinator.observeHeadAdvanced(first, from: "owner")
+        #expect(await store.gcWindowLines.count == 1)
+        #expect(await store.gcWindowLines.first?.contains(", pass outcome=timedOut") == true)
+
+        // A pass reaches its tail's door with a lease open.
+        await store.setGCTailLeaseWait(.seconds(30), poll: .milliseconds(5))
+        let release = Latch()
+        await leaseAtFirstWarmYield(on: store, release: release)
+        let pass = Task { await store.collectGarbage(project: project) }
+        while await !store.gcTailWaiting(project: project) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let releaser = Task {
+            try await Task.sleep(for: .milliseconds(200))
+            await release.open()
+        }
+
+        // The next boundary yields in spite of the cooldown, and the sync goes ahead after it.
+        await coordinator.observeHeadAdvanced(second, from: "owner")
+
+        let lines = await store.gcWindowLines
+        #expect(lines.count == 2)
+        #expect(lines.last?.contains(", pass outcome=reportOnly") == true)
+        #expect(await pass.value.outcome == .reportOnly)
+        #expect(await store.writerHeads(projectUUID: project).count == 2)
+        try await releaser.value
+        await store.setGarbageCollectionWarmHook(nil)
+    }
 }
