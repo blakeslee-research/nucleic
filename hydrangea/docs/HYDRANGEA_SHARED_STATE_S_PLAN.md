@@ -342,6 +342,7 @@ Open: the phone projection of the three display keys, the Settings attribution c
 
 **Status: LANDED 2026-11-04 (`ffed45aee`).** Kill switch `nucleic.sharedState.projectSettings`, default on; no protocol-abi change; `hydrangea/fixtures/project-settings/v1` pins the record. Open: the UI for held entries, the leave-mesh reset call (`resetSharedProjectSettings`), and the `canShareState` capability bit.
 Update 2026-11-05 (`132b1787e`): the held-entry UI, the leave-mesh reset and the `canShareState` bit landed with S2. The project-settings consumer is ungated this build so 1031 peers keep syncing; restore the gate in the build after next.
+Decision 2026-11-10 (owner): RESTORE the S3 `canShareState` gate in the wave after 1040 (it has been marked due since 1034, and the platform plan's follow-ups carry it).
 Widening holds as built: a change that widens authority on the receiving Mac is held until confirmed there. Held: sandbox turned off or its image set; autoship turned on or retargeted; the push PR prompt suppressed; an MCP server becoming launchable, auto-allowed or host-placed (resolved through the registry before and after); and the executable `setupScript` and `prelandHook` entries always. Local only: `allowHostExec`, `worktreeBase`, `obsidian`, `resuscitationOptOut`, per-session containers.
 
 - **Shared fields:** `defaultBranch`; `autoShipBranch`, including the push token (`Project.swift:1528-1534`);
@@ -525,20 +526,22 @@ within 10 s on LAN, except within 45 s for `.git/config` (§4.7). Status todo; i
 
 ## 13. Open decisions for the owner (the defaults let work proceed)
 
-1. **Direction.** Default: the managed copy, with source and apply per file group; first captures reviewed.
-2. **Apply defaults.** Default: off for the first canary, then on for the `~/.claude` groups; `~/.gitconfig` stays off.
-3. **Seeding Mac.** Default: octopus.
-4. **Caps.** Default: 1 MiB per file and 32 MiB per set. The `skills` group is the likely overflow.
-5. **A Mac missing a plugin payload.** Default: hold the plugin config and offer an Install action.
+All 13 defaults ACCEPTED by the owner on 2026-11-10 as written; each item is marked decided with its default.
+
+1. **Direction.** Default: the managed copy, with source and apply per file group; first captures reviewed. Decided 2026-11-10 (default).
+2. **Apply defaults.** Default: off for the first canary, then on for the `~/.claude` groups; `~/.gitconfig` stays off. Decided 2026-11-10 (default).
+3. **Seeding Mac.** Default: octopus. Decided 2026-11-10 (default).
+4. **Caps.** Default: 1 MiB per file and 32 MiB per set. The `skills` group is the likely overflow. Decided 2026-11-10 (default).
+5. **A Mac missing a plugin payload.** Default: hold the plugin config and offer an Install action. Decided 2026-11-10 (default).
 6. **`hostExecEnabled`.** Default: per Mac, as a security setting. `hostExecAutoApprove` syncs, but a widening
-   change is held for confirmation on each receiving Mac.
-7. **"Branch flow".** Default reading: `autoShipBranch` plus the nvrsion settings.
-8. **Resuscitation opt-out.** Default: per host; syncing it would make "not rescuable" apply to the whole account.
-9. **S4 on runners.** Default: Macs only.
-10. **MCP secret values.** Default: a sealed `mcp-secret-bundle` kind, Macs only (alternative: sync refs only).
-11. **S5 fix.** Default: an inactive Mac adopts an active bundle, with a local "Keep Managed Git off" override.
-12. **The `repoConfig` kill switch.** Default: off for one canary.
-13. **Host-git injection** (`GIT_CONFIG_GLOBAL`). Default: off on every Mac; offered per Mac, for atlas's `services`.
+   change is held for confirmation on each receiving Mac. Decided 2026-11-10 (default).
+7. **"Branch flow".** Default reading: `autoShipBranch` plus the nvrsion settings. Decided 2026-11-10 (default).
+8. **Resuscitation opt-out.** Default: per host; syncing it would make "not rescuable" apply to the whole account. Decided 2026-11-10 (default).
+9. **S4 on runners.** Default: Macs only. Decided 2026-11-10 (default).
+10. **MCP secret values.** Default: a sealed `mcp-secret-bundle` kind, Macs only (alternative: sync refs only). Decided 2026-11-10 (default).
+11. **S5 fix.** Default: an inactive Mac adopts an active bundle, with a local "Keep Managed Git off" override. Decided 2026-11-10 (default).
+12. **The `repoConfig` kill switch.** Default: off for one canary. Decided 2026-11-10 (default).
+13. **Host-git injection** (`GIT_CONFIG_GLOBAL`). Default: off on every Mac; offered per Mac, for atlas's `services`. Decided 2026-11-10 (default).
 
 ## Tracker summary (for HYDRANGEA_PLATFORM_PLAN.md, new Track S)
 

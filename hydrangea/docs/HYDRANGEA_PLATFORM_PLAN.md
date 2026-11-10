@@ -42,6 +42,20 @@ they ride on changes already being made (Track E).
 | `hydrangead` default kind (owner, 2026-11-08) | `hydrangead`'s default `PeerKind` becomes `headless`. Existing runner boxes keep `cloud` only by setting `node.kind = cloud` explicitly, a one-line config change on each of the owner's runner boxes, which exact-`.cloud` project-key delivery depends on. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | `hydrangead`'s `cloud` default |
 | No host keystrokes for secrets (owner, 2026-11-08) | Secrets are never typed through host-side synthetic keystrokes. A fill is set only through the guest accessibility agent after it attests the field, with the host blocking other input meanwhile; if an app exposes no accessible secure field, the fallback is operator handoff. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | "host keystrokes" in the vault plan's decision 1 |
 | Tier B base image (owner, 2026-11-08) | Tier B is a separate hardened macOS base image: a non-admin `agent` user and a lockdown profile (no exec tool for the session, DevTools and scripting disabled). Sessions that hold standing-grant fills boot from it; today's base is unchanged. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | — |
+| Track T SDK changes approved (owner, 2026-11-10) | The Track T wire and SDK changes are approved: items 1 to 10 and 12 of the design doc §6 (`PeerKind` `headless`; optional `trust` and `grant` on `PairedDevice` and roster entries; the signed `GuestGrant` record and `guest-grant/v1` corpus; `Hello.requestedGrants` and `Welcome.grant`; `canHoldGuests`; `WireSessionSummary.startedByDeviceID`; `RunnerPresence.isolation`; the dispatch delegate split; the new `hydrangead-control/v1` verbs, `hello.clientVersion`, `welcome.client` and error codes; the JSON-lines socket with its CDDL schema; the app UI item). Item 11, `hydrangead-control/v2` for Stage 2, is **not yet approved** and returns when Stage 2 is designed in detail; the `HydrangeaLockClient` seam waits with it. T1 starts in the next wave. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | — |
+| Track V SDK changes and companion item (owner, 2026-11-10) | All ten §8 SDK changes of the vault plan are approved. Items 7 (executor contract) and 9 (guest agent protocol versions) are built only after the V0 spike has measured the executor paths, and return to the owner if V0 changes their shape. Companion E1 to E4 (no plaintext credentials in the container): **GO** after V3, all four, E1 first, each riding with the related work the plan names. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The "recommended, pending owner" status of the companion item |
+| In-guest typing allowed (owner, 2026-11-10) | Clarifies the "No host keystrokes for secrets" row: only host-side synthetic keystrokes are banned. When a field cannot be set through accessibility, the guest agent may type into the attested process with `CGEventPostToPid`, after focusing the field, under the workspace input lock, re-checking focus afterwards. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | Nothing; a clarification of decision f |
+| V0 spike runs once from an Orchestra session (owner, 2026-11-10) | The owner lifted the no-VM rule one time: the supervisor runs the V0 measurement spike from the Orchestra session with the VM tools, accepting the crash risk, after the 1040 wave (once 1040 is deployed and its soak fixes are committed, so nothing is in flight) | The no-VM rule for Orchestra sessions, for this one run |
+| Refresh-token rotation (owner, 2026-11-10) | The owner's own member `hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed, so unattended meshes keep working. Guests stay access-only, with the granting Mac re-sealing before expiry (Track T design §11 decision 4). Open question 8 | The "refreshing stays with the Mac" alternative, for member hosts |
+| Session mirrors default (owner, 2026-11-10) | `nucleic.convergence.sessionMirrors` defaults ON only after the two-Mac mirror drill passes. The owner runs the drill on 1040, and the default flips in the following build if it passes. The other ten open B9 defaults are accepted as written | B9 open decision 3, "ON from the W1+W2 canary" |
+| Open-decision defaults accepted (owner, 2026-11-10) | All defaults accepted as written: Track T (15 of 15), Track V (14 open ones; Q14 was decided by decision g), B9 (1, 2, 4, 5, 6, 7, 8, 9, 11, 12; Q3 changed by the row above, Q10 resolved 2026-11-01) and Track S (13 of 13) | — |
+| Containment switches staged (owner, 2026-11-10) | Archive mutations turn on after a clean 1040 soak; root-lane destructive apply turns on after the two-Mac drill passes | The 2026-10-28 decision to keep both off for one more canary |
+| Automatic failover stays opt-in (owner, 2026-11-10) | Failover stays opt-in per project; revisit after the two-Mac mirror drill and a failover drill have both passed (open question 1) | — |
+| Stray knowledge stores: move aside first (owner, 2026-11-10) | A command moves only the directories the list-only tool reports into a dated holding folder, and the owner deletes that folder once nothing is missed (open question 7). The command is planned for the wave after 1040 | "Decide on deletion" with nothing moved |
+| 1035 supervisor decisions confirmed (owner, 2026-11-10) | Transfer adoption requires an empty `git status` after the mixed reset; tombstone adoption is narrowed to moved-away or superseded rows through `localRowIsTombstoned`; the role switch keeps stop-then-reattach with the drop-and-reopen fallback (the 2026-11-08 Canary 1035 entry) | "To be confirmed by the owner" in that entry |
+| S3 gate restore (owner, 2026-11-10) | The S3 `canShareState` gate is restored in the wave after 1040 (marked due since 1034) | The "build after next" restore timing |
+| Licensing (owner, 2026-11-10) | Proprietary, closed-source. In the owner's words: "Only make available code that must be due to upstream license, logically break those out into separate codebases/repos so we do not expose proprietary code." An audit of upstream licence obligations across the app and the hydrangea packages, then the break-out of any such code into separate repositories, is planned as F6 (open question 4) | The open licensing question that gated child-repo visibility |
+| Atlas diagnostics sign in as `services` (owner, 2026-11-10) | Captures and hang-report pulls sign in to atlas as user `services`, because the app there runs as `services`, instead of `blakeslee` | Host-login captures, which could not read atlas's hang reports |
 
 ## Starting point (verified 2026-10-08)
 
@@ -81,6 +95,7 @@ Status legend: **todo**, **in progress**, **done**, **blocked (reason)**.
 | F3 Repo consolidation | M | done (2026-10-10) |
 | F4 Validation spikes | M | in progress |
 | F5 Drill harness | M | done (2026-10-09) |
+| F6 Licence audit and source break-out | S (audit); break-out sized by its findings | planned (owner decision 2026-11-10); wave after 1040 |
 
 **F1 Plan and decision records.** This document, plus supersession notes for the decisions above in
 `HYDRANGEA_SDK_DESIGN.md` (§1, §5.10 and §11), both copies of `HYDRANGEA_SHARDING.md` (phone
@@ -209,6 +224,17 @@ cutover), and finishing Resuscitate item 2's ship tail.
 *Ship tail, 2026-10-09:* the per-project opt-out (`Project.resuscitationOptOut`, GRDB v56,
 settings-sheet toggle; per-host) and the "Resuscitated from" wording landed. The real-Mac resume
 test and the sudden-death drill on a real drill mesh remain.
+
+**F6 Licence audit and source break-out** (owner decision 2026-11-10, open question 4). The owner's words: "Proprietary,
+closed-source. Only make available code that must be due to upstream license, logically break those out into separate
+codebases/repos so we do not expose proprietary code." Two steps, following F3's consolidation and the child-repo
+projections:
+1. Audit the upstream licence obligations across the app and the `hydrangea/` packages: vendored code
+   (`third_party/`), forks, and dependencies whose licences require making source available. The output is a table of each
+   component, its licence, the obligation and where it lives.
+2. Break any such code out into separate repositories, so that no proprietary code is exposed, and keep the proprietary
+   packages and child repos closed. No child repo is made visible before the audit is done.
+Status: planned (2026-11-10); the audit is scheduled for the wave after 1040 and carried in the Hardening follow-ups.
 
 ---
 
@@ -535,7 +561,7 @@ protocol-abi kind (the C5 precedent); observational, dropped with a count when t
 | B6 Warm standby | L | in progress (election, confirmation, lane source, drills and operator surfaces built; 2026-10-18 pre-spawn contract/policy and both adapters built; 2026-10-20 slice 2: final-path staging with adoption, native staging, continuous Codex rollout, in-place promotion, so prewarm runs for real; Claude off pending real-CLI inertness; failover opt-in; 2026-10-20 settle window (10 s) ends warm-process churn; open: real-CLI two-Mac acceptance, containerized Codex, workspace image; Darwin deferred) |
 | B7 Redo policy | M | landed 2026-10-16 (`a4fe47f4a`), on dev since 2026-10-16 (pure decision, re-run via A5 / ask via Interrupted steps, redo and `processCrash` drills; Darwin not run; now built: trace tail on the lane (C3 with B5), rolling checkpoints (B5 wave 5), chat card (B6 §8.2)) |
 | B8 Phone copy cache | M | blocked (D3 Phase 12) |
-| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; rest of W2 and rest of W3 planned, W4 T1-T6 landed in code 2026-11-08 (bd712de21d..6b5c1c54e; acceptance = owner-run two-Mac drill pending) (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
+| B9 Session worktree mirrors on every holder | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; rest of W2 and rest of W3 planned, W4 T1-T6 landed in code 2026-11-08 (bd712de21d..6b5c1c54e; acceptance = owner-run two-Mac drill pending; the switch defaults on in the build after that drill passes, owner 2026-11-10) (2026-11-01; ~21 eng-days; HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md) |
 | B10 Drills for B2–B9 | M | todo (continuous) |
 
 **B1 Evacuation E1–E2** ([AGENT_EVACUATION](../../docs/AGENT_EVACUATION.md)), now SDK-only code.
@@ -947,17 +973,17 @@ can reach the network is treated as "ask".
 and capped at about 2 GiB, by recency. Not counted toward R; the restore planner uses it as a
 last-resort source. Needs SDK Phase 12 (iOS consuming the SDK) and an iOS `xcodebuild`.
 
-**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2 and the rest of W3 planned; W4 T1-T6 landed in code 2026-11-08 (`bd712de21d` to `6b5c1c54e`), acceptance (the owner-run two-Mac drill) pending.*
+**B9 Session worktree mirrors on every holder.** *Planned 2026-11-01. W0 landed 2026-11-02 (748c70cbb); W1 landed 2026-11-03 (9a26a29fc), dark by default; W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2 and the rest of W3 planned; W4 T1-T6 landed in code 2026-11-08 (`bd712de21d` to `6b5c1c54e`), acceptance (the owner-run two-Mac drill) pending. Owner, 2026-11-10: the mirrors switch defaults on only after that drill passes; the owner runs it on 1040, and the default flips in the following build if it passes.*
 
 ```
-B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2 and the rest of W3 planned; W4 T1-T6 landed in code 2026-11-08 (bd712de21d..6b5c1c54e), acceptance (owner-run two-Mac drill) pending; planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
+B9 Session worktree mirrors | L | W0, W1 landed (W1 2026-11-03, 9a26a29fc, dark by default); W2 partly landed 2026-11-04 (47fedd206); W3 largely landed 2026-11-05 (5618f38a5), switch default off; the rest of W2 and the rest of W3 planned; W4 T1-T6 landed in code 2026-11-08 (bd712de21d..6b5c1c54e), acceptance (owner-run two-Mac drill) pending, after which the switch defaults on in the following build (owner, 2026-11-10); planned 2026-11-01, ~21 eng-days (HYDRANGEA_SESSION_MIRRORS_B9_PLAN.md).
 Owner decision 2026-11-01: every Mac holding a project keeps a live copy of every live session worktree at <project>/.nucleic/worktrees/<slug>.
 How: a `mirror` follow role on B5 session lanes; owners serve it to paired direct Macs holding the project and key; followers enumerate from the resuscitation ledger.
 Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors are never promoted or counted as coverage.
 A mirror is a locked, detached, registered worktree at the final path; tree ops only (no transcript, native file or checkpoints); local edits backed up, then overwritten.
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
-Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
+Flags: nucleic.convergence.sessionMirrors (default off until the two-Mac drill passes, then ON in the following build; owner 2026-11-10); resuscitation opt-out reused; root-lane destructive pause unchanged.
 Waves: W0 miss visibility 1 d (landed 2026-11-02, 748c70cbb), W1 core 7 d (landed 2026-11-03, 9a26a29fc; dark by default), W2 cost and safety 5.5 d (partly landed 2026-11-04, 47fedd206: seeded first reset, cross-lane chunk references, disk and strain pause; the default-on prerequisites for mirrors are met), W3 app and surfaces 4 d (largely landed 2026-11-05, 5618f38a5: the switch `nucleic.convergence.sessionMirrors`, default off, final-path placement with locks, one removal path, sweeper awareness, a Mesh Viewer Mirrors section), W4 adoption and Darwin acceptance 3.5 d.
 W2 remaining: drift sweep with the stat record, mirror mass-omission rule, owner-side empty-listing guard, the `LaneFileSystem` seam with the fault-injection suite, footprint fields.
 W3 enable: `defaults write xyz.blakeslee.nucleic.desktop.canary nucleic.convergence.sessionMirrors -bool true` or the Settings toggle (Hydrangea, "Mirror other Macs' live session worktrees"); followers start on their next connection.
@@ -2027,7 +2053,7 @@ preferences."
 |---|---|---|
 | S1 Shared home files (~/.claude seed, ~/.codex, MCP files; ~/.gitconfig as keys) | L (17 d) | planned (2026-11-01) |
 | S2 App preferences (per-key versioned map between Macs; 3-key phone projection via SyncedSettings) | M (7.5 d) | landed 2026-11-05 (`132b1787e`); open: phone projection of three display keys, Settings attribution captions, migration adopters beyond the launch reconcile |
-| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | landed 2026-11-04 (`ffed45aee`); open: held-entry UI, leave-mesh reset call, `canShareState` bit |
+| S3 Nucleic per-project settings (keyed by repo identity; dormant until registered) | S (4 d) | landed 2026-11-04 (`ffed45aee`); open: held-entry UI, leave-mesh reset call, `canShareState` bit; the S3 consumer gate is restored in the wave after 1040 (owner, 2026-11-10) |
 | S4 Per-repo .git/config (portable allowlist; whole-batch git config writes with backup) | M (5 d) | planned (2026-11-01) |
 | S5 Managed Git bundle verification (diagnostic, viewer row, inactive-adopts fix) | S (2.5 d) | landed 2026-11-03 (4a80d1757); follow-ups open: presence-only Keychain query, unpair prune |
 
@@ -2040,7 +2066,7 @@ Total 36 eng-days; 13 owner decisions with defaults (§13 of the design).
 config, preference or project setting on one Mac reaches the other Mac and new sessions on both within
 10 s on LAN, except within 45 s for `.git/config`. Status todo; independent of M0–M6.
 
-**Open owner decisions (S §13; the defaults let work proceed).**
+**Owner decisions (S §13): all 13 defaults ACCEPTED as written on 2026-11-10.**
 1. Direction: the managed copy, with source and apply per file group; first captures reviewed.
 2. Apply defaults: off for the first canary, then on for the `~/.claude` groups; `~/.gitconfig` stays off.
 3. Seeding Mac: octopus.
@@ -2078,8 +2104,8 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac) |
-| Stage 2 (T10-T15): control v2 and delegate bridge, node host switch, lock table in the daemon, mirror store, durability, custody and lanes, identity and lifecycle, acceptance and soak | 44 eng-days | planned (2026-11-08); starts after D2 and T1-T3 |
+| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac); SDK changes approved 2026-11-10 (design §6 items 1 to 10 and 12), T1 starts in the next wave |
+| Stage 2 (T10-T15): control v2 and delegate bridge, node host switch, lock table in the daemon, mirror store, durability, custody and lanes, identity and lifecycle, acceptance and soak | 44 eng-days | planned (2026-11-08); starts after D2 and T1-T3; control v2 (design §6 item 11) and the `HydrangeaLockClient` seam are not yet approved and return when Stage 2 is designed in detail |
 
 Design: `hydrangea/docs/HYDRANGEA_NODE_TENANCY_PLAN.md` (§12 holds the tracker summary).
 Stage 1: `hydrangead` is the shared local daemon (multi-client control socket with view, dispatch,
@@ -2094,7 +2120,7 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
 `nucleic.hydrangea.nodeHost`. Wire changes need owner approval (`PeerKind` `headless`, trust and
 `GuestGrant` on roster entries, `requestedGrants` and `grant` in Hello and Welcome, `canHoldGuests`,
 `startedByDeviceID`, `RunnerPresence` isolation, the dispatch delegate split, control v1 tags,
-`json.sock`, control v2). Total 96 eng-days; 15 owner decisions with defaults in the design doc.
+`json.sock`, control v2): approved 2026-11-10 except control v2. Total 96 eng-days; all 15 owner decisions accepted with their defaults on 2026-11-10.
 
 **Dependencies.** Stage 2 starts after D2 and T1-T3. T7 is cross-listed under D2, which retires
 `nucleicd` in favour of `hydrangead` as a runner. Track V's V4 depends on Track T's `headless` kind and
@@ -2146,16 +2172,16 @@ Owner decisions (2026-11-08):
 - **No host keystrokes** (second round). Secrets are never typed through host-side synthetic
   keystrokes; a fill is set only through the guest accessibility agent after it attests the field, with
   the host blocking other input meanwhile, and an app with no accessible secure field falls back to
-  operator handoff.
+  operator handoff. Owner clarification (2026-11-10): the ban covers host-side synthetic keystrokes only, and in-guest typing into the attested process (`CGEventPostToPid`, under the input lock, focus re-checked) is allowed when a field cannot be set through accessibility.
 - **Tier B base** (second round). Tier B is a separate hardened macOS base image (non-admin `agent`
   user, lockdown profile: no exec tool for the session, DevTools and scripting disabled); sessions that
   hold standing-grant fills boot from it, and today's base is unchanged.
 
 | Item | Size | Status |
 |---|---|---|
-| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 6, Tier B base image 4, Linux AT-SPI executor 3, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 49 eng-days | planned (2026-11-08); wave V0: not started, needs VM access outside an Orchestra session |
+| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 6, Tier B base image 4, Linux AT-SPI executor 3, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 49 eng-days | planned (2026-11-08); wave V0: not started, scheduled after the 1040 wave and run from the Orchestra session under a one-time exception to the no-VM rule (owner, 2026-11-10); SDK changes (design §8) approved 2026-11-10 |
 | V9 Browser executor (optional) | 6 eng-days | planned (2026-11-08); not in the core total |
-| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | planned (2026-11-08); not in the core total |
+| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total |
 
 Design: `hydrangea/docs/HYDRANGEA_CREDENTIAL_VAULT_PLAN.md` (§11 holds the tracker summary). Entries
 are one `CredentialKind` per entry (`vault-entry/<uuid>`) on the secret store, sealed per consenting
@@ -2180,7 +2206,7 @@ C5 carries computer-use frames first. V5, V5b, V7 and the drills need the macOS 
 
 **Placement (2026-11-09).** The waves are interleaved with existing items, not run after them (owner,
 2026-11-09). Each rides with the item it shares work or a prerequisite with:
-- V0 (2): now, beside the B9 W4 two-Mac drill and the 1036 soak; a measurement spike on the current bases.
+- V0 (2): now runs after the Canary 1040 wave, by the supervisor from the Orchestra session under a one-time exception to the no-VM rule (owner, 2026-11-10); a measurement spike on the current bases.
 - V1 (5): with the Track S S5 follow-up, since `EnumerableSecretStore` is the presence-only Keychain query
   and retires S5's 60 s presence cache.
 - V2 (6): after V1 and T2, with S1's sealed `mcp-secret-bundle` kind, reusing S2's held-entry machinery.
@@ -2250,7 +2276,8 @@ as `771cea555f`, whose tree is identical, so there are no per-concern commits fo
 proved out with the Linux whole-package build and 4,274 SDK tests serial, Darwin `make test` 4,240
 (only load-sensitive suites fail under full load) and 21 file-table tests. The containment switches
 (archive mutations, root-lane destructive apply) stay off for one more canary by owner decision
-2026-10-28.
+2026-10-28. Staged by owner decision 2026-11-10: archive mutations turn on after a clean 1040 soak, and
+root-lane destructive apply turns on after the two-Mac drill passes.
 
 **The UI main-thread waves (2026-10-28 and 2026-10-29).** Wave 1 (`3c3aae0e62`, `5fbfa22bc9`,
 `b24281a13`): the projection fold actor with incremental ordering and a sidebar presentation snapshot,
@@ -3015,7 +3042,7 @@ Owner decisions this wave:
   directories are unified now; a returning former owner's backups are exempt from pruning until acknowledged; the
   election tie-break is in scope; the two-Mac drill is an ssh script, default on, not gated on the rest of W2.
 
-Supervisor decisions (made while implementing, to be confirmed by the owner):
+Supervisor decisions (made while implementing, to be confirmed by the owner; all three CONFIRMED by the owner 2026-11-10):
 
 - T3 requires `git status --porcelain` empty after `reset --mixed`, otherwise it backs out and yields. That keeps an
   adopted arrival identical to a fresh checkout.
@@ -3651,7 +3678,7 @@ through the owner's squash flow:
   389k refs; pane visibility during the capture is unknown). Atlas logged `LOCKTRACE fence refused layer=chain-not-held
   project=3E0B091D` 29 times at 15:39 and 29 times at 16:39. The atlas hang reports cannot be read from the host login
   because the app on atlas runs as user `services` (`Permission denied` for `/Users/services/Library/Application
-  Support/Nucleic/hang-reports`).
+  Support/Nucleic/hang-reports`). Since 2026-11-10 captures sign in as `services@atlas`, and the three reports were pulled that day.
 
 What the 3.5 h steady state showed (host only; host pid 25269 from 15:38:22 to the capture at 19:08:48, 3 h 31 m, 7,007
 lines of which 3,061 are `CMDTRACE` echoes of this supervisor's own shell commands; the atlas capture failed again because
@@ -3801,15 +3828,48 @@ Follow-ups (carry forward, in addition to the 1038 list above):
 - Decoding inside read closures on the launch path (`loadAllSessions` and friends).
 - `HydrangeaProjectMaterialization` writes are not announced to the tree watcher.
 - `AppStore.refreshSystemsSnapshots` cost (106 of 486 host CPU samples).
-- The atlas exit hang (5.2 s; reports need the `services` user).
+- The atlas exit hang (5.2 s). Its hang reports and every atlas capture are pulled as user `services`, not from the host login
+  (owner, 2026-11-10).
 - The 2.79 MB `sessionList` frame per connect.
 - Atlas `chain-not-held` bursts hourly for 3E0B091D.
 - T0 owner step: run `hydrangead install --user` on a Mac beside Nucleic and capture `--check`. App-side T0 gaps: a refused app
   still builds a node object that `startTailnetNode` and `stopTailnetNode` can touch, and `AppStore.init` reads the dispatch
   store before the claim.
-- Track V wave V0 is a measurement spike that needs a macOS VM and a Linux desktop VM, so it cannot run inside an Orchestra
-  session under the no-VM rule (owner-run, or a separate session).
+- Track V wave V0 is a measurement spike that needs a macOS VM and a Linux desktop VM. The owner lifted the no-VM rule once
+  (2026-11-10): the supervisor runs it from the Orchestra session after the 1040 wave, once 1040 is deployed and its soak
+  fixes are committed so nothing is in flight, accepting the crash risk.
 - The host's ssh agent intermittently refuses to sign for atlas, which made both steady-state captures host-only.
+- S3 `canShareState` gate restore: decided for the wave after 1040 (due since 1034, owner 2026-11-10).
+- The stray knowledge-store move-aside command (open question 7), planned for the wave after 1040.
+- F6, the audit of upstream licence obligations across the app and the hydrangea packages, then the break-out of any code that
+  must be public into separate repositories (open question 4, owner 2026-11-10).
+- The two-Mac drill (owner-run, in the 1038 list above) now also gates the mirrors default (`nucleic.convergence.sessionMirrors`
+  on in the following build) and root-lane destructive apply; archive mutations wait on a clean 1040 soak (owner 2026-11-10).
+
+**2026-11-10 owner decisions.** Recorded in the Decisions table, in Tracks T, V and S and in B9. What changes for the next wave
+(the one after 1040) and the owner's list:
+
+- Track T: T1 starts. The SDK changes are approved except `hydrangead-control/v2` and the `HydrangeaLockClient` seam (Stage 2,
+  back for approval at its detailed design), and all 15 open defaults are accepted.
+- S3 gate restore: the `canShareState` gate on the project-settings consumer returns in the wave after 1040.
+- Stray knowledge stores (open question 7): a command moves only the directories the list-only tool reports into a dated
+  holding folder; the owner deletes the folder once nothing is missed. The command is planned for the wave after 1040.
+- Containment switches: archive mutations turn on after a clean 1040 soak; root-lane destructive apply turns on after the
+  two-Mac drill passes.
+- Track V: the V0 spike runs after the 1040 wave from the Orchestra session under the one-time no-VM exception. The SDK
+  changes and all open defaults are approved, and the companion E1 to E4 is GO after V3 (E1 first). In-guest typing with
+  `CGEventPostToPid` is allowed under decision f's clarification.
+- Refresh-token rotation (open question 8): member `hydrangead` hosts and runner boxes may take the refresh lease and send
+  rotations back sealed; guests stay access-only. Track T's T6 and vault E2 follow.
+- B9: the mirrors switch defaults on only after the two-Mac mirror drill passes on 1040, in the following build; the other open
+  defaults are accepted. Track S's 13 defaults are accepted.
+- Failover stays opt-in per project (open question 1), revisited after the mirror drill and a failover drill have both passed.
+- The three supervisor decisions in the 2026-11-08 Canary 1035 entry are confirmed.
+- Diagnostics: atlas captures and hang-report pulls sign in as `services`.
+- Licensing: proprietary, closed-source; F6 plans the audit and break-out.
+- Owner actions, in sync: run the two-Mac drill on 1040 (it gates the mirrors default and root-lane destructive apply); watch the
+  1040 soak (a clean soak turns archive mutations on); delete the stray-store holding folder once nothing is missed; the T0
+  agent install and `--check`.
 
 ---
 
@@ -3915,14 +3975,18 @@ before. Not re-sampled against throughput.
 - **iOS background limits** make the phone cache an unreliable source; it is only a last resort.
 - **The SDK becomes Apple-heavy** with the engines in it. The purity gate keeps the portable
   targets clean.
-- **Licensing ([SDK_DESIGN §8.1](HYDRANGEA_SDK_DESIGN.md)) is still open.** It gates child-repo
-  visibility, which matters more now that the OS and shell live there.
+- **Licensing ([SDK_DESIGN §8.1](HYDRANGEA_SDK_DESIGN.md)) is decided (2026-11-10): proprietary,
+  closed-source,** with only the code that upstream licences require made available, in separate
+  repositories. The risk is an unaudited upstream obligation or proprietary code exposed by a child
+  repo; F6's audit and break-out come before any child repo is made visible, which matters more now
+  that the OS and shell live there.
 
 ## Open questions
 
-1. **Automatic failover default.** Should failover turn **on for standby-covered sessions**? It
+1. **Automatic failover default (DECIDED 2026-11-10):** it stays opt-in per project; revisit after the two-Mac mirror drill
+   and a failover drill have both passed. The question was: should failover turn **on for standby-covered sessions**? It
    stays opt-in per project (`resuscitationPolicy.automaticProjectIDs`) under AGENT_RESUSCITATION
-   decision 5 (2026-10-05). This plan once proposed the change; it is not decided. The 2026-10-20
+   decision 5 (2026-10-05). This plan once proposed the change; the owner kept opt-in. The 2026-10-20
    "on by default" decision covers final-path staging (`nucleic.resuscitation.stageAtFinalPath`),
    not failover.
 2. **Sub-second eligibility thresholds.** Proposal: p99 RTT ≤ 5 ms over 60 s on a direct LAN/wired
@@ -3931,19 +3995,26 @@ before. Not re-sampled against throughput.
    [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) Stage 2, which starts after D2 and
    T1-T3. Until then the app keeps its in-process node, behind the `nucleic.hydrangea.nodeHost`
    switch as the fallback afterwards.
-4. **Licensing.** Needed before the consolidated child repo is made visible to anyone.
+4. **Licensing (DECIDED 2026-11-10):** proprietary, closed-source. The owner: "Proprietary, closed-source. Only make available
+   code that must be due to upstream license, logically break those out into separate codebases/repos so we do not expose
+   proprietary code." It was needed before the consolidated child repo is made visible to anyone; [F6](#track-f-foundations-blocks-everything-else)
+   audits upstream licence obligations and breaks out whatever must be public first.
 5. **C5 P11 run leases — DECIDED 2026-10-21:** Build them after D1 (the agent CLI in a remote
    workspace, with its endpoint tunnel and credentials proxy).
 6. **D1 transcript retention — DECIDED 2026-10-21:** Keep the full history until the session is
    removed; the 82c7e1101 default stands.
-7. **Stray knowledge stores — OWNER-GATED (2026-10-22):** run `make list-stray-knowledge-stores`
+7. **Stray knowledge stores — DECIDED 2026-11-10 (was OWNER-GATED 2026-10-22):** run `make list-stray-knowledge-stores`
    (list-only; it found 18,187 stray UUID directories under the real
-   `~/Library/Application Support/Nucleic/projects`) and decide on deletion. Nothing deletes them.
-8. **Refresh-token rotation — OWNER-GATED (2026-10-24):** once `hydrangead` refreshes a login it was
+   `~/Library/Application Support/Nucleic/projects`) and decide on deletion. Nothing deletes them. Decision: move aside first. A
+   command moves only the directories the list-only tool reports into a dated holding folder, and the owner deletes that folder
+   once nothing is missed. The command is planned for the wave after 1040.
+8. **Refresh-token rotation — DECIDED 2026-11-10 (was OWNER-GATED 2026-10-24):** once `hydrangead` refreshes a login it was
    given, the provider rotates the refresh token and the Mac's copy loses it. Should the daemon send
    rotations back (the credential delegate's seals are nil today) or should refreshing stay with the
    Mac? See the D1 plan §5. Track T's default (2026-11-08) is that guests get access-only copies and
-   the Mac refreshes, so no rotation travels back; the decision itself stays owner-gated.
+   the Mac refreshes, so no rotation travels back from a guest. Decision: the owner's own member `hydrangead` hosts and runner boxes may take the
+   refresh lease and send rotations back sealed, so unattended meshes keep working; guests stay access-only, with the granting
+   Mac re-sealing before expiry (Track T design §11 decision 4). Vault E2 rides with this.
 9. **`HydrangeadDaemonTests.hostLaunch` — pre-existing macOS failure (2026-10-24):** a shell in a
    `/var/folders` cwd prints `/private/var` while the test's `realWorkdir` keeps `/var`. The test is
    wrong, not the daemon; it fails independently of the 2026-10-24 wave and is not fixed yet.
