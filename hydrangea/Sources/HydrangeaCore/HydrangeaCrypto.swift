@@ -220,9 +220,26 @@ public struct HydrangeaCrypto: Sendable {
 
     /// The content address of a sealed blob: lowercase SHA-256 hex of its ciphertext bytes.
     /// Computable — and *verified on every write and read* (spec §7.2) — without the key.
+    ///
+    /// Table-driven: one 64-byte string, written in place. The former per-byte
+    /// `String(format: "%02x")` cost 32 formatter calls and allocations per id (77 samples of the
+    /// GC worker's capture on Canary 1040, where every manifest read verifies its id). Output is
+    /// byte-for-byte the same lowercase hex (`HydrangeaCryptoTests`).
     public static func blobID(_ blob: Data) -> String {
-        SHA256.hash(data: blob).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256.hash(data: blob)
+        return String(unsafeUninitializedCapacity: 64) { buffer in
+            var index = 0
+            for byte in digest {
+                buffer[index] = lowercaseHexDigits[Int(byte >> 4)]
+                buffer[index + 1] = lowercaseHexDigits[Int(byte & 0x0F)]
+                index += 2
+            }
+            return index
+        }
     }
+
+    /// ASCII `0`–`9`, `a`–`f`, indexed by nibble.
+    private static let lowercaseHexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 }
 
 public enum HydrangeaCryptoError: Error, Equatable {

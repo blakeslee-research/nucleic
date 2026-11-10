@@ -1,0 +1,1 @@
+{"body":{"client":{"clientID":"c-3f2a9b1c0d4e","clientVersion":"1.4.2","connections":2,"executable":"/opt/example/agent","firstSeenAt":813000030,"gid":1001,"lastSeenAt":813000090,"name":"com.example.agent","pid":5150,"rights":["sessions.own","mesh.view","mesh.dispatch"],"state":"approved","teamID":"ABCDE12345","uid":1001}},"id":21,"t":"clientApproved"}

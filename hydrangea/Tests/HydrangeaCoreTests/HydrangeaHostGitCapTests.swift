@@ -246,3 +246,93 @@ struct HydrangeaHostGitCapTests {
         cap.release(slot)
     }
 }
+
+// MARK: - The cap made observable (Canary 1040 launch investigation)
+
+/// `git host cap: waited <n> ms (slots <held>/<limit>)`: a slow or fallen-back host wait is
+/// reported through the gate, at most once per interval, with the waits in between counted into
+/// the next line; a free cap says nothing.
+extension HydrangeaHostGitCapTests {
+    @Test func aSlowHostWaitIsReportedOncePerIntervalThroughTheGate() async throws {
+        let directory = freshDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let holder = HydrangeaHostGitCap(directory: directory, limit: 1, maxWait: 0)
+        let held = try #require(holder.tryAcquire())
+        defer { holder.release(held) }
+        let waiter = HydrangeaHostGitCap(directory: directory, limit: 1, maxWait: 0.3)
+        let lines = HostCapNoticeLines()
+        let gate = GitSpawnGate(
+            limit: 2, hostCap: { waiter },
+            hostCapNotices: GitHostCapWaitNotices(sink: { lines.add($0) }))
+
+        try await gate.withSlot {}
+        #expect(lines.all.count == 1, "lines: \(lines.all)")
+        let line = try #require(lines.all.first)
+        #expect(line.hasPrefix("git host cap: waited "), "line: \(line)")
+        #expect(line.hasSuffix(" ms (slots 0/1) fallback=in-process"), "line: \(line)")
+        let waited = line.dropFirst("git host cap: waited ".count).prefix { $0.isNumber }
+        #expect((Int(waited) ?? 0) >= 300, "line: \(line)")
+
+        // Inside the interval: counted, not logged.
+        try await gate.withSlot {}
+        #expect(lines.all.count == 1)
+        #expect(gate.inUse == 0)
+        #expect(gate.hostSlotsHeld == 0)
+    }
+
+    @Test func aFreeHostCapIsSilent() async throws {
+        let directory = freshDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cap = HydrangeaHostGitCap(directory: directory, limit: 2, maxWait: 5)
+        let lines = HostCapNoticeLines()
+        let gate = GitSpawnGate(
+            limit: 2, hostCap: { cap },
+            hostCapNotices: GitHostCapWaitNotices(sink: { lines.add($0) }))
+        try await gate.acquire()
+        #expect(gate.hostSlotsHeld == 1)
+        gate.release()
+        #expect(cap.heldCount == 0)
+        #expect(lines.all.isEmpty)
+    }
+
+    @Test func waitsInsideTheIntervalAreCountedIntoTheNextLine() {
+        let notices = GitHostCapWaitNotices()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        #expect(notices.record(
+            waitedMilliseconds: 5, held: 1, limit: 6, fellBack: false, now: start) == nil)
+        #expect(notices.record(
+            waitedMilliseconds: 250, held: 3, limit: 6, fellBack: false, now: start)
+            == "git host cap: waited 250 ms (slots 3/6)")
+        #expect(notices.record(
+            waitedMilliseconds: 450, held: 6, limit: 6, fellBack: false,
+            now: start.addingTimeInterval(1)) == nil)
+        #expect(notices.record(
+            waitedMilliseconds: 2_000, held: 6, limit: 6, fellBack: true,
+            now: start.addingTimeInterval(2)) == nil)
+        // A fast wait is neither logged nor counted.
+        #expect(notices.record(
+            waitedMilliseconds: 3, held: 2, limit: 6, fellBack: false,
+            now: start.addingTimeInterval(3)) == nil)
+        #expect(notices.record(
+            waitedMilliseconds: 120, held: 4, limit: 6, fellBack: false,
+            now: start.addingTimeInterval(11))
+            == "git host cap: waited 120 ms (slots 4/6) (+2 more since the last line, max 2000 ms)")
+    }
+}
+
+private final class HostCapNoticeLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lines: [String] = []
+
+    func add(_ line: String) {
+        lock.lock()
+        lines.append(line)
+        lock.unlock()
+    }
+
+    var all: [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return lines
+    }
+}

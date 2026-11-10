@@ -257,7 +257,10 @@ private final class FakeMac: @unchecked Sendable {
         }
     }
 
-    func environment(kinds: [String: PeerKind]) -> HydrangeaProjectSettingsEnvironment {
+    func environment(
+        kinds: [String: PeerKind],
+        sharesState: @escaping @Sendable (String) -> Bool? = { _ in true }
+    ) -> HydrangeaProjectSettingsEnvironment {
         HydrangeaProjectSettingsEnvironment(
             records: { [self] in
                 lock.withLock {
@@ -282,7 +285,8 @@ private final class FakeMac: @unchecked Sendable {
                 }
             },
             peerKind: { kinds[$0] },
-            pollInterval: .milliseconds(15))
+            pollInterval: .milliseconds(15),
+            peerSharesState: { sharesState($0) })
     }
 }
 
@@ -866,6 +870,63 @@ struct HydrangeaProjectSettingsViewTests {
         }
     }
 
+    // MARK: The `canShareState` gate
+
+    /// A peer that does not advertise the bit (or whose Welcome is not held) is refused the view
+    /// (`unsupported`), and the skip is logged once; a peer with the bit is served as before.
+    @Test func aPeerWithoutCanShareStateIsNotServed() async throws {
+        let a = FakeMac("mac-a", nowMS: Self.t0)
+        a.register("p", identity: Self.repo)
+        for shares in [false as Bool?, nil] {
+            let log = LineBox()
+            var environment = a.environment(kinds: ["peer-0123456789": .mac], sharesState: { _ in shares })
+            environment.log = { log.add($0) }
+            for _ in 0..<2 {
+                await #expect(throws: LiveViewTerminated(reason: .unsupported)) {
+                    _ = try await HydrangeaProjectSettingsProducer.open(
+                        request(from: "peer-0123456789"), sink: LoopbackSink(), environment: environment)
+                }
+            }
+            #expect(log.lines == [
+                "project settings: peer peer-012 does not advertise canShareState; not syncing"
+            ])
+        }
+        let sink = LoopbackSink()
+        let producer = try await HydrangeaProjectSettingsProducer.open(
+            request(from: "peer"), sink: sink,
+            environment: a.environment(kinds: ["peer": .mac], sharesState: { _ in true }))
+        await producer.cancel()
+        sink.close()
+    }
+
+    /// Records arriving from a peer without the bit are not applied; from one with it, they are.
+    @Test func aPeerWithoutCanShareStateHasNoRecordsApplied() async throws {
+        let record = SharedProjectSettingsRecord(
+            key: "project.r1", identity: Self.repo,
+            fields: ["defaultBranch": SharedProjectSettingsEntry(
+                value: .string("develop"), clock: SharedStateClock(ms: Self.t0), device: "mac-b")])
+        let frames = [
+            try frame(.replace, SharedProjectSettingsCodec.header(for: [record])),
+            try frame(
+                .append, SharedProjectSettingsPage(offset: 0),
+                blob: SharedProjectSettingsCodec.encodeRecords([record])),
+        ]
+        let skipped = FakeMac("mac-a", nowMS: Self.t0)
+        skipped.register("p", identity: Self.repo)
+        await HydrangeaProjectSettingsConsumer.consume(
+            stream(frames), from: "mac-b",
+            environment: skipped.environment(kinds: ["mac-b": .mac], sharesState: { _ in false }))
+        #expect(skipped.received("project.r1") == nil)
+        #expect(skipped.value("p", "defaultBranch") == .string("main"))
+
+        let synced = FakeMac("mac-c", nowMS: Self.t0)
+        synced.register("p", identity: Self.repo)
+        await HydrangeaProjectSettingsConsumer.consume(
+            stream(frames), from: "mac-b",
+            environment: synced.environment(kinds: ["mac-b": .mac], sharesState: { _ in true }))
+        #expect(synced.value("p", "defaultBranch") == .string("develop"))
+    }
+
     @Test func aBadOrNewerChannelVersionIsRefused() async throws {
         let a = FakeMac("mac-a", nowMS: Self.t0)
         let environment = a.environment(kinds: ["peer": .mac])
@@ -889,8 +950,12 @@ struct HydrangeaProjectSettingsViewTests {
         let mine = SharedProjectSettingsRecord(key: "project.mine", identity: Self.repo)
         let delegate = SettingsOnlyDelegate(records: [mine])
         let node = settingsNode(convergence: delegate)
-        let environment = try #require(await node.projectSettingsEnvironment())
+        var environment = try #require(await node.projectSettingsEnvironment())
         #expect(await environment.records() == [mine])
+        // An unstarted node holds no Welcome, so the real check skips every peer; this test is
+        // about the delegate hand-off, so let the peer through.
+        let gated = environment
+        environment.peerSharesState = { _ in true }
         let relayed = SharedProjectSettingsRecord(
             key: "project.r1", identity: Self.repo,
             fields: ["defaultBranch": SharedProjectSettingsEntry(
@@ -904,6 +969,8 @@ struct HydrangeaProjectSettingsViewTests {
             ]),
             from: "mac-relay", environment: environment)
         #expect(delegate.delivered == ["project.r1@mac-relay"])
+        // The production wiring is the real check: no Welcome held, no sync.
+        #expect(await gated.peerSharesState("mac-relay") == nil)
         // Nobody is paired with a node that never started: an opener is refused.
         await #expect(throws: LiveViewTerminated(reason: .forbidden)) {
             _ = try await HydrangeaProjectSettingsProducer.open(

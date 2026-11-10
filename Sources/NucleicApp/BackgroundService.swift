@@ -252,10 +252,19 @@ final class NucleicAppDelegate: NSObject, NSApplicationDelegate {
         // The host-wide git cap (node tenancy §3.11, T0): the app and a same-user `hydrangead`
         // share one budget of gated git children through `~/.hydrangea/run/git-slots`. Real app
         // only (tests never run this delegate), and before the launch handler starts any git work.
+        // `maxWait` 2 s, not the daemon's 10 s: a full host cap (a busy same-user daemon) may slow
+        // one app git call by at most that before it runs on the in-process gate alone, and node
+        // start and the UI are behind those calls. Alone on the Mac the app never waits: its own
+        // six-slot gate admits no more children than the cap's six slots. Slow waits and fallbacks
+        // are logged (`git host cap: waited …`, category git, at most once per 10 s).
+        GitRunner.setHostCapNoticeSink { line in
+            Logger(subsystem: "com.nucleic", category: "git").notice("\(line, privacy: .public)")
+        }
         HydrangeaHostGitCap.configureShared(
             HydrangeaHostGitCap(
                 directory: HydrangeaHostGitCap.defaultDirectory(),
-                limit: GitRunner.maxConcurrentSpawns))
+                limit: GitRunner.maxConcurrentSpawns,
+                maxWait: 2))
         BackgroundPresence.shared.start()
         Self.launchHandler?()
         Self.launchHandler = nil

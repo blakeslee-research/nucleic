@@ -1,5 +1,6 @@
 import Foundation
 import HydrangeaProtocol
+import HydrangeadControl
 import HydrangeadCore
 #if canImport(Glibc)
 import Glibc
@@ -13,6 +14,7 @@ import Darwin
 //   hydrangead --check [--config <path>]  print the host ladder, profile and plugins, then exit
 //   hydrangead control <verb> ...         talk to a running daemon over its control socket (v1)
 //   hydrangead pair --open | --code <c>   headless pairing over the same socket
+//   hydrangead clients [approve|revoke]   the control socket's client registry (node tenancy T1)
 //   hydrangead login <provider>           sign a provider in with no browser on this host
 //   hydrangead --version
 
@@ -20,6 +22,7 @@ let usage = """
     usage: hydrangead [--config <path>] [--check] [--version]
            hydrangead control [--config <path> | --socket <path>] <verb> [arguments]
            hydrangead pair [--config <path> | --socket <path>] (--open | --code <code>)
+           hydrangead clients [--config <path> | --socket <path>] [approve <client> [--rights <r,...>] | revoke <client>]
            hydrangead login [--config <path>] [<provider>]
            hydrangead install --user [--print] [--no-load] [--binary <path>]
            hydrangead uninstall --user [--print] [--no-load]
@@ -59,6 +62,129 @@ if CommandLine.arguments.dropFirst().first == "pair" {
         exit(await PairCommand.run(pairArguments))
     }
     dispatchMain()
+}
+
+// `clients`: list, approve and revoke the control socket's clients (node tenancy T1).
+if CommandLine.arguments.dropFirst().first == "clients" {
+    let clientsArguments = Array(CommandLine.arguments.dropFirst(2))
+    Task {
+        exit(await ClientsCommand.run(clientsArguments))
+    }
+    dispatchMain()
+}
+
+/// `hydrangead clients ...` over the control socket. The client verbs answer only an approved
+/// operator client of the daemon's own user; this command connects under a legacy name, which
+/// the daemon's own user is approved under, so run it as that user.
+enum ClientsCommand {
+    static let usage = """
+        usage: hydrangead clients [--config <path> | --socket <path>]
+                 list every client with its state, rights and last connection
+               hydrangead clients [...] approve <client> [--rights <right,...>] [--team-id <id>]
+                 approve a pending or revoked client (by id, or a name one client holds);
+                 default rights sessions.own,mesh.view,mesh.dispatch
+               hydrangead clients [...] revoke <client>
+                 revoke a client: its connections close and its leases are released
+          rights: sessions.own sessions.all mesh.view mesh.dispatch runner.admin
+                  credentials.status credentials.read pairing.admin operator
+        """
+
+    static func run(_ arguments: [String]) async -> Int32 {
+        var words = arguments[...]
+        var socketPath: String?
+        var configPath: String?
+        while let first = words.first, first == "--socket" || first == "--config" {
+            words = words.dropFirst()
+            guard let value = words.popFirst() else { return ControlCommand.failure(usage) }
+            if first == "--socket" { socketPath = value } else { configPath = value }
+        }
+        let request: ControlRequest
+        switch words.popFirst() {
+        case nil, "list":
+            guard words.isEmpty else { return ControlCommand.failure(usage) }
+            request = .clients
+        case "approve":
+            guard let reference = words.popFirst() else { return ControlCommand.failure(usage) }
+            var rights: [ControlClientRight]?
+            var teamID: String?
+            while let option = words.popFirst() {
+                guard let value = words.popFirst() else { return ControlCommand.failure(usage) }
+                switch option {
+                case "--rights":
+                    rights = value.split(separator: ",").map {
+                        ControlClientRight(rawValue: $0.trimmingCharacters(in: .whitespaces))
+                    }
+                case "--team-id": teamID = value
+                default: return ControlCommand.failure(usage)
+                }
+            }
+            request = .clientApprove(
+                ControlClientApprove(clientID: reference, rights: rights, teamID: teamID))
+        case "revoke":
+            guard let reference = words.popFirst(), words.isEmpty else {
+                return ControlCommand.failure(usage)
+            }
+            request = .clientRevoke(ControlClientRevoke(clientID: reference))
+        default:
+            return ControlCommand.failure(usage)
+        }
+        let path: String
+        do {
+            path = try socketPath ?? resolveConfiguration(configPath).controlSocketPath
+        } catch {
+            return ControlCommand.failure(String(describing: error))
+        }
+        do {
+            let client = try await HydrangeadControlClient.connect(
+                path: path, client: "hydrangead clients", clientVersion: HydrangeadDaemon.version)
+            defer { client.close() }
+            guard client.welcome.verbs.contains(request.tag) else {
+                return ControlCommand.failure(
+                    "this daemon (\(client.welcome.daemon)) has no client registry", code: 1)
+            }
+            switch try await client.send(request) {
+            case .error(let error):
+                return ControlCommand.failure("\(error.code.rawValue): \(error.message)", code: 1)
+            case .clients(let list):
+                print(table(list.clients), terminator: "")
+            case .clientApproved(let approved):
+                print(
+                    "approved \(approved.client.name) (\(approved.client.clientID)): "
+                        + approved.client.rights.map(\.rawValue).joined(separator: ","))
+            case .clientRevoked(let revoked):
+                print(
+                    (revoked.revoked ? "revoked" : "already revoked")
+                        + "; \(revoked.closedConnections) connections closed, "
+                        + "\(revoked.releasedLeases) leases released")
+            case let other:
+                return ControlCommand.failure("unexpected reply \(other.tag)", code: 1)
+            }
+            return 0
+        } catch let error as ControlError {
+            return ControlCommand.failure("\(error.code.rawValue): \(error.message)", code: 1)
+        } catch {
+            return ControlCommand.failure(String(describing: error), code: 1)
+        }
+    }
+
+    /// One row per client: id, state, uid, open connections, last seen, name, rights.
+    static func table(_ clients: [ControlClientInfo]) -> String {
+        let when = ISO8601DateFormatter()
+        var rows = [["ID", "STATE", "UID", "CONN", "LAST SEEN", "NAME", "RIGHTS"]]
+        for client in clients {
+            rows.append([
+                client.clientID, client.state.rawValue, String(client.uid),
+                String(client.connections ?? 0), when.string(from: client.lastSeenAt), client.name,
+                client.rights.map(\.rawValue).joined(separator: ","),
+            ])
+        }
+        let widths = (0..<rows[0].count).map { column in rows.map { $0[column].count }.max() ?? 0 }
+        return rows.map { row in
+            row.enumerated().map { column, cell in
+                column == row.count - 1 ? cell : cell.padding(toLength: widths[column], withPad: " ", startingAt: 0)
+            }.joined(separator: "  ")
+        }.joined(separator: "\n") + "\n"
+    }
 }
 
 if CommandLine.arguments.dropFirst().first == "login" {

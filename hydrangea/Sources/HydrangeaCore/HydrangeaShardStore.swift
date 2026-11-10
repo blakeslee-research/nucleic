@@ -146,9 +146,13 @@ public actor HydrangeaShardStore {
     /// *values* — never of what is on disk — so a failed write or an external edit cannot make it
     /// wrong: an entry is reused only when its head is equal to the one it was encoded from, and
     /// the order only while the key set is exactly the one it was sorted from. Bounded to
-    /// ``headsEncodingCacheLimit`` projects; anything evicted is simply re-encoded next time.
+    /// ``headsEncodingCacheLimit`` projects, least recently used evicted first (one entry, never
+    /// the whole map); anything evicted is simply re-encoded next time.
     private var headsEncodingCache: [UUID: HeadsEncodingCache] = [:]
-    private static let headsEncodingCacheLimit = 16
+    /// Sized for every project a host realistically carries (about a dozen on 'octopus') with
+    /// room to spare: Canary 1038/1040's limit of 16 cleared the *whole* map on the 17th project,
+    /// so a host just past it re-encoded every project from cold on every commit.
+    private static let headsEncodingCacheLimit = 64
     /// Exact per-project usage: measured by one directory walk, then kept current by every
     /// mutation this actor makes (see ``accounted(_:body:)``). Absent means "not measured yet" —
     /// the next query walks. Re-measured after ``usageReconcileInterval`` regardless, so an edit
@@ -1364,9 +1368,16 @@ public actor HydrangeaShardStore {
         let readFootprint = manifestGraphCache.footprint
         let startFootprint = readFootprint()
         var peakFootprint = startFootprint
+        /// The phase the pass is in, and the one its highest footprint sample was taken in
+        /// (`peakPhase=` on the line, 1041).
+        var gcPhase = "entry"
+        var peakPhase = "entry"
         func samplePeakFootprint() {
             guard let sample = readFootprint() else { return }
-            peakFootprint = max(peakFootprint ?? sample, sample)
+            if sample > (peakFootprint ?? 0) || peakFootprint == nil {
+                peakFootprint = sample
+                peakPhase = gcPhase
+            }
         }
         var stats = HydrangeaGCPassStats(projectUUID: project, outcome: report.outcome)
         /// The warm phase began (its state is this pass's to hand on) / the pass got through the
@@ -1374,12 +1385,30 @@ public actor HydrangeaShardStore {
         /// marked for the next pass to resume.
         var warmBegan = false
         var reachedTail = false
+        /// The persisted graph cache (1042): the key the pass seeded under (nil until it did) and
+        /// the graph's held-manifest count right after, so the end of the pass can tell whether
+        /// the graph moved and whether this pass may save it.
+        var graphCacheKey: HydrangeaCrypto.ProjectKey?
+        var graphPresentAtStart = -1
         defer {
             manifestGraphCache.collecting.remove(project)
             gcTailWaitingProjects.remove(project)
             if warmBegan { manifestGraphCache.warmStates[project]?.pendingResume = !reachedTail }
             samplePeakFootprint()
             stats.outcome = report.outcome
+            stats.peakPhase = peakPhase
+            stats.graphNodes = manifestGraphCache.graphs[project]?.nodes.count ?? 0
+            stats.cacheSeeded = manifestGraphCache.graphCacheSeeded[project] ?? 0
+            // Saved only after a pass that got through its tail and completed (or reported);
+            // never after one that stopped in or right after its warm phase.
+            if warmBegan, let graphCacheKey {
+                let presentNow = manifestGraphCache.graphs[project]?.presentCount ?? -1
+                noteManifestGraphPassEnded(
+                    project: project, key: graphCacheKey, storeRoot: root,
+                    changed: stats.manifestsDecoded > 0 || presentNow != graphPresentAtStart,
+                    completed: reachedTail
+                        && (report.outcome == .completed || report.outcome == .reportOnly))
+            }
             stats.bytesFreed = report.manifestBytesRemoved + report.shardBytesRemoved
                 + report.quarantineBytesRemoved
             if let start = startFootprint, let peak = peakFootprint {
@@ -1506,20 +1535,6 @@ public actor HydrangeaShardStore {
             return report
         }
 
-        /// A fan-out listing in the `$0.path < $1.path` order the dictionary pass read it in,
-        /// without rendering two paths per comparison: every entry is `<dir>/<fan-out>/<name>`
-        /// under the one `dir`, so `<fan-out>/<name>` — for a blob `put` wrote, the id behind its
-        /// own two-character prefix — orders them identically. Rendering the paths was most of a
-        /// pass's start on the store actor: ~18 comparisons per entry, 246,725 manifests (1027).
-        func listingOrder(_ urls: [URL]) -> [URL] {
-            var keyed = urls.map { url in
-                (key: url.deletingLastPathComponent().lastPathComponent + "/"
-                    + url.lastPathComponent, url: url)
-            }
-            keyed.sort { $0.key < $1.key }
-            return keyed.map(\.url)
-        }
-
         // Warm phase (1040: one fan-out directory at a time, resumable, never stopped by a lease):
         // bring the project's compact graph up to date, yielding the store actor between decodes.
         // It only reads manifests into the cache, so it runs under activity leases and stops — as
@@ -1533,6 +1548,18 @@ public actor HydrangeaShardStore {
         // a pass that ended at the tail's door (or for an eviction) is resumed, not started over.
         // Each batch is one fan-out's listing (~1/256 of the project), released with the batch;
         // on 1039 the whole-project listing was the 270-537 MB peak of every first attempt.
+        //
+        // Persisted graph cache (1042): the first pass over a project in a process first seeds its
+        // graph from `<root>/.gc-graph-cache/<project>.gc-graph-cache-v1.bin` when the file's
+        // version, project, key digest, store identity and checksum all hold (read off the actor;
+        // a later pass does not suspend here). A seeded node is exactly a node an earlier pass of
+        // this process would have left: the warm phase still stats every listed manifest and
+        // decodes any whose stamp differs, and lists every fan-out (no directory stamp is
+        // persisted); the tail still forgets any node whose manifest is gone. See
+        // `HydrangeaShardStoreGCGraphCache.swift`.
+        await seedManifestGraphFromPersistedCache(project: project, key: key, storeRoot: root)
+        graphCacheKey = key
+        graphPresentAtStart = manifestGraphCache.graphs[project]?.presentCount ?? -1
         let warmStart = passClock.now
         var warmListed = 0
         if manifestGraphCache.graphs[project]?.key != key
@@ -1541,6 +1568,7 @@ public actor HydrangeaShardStore {
             manifestGraphCache.warmStates[project] = HydrangeaGCWarmState(key: key)
         }
         warmBegan = true
+        gcPhase = "warm"
         stats.resumed = manifestGraphCache.warmStates[project]?.pendingResume ?? false
         if let fanouts = HydrangeaGCWarmState.fanouts(in: manifestsDir(project)) {
             let crypto = HydrangeaCrypto(projectKey: key)
@@ -1568,10 +1596,15 @@ public actor HydrangeaShardStore {
                 }
                 guard let batch = HydrangeaGCWarmState.batch(in: fanout) else { continue }
                 warmListed += batch.count
+                // The fan-out each manifest was found in, so the tail can name an unchanged
+                // fan-out's manifests from the graph instead of listing it (1041). `refresh`
+                // renders the URL's name and path inside a pool and reads nothing outside one:
+                // nothing per manifest is left to the cooperative thread's pool across the yield.
+                let tag = HydrangeaGCWarmState.fanoutTag(name)
                 for url in batch {
                     let outcome = manifestGraphCache.graphs[
                         project, default: HydrangeaManifestGraph(key: key)
-                    ].refresh(url, project: project, crypto: crypto).outcome
+                    ].refresh(url, project: project, crypto: crypto, fanoutTag: tag).outcome
                     if outcome == .unreadable {
                         warmStopped = true
                         break
@@ -1688,6 +1721,7 @@ public actor HydrangeaShardStore {
             return report
         }
         reachedTail = true
+        gcPhase = "tail"
         manifestGraphCache.noteTailReached(project)
 
         // The warm phase yields, so the fleet snapshot the admission gate accepted can have aged
@@ -1705,30 +1739,57 @@ public actor HydrangeaShardStore {
             }
         }
 
-        let manifestURLs: [URL]
-        let shardURLs: [URL]
-        let quarantineURLs: [URL]
-        do {
-            manifestURLs = try listingOrder(garbageCollectionBlobFiles(in: manifestsDir(project)))
-            shardURLs = try listingOrder(garbageCollectionBlobFiles(in: objectsDir(project)))
-            // Two roots, so the names alone do not order them; and a quarantine is small.
-            quarantineURLs = try (
-                garbageCollectionQuarantineFiles(in: manifestsDir(project))
-                    + garbageCollectionQuarantineFiles(in: objectsDir(project))
-            ).sorted { $0.path < $1.path }
-        } catch {
+        // The streamed tail (1041). From here to the end of the pass nothing suspends — the same
+        // single actor turn as before, so the snapshot argument is unchanged: no lease, no
+        // publication and no other call into the store can run until the pass returns, and every
+        // file the tail reads one fan-out at a time is exactly the file a whole-project listing
+        // taken at this instant would have named. Streaming changes only what is held: one
+        // fan-out's names at a time instead of every manifest and shard as a URL (1040's tail
+        // peaked 1.33 GB on 292k manifests), path strings and `lstat` instead of `NSURL`s and
+        // resource values, and each fan-out's listing freed with its own autorelease pool.
+        //
+        // Structure first, as the whole-project listing checked it before anything was read:
+        // both roots readable, every fan-out a directory, the quarantines listed. Any failure is
+        // `blockedStoreUnreadable` before a manifest is verified.
+        let manifestsRoot = manifestsDir(project)
+        let objectsRoot = objectsDir(project)
+        let manifestsPath = manifestsRoot.path
+        let objectsPath = objectsRoot.path
+        guard let manifestFanouts = HydrangeaGCWarmState.fanoutNames(in: manifestsPath),
+              HydrangeaGCWarmState.allDirectories(manifestFanouts, in: manifestsPath),
+              let objectFanouts = HydrangeaGCWarmState.fanoutNames(in: objectsPath),
+              HydrangeaGCWarmState.allDirectories(objectFanouts, in: objectsPath),
+              // Two roots, so the names alone do not order them; and a quarantine is small.
+              let quarantineURLs = try? (
+                  garbageCollectionQuarantineFiles(in: manifestsRoot)
+                      + garbageCollectionQuarantineFiles(in: objectsRoot)
+              ).sorted(by: { $0.path < $1.path })
+        else {
             report.outcome = .blockedStoreUnreadable
             report.blockedReason = .init(code: .storeUnreadable)
             return report
         }
-        // From here to the end of the pass nothing suspends. Every listed manifest is verified
-        // (or vouched for by an unchanged stamp of an entry verified earlier under this key), and
-        // the graph is made to hold exactly the listing — the dictionary pass's `manifests`.
+        // Every listed manifest is verified (or vouched for by an unchanged stamp of an entry
+        // verified earlier under this key), and the graph is made to hold exactly the listing —
+        // the dictionary pass's `manifests`. A fan-out the warm phase walked and that has not
+        // changed since is named from the graph, not listed (see `synchronize(fanouts:)`).
+        let walkedFanouts: [String: HydrangeaGCWarmState.Walked] =
+            manifestGraphCache.warmStates[project]?.key == key
+            ? (manifestGraphCache.warmStates[project]?.walked ?? [:]) : [:]
         let synchronized = manifestGraphCache.graphs[
             project, default: HydrangeaManifestGraph(key: key)
-        ].synchronize(with: manifestURLs, project: project, key: key)
+        ].synchronize(
+            fanouts: manifestFanouts, in: manifestsPath, project: project, key: key,
+            walked: walkedFanouts)
         stats.manifestsDecoded += synchronized.decoded
-        stats.manifests = manifestURLs.count
+        stats.manifests = synchronized.listed
+        stats.tailFanoutsListed = synchronized.listedFanouts
+        stats.tailFanoutsReused = synchronized.reusedFanouts
+        if synchronized.storeUnreadable {
+            report.outcome = .blockedStoreUnreadable
+            report.blockedReason = .init(code: .storeUnreadable)
+            return report
+        }
         if let unreadable = synchronized.unreadable {
             report.outcome = .blockedUnreadableManifest
             report.blockedReason = .init(code: .unreadableManifest, manifestID: unreadable)
@@ -1797,9 +1858,12 @@ public actor HydrangeaShardStore {
         /// mismatch — after which the file is gone and this mark refuses on the next pass. What
         /// a size check cannot see is same-size bit rot nobody has read yet, and GC is the wrong
         /// place to scrub for it: refusing to reclaim *unreachable* blobs does not repair it.
+        ///
+        /// The check is an `lstat` of `objects/<prefix>/<id>` as a plain path string (1041): the
+        /// `resourceValues` it replaces built an `NSURL` and a resource cache per reachable shard
+        /// (284k on 39E59D6F), none of them freed before the tail's turn ended.
         func mark(roots: [String]) -> String? {
             var pending = pendingRoots(roots)
-            let objects = objectsDir(project)
             while let next = pending.popLast() {
                 let node: Int32
                 switch next {
@@ -1813,12 +1877,10 @@ public actor HydrangeaShardStore {
                 for position in graph.refRange(node) {
                     let shard = graph.shardRefs[Int(graph.refs[position])]
                     guard !reachedShards[Int(shard.shard)] else { continue }
-                    let shardURL = blobURL(graph.shardIDString(shard.shard), in: objects)
-                    guard let values = try? shardURL.resourceValues(
-                              forKeys: [.isRegularFileKey, .fileSizeKey]),
-                          values.isRegularFile == true,
-                          let size = values.fileSize,
-                          UInt64(size) == shard.byteCount
+                    let shardID = graph.shardIDString(shard.shard)
+                    guard HydrangeaGCWarmState.isRegularFile(
+                              atPath: objectsPath + "/" + String(shardID.prefix(2)) + "/" + shardID,
+                              byteCount: shard.byteCount)
                     else { return graph.idString(node) }
                     reachedShards[Int(shard.shard)] = true
                 }
@@ -1931,13 +1993,34 @@ public actor HydrangeaShardStore {
         var earliestComingOfAge: Date?
 
         let sweepCutoff = now.addingTimeInterval(-policy.sweepMinAge)
-        // Every listed manifest is a held node: the graph was synchronized with this listing.
-        var manifestCandidates: [Candidate] = []
-        for url in manifestURLs {
-            guard let node = graph.presentNode(url.lastPathComponent),
-                  !reachedManifests[Int(node)]
+        // Every listed manifest is a held node and every held node was listed: the graph was
+        // synchronized with the fan-outs, and each node knows the one it was found in. The
+        // unreached ones, in listing order (fan-out, then name; a second file for the same id
+        // in a later fan-out is its own candidate, as the listing named it twice).
+        var unreached: [(fanout: UInt16, id: String, node: Int32)] = []
+        for index in graph.nodes.indices
+        where graph.nodes[index].present && !reachedManifests[index]
+            && graph.nodes[index].listedIn != .max
+        {
+            unreached.append((graph.nodes[index].listedIn, graph.idString(Int32(index)), Int32(index)))
+        }
+        for duplicate in synchronized.duplicates {
+            guard let node = graph.presentNode(duplicate.id), !reachedManifests[Int(node)]
             else { continue }
-            switch agedCandidate(url, cutoff: sweepCutoff) {
+            unreached.append((duplicate.fanout, duplicate.id, node))
+        }
+        unreached.sort { ($0.fanout, $0.id) < ($1.fanout, $1.id) }
+        var manifestCandidates: [Candidate] = []
+        for entry in unreached {
+            let fanoutName = manifestFanouts[Int(entry.fanout)]
+            let aged = HydrangeaGCWarmState.autoreleasing {
+                agedCandidate(
+                    manifestsRoot.appendingPathComponent(fanoutName, isDirectory: true)
+                        .appendingPathComponent(entry.id),
+                    cutoff: sweepCutoff)
+            }
+            let node = entry.node
+            switch aged {
             case .candidate(var candidate):
                 candidate.node = node
                 manifestCandidates.append(candidate)
@@ -1985,17 +2068,45 @@ public actor HydrangeaShardStore {
             fullModeDetail?.fullManifestBytesEligible = released.reduce(0) { $0 + $1.bytes }
         }
 
+        // The objects fan-outs, streamed (1041): one fan-out's names at a time, in the listing's
+        // order (fan-out, then name), and only an unprotected shard costs a URL and an
+        // attributes read. Still before any deletion, so a fan-out that cannot be listed here
+        // stops the pass with nothing removed.
         var shardCandidates: [Candidate] = []
-        for url in shardURLs {
-            guard !isProtectedShard(url.lastPathComponent, in: protectedShards) else { continue }
-            switch agedCandidate(url, cutoff: sweepCutoff) {
-            case .candidate(let candidate):
-                shardCandidates.append(candidate)
-            case .tooYoung(let comesOfAge):
-                earliestComingOfAge = min(earliestComingOfAge ?? comesOfAge, comesOfAge)
-            case .unreadable:
+        var shardScanFailed = false
+        for fanoutName in objectFanouts {
+            guard var names = HydrangeaGCWarmState.blobNames(
+                inFanout: objectsPath + "/" + fanoutName)
+            else {
+                shardScanFailed = true
                 break
             }
+            names.sort()
+            for name in names where !isProtectedShard(name, in: protectedShards) {
+                let aged = HydrangeaGCWarmState.autoreleasing {
+                    agedCandidate(
+                        objectsRoot.appendingPathComponent(fanoutName, isDirectory: true)
+                            .appendingPathComponent(name),
+                        cutoff: sweepCutoff)
+                }
+                switch aged {
+                case .candidate(let candidate):
+                    shardCandidates.append(candidate)
+                case .tooYoung(let comesOfAge):
+                    earliestComingOfAge = min(earliestComingOfAge ?? comesOfAge, comesOfAge)
+                case .unreadable:
+                    break
+                }
+            }
+        }
+        samplePeakFootprint()
+        if shardScanFailed {
+            report.outcome = .blockedStoreUnreadable
+            report.blockedReason = .init(code: .storeUnreadable)
+            report.manifestFilesEligible = 0
+            report.manifestBytesEligible = 0
+            report.fullMode = fullModeDetail
+            return report
         }
         let quarantineCutoff = now.addingTimeInterval(-policy.quarantineMinAge)
         var quarantineCandidates: [Candidate] = []
@@ -5344,8 +5455,27 @@ public actor HydrangeaShardStore {
         /// (``headEntrySort`` only breaks ties on equal keys, which a map cannot hold).
         var order: [HydrangeaStoredHeadKey]
         /// Each entry's encoded bytes, with the head they were encoded from.
-        var entries: [HydrangeaStoredHeadKey: (head: HydrangeaHead, bytes: Data)]
+        var entries: [HydrangeaStoredHeadKey: HeadEntryEncoding]
+        /// ``encodingCacheClock`` at the last use: least recently used is evicted first.
+        var lastUse: UInt64
     }
+
+    /// One `heads.json` entry's bytes — a slice of the whole file the last write produced, so the
+    /// cache holds one copy of the file, not two — with the head they encode and, for a head that
+    /// carries retained roots, that list encoded element by element (Canary 1040).
+    private struct HeadEntryEncoding {
+        var head: HydrangeaHead
+        var bytes: Data
+        /// `retention.retainedRestoreRoots`, element by element, and where its `[` sits in
+        /// `bytes`; nil for a head without roots (or the whole-entry fallback).
+        var roots: EncodedJSONArray<HydrangeaRetainedRestoreRoot>?
+        var rootsOffset: Int
+    }
+
+    /// The empty root list in a head's shell, where the real list's bytes are spliced. Keys are
+    /// sorted, so `"retainedRestoreRootsDigest"` cannot match it (its next byte is `D`, not `"`),
+    /// and a quote inside a string value is always escaped.
+    private static let retainedRootsMarker = Data("\"retainedRestoreRoots\":[]".utf8)
 
     /// ``fullyEncodedHeads(_:)``, byte for byte, re-encoding only the entries whose head differs
     /// from the one the project's last heads write encoded (1037 E: Canary 1036 spent 0.05 core
@@ -5355,12 +5485,21 @@ public actor HydrangeaShardStore {
     /// own encodings joined by `,`, then `]`, and each element's encoding is independent of its
     /// neighbours. The sort is skipped too while the key set is unchanged (the common advance moves
     /// an existing stream). Nothing here depends on disk state, so no failure can make it stale.
+    ///
+    /// Canary 1040: the head that does change on a worktree checkpoint is the one that carries the
+    /// lane's whole retained-root list — one root longer per checkpoint, tens of thousands on a
+    /// long-lived lane — and re-encoding it whole was 162 of the 599 `publishOne` samples. Such an
+    /// entry is now its small shell (the head with an empty list) encoded fresh, with the list
+    /// spliced in from ``incrementalArray(_:previous:encoder:)``: only the roots that differ
+    /// from the cached list are encoded (one, for an ordinary checkpoint).
+    ///
     /// Internal (not private) only so the byte-identity tests can drive add/update/remove
     /// sequences the public publication API cannot produce.
     func encodedHeads(
         _ heads: [HydrangeaStoredHeadKey: HydrangeaHead], projectUUID: UUID
     ) throws -> Data {
         let cached = headsEncodingCache.removeValue(forKey: projectUUID)
+        encodingCacheClock &+= 1
         let order: [HydrangeaStoredHeadKey]
         if let cached, cached.order.count == heads.count,
            cached.order.allSatisfy({ heads[$0] != nil })
@@ -5371,36 +5510,92 @@ public actor HydrangeaShardStore {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        var entries: [HydrangeaStoredHeadKey: (head: HydrangeaHead, bytes: Data)] = [:]
-        entries.reserveCapacity(order.count)
+        var placed: [(key: HydrangeaStoredHeadKey, entry: HeadEntryEncoding, start: Int)] = []
+        placed.reserveCapacity(order.count)
         var data = Data()
         data.append(UInt8(ascii: "["))
-        var first = true
         var encodedCount = 0
         var reusedCount = 0
+        var rootsEncoded = 0
+        var rootsReused = 0
         for key in order {
             guard let head = heads[key] else { continue }
-            let bytes: Data
-            if let hit = cached?.entries[key], hit.head == head {
-                bytes = hit.bytes
+            let previous = cached?.entries[key]
+            let entry: HeadEntryEncoding
+            if let previous, previous.head == head {
+                entry = previous
                 reusedCount += 1
             } else {
-                bytes = try encoder.encode(head)
+                let fresh = try Self.encodedHeadEntry(head, previous: previous, encoder: encoder)
+                entry = fresh.entry
                 encodedCount += 1
+                rootsEncoded += fresh.rootsEncoded
+                rootsReused += fresh.rootsReused
             }
-            if !first { data.append(UInt8(ascii: ",")) }
-            first = false
-            data.append(bytes)
-            entries[key] = (head, bytes)
+            if !placed.isEmpty { data.append(UInt8(ascii: ",")) }
+            placed.append((key, entry, data.count))
+            data.append(entry.bytes)
         }
         data.append(UInt8(ascii: "]"))
+        // Re-point every cached entry (and its root list) at its slice of the file just built.
+        var entries: [HydrangeaStoredHeadKey: HeadEntryEncoding] = [:]
+        entries.reserveCapacity(placed.count)
+        for item in placed {
+            var entry = item.entry
+            let start = data.startIndex + item.start
+            if let roots = entry.roots {
+                entry.roots = roots.rebased(onto: data, at: start + entry.rootsOffset)
+            }
+            entry.bytes = data[start..<(start + item.entry.bytes.count)]
+            entries[item.key] = entry
+        }
         metadataCounters.headsEntriesEncoded += encodedCount
         metadataCounters.headsEntriesReused += reusedCount
-        if headsEncodingCache.count >= Self.headsEncodingCacheLimit {
-            headsEncodingCache.removeAll(keepingCapacity: true)
-        }
-        headsEncodingCache[projectUUID] = HeadsEncodingCache(order: order, entries: entries)
+        metadataCounters.headsRetainedRootsEncoded += rootsEncoded
+        metadataCounters.headsRetainedRootsReused += rootsReused
+        Self.evictLeastRecentlyUsed(
+            &headsEncodingCache, limit: Self.headsEncodingCacheLimit, lastUse: \.lastUse)
+        headsEncodingCache[projectUUID] = HeadsEncodingCache(
+            order: order, entries: entries, lastUse: encodingCacheClock)
         return data
+    }
+
+    /// One head's `heads.json` entry: encoded whole when it carries no retained roots, otherwise
+    /// as its shell with the root list spliced in, reusing `previous`'s per-root bytes. Pure.
+    private static func encodedHeadEntry(
+        _ head: HydrangeaHead, previous: HeadEntryEncoding?, encoder: JSONEncoder
+    ) throws -> (entry: HeadEntryEncoding, rootsEncoded: Int, rootsReused: Int) {
+        guard let retention = head.retention, !retention.retainedRestoreRoots.isEmpty else {
+            let whole = HeadEntryEncoding(
+                head: head, bytes: try encoder.encode(head), roots: nil, rootsOffset: 0)
+            return (whole, 0, 0)
+        }
+        let shell = HydrangeaHead(
+            key: head.key, manifestID: head.manifestID, ownerGeneration: head.ownerGeneration,
+            snapshotSeq: head.snapshotSeq, keyMissing: head.keyMissing,
+            retention: HydrangeaHeadRetention(
+                v: retention.v, retainedRestoreRoots: [],
+                retainedRestoreRootCount: retention.retainedRestoreRootCount,
+                retainedRestoreRootsDigest: retention.retainedRestoreRootsDigest),
+            ownerDeviceID: head.ownerDeviceID, keyGeneration: head.keyGeneration)
+        let shellBytes = try encoder.encode(shell)
+        guard let marker = shellBytes.range(of: retainedRootsMarker) else {
+            let whole = HeadEntryEncoding(
+                head: head, bytes: try encoder.encode(head), roots: nil, rootsOffset: 0)
+            return (whole, retention.retainedRestoreRoots.count, 0)
+        }
+        let roots = try incrementalArray(
+            retention.retainedRestoreRoots, previous: previous?.roots, encoder: encoder)
+        var bytes = Data()
+        bytes.reserveCapacity(shellBytes.count + roots.array.bytes.count)
+        // Everything before the empty list's `[`, the list, everything after its `]`.
+        bytes.append(shellBytes[shellBytes.startIndex..<(marker.upperBound - 2)])
+        let rootsOffset = bytes.count
+        bytes.append(roots.array.bytes)
+        bytes.append(shellBytes[marker.upperBound...])
+        let entry = HeadEntryEncoding(
+            head: head, bytes: bytes, roots: roots.array, rootsOffset: rootsOffset)
+        return (entry, roots.encoded, roots.reused)
     }
 
     private func persistHeads(
@@ -5992,87 +6187,433 @@ public actor HydrangeaShardStore {
         return try encoder.encode(normalized)
     }
 
-    /// What ``ledgerEncodingCache`` holds for one project (1037 K).
-    private struct LedgerEncodingCache {
-        /// The normalized ledger the bytes below encode: an identical one is served as is.
-        var ledger: HydrangeaRetentionLedger
-        var bytes: Data
-        /// Each page's encoded `ledger` record array, with the records it was encoded from. The
-        /// records are the bulk of a page (tens of thousands on a long-lived lane) and do not
-        /// change when only the page's head stamp does, which is every worktree-snapshot advance.
-        var pageRecords: [HydrangeaStoredHeadKey: (records: [HydrangeaRetainedRootRecord], bytes: Data)]
+    /// ``HydrangeaRetentionLedger/normalized()``, value for value — the same record order, the same
+    /// page order, so the same canonical bytes — except that a page whose records are already in
+    /// canonical order is passed through untouched instead of being re-sorted (Canary 1040).
+    ///
+    /// `normalized()` sorts every page's records in place on a copy, which always allocates a
+    /// fresh array (and drops the page's manifest-index cache through `ledger.didSet`), even when
+    /// nothing moved. That made the ledger encoder unable to tell an untouched page from a changed
+    /// one by array identity, and forced the next fold to rebuild the index by hashing every
+    /// manifest id. Here an untouched page keeps the very storage the previous commit held, so
+    /// ``encodedLedger(_:projectUUID:)`` recognises it in O(1), and the fold's index survives.
+    ///
+    /// Skipping the sort for an already-ordered page is exact: Swift's `sort` is stable, so it
+    /// leaves a non-decreasing sequence as it is. Used by
+    /// ``HydrangeaShardMetadataTransaction/writePlan()``.
+    static func canonicalLedger(_ ledger: HydrangeaRetentionLedger) -> HydrangeaRetentionLedger {
+        var copy = ledger
+        var streams = ledger.streams
+        for index in streams.indices
+        where !isInCanonicalRecordOrder(streams[index].ledger) {
+            streams[index].ledger.sort(by: canonicalRecordPrecedes)
+        }
+        // The very comparator `normalized()` sorts pages with, applied to the same sequence.
+        copy.streams = streams.sorted { lhs, rhs in
+            let left = lhs.storedHeadKey
+            let right = rhs.storedHeadKey
+            if left != right {
+                return storedKeyPrecedes(left, right)
+            }
+            return false
+        }
+        return copy
     }
 
-    /// The last encoded ledger per project, bounded to ``ledgerEncodingCacheLimit`` projects;
-    /// anything evicted is simply re-encoded next time. A pure function of content — nothing in it
-    /// depends on disk state, so no write failure or external edit can make it stale.
+    /// `normalized()`'s record order: the gossip order `(ownerGeneration, snapshotSeq, manifestID)`.
+    private static func canonicalRecordPrecedes(
+        _ lhs: HydrangeaRetainedRootRecord, _ rhs: HydrangeaRetainedRootRecord
+    ) -> Bool {
+        (lhs.root.ownerGeneration, lhs.root.snapshotSeq, lhs.root.manifestID)
+            < (rhs.root.ownerGeneration, rhs.root.snapshotSeq, rhs.root.manifestID)
+    }
+
+    /// Whether `records` is non-decreasing under ``canonicalRecordPrecedes(_:_:)`` — one pass of
+    /// comparisons, no hashing, no allocation.
+    private static func isInCanonicalRecordOrder(_ records: [HydrangeaRetainedRootRecord]) -> Bool {
+        var index = records.startIndex
+        while index + 1 < records.endIndex {
+            if canonicalRecordPrecedes(records[index + 1], records[index]) { return false }
+            index += 1
+        }
+        return true
+    }
+
+    /// What ``ledgerEncodingCache`` holds for one project (1037 K, reworked for Canary 1040).
+    private struct LedgerEncodingCache {
+        /// The ledger version and page keys, in order, that `bytes` encodes.
+        var v: Int
+        var order: [HydrangeaStoredHeadKey]
+        var bytes: Data
+        /// Each page's encoding, by stored key: slices of `bytes`.
+        var pages: [HydrangeaStoredHeadKey: LedgerPageEncoding]
+        /// ``encodingCacheClock`` at the last use: least recently used is evicted first.
+        var lastUse: UInt64
+    }
+
+    /// One page's bytes (a slice of the whole file the last write produced, so the cache holds one
+    /// copy of the file) with the page they encode and its two arrays element by element.
+    private struct LedgerPageEncoding {
+        /// The page `bytes` encodes. Holding it keeps its arrays' storage alive, which is what
+        /// makes ``isSamePage(_:_:)``'s identity comparison sound: storage that is still
+        /// referenced cannot be freed and reused for a different array.
+        var page: HydrangeaRetentionStreamLedger
+        var bytes: Data
+        /// `advertisedRoots` and `ledger`, element by element, and where each `[` sits in
+        /// `bytes`; nil only for the whole-page fallback.
+        var advertised: EncodedJSONArray<String>?
+        var advertisedOffset: Int
+        var records: EncodedJSONArray<HydrangeaRetainedRootRecord>?
+        var recordsOffset: Int
+    }
+
+    /// The last encoded ledger per project, bounded to ``ledgerEncodingCacheLimit`` projects,
+    /// least recently used evicted first; anything evicted is simply re-encoded next time. A pure
+    /// function of content — nothing in it depends on disk state, so no write failure or external
+    /// edit can make it stale.
     private var ledgerEncodingCache: [UUID: LedgerEncodingCache] = [:]
-    private static let ledgerEncodingCacheLimit = 16
+    /// See ``headsEncodingCacheLimit``: 16 cleared the whole map on the 17th project.
+    private static let ledgerEncodingCacheLimit = 64
+    /// Monotonic use counter shared by both encoding caches, for least-recently-used eviction.
+    private var encodingCacheClock: UInt64 = 0
+
+    /// The empty arrays in a page's shell where the real arrays' bytes are spliced. Keys are
+    /// sorted (`advertisedRoots` < `head` < `key` < `ledger` < `legacyWriterGap`), and a quote
+    /// inside a string value is always escaped, so neither can match anywhere else.
+    private static let advertisedRootsMarker = Data("\"advertisedRoots\":[]".utf8)
+    private static let ledgerRecordsMarker = Data("\"ledger\":[]".utf8)
 
     /// ``fullyEncodedLedger(_:)``, byte for byte, re-encoding only what differs from the project's
-    /// last encoded ledger (1037 K: Canary 1037 spent 279 samples of a 5 s capture in a whole-
-    /// ledger `JSONEncoder` run on every worktree head advance, whose only change is a page's
-    /// head stamp).
+    /// last encoded ledger.
     ///
-    /// A compact `.sortedKeys` ledger is `{"streams":[<page>,…],"v":1}`, each page's encoding is
-    /// independent of its neighbours, and within a page the key `ledger` sorts after `key` and
-    /// before `legacyWriterGap`, so a page is its small shell (every field but the records)
-    /// encoded fresh with the records' own array encoding spliced into the empty `"ledger":[]`.
-    /// The marker cannot occur inside any string value, whose quotes are always escaped. Should it
+    /// 1037 K cached each page's whole record array and reused it only when the array was *equal*
+    /// to the cached one. Canary 1040 showed why that was not enough: every worktree checkpoint
+    /// appends the root it severs to its page (and the head's advertised list grows by the same
+    /// id), so the page that changes always differs, and its whole record array — tens of
+    /// thousands of records on a long-lived lane — was re-encoded per commit: 378 of the 599
+    /// `publishOne` samples, more CPU than the garbage collector running beside it.
+    ///
+    /// Now, per page, by stored key:
+    /// - A page whose fields are equal and whose two arrays are the *very storage* the cache holds
+    ///   (``isSamePage(_:_:)``: no element is compared, hashed or encoded) reuses its bytes whole.
+    ///   ``canonicalLedger(_:)`` is what keeps an untouched page's storage from one commit to the
+    ///   next, through the strict-heads memo that serves the next snapshot.
+    /// - Any other page is its small shell (every field but the two arrays) encoded fresh, with
+    ///   `advertisedRoots` and `ledger` spliced in from ``incrementalArray(_:previous:encoder:)``,
+    ///   which encodes only the elements between the first and last that differ from the cached
+    ///   array. A stamp-only change encodes no record; a checkpoint encodes one.
+    ///
+    /// The splice is exact because a compact `.sortedKeys` ledger is `{"streams":[<page>,…],"v":1}`
+    /// and every page, array and element encodes independently of its neighbours. Should a marker
     /// ever be missing the page falls back to a whole-page encode. Internal (not private) only so
     /// the byte-identity tests can drive sequences the publication API cannot produce.
     func encodedLedger(
         _ normalized: HydrangeaRetentionLedger, projectUUID: UUID
     ) throws -> Data {
         let cached = ledgerEncodingCache.removeValue(forKey: projectUUID)
-        if let cached, cached.ledger == normalized {
+        encodingCacheClock &+= 1
+        let recordCount = normalized.streams.reduce(0) { $0 + $1.ledger.count }
+        if var cached, Self.isSameLedger(cached, normalized) {
+            // Every page is the cached one: the cached file is the answer.
+            metadataCounters.ledgerPagesReused += normalized.streams.count
+            metadataCounters.ledgerRecordsReused += recordCount
+            HydrangeaStrictHeadsMemoStats.recordLedgerEncoding(
+                pagesEncoded: 0, pagesReused: normalized.streams.count, recordsEncoded: 0)
+            cached.lastUse = encodingCacheClock
             ledgerEncodingCache[projectUUID] = cached
             return cached.bytes
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let emptyRecords = Data("\"ledger\":[]".utf8)
-        var pageRecords: [HydrangeaStoredHeadKey: (records: [HydrangeaRetainedRootRecord], bytes: Data)] = [:]
-        pageRecords.reserveCapacity(normalized.streams.count)
+        var placed: [(key: HydrangeaStoredHeadKey, entry: LedgerPageEncoding, start: Int)] = []
+        placed.reserveCapacity(normalized.streams.count)
         var data = Data()
         data.append(Data("{\"streams\":[".utf8))
-        var first = true
+        var pagesEncoded = 0
+        var pagesReused = 0
+        var recordsEncoded = 0
+        var recordsReused = 0
         for page in normalized.streams {
-            var shell = page
-            shell.ledger = []
-            let shellBytes = try encoder.encode(shell)
-            let pageBytes: Data
-            if page.ledger.isEmpty {
-                pageBytes = shellBytes
-            } else if let marker = shellBytes.range(of: emptyRecords) {
-                let storedKey = page.storedHeadKey
-                let recordBytes: Data
-                if let hit = cached?.pageRecords[storedKey], hit.records == page.ledger {
-                    recordBytes = hit.bytes
-                } else {
-                    recordBytes = try encoder.encode(page.ledger)
-                }
-                pageRecords[storedKey] = (page.ledger, recordBytes)
-                var spliced = Data()
-                spliced.reserveCapacity(shellBytes.count + recordBytes.count)
-                spliced.append(shellBytes[shellBytes.startIndex..<(marker.upperBound - 2)])
-                spliced.append(recordBytes)
-                spliced.append(shellBytes[marker.upperBound...])
-                pageBytes = spliced
+            let key = page.storedHeadKey
+            let previous = cached?.pages[key]
+            let entry: LedgerPageEncoding
+            if let previous, Self.isSamePage(previous.page, page) {
+                entry = previous
+                pagesReused += 1
+                recordsReused += page.ledger.count
             } else {
-                pageBytes = try encoder.encode(page)
+                let fresh = try Self.encodedLedgerPage(page, previous: previous, encoder: encoder)
+                entry = fresh.entry
+                recordsEncoded += fresh.recordsEncoded
+                recordsReused += fresh.recordsReused
+                if fresh.recordsEncoded > 0 { pagesEncoded += 1 } else { pagesReused += 1 }
             }
-            if !first { data.append(UInt8(ascii: ",")) }
-            first = false
-            data.append(pageBytes)
+            if !placed.isEmpty { data.append(UInt8(ascii: ",")) }
+            placed.append((key, entry, data.count))
+            data.append(entry.bytes)
         }
         data.append(Data("],\"v\":\(normalized.v)}".utf8))
-        if ledgerEncodingCache.count >= Self.ledgerEncodingCacheLimit {
-            ledgerEncodingCache.removeAll(keepingCapacity: true)
+        // Re-point every cached page (and its arrays) at its slice of the file just built.
+        var pages: [HydrangeaStoredHeadKey: LedgerPageEncoding] = [:]
+        pages.reserveCapacity(placed.count)
+        for item in placed {
+            var entry = item.entry
+            let start = data.startIndex + item.start
+            if let advertised = entry.advertised {
+                entry.advertised = advertised.rebased(onto: data, at: start + entry.advertisedOffset)
+            }
+            if let records = entry.records {
+                entry.records = records.rebased(onto: data, at: start + entry.recordsOffset)
+            }
+            entry.bytes = data[start..<(start + item.entry.bytes.count)]
+            pages[item.key] = entry
         }
+        metadataCounters.ledgerPagesEncoded += pagesEncoded
+        metadataCounters.ledgerPagesReused += pagesReused
+        metadataCounters.ledgerRecordsEncoded += recordsEncoded
+        metadataCounters.ledgerRecordsReused += recordsReused
+        HydrangeaStrictHeadsMemoStats.recordLedgerEncoding(
+            pagesEncoded: pagesEncoded, pagesReused: pagesReused, recordsEncoded: recordsEncoded)
+        Self.evictLeastRecentlyUsed(
+            &ledgerEncodingCache, limit: Self.ledgerEncodingCacheLimit, lastUse: \.lastUse)
         ledgerEncodingCache[projectUUID] = LedgerEncodingCache(
-            ledger: normalized, bytes: data, pageRecords: pageRecords)
+            v: normalized.v, order: placed.map(\.key), bytes: data, pages: pages,
+            lastUse: encodingCacheClock)
         return data
+    }
+
+    /// Whether `cached` encodes exactly `ledger`: same version, same pages in the same order, each
+    /// one ``isSamePage(_:_:)``. O(pages); never compares, hashes or encodes a record.
+    private static func isSameLedger(
+        _ cached: LedgerEncodingCache, _ ledger: HydrangeaRetentionLedger
+    ) -> Bool {
+        guard cached.v == ledger.v, cached.order.count == ledger.streams.count else {
+            return false
+        }
+        for (key, page) in zip(cached.order, ledger.streams) {
+            guard key == page.storedHeadKey, let held = cached.pages[key],
+                  isSamePage(held.page, page)
+            else { return false }
+        }
+        return true
+    }
+
+    /// Whether `page` is the page `held` was encoded from, decided without touching any element:
+    /// the scalar fields are compared, and each array must be the very storage `held` keeps alive
+    /// (or both empty). A false answer only means "encode it", never a wrong reuse.
+    private static func isSamePage(
+        _ held: HydrangeaRetentionStreamLedger, _ page: HydrangeaRetentionStreamLedger
+    ) -> Bool {
+        held.key == page.key && held.writerDeviceID == page.writerDeviceID
+            && held.head == page.head && held.legacyWriterGap == page.legacyWriterGap
+            && sharesStorage(held.advertisedRoots, page.advertisedRoots)
+            && sharesStorage(held.ledger, page.ledger)
+    }
+
+    /// One page that is not the cached one: its shell encoded fresh, both arrays spliced in from
+    /// ``incrementalArray(_:previous:encoder:)`` against `previous`'s. Pure.
+    private static func encodedLedgerPage(
+        _ page: HydrangeaRetentionStreamLedger, previous: LedgerPageEncoding?,
+        encoder: JSONEncoder
+    ) throws -> (entry: LedgerPageEncoding, recordsEncoded: Int, recordsReused: Int) {
+        var shell = page
+        shell.advertisedRoots = []
+        shell.ledger = []
+        let shellBytes = try encoder.encode(shell)
+        guard let advertisedMarker = shellBytes.range(of: advertisedRootsMarker),
+              let recordsMarker = shellBytes.range(of: ledgerRecordsMarker),
+              advertisedMarker.upperBound <= recordsMarker.lowerBound
+        else {
+            let whole = LedgerPageEncoding(
+                page: page, bytes: try encoder.encode(page), advertised: nil, advertisedOffset: 0,
+                records: nil, recordsOffset: 0)
+            return (whole, page.ledger.count, 0)
+        }
+        let advertised = try incrementalArray(
+            page.advertisedRoots, previous: previous?.advertised, encoder: encoder)
+        let records = try incrementalArray(
+            page.ledger, previous: previous?.records, encoder: encoder)
+        var bytes = Data()
+        bytes.reserveCapacity(
+            shellBytes.count + advertised.array.bytes.count + records.array.bytes.count)
+        bytes.append(shellBytes[shellBytes.startIndex..<(advertisedMarker.upperBound - 2)])
+        let advertisedOffset = bytes.count
+        bytes.append(advertised.array.bytes)
+        bytes.append(shellBytes[advertisedMarker.upperBound..<(recordsMarker.upperBound - 2)])
+        let recordsOffset = bytes.count
+        bytes.append(records.array.bytes)
+        bytes.append(shellBytes[recordsMarker.upperBound...])
+        let entry = LedgerPageEncoding(
+            page: page, bytes: bytes, advertised: advertised.array,
+            advertisedOffset: advertisedOffset, records: records.array,
+            recordsOffset: recordsOffset)
+        return (entry, records.encoded, records.reused)
+    }
+
+    // MARK: Element-wise JSON arrays (Canary 1040)
+
+    /// One compact `.sortedKeys` JSON array, `[e0,e1,…]`, exactly as `JSONEncoder` writes the whole
+    /// array, with the values it encodes and where each element's bytes end — so a later encode
+    /// can reuse any run of unchanged elements by slicing instead of encoding.
+    struct EncodedJSONArray<Element: Encodable & Equatable> {
+        /// The values `bytes` encodes, in order. Holding them keeps their storage alive.
+        var elements: [Element]
+        /// The array's bytes; may be a slice of a larger buffer (offsets below are relative to
+        /// `bytes.startIndex`).
+        var bytes: Data
+        /// Exclusive end offset of each element's bytes; nil when the bytes could not be split
+        /// (never expected), and then only an identical array can reuse them.
+        var ends: [Int]?
+
+        /// The same array, its bytes re-pointed at `buffer[start…]` (which must hold them).
+        func rebased(onto buffer: Data, at start: Int) -> EncodedJSONArray {
+            EncodedJSONArray(
+                elements: elements, bytes: buffer[start..<(start + bytes.count)], ends: ends)
+        }
+    }
+
+    /// `values` encoded as ``EncodedJSONArray``, reusing `previous`'s bytes for every element it
+    /// can prove unchanged without hashing:
+    /// - the very storage `previous` holds: everything reused, nothing compared;
+    /// - otherwise the longest common prefix and suffix (element `==`, positional): those runs are
+    ///   sliced from `previous`, and only the elements between them are encoded, as one array.
+    ///   An append, a removal, or a run of state changes costs the span it touches.
+    /// The bytes always equal `encoder.encode(values)`. Pure.
+    static func incrementalArray<Element: Encodable & Equatable>(
+        _ values: [Element], previous: EncodedJSONArray<Element>?, encoder: JSONEncoder
+    ) throws -> (array: EncodedJSONArray<Element>, encoded: Int, reused: Int) {
+        if values.isEmpty {
+            return (EncodedJSONArray(elements: values, bytes: Data("[]".utf8), ends: []), 0, 0)
+        }
+        if let previous, sharesStorage(previous.elements, values) {
+            return (previous, 0, values.count)
+        }
+        guard let previous, let oldEnds = previous.ends, !previous.elements.isEmpty else {
+            let bytes = try encoder.encode(values)
+            let array = EncodedJSONArray(
+                elements: values, bytes: bytes,
+                ends: jsonArrayElementEnds(bytes, expected: values.count))
+            return (array, values.count, 0)
+        }
+        let old = previous.elements
+        let limit = min(old.count, values.count)
+        var prefix = 0
+        while prefix < limit && old[prefix] == values[prefix] { prefix += 1 }
+        if prefix == old.count && prefix == values.count {
+            // Equal, element for element, in new storage: same bytes; hold the new storage.
+            return (
+                EncodedJSONArray(elements: values, bytes: previous.bytes, ends: oldEnds),
+                0, values.count)
+        }
+        var suffix = 0
+        while suffix < limit - prefix
+            && old[old.count - 1 - suffix] == values[values.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        let middle = Array(values[prefix..<(values.count - suffix)])
+        let base = previous.bytes.startIndex
+        var bytes = Data()
+        bytes.reserveCapacity(previous.bytes.count + middle.count * 256)
+        bytes.append(UInt8(ascii: "["))
+        var ends: [Int] = []
+        ends.reserveCapacity(values.count)
+        if prefix > 0 {
+            // Elements 0..<prefix sit at offsets 1..<oldEnds[prefix - 1] in both arrays.
+            bytes.append(previous.bytes[(base + 1)..<(base + oldEnds[prefix - 1])])
+            ends.append(contentsOf: oldEnds[0..<prefix])
+        }
+        if !middle.isEmpty {
+            let encoded = try encoder.encode(middle)
+            guard let middleEnds = jsonArrayElementEnds(encoded, expected: middle.count) else {
+                let whole = try encoder.encode(values)
+                let array = EncodedJSONArray(
+                    elements: values, bytes: whole,
+                    ends: jsonArrayElementEnds(whole, expected: values.count))
+                return (array, values.count, 0)
+            }
+            if prefix > 0 { bytes.append(UInt8(ascii: ",")) }
+            // `encoded` is `[m0,…]`: its elements start at offset 1, here at `bytes.count`.
+            let shift = bytes.count - 1
+            bytes.append(encoded[(encoded.startIndex + 1)..<(encoded.endIndex - 1)])
+            ends.append(contentsOf: middleEnds.map { $0 + shift })
+        }
+        if suffix > 0 {
+            let firstOld = old.count - suffix
+            let from = firstOld == 0 ? 1 : oldEnds[firstOld - 1] + 1
+            let to = oldEnds[old.count - 1]
+            if prefix > 0 || !middle.isEmpty { bytes.append(UInt8(ascii: ",")) }
+            let shift = bytes.count - from
+            bytes.append(previous.bytes[(base + from)..<(base + to)])
+            ends.append(contentsOf: oldEnds[firstOld...].map { $0 + shift })
+        }
+        bytes.append(UInt8(ascii: "]"))
+        return (
+            EncodedJSONArray(elements: values, bytes: bytes, ends: ends),
+            middle.count, prefix + suffix)
+    }
+
+    /// The exclusive end offset of each top-level element of a compact JSON array, relative to
+    /// `bytes.startIndex`, or nil unless there are exactly `expected` of them. One byte scan that
+    /// tracks string state (escapes included) and nesting depth; no decoding.
+    static func jsonArrayElementEnds(_ bytes: Data, expected: Int) -> [Int]? {
+        bytes.withUnsafeBytes { raw -> [Int]? in
+            let count = raw.count
+            guard count >= 2, raw[0] == UInt8(ascii: "["), raw[count - 1] == UInt8(ascii: "]")
+            else { return nil }
+            let last = count - 1
+            if last == 1 { return expected == 0 ? [] : nil }
+            var ends: [Int] = []
+            ends.reserveCapacity(expected)
+            var depth = 0
+            var inString = false
+            var escaped = false
+            var index = 1
+            while index < last {
+                let byte = raw[index]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if byte == UInt8(ascii: "\\") {
+                        escaped = true
+                    } else if byte == UInt8(ascii: "\"") {
+                        inString = false
+                    }
+                } else {
+                    switch byte {
+                    case UInt8(ascii: "\""): inString = true
+                    case UInt8(ascii: "{"), UInt8(ascii: "["): depth += 1
+                    case UInt8(ascii: "}"), UInt8(ascii: "]"): depth -= 1
+                    case UInt8(ascii: ",") where depth == 0: ends.append(index)
+                    default: break
+                    }
+                }
+                index += 1
+            }
+            ends.append(last)
+            return ends.count == expected ? ends : nil
+        }
+    }
+
+    /// Whether two arrays are the same storage (or both empty): O(1), no element touched. Sound
+    /// only while one of them keeps that storage alive, which every cache here does.
+    private static func sharesStorage<Element>(_ lhs: [Element], _ rhs: [Element]) -> Bool {
+        if lhs.isEmpty || rhs.isEmpty { return lhs.isEmpty && rhs.isEmpty }
+        guard lhs.count == rhs.count else { return false }
+        return lhs.withUnsafeBufferPointer { left in
+            rhs.withUnsafeBufferPointer { right in left.baseAddress == right.baseAddress }
+        }
+    }
+
+    /// Drop least-recently-used entries until one more fits under `limit`.
+    private static func evictLeastRecentlyUsed<Value>(
+        _ cache: inout [UUID: Value], limit: Int, lastUse: KeyPath<Value, UInt64>
+    ) {
+        while cache.count >= max(1, limit) {
+            guard let victim = cache.min(by: { $0.value[keyPath: lastUse] < $1.value[keyPath: lastUse] })?.key
+            else { return }
+            cache[victim] = nil
+        }
     }
 
     /// The one writer of `retention-roots.json`. Callers pass an already-normalized ledger, and

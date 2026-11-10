@@ -461,11 +461,13 @@ struct HydrangeaShardStoreGCLeaseEntryTests {
             + " leaseHolder=HydrangeaCore/HydrangeaProjectMaterialization.swift:1108 leaseAgeMs=91000"
             + " manifests=275190 decoded=0 shards=0 refs=0 graphBytes=0 bytesFreed=0"
             + " peakFootprintDeltaBytes=n/a elapsedMs=90250"
-            + " warmMs=12 tailWaitMs=90004 resumed=true decodedThisPass=0 abortedAt=tail")
+            + " warmMs=12 tailWaitMs=90004 resumed=true decodedThisPass=0"
+            + " peakPhase=entry graphNodes=0 cacheSeeded=0 abortedAt=tail")
 
         var completed = HydrangeaGCPassStats(projectUUID: projectUUID, outcome: .completed)
         completed.manifestsDecoded = 3
-        #expect(completed.line.hasSuffix(" warmMs=0 tailWaitMs=0 resumed=false decodedThisPass=3"))
+        #expect(completed.line.hasSuffix(
+            " warmMs=0 tailWaitMs=0 resumed=false decodedThisPass=3 peakPhase=entry graphNodes=0 cacheSeeded=0"))
     }
 
     /// A tail wait that runs out starts a run; the passes a lease then turns away at entry

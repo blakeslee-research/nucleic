@@ -39,6 +39,34 @@ struct HydrangeaProjectSettingsEnvironment: Sendable {
     var log: @Sendable (_ line: String) async -> Void = { _ in }
     var sleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     var pollInterval: Duration = .seconds(2)
+    /// Whether the peer's last Welcome advertised `canShareState`; nil when none is held (which
+    /// reads the same as a peer without the bit). The node supplies the real check; the default
+    /// admits everyone so a fixture that does not care need not say.
+    var peerSharesState: @Sendable (_ deviceID: String) async -> Bool? = { _ in true }
+    /// Peers already named in a skip notice, so each is logged once until it advertises the bit.
+    let skipNotices = HydrangeaProjectSettingsSkipNotices()
+
+    /// The `canShareState` gate, applied to both directions: a peer that does not advertise the
+    /// bit is neither served this view nor has its records applied. Logs once per peer.
+    func admitsPeer(_ deviceID: String) async -> Bool {
+        if await peerSharesState(deviceID) == true {
+            skipNotices.forget(deviceID)
+            return true
+        }
+        if skipNotices.firstSkip(deviceID) {
+            await log(
+                "project settings: peer \(deviceID.prefix(8)) does not advertise canShareState; "
+                    + "not syncing")
+        }
+        return false
+    }
+}
+
+final class HydrangeaProjectSettingsSkipNotices: @unchecked Sendable {
+    private let lock = NSLock()
+    private var named: Set<String> = []
+    func firstSkip(_ deviceID: String) -> Bool { lock.withLock { named.insert(deviceID).inserted } }
+    func forget(_ deviceID: String) { lock.withLock { _ = named.remove(deviceID) } }
 }
 
 /// Serves this Mac's records to one opener.
@@ -70,6 +98,11 @@ final class HydrangeaProjectSettingsProducer: SyncLiveViewProducer, @unchecked S
     ) async throws -> HydrangeaProjectSettingsProducer {
         guard await environment.peerKind(request.peer.deviceID) == .mac else {
             throw LiveViewTerminated(reason: .forbidden)
+        }
+        // A peer without `canShareState` is sent nothing (a 1031 peer reads `unsupported` and
+        // retries on its own schedule).
+        guard await environment.admitsPeer(request.peer.deviceID) else {
+            throw LiveViewTerminated(reason: .unsupported)
         }
         if request.params != .null {
             let params: SharedProjectSettingsParams
@@ -163,6 +196,8 @@ enum HydrangeaProjectSettingsConsumer {
     static func consume<Frames: AsyncSequence>(
         _ frames: Frames, from deviceID: String, environment: HydrangeaProjectSettingsEnvironment
     ) async where Frames.Element == LiveViewFrame {
+        // Records from a peer that does not advertise `canShareState` are never applied.
+        guard await environment.admitsPeer(deviceID) else { return }
         var header: SharedProjectSettingsHeader?
         // Where the next page starts: the raw length of the pages so far.
         var offset = 0
@@ -266,7 +301,10 @@ extension HydrangeaNode {
                 await self?.pairedDevices().first { $0.deviceID == deviceID }?.kind
             },
             log: { line in log.append(subsystem: .server, message: line, at: clock.now()) },
-            sleep: { try await clock.sleep($0) })
+            sleep: { try await clock.sleep($0) },
+            peerSharesState: { [weak self] deviceID in
+                await self?.committedClient?.runtime.peerSharesState(deviceID)
+            })
     }
 
     /// Serve `org.hydrangea.project.settings` (the SDK routing calls this).
@@ -288,11 +326,9 @@ extension HydrangeaNode {
     public func syncProjectSettings(with deviceID: String) async -> Bool {
         guard let environment = projectSettingsEnvironment(), let client = committedClient,
             await environment.peerKind(deviceID) == .mac,
-            // Not gated on `canShareState` this build: a 1031 peer serves S3 without advertising
-            // the bit, so gating would sync one way only across a mixed pair. A pre-S3 peer just
-            // answers `unsupported` and is retried every 30 s.
-            // TODO(2026-11-05): restore `await client.runtime.peerSharesState(deviceID) == true`
-            // in the build after next, once every peer in the fleet advertises the bit.
+            // A peer that did not advertise the bit is not asked (and its records never applied);
+            // a Welcome not held yet reads the same as a peer without it. Retried every 30 s.
+            await environment.admitsPeer(deviceID),
             let params = try? JSONValue(parsing: ProtocolJSON.encode(SharedProjectSettingsParams()))
         else { return false }
         guard

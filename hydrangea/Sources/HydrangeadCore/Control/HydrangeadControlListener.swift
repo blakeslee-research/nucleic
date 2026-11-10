@@ -19,12 +19,14 @@ final class HydrangeadControlListener: @unchecked Sendable {
     typealias Admit = @Sendable (HydrangeadPeerCredentials) -> ControlGrant?
     typealias Handler = @Sendable (HydrangeadControlConnection, Data) -> Void
     typealias Refused = @Sendable (HydrangeadPeerCredentials?) -> Void
+    typealias Closed = @Sendable (HydrangeadControlConnection) -> Void
 
     private let path: String
     private let credentials: any HydrangeadPeerCredentialSource
     private let admit: Admit
     private let handler: Handler
     private let refused: Refused
+    private let closed: Closed
 
     private let lock = NSLock()
     private var listenFD: Int32 = -1
@@ -33,14 +35,18 @@ final class HydrangeadControlListener: @unchecked Sendable {
     private var stopped = false
     private let acceptDone = DispatchSemaphore(value: 0)
 
+    /// - Parameter closed: told once per admitted connection when its reader ends (the peer left,
+    ///   the connection was closed, or the listener stopped): the client registry uncounts it.
     init(
         path: String, credentials: any HydrangeadPeerCredentialSource, admit: @escaping Admit,
-        refused: @escaping Refused = { _ in }, handler: @escaping Handler
+        refused: @escaping Refused = { _ in }, closed: @escaping Closed = { _ in },
+        handler: @escaping Handler
     ) {
         self.path = path
         self.credentials = credentials
         self.admit = admit
         self.refused = refused
+        self.closed = closed
         self.handler = handler
     }
 
@@ -220,9 +226,11 @@ final class HydrangeadControlListener: @unchecked Sendable {
             return
         }
         let handler = handler
+        let closed = closed
         let thread = Thread { [weak self] in
             connection.readLoop { handler(connection, $0) }
             self?.lock.withLock { _ = self?.connections.removeValue(forKey: ObjectIdentifier(connection)) }
+            closed(connection)
         }
         thread.name = "hydrangead-control-conn"
         thread.start()
@@ -230,7 +238,7 @@ final class HydrangeadControlListener: @unchecked Sendable {
 }
 
 /// One admitted control connection.
-final class HydrangeadControlConnection: @unchecked Sendable {
+final class HydrangeadControlConnection: HydrangeadClientConnection, @unchecked Sendable {
     let socket: ControlStreamSocket
     let peer: HydrangeadPeerCredentials
     let grant: ControlGrant
@@ -238,6 +246,13 @@ final class HydrangeadControlConnection: @unchecked Sendable {
     private let lock = NSLock()
     private var negotiated: Int?
     private var closing = false
+    private var resolvedClient: String?
+
+    /// The registry client `hello` resolved the connection to (node tenancy T1); nil before.
+    var clientID: String? {
+        get { lock.withLock { resolvedClient } }
+        set { lock.withLock { resolvedClient = newValue } }
+    }
 
     init(socket: ControlStreamSocket, peer: HydrangeadPeerCredentials, grant: ControlGrant) {
         self.socket = socket

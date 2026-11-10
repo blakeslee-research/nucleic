@@ -143,8 +143,12 @@ struct HybridVsockTests {
         try listener.finish()
         #expect(stopped.text == "stop 7")
         #expect(!listener.accept(FileHandle(fileDescriptor: fds[1], closeOnDealloc: false)))
-        // accept closed the late connection.
-        #expect(fcntl(fds[1], F_GETFD) == -1)
+        // accept closed the late connection: its socketpair peer reads EOF. (Probing fds[1] with
+        // fcntl races a sibling test reusing the freed descriptor number in this process.)
+        var pollFD = pollfd(fd: fds[0], events: Int16(POLLIN), revents: 0)
+        #expect(poll(&pollFD, 1, 2_000) == 1)
+        var byte: UInt8 = 0
+        #expect(read(fds[0], &byte, 1) == 0)
         close(fds[0])
     }
 }

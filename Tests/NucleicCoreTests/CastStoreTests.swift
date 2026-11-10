@@ -375,3 +375,276 @@ final class NoticeBox: @unchecked Sendable {
         return lines
     }
 }
+
+// MARK: - Read lanes and the aggregated slow-read notice (Canary 1040 launch regression)
+
+/// The Canary 1040 launch put node start's one `allActiveTransfers()` read 17.5 s behind ~2,200
+/// queued `loadSessions(projectID:)` reads: GRDB serves pool readers first-in-first-out. These pin
+/// the reserved lane (launch-critical reads, and interactive reads overtaking lower-priority
+/// work), equal-priority FIFO, the notice aggregation, and the decode-outside-the-reader reads.
+@Suite("Store read lanes and the slow-read notice", .serialized)
+struct StoreReadLaneTests {
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    func makeDiskStore() throws -> (store: GRDBMetadataStore, directory: URL) {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("read-lanes-\(UUID().uuidString)", isDirectory: true)
+        let store = try GRDBMetadataStore(path: directory.appendingPathComponent("meta.sqlite").path)
+        return (store, directory)
+    }
+
+    func waitUntil(_ condition: () -> Bool, seconds: Double = 10) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            if Date() > deadline { return false }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    /// One pool reader per label, parked inside its read until `gate.releaseAll`.
+    func parkPoolReaders(
+        _ store: GRDBMetadataStore, gate: ParkedReaderGate, labels: [String],
+        priority: TaskPriority
+    ) -> [Task<Int, Error>] {
+        labels.map { label in
+            Task(priority: priority) {
+                try await store.writer.read(label: label) { _ in gate.park(); return 1 }
+            }
+        }
+    }
+
+    /// `count` quick reads under one label, each queued for a pool reader.
+    func queueQuickReads(
+        _ store: GRDBMetadataStore, label: String, count: Int, priority: TaskPriority
+    ) -> [Task<Int, Error>] {
+        (0..<count).map { _ in
+            Task(priority: priority) {
+                try await store.writer.read(label: label) { db in
+                    try Int.fetchOne(db, sql: "SELECT 1") ?? 0
+                }
+            }
+        }
+    }
+
+    func makeProject() -> Project {
+        Project(
+            id: .generate(), name: "demo", rootPath: "/repos/demo",
+            defaultBranch: "main", defaultBackend: .claudeCode,
+            worktreeBase: nil, setupScript: nil, setupPolicy: .warn, createdAt: now)
+    }
+
+    func makeSession(projectID: ProjectID, updatedAt: Date) -> Session {
+        Session(
+            id: .generate(), projectID: projectID, backend: .claudeCode,
+            backendSessionID: "be-1", title: "fix bug", status: .running,
+            worktreePath: "/wt/x", branch: "nucleic/fix-bug", baseSHA: "abc123",
+            model: "opus", effort: "high", lastSeq: 7, transcriptPath: "/t/x.jsonl",
+            diffStat: DiffStat(filesChanged: 2, added: 10, removed: 3), ahead: 1, behind: 0,
+            createdAt: now, updatedAt: updatedAt)
+    }
+
+    /// The case the soak hit, without marking anything: every pool reader held and 40 more reads
+    /// queued, all at background priority; an ordinary read from a user-initiated task (a plain
+    /// `writer.read`, then a real store method) completes while they all stay queued.
+    @Test func aUserInitiatedReadOvertakesAPoolSaturatedByLowPriorityReads() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = makeProject()
+        try await store.saveProject(project)
+        let session = makeSession(projectID: project.id, updatedAt: now)
+        try await store.saveSession(session)
+
+        let gate = ParkedReaderGate()
+        let parked = parkPoolReaders(
+            store, gate: gate, labels: (1...5).map { "bg-\($0)" }, priority: .background)
+        #expect(await waitUntil { gate.parkedCount == 5 })
+        let queued = queueQuickReads(store, label: "bg-queued", count: 40, priority: .background)
+        #expect(await waitUntil { store.readMonitor.poolReadsOutstanding == 45 })
+        #expect(store.readMonitor.lowPriorityPoolReadsOutstanding == 45)
+        #expect(store.writer.lane(for: .automatic, lowPriority: false) == .reserved)
+        #expect(store.writer.lane(for: .automatic, lowPriority: true) == .pool)
+
+        let answer = LaneTestBox<Int>()
+        let sessions = LaneTestBox<[Session]>()
+        let interactive = Task(priority: .userInitiated) {
+            answer.set(try await store.writer.read(label: "interactive") { db in
+                try Int.fetchOne(db, sql: "SELECT 42") ?? 0
+            })
+            sessions.set(try await store.loadSessions(projectID: project.id))
+        }
+        let finished = await waitUntil({ sessions.value != nil }, seconds: 5)
+        if !finished { gate.releaseAll(5) }
+        try #require(finished, "a user-initiated read must not queue behind background reads")
+        #expect(answer.value == 42)
+        #expect(sessions.value == [session])
+        // Overtaken, not drained: the background reads were all still parked or queued.
+        #expect(gate.parkedCount == 5)
+        #expect(store.readMonitor.poolReadsOutstanding == 45)
+
+        gate.releaseAll(5)
+        for task in parked { _ = try await task.value }
+        for task in queued { _ = try await task.value }
+        try await interactive.value
+        #expect(store.readMonitor.poolReadsOutstanding == 0)
+        #expect(store.readMonitor.lowPriorityPoolReadsOutstanding == 0)
+        #expect(store.readMonitor.inFlightLabels().isEmpty)
+    }
+
+    /// Node start's and the quarantine pass's reads are marked for the reserved lane and complete
+    /// with every pool reader held, whatever their priority. Five *same-priority* holders do not
+    /// push an ordinary read onto the lane: among equals the pool stays first-in-first-out.
+    @Test func launchCriticalReadsTakeTheReservedLaneAndEqualPriorityStaysFIFO() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let gate = ParkedReaderGate()
+        let parked = parkPoolReaders(
+            store, gate: gate, labels: (1...5).map { "ui-\($0)" }, priority: .userInitiated)
+        #expect(await waitUntil { gate.parkedCount == 5 })
+        #expect(store.readMonitor.lowPriorityPoolReadsOutstanding == 0)
+        #expect(store.writer.lane(for: .automatic, lowPriority: false) == .pool)
+        #expect(store.writer.lane(for: .reserved, lowPriority: true) == .reserved)
+
+        let done = LaneTestBox<Int>()
+        let launchReads = Task(priority: .background) {
+            let transfers = try await store.allActiveTransfers()
+            let bindings = try await store.hydrangeaNamespaceBindings()
+            _ = try? await store.pendingProjectKeyCredentialTombstone()
+            _ = try? await store.projectKeyMaterialCleanupPending()
+            done.set(transfers.count + bindings.count)
+        }
+        let finished = await waitUntil({ done.value != nil }, seconds: 5)
+        if !finished { gate.releaseAll(5) }
+        try #require(finished, "launch-critical reads must not wait for a pool reader")
+        #expect(done.value == 0)
+
+        gate.releaseAll(5)
+        for task in parked { _ = try await task.value }
+        try await launchReads.value
+        #expect(store.readMonitor.poolReadsOutstanding == 0)
+    }
+
+    /// Twelve reads under one label wait behind five held readers: one detailed line (the first,
+    /// naming the holders captured by the shared threshold timer, with its lane) and, when the
+    /// window closes, one summary with the count and the largest wait — never twelve lines.
+    @Test func slowReadNoticesAggregateToOneLinePerLabelPerWindow() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let notices = NoticeBox()
+        store.readMonitor.configure(
+            thresholdMilliseconds: 20, windowMilliseconds: 400, sink: { notices.add($0) })
+
+        let gate = ParkedReaderGate()
+        let holders = (1...5).map { "hold-\($0)" }
+        let parked = parkPoolReaders(store, gate: gate, labels: holders, priority: .background)
+        #expect(await waitUntil { gate.parkedCount == 5 })
+        let flood = queueQuickReads(store, label: "flood", count: 12, priority: .background)
+        #expect(await waitUntil { store.readMonitor.poolReadsOutstanding == 17 })
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(notices.all.isEmpty)  // still waiting: lines are logged when reads start
+        gate.releaseAll(5)
+        for task in parked { _ = try await task.value }
+        for task in flood { _ = try await task.value }
+
+        let detailed = notices.all.filter { $0.hasPrefix("db read waited ") }
+        #expect(detailed.count == 1, "notices: \(notices.all)")
+        let line = try #require(detailed.first)
+        #expect(line.contains(" ms for a reader (label=flood, inFlight="), "notice: \(line)")
+        #expect(line.hasSuffix(" lane=pool"), "notice: \(line)")
+        for label in holders { #expect(line.contains(label), "notice: \(line)") }
+
+        #expect(await waitUntil({
+            notices.all.contains { $0.hasPrefix("db read waited: label=flood lane=pool count=12 max=") }
+        }, seconds: 5), "notices: \(notices.all)")
+        let summaries = notices.all.filter { $0.hasPrefix("db read waited: ") }
+        #expect(summaries.count == 1, "notices: \(notices.all)")
+        #expect(summaries.first?.hasSuffix(" window=400ms") == true)
+        #expect(notices.all.count == 2)
+
+        #expect(StoreReadMonitor.summaryText(
+            label: "loadSessions(projectID:)", lane: .pool, count: 2_230, maxWaited: 17_546,
+            windowMilliseconds: 10_000)
+            == "db read waited: label=loadSessions(projectID:) lane=pool count=2230 max=17546 window=10s")
+        #expect(StoreReadMonitor.noticeText(
+            waited: 1_017, label: "x", inFlight: ["a"], lane: .reserved)
+            == "db read waited 1017 ms for a reader (label=x, inFlight=a) lane=reserved")
+    }
+
+    /// The flood's read now copies rows inside the reader and decodes after it: same sessions,
+    /// same newest-first order, for one project and for all.
+    @Test func sessionReadsDecodeOutsideTheReaderWithTheSameResult() async throws {
+        let (store, directory) = try makeDiskStore()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let project = makeProject()
+        let other = makeProject()
+        try await store.saveProject(project)
+        try await store.saveProject(other)
+        let older = makeSession(projectID: project.id, updatedAt: now)
+        let newer = makeSession(projectID: project.id, updatedAt: now.addingTimeInterval(60))
+        let elsewhere = makeSession(projectID: other.id, updatedAt: now.addingTimeInterval(30))
+        for session in [older, newer, elsewhere] { try await store.saveSession(session) }
+
+        #expect(try await store.loadSessions(projectID: project.id) == [newer, older])
+        #expect(try await store.loadSessions(projectID: other.id) == [elsewhere])
+        #expect(try await store.loadAllSessions() == [newer, elsewhere, older])
+        #expect(store.readMonitor.poolReadsOutstanding == 0)
+    }
+}
+
+/// The archived-worktree sweep's retire catch-up answers `sessions(for:)` from its own snapshot
+/// (the node's `retentionInventory()` asks once per project for every archived chat); every other
+/// caller still reads the database.
+@MainActor
+@Suite("AppStore — retire catch-up session snapshot", .serialized, .isolatedContainerSettings)
+struct RetireCatchUpSnapshotTests {
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+
+    @Test func sessionsForAnswersFromTheCatchUpSnapshotOnlyInsideItsScope() async throws {
+        let database = try GRDBMetadataStore(path: nil)
+        let transcripts = FileManager.default.temporaryDirectory
+            .appendingPathComponent("retire-snapshot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: transcripts) }
+        let store = AppStore(
+            database: database, worktrees: GitWorktreeManager(now: { [now] in now }),
+            transcriptsDir: transcripts, now: { [now] in now }
+        ) { _ in ScriptedBackend { _, _ in } }
+
+        let lanes = StoreReadLaneTests()
+        let project = lanes.makeProject()
+        try await database.saveProject(project)
+        let stored = lanes.makeSession(projectID: project.id, updatedAt: now)
+        try await database.saveSession(stored)
+        let snapshotOnly = lanes.makeSession(projectID: project.id, updatedAt: now)
+
+        #expect(await store.sessions(for: project.id) == [stored])
+        let inside = await AppStore.RetireCatchUpScope.$sessionsByProject.withValue(
+            [project.id: [snapshotOnly]]
+        ) {
+            await store.sessions(for: project.id)
+        }
+        #expect(inside == [snapshotOnly])
+        let absent = await AppStore.RetireCatchUpScope.$sessionsByProject.withValue([:]) {
+            await store.sessions(for: project.id)
+        }
+        #expect(absent.isEmpty)
+        // Outside the scope it is the database again.
+        #expect(await store.sessions(for: project.id) == [stored])
+    }
+}
+
+final class LaneTestBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+
+    func set(_ value: Value) {
+        lock.lock()
+        stored = value
+        lock.unlock()
+    }
+
+    var value: Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
+    }
+}

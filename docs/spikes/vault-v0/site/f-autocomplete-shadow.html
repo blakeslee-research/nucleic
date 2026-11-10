@@ -1,0 +1,23 @@
+<!doctype html>
+<html data-page="f"><head><meta charset="utf-8"><title>Vault V0 (f) autocomplete off + shadow</title></head>
+<body>
+<h1>(f) autocomplete=off, and a password inside a shadow root</h1>
+<form onsubmit="return false">
+<label for="pw">Password F1</label> <input id="pw" type="password" autocomplete="off" data-field="pwF1"><br>
+</form>
+<p id="ind-pwF1">pwF1: idle</p>
+<vault-login></vault-login>
+<p id="ind-pwF2">pwF2: idle</p>
+<script>
+customElements.define("vault-login", class extends HTMLElement {
+  connectedCallback() {
+    const root = this.attachShadow({ mode: "closed" });
+    root.innerHTML = '<label for="pw2">Password F2</label> <input id="pw2" type="password" data-field="pwF2">';
+    const el = root.getElementById("pw2");
+    const go = () => window.vaultWatch ? window.vaultWatch(el) : setTimeout(go, 50);
+    go();
+  }
+});
+</script>
+<script src="report.js"></script>
+</body></html>

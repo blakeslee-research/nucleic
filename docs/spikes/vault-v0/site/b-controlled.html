@@ -1,0 +1,41 @@
+<!doctype html>
+<html data-page="b"><head><meta charset="utf-8"><title>Vault V0 (b) controlled</title></head>
+<body>
+<h1>(b) Controlled input (React-style, no build step)</h1>
+<p>Emulates React's value tracker: state updates only from an input event whose DOM value differs from the
+last value the framework itself wrote (a JS <code>el.value = x</code> updates the tracker, so a script that sets
+.value and then dispatches input is ignored). After every input event the field is re-rendered from state,
+and a 500 ms render loop forces the DOM value back to state, as a controlled component does on re-render.</p>
+<form onsubmit="return false">
+<label for="pw">Password B</label> <input id="pw" type="password" data-field="pwB"><br>
+<button>Sign in</button>
+</form>
+<p id="ind-pwB">pwB: idle</p>
+<p>state.length: <span id="statelen">0</span></p>
+<script>
+(function () {
+  const el = document.getElementById("pw");
+  const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  let state = "";
+  let tracker = "";
+  // Instance-level setter, like React's inputValueTracking: JS writes update the tracker.
+  Object.defineProperty(el, "value", {
+    configurable: true,
+    get() { return desc.get.call(this); },
+    set(v) { tracker = String(v); desc.set.call(this, v); },
+  });
+  el.__stateLen = () => state.length;
+  function render() {
+    if (desc.get.call(el) !== state) { tracker = state; desc.set.call(el, state); }
+    document.getElementById("statelen").textContent = String(state.length);
+  }
+  el.addEventListener("input", () => {
+    const dom = desc.get.call(el);
+    if (dom !== tracker) { state = dom; tracker = dom; }  // onChange fires
+    render();
+  }, true);
+  setInterval(render, 500);
+})();
+</script>
+<script src="report.js"></script>
+</body></html>

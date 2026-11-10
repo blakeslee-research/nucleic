@@ -957,7 +957,10 @@ struct HydrangeaShardStoreGCTests {
         #expect(stats.line == "gc pass: project=6A1C2D3E outcome=completed manifests=50000 "
             + "decoded=12 shards=4096 refs=1200000 graphBytes=9000000 bytesFreed=123 "
             + "peakFootprintDeltaBytes=4000000 elapsedMs=1235 warmMs=0 tailWaitMs=0 resumed=false "
-            + "decodedThisPass=12")
+            + "decodedThisPass=12 peakPhase=entry graphNodes=0 cacheSeeded=0")
+        stats.peakPhase = "tail"
+        stats.graphNodes = 50_000
+        #expect(stats.line.hasSuffix(" decodedThisPass=12 peakPhase=tail graphNodes=50000 cacheSeeded=0"))
         stats.abortedBusy = true
         stats.outcome = .skippedBusy
         stats.peakFootprintDeltaBytes = nil

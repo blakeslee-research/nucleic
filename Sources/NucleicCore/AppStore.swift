@@ -9231,6 +9231,9 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// page. Carries the cached `summary` blurb that `SessionSummary` omits, so a
     /// returning user can see what each chat was about at a glance.
     public func sessions(for projectID: ProjectID) async -> [Session] {
+        // The archived-worktree sweep's retire catch-up answers from its own snapshot (already
+        // newest first); see `RetireCatchUpScope`. Every other caller reads the database.
+        if let snapshot = RetireCatchUpScope.sessionsByProject { return snapshot[projectID] ?? [] }
         let sessions = (try? await database.loadSessions(projectID: projectID)) ?? []
         return sessions.sorted { $0.updatedAt > $1.updatedAt }
     }
@@ -18445,7 +18448,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         // Rides the same once-at-launch call so both the app and the headless daemon get it.
         startProjectConvergencePolling()
         guard autoArchiveTask == nil else { return }
-        autoArchiveTask = Task { [weak self] in
+        // Utility priority: every pass below is background hygiene, so its database reads take the
+        // pool and never the reserved lane, and an interactive or launch-critical read overtakes
+        // them (`StoreReadLanePreference.automatic`). Canary 1040's first pass queued ~2,200 reads
+        // at the main actor's user-initiated priority, and node start's read waited behind them.
+        autoArchiveTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 await self?.sweepAutoArchive()
                 // Reclaiming worktrees of long-archived chats rides the same loop: its
@@ -18534,6 +18541,62 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// it would buy nothing and would need a schema.
     private var hydrangeaSweptRetiredSessions: Set<SessionID> = []
 
+    /// The sweep's retire catch-up, drained by ONE task, one chat at a time
+    /// (`enqueueHydrangeaRetireCatchUp`).
+    @ObservationIgnored private var hydrangeaRetireCatchUpQueue: [(id: SessionID, repoPath: String)] = []
+    /// The latest sweep's sessions grouped by project, newest first (its own `loadAllSessions`).
+    /// The drain hands it to `sessions(for:)` through ``RetireCatchUpScope``.
+    @ObservationIgnored private var hydrangeaRetireCatchUpSessions: [ProjectID: [Session]] = [:]
+    @ObservationIgnored private var hydrangeaRetireCatchUpTask: Task<Void, Never>?
+
+    /// What the retire catch-up's own calls read instead of the database.
+    ///
+    /// `retireDurabilitySession` asks the node's `retentionInventory()` for the chat's project, and
+    /// that asks `sessions(for:)` once per project: on the Canary 1040 host that was ~13
+    /// `loadSessions(projectID:)` reads for each of ~2,200 archived chats, enough to hold node
+    /// start's one read for 17.5 s. The inventory only maps the chat to its project, which never
+    /// changes, so the drain answers it from the sweep's own `loadAllSessions` snapshot. A task
+    /// local reaches exactly the drain's calls (the node awaits the delegate on the same task)
+    /// and nothing else: every other `sessions(for:)` caller still reads the database.
+    enum RetireCatchUpScope {
+        @TaskLocal static var sessionsByProject: [ProjectID: [Session]]?
+    }
+
+    /// Queue an archived chat's anchor-ref retire for the catch-up drain, and start the drain if it
+    /// is not running. `refreshSnapshot` (the pass's first enqueue) replaces the snapshot with this
+    /// pass's `allSessions`, so a chat archived since an earlier pass is in it.
+    private func enqueueHydrangeaRetireCatchUp(
+        sessionID: SessionID, repoPath: String, allSessions: [Session], refreshSnapshot: Bool
+    ) {
+        if refreshSnapshot || hydrangeaRetireCatchUpSessions.isEmpty {
+            hydrangeaRetireCatchUpSessions = Dictionary(grouping: allSessions, by: \.projectID)
+        }
+        hydrangeaRetireCatchUpQueue.append((sessionID, repoPath))
+        guard hydrangeaRetireCatchUpTask == nil else { return }
+        // Utility: hygiene, and its git and any database reads must yield to node start and the UI.
+        hydrangeaRetireCatchUpTask = Task(priority: .utility) { [weak self] in
+            await self?.drainHydrangeaRetireCatchUp()
+        }
+    }
+
+    /// Retire the queued chats one at a time. Serial on purpose: each retire is a few git runs
+    /// behind `GitSpawnGate`'s six slots anyway, so thousands of concurrent tasks bought no
+    /// parallelism, only a queue in front of every other git and database caller. A chat
+    /// unarchived since it was queued is skipped: it is live again (the archive-time retire's
+    /// generation check, applied here as "still archived").
+    private func drainHydrangeaRetireCatchUp() async {
+        while !Task.isCancelled, let next = hydrangeaRetireCatchUpQueue.popLast() {
+            if let record = persistedSessionRecords[next.id], !record.archived { continue }
+            guard let node = hydrangeaNode else { continue }
+            let snapshot = hydrangeaRetireCatchUpSessions
+            await RetireCatchUpScope.$sessionsByProject.withValue(snapshot) {
+                await node.retireDurabilitySession(next.id.rawValue, repoPath: next.repoPath)
+            }
+        }
+        hydrangeaRetireCatchUpTask = nil
+        hydrangeaRetireCatchUpSessions = [:]
+    }
+
     /// Whether the Hydrangea node's lanes have run since launch (B9 W3), latched by the
     /// archived-worktree sweep, which leaves moved chats' checkouts alone until they have.
     @ObservationIgnored private var hydrangeaLanesRanOnce = false
@@ -18585,6 +18648,7 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
         if !hydrangeaLanesRanOnce, await hydrangeaNode?.lanesStarted() == true {
             hydrangeaLanesRanOnce = true
         }
+        var retireCatchUpSnapshotTaken = false
         for session in allSessions {
             // Hydrangea retire catch-up. Archive retires a chat's anchor refs as it happens, but
             // that only fires on the transition: every chat archived before that shipped still
@@ -18605,12 +18669,19 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
             // forever for every archived chat a Mac has ever had is a cost with no payoff. A
             // retire that failed retries on the next launch, which is the right cadence for
             // something whose failure mode is "some objects stay reachable a while longer".
+            //
+            // Queued for one serial drain (`enqueueHydrangeaRetireCatchUp`), never one task per
+            // chat: on the Canary 1040 host that was ~2,200 concurrent retires, each asking the
+            // node's `retentionInventory()` for one `loadSessions(projectID:)` per project.
             if session.archived, !transferring.contains(session.id),
                 !hydrangeaSweptRetiredSessions.contains(session.id),
                 let repoPath = hydrangeaRetireRepoPath(for: session)
             {
                 hydrangeaSweptRetiredSessions.insert(session.id)
-                retireHydrangeaAnchorRefs(sessionID: session.id, repoPath: repoPath)
+                enqueueHydrangeaRetireCatchUp(
+                    sessionID: session.id, repoPath: repoPath, allSessions: allSessions,
+                    refreshSnapshot: !retireCatchUpSnapshotTaken)
+                retireCatchUpSnapshotTaken = true
             }
             // Never reclaim the checkout of the chat that is on screen right now. Archiving the
             // open chat closes it (`setSessionArchived` clears `openSessionID`), so the two

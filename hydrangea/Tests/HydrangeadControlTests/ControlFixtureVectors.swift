@@ -14,6 +14,34 @@ enum ControlFixtureVectors {
 
     static let peer = ControlPeer(uid: 1000, gid: 1000, pid: 4242, grant: .sameUser)
 
+    // Node tenancy T1: the client registry. `hello`'s free-form "hydrangead control" resolves to a
+    // legacy name, which the daemon's own user holds with the operator rights.
+    static let operatorRights: [ControlClientRight] = [
+        .sessionsOwn, .sessionsAll, .meshView, .meshDispatch, .runnerAdmin, .credentialsStatus,
+        .pairingAdmin, .operator,
+    ]
+    static let legacyClient = ControlClientInfo(
+        clientID: "c-0a1b2c3d4e5f", name: "legacy.hydrangead-control", state: .approved,
+        rights: operatorRights, uid: 1000, gid: 1000, pid: 4242, executable: "/usr/bin/hydrangead",
+        firstSeenAt: at, lastSeenAt: at.addingTimeInterval(60))
+    static let agentClient = ControlClientInfo(
+        clientID: "c-3f2a9b1c0d4e", name: "com.example.agent", state: .pending,
+        rights: [.sessionsOwn], uid: 1001, gid: 1001, pid: 5150, executable: "/opt/example/agent",
+        clientVersion: "1.4.2", firstSeenAt: at.addingTimeInterval(30),
+        lastSeenAt: at.addingTimeInterval(90), connections: 2)
+    static var approvedAgent: ControlClientInfo {
+        var client = agentClient
+        client.state = .approved
+        client.rights = [.sessionsOwn, .meshView, .meshDispatch]
+        client.teamID = "ABCDE12345"
+        return client
+    }
+    static var listedLegacyClient: ControlClientInfo {
+        var client = legacyClient
+        client.connections = 1
+        return client
+    }
+
     static let leaseDocument: JSONValue = [
         "blockedNatives": [], "hookEnv": [:],
         "mcpConfigJSON": .string(
@@ -72,6 +100,14 @@ enum ControlFixtureVectors {
             request: .sessionEvents(
                 ControlSessionEventsRequest(
                     sessionID: session, after: 12, waitSeconds: 25, limit: 100))),
+        .init(id: 20, request: .clients),
+        .init(
+            id: 21,
+            request: .clientApprove(
+                ControlClientApprove(
+                    clientID: "c-3f2a9b1c0d4e", rights: [.sessionsOwn, .meshView, .meshDispatch],
+                    teamID: "ABCDE12345"))),
+        .init(id: 22, request: .clientRevoke(ControlClientRevoke(clientID: "c-3f2a9b1c0d4e"))),
     ]
 
     static let replies: [ControlReplyFrame] = [
@@ -81,7 +117,8 @@ enum ControlFixtureVectors {
                 ControlWelcome(
                     version: 1, daemon: "hydrangead 0.2.0 (D1 slice 2, shell-only)",
                     hostID: "host-a", hostName: "build-01",
-                    verbs: Array(ControlRequest.tags.dropFirst()), peer: peer))),
+                    verbs: Array(ControlRequest.tags.dropFirst()), peer: peer,
+                    client: legacyClient))),
         .init(id: 1, reply: .pong),
         .init(
             id: 2,
@@ -180,5 +217,11 @@ enum ControlFixtureVectors {
                                 kind: .runFinished(RunFinished(outcome: .completed)))),
                     ],
                     next: 14, finished: true, missed: 2))),
+        .init(id: 20, reply: .clients(ControlClients(clients: [listedLegacyClient, agentClient]))),
+        .init(id: 21, reply: .clientApproved(ControlClientApproved(client: approvedAgent))),
+        .init(
+            id: 22,
+            reply: .clientRevoked(
+                ControlClientRevoked(revoked: true, closedConnections: 2, releasedLeases: 1))),
     ]
 }

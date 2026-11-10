@@ -172,6 +172,14 @@ struct HydrangeaManifestGraph: Sendable {
         var session: Int32 = -1
         var stream: HydrangeaStreamKind = .history
         var present = false
+        /// The fan-out directory the manifest's file was last found in, as its two name bytes
+        /// (`HydrangeaGCWarmState.fanoutTag`); `.max` when unknown. Lets the streamed tail (1041)
+        /// name an unchanged fan-out's manifests without listing it. Sits in the padding after
+        /// `present`, so a node is no larger for it.
+        var fanoutTag: UInt16 = .max
+        /// The pass-local index of the fan-out the tail's synchronization found the file in;
+        /// `.max` for not listed. Reset at the start of every such synchronization.
+        var listedIn: UInt16 = .max
         var ownerGeneration: UInt64 = 0
         var snapshotSeq: UInt64 = 0
         /// `.unknown` until a stat succeeds; it vouches for nothing.
@@ -381,18 +389,30 @@ struct HydrangeaManifestGraph: Sendable {
     /// Brings one listed manifest up to date: a stamp the cache recorded vouches for the entry;
     /// anything else is read and verified exactly as the dictionary pass verified every manifest.
     mutating func refresh(
-        _ url: URL, project: UUID, crypto: HydrangeaCrypto
+        _ url: URL, project: UUID, crypto: HydrangeaCrypto, fanoutTag: UInt16 = .max
     ) -> (node: Int32?, outcome: Refresh) {
-        let id = url.lastPathComponent
+        // The URL's name and path are Foundation objects on Darwin: rendered inside a pool, so
+        // nothing per manifest outlives this call in the caller's (possibly never-drained) pool.
+        let (id, path) = Self.autoreleasing { (url.lastPathComponent, url.path) }
+        return refresh(path: path, id: id, project: project, crypto: crypto, fanoutTag: fanoutTag)
+    }
+
+    /// `refresh(_:)` by path (1041): the streamed tail builds plain path strings, so a cache hit
+    /// — a `lstat` and a comparison — allocates no Foundation object at all.
+    mutating func refresh(
+        path: String, id: String, project: UUID, crypto: HydrangeaCrypto,
+        fanoutTag: UInt16 = .max
+    ) -> (node: Int32?, outcome: Refresh) {
         // Read before the stat, so a write after the stat is after this moment too.
         let observedAtNs = stampTrust.nowNs()
-        let stamp = HydrangeaManifestFileStamp(path: url.path)
+        let stamp = HydrangeaManifestFileStamp(path: path)
         let held = presentNode(id)
         if let held, let stamp, nodes[Int(held)].stamp == stamp {
+            if fanoutTag != .max { nodes[Int(held)].fanoutTag = fanoutTag }
             return (held, .cached)
         }
         let verified: HydrangeaManifest? = Self.autoreleasing {
-            guard let blob = try? Data(contentsOf: url),
+            guard let blob = try? Data(contentsOf: URL(fileURLWithPath: path, isDirectory: false)),
                   HydrangeaCrypto.blobID(blob) == id,
                   let manifest = try? HydrangeaManifest.open(blob, with: crypto),
                   manifest.project.uuid == project
@@ -408,7 +428,9 @@ struct HydrangeaManifestGraph: Sendable {
             stampTrust.isSettled($0, observedAtNs: observedAtNs) ? $0 : nil
         }
         record(id: id, manifest: verified, stamp: settled)
-        return (presentNode(id), .decoded)
+        let node = presentNode(id)
+        if let node, fanoutTag != .max { nodes[Int(node)].fanoutTag = fanoutTag }
+        return (node, .decoded)
     }
 
     /// Makes the graph hold exactly the listed manifests, without suspending: every listed one is
@@ -438,6 +460,120 @@ struct HydrangeaManifestGraph: Sendable {
         compactIfWasteful()
         shrinkToFit()
         return (nil, decoded)
+    }
+
+    /// What the streamed tail's synchronization found (1041).
+    struct FanoutSynchronization {
+        /// The first manifest, in listing order, that cannot be verified.
+        var unreadable: String?
+        /// A fan-out's listing failed (or it vanished) while the tail walked it.
+        var storeUnreadable = false
+        var decoded = 0
+        /// Manifest files the listing names (an id found in two fan-outs counts twice, as the
+        /// whole-project listing counted it).
+        var listed = 0
+        /// Fan-outs read from disk / named from the graph because the warm phase vouches for them.
+        var listedFanouts = 0
+        var reusedFanouts = 0
+        /// A second file for an id already listed in an earlier fan-out: (fan-out index, id).
+        var duplicates: [(fanout: UInt16, id: String)] = []
+    }
+
+    /// The streamed tail's `synchronize` (1041): makes the graph hold exactly the manifests the
+    /// fan-outs `fanouts` (sorted names under `rootPath`, each already checked to be a
+    /// directory) contain, one fan-out at a time, without suspending, and in the order the
+    /// whole-project listing read them: fan-out by fan-out, names sorted within each.
+    ///
+    /// A fan-out is named from the graph instead of listed when the warm phase vouches for it:
+    /// its settled directory stamp is the one the warm phase recorded after walking it to the
+    /// end (so no entry has been created, removed or renamed in it since), the graph holds
+    /// exactly as many present manifests tagged with it as that walk listed, and every one of
+    /// them still exists there. Those three together make the tagged set the listing itself
+    /// (an injection into an unchanged set of the same size). Every manifest is then refreshed
+    /// by its own file stamp exactly as a listed one is, so an in-place rewrite is still read
+    /// again. Anything short of that, and the fan-out is listed.
+    ///
+    /// Only one fan-out's names are alive at a time, each listing inside an autorelease pool;
+    /// `listedIn` on each node replaces the whole-project URL array the tail used to hold.
+    mutating func synchronize(
+        fanouts: [String], in rootPath: String, project: UUID, key: HydrangeaCrypto.ProjectKey,
+        walked: [String: HydrangeaGCWarmState.Walked]
+    ) -> FanoutSynchronization {
+        adopt(key: key)
+        var result = FanoutSynchronization()
+        guard fanouts.count < Int(UInt16.max) else {
+            result.storeUnreadable = true
+            return result
+        }
+        let crypto = HydrangeaCrypto(projectKey: key)
+        for index in nodes.indices { nodes[index].listedIn = .max }
+        // Present manifests by fan-out tag, taken once before any is refreshed: only consulted
+        // for a fan-out the warm phase vouches for.
+        var tagged: [UInt16: [Int32]] = [:]
+        if !walked.isEmpty {
+            for index in nodes.indices where nodes[index].present && nodes[index].fanoutTag != .max {
+                tagged[nodes[index].fanoutTag, default: []].append(Int32(index))
+            }
+        }
+        for position in fanouts.indices {
+            let name = fanouts[position]
+            let fanoutPath = rootPath + "/" + name
+            guard let stamp = HydrangeaGCDirectoryStamp(path: fanoutPath) else {
+                result.storeUnreadable = true
+                return result
+            }
+            let tag = HydrangeaGCWarmState.fanoutTag(name)
+            var names: [String] = []
+            var reused = false
+            if tag != .max, let vouched = walked[name], vouched.stamp == stamp,
+               let held = tagged[tag], held.count == vouched.manifests
+            {
+                reused = true
+                names.reserveCapacity(held.count)
+                for node in held {
+                    let id = idString(node)
+                    guard HydrangeaGCWarmState.entryExists(fanoutPath + "/" + id) else {
+                        reused = false
+                        break
+                    }
+                    names.append(id)
+                }
+            }
+            if reused {
+                result.reusedFanouts += 1
+            } else {
+                guard let listed = HydrangeaGCWarmState.blobNames(inFanout: fanoutPath) else {
+                    result.storeUnreadable = true
+                    return result
+                }
+                names = listed
+                result.listedFanouts += 1
+            }
+            names.sort()
+            let fanoutIndex = UInt16(position)
+            for id in names {
+                let (node, outcome) = refresh(
+                    path: fanoutPath + "/" + id, id: id, project: project, crypto: crypto,
+                    fanoutTag: tag)
+                if outcome == .decoded { result.decoded += 1 }
+                result.listed += 1
+                guard let node else {
+                    result.unreadable = id
+                    return result
+                }
+                if nodes[Int(node)].listedIn == .max {
+                    nodes[Int(node)].listedIn = fanoutIndex
+                } else {
+                    result.duplicates.append((fanoutIndex, id))
+                }
+            }
+        }
+        for index in nodes.indices where nodes[index].present && nodes[index].listedIn == .max {
+            forget(Int32(index))
+        }
+        compactIfWasteful()
+        shrinkToFit()
+        return result
     }
 
     /// Re-keys the graph for `key`, emptying it if the key changed. The warm phase calls this
@@ -483,6 +619,8 @@ struct HydrangeaManifestGraph: Sendable {
                 interning: old.session < 0 ? nil : strings[Int(old.session)])
             entry.stream = old.stream
             entry.present = true
+            entry.fanoutTag = old.fanoutTag
+            entry.listedIn = old.listedIn
             entry.ownerGeneration = old.ownerGeneration
             entry.snapshotSeq = old.snapshotSeq
             entry.stamp = old.stamp
@@ -529,6 +667,12 @@ struct HydrangeaManifestGraph: Sendable {
             + table(shardRefIndex.count, ShardRef.self, UInt32.self)
             + table(shardIndex.count, HydrangeaGraphID.self, UInt32.self)
     }
+
+    /// Heap objects the graph keeps beyond its flat tables: the interned owner and session
+    /// strings and the verbatim exotic ids. Never one per manifest — a decoded manifest, its
+    /// blob or its URL is never retained (nodes, refs and shard tables are plain values).
+    /// Test observability (1041).
+    var retainedObjectCount: Int { strings.count + exoticIDs.count }
 
     private static func autoreleasing<T>(_ body: () -> T) -> T {
         #if canImport(ObjectiveC)
@@ -602,13 +746,32 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
     /// footprint cannot be read (everywhere but Darwin).
     var peakFootprintDeltaBytes: UInt64?
     var elapsedSeconds: Double = 0
+    /// The phase in which the pass's highest footprint sample was taken (1041): `warm` (listing
+    /// and decoding fan-out batches), `tail` (the exclusive tail: synchronize, mark, sweep), or
+    /// `entry` for a pass that never began its warm phase or whose samples never rose above its
+    /// starting footprint. Read with `peakFootprintDeltaBytes`: it says which half of the pass
+    /// the peak belongs to.
+    var peakPhase = "entry"
+    /// Nodes in the project's cached graph when the pass ended (held manifests plus parent
+    /// placeholders): what the graph's resident size scales with (1041).
+    var graphNodes = 0
+    /// Nodes this process seeded the project's graph with from its persisted graph cache
+    /// (`gc-graph-cache-v1.bin`, 1042); 0 when nothing was loaded. Read with `graphNodes` and
+    /// `decodedThisPass`: the first pass after a relaunch should show it close to `graphNodes`
+    /// and decode only what changed while the app was down.
+    var cacheSeeded = 0
+    /// Manifest fan-outs the tail listed from disk, and those it named from the graph because
+    /// the warm phase vouched for them unchanged (1041). Not on the line; tests and diagnostics.
+    var tailFanoutsListed = 0
+    var tailFanoutsReused = 0
 
     /// `gc pass: project=39E59D6F outcome=completed manifests=… decoded=… shards=… refs=…
     /// graphBytes=… bytesFreed=… peakFootprintDeltaBytes=… elapsedMs=…`; a busy pass adds
     /// `busy=…` after the outcome (and `abortedBusy=true` before it, when the warm phase stopped);
     /// one turned away by an activity lease adds `leaseHolder=<file>:<line> leaseAgeMs=…`. Every
-    /// line then ends `warmMs=… tailWaitMs=… resumed=… decodedThisPass=…` (1040), before the
-    /// `abortedAt=` of a pass that was turned away.
+    /// line then ends `warmMs=… tailWaitMs=… resumed=… decodedThisPass=…` (1040) and
+    /// `peakPhase=… graphNodes=…` (1041) and `cacheSeeded=…` (1042), before the `abortedAt=` of a
+    /// pass that was turned away.
     var line: String {
         "gc pass: project=\(projectUUID.uuidString.prefix(8)) outcome=\(outcome.rawValue)"
             + (abortedBusy ? " abortedBusy=true" : "")
@@ -621,6 +784,7 @@ struct HydrangeaGCPassStats: Sendable, Equatable {
             + " elapsedMs=\(Int((elapsedSeconds * 1000).rounded()))"
             + " warmMs=\(warmMs) tailWaitMs=\(tailWaitMs) resumed=\(resumed)"
             + " decodedThisPass=\(decodedThisPass)"
+            + " peakPhase=\(peakPhase) graphNodes=\(graphNodes) cacheSeeded=\(cacheSeeded)"
             + (abortedAt.map { " abortedAt=\($0)" } ?? "")
     }
 
@@ -662,8 +826,10 @@ struct HydrangeaGCUnchangedMark: Sendable, Equatable {
 // costs 256 directory stats, not a re-listing of the project.
 
 /// A fan-out directory's identity: its mtime and ctime move whenever an entry is created,
-/// removed or renamed in it, which is all the warm phase needs to know to skip it. Only an
-/// accelerator: the exclusive tail re-lists the project and re-checks every manifest's own stamp.
+/// removed or renamed in it, which is all the warm phase needs to know to skip it. Since 1041 the
+/// exclusive tail also names such a fan-out from the graph instead of listing it, and only with
+/// two more checks (the graph's count of manifests tagged with it equals the walk's, and each of
+/// them still exists there); it still re-checks every manifest's own stamp.
 struct HydrangeaGCDirectoryStamp: Equatable, Sendable {
     var device: UInt64
     var size: UInt64
@@ -764,6 +930,86 @@ struct HydrangeaGCWarmState: Sendable {
         return body()
         #endif
     }
+
+    // MARK: Streamed tail (1041)
+    //
+    // Canary 1040, octopus: the first pass after a relaunch over 39E59D6F (292,342 manifests)
+    // peaked 2.5 GB over its start, 1.33 GB of it in the 62 s tail — one actor turn that listed
+    // every manifest and every shard as URLs (a sort key and a sorted copy each), re-stat'ed the
+    // manifests through those URLs, and checked each reachable shard with `resourceValues`, all
+    // outside any autorelease pool, so nothing it autoreleased was freed until the turn ended.
+    // The tail now walks one fan-out at a time by name: a listing lives inside a pool and only
+    // until its fan-out is done, and stats and shard checks are `lstat` on plain path strings.
+
+    /// A fan-out directory's name as the two bytes a node keeps (`Node.fanoutTag`); `.max` for
+    /// any name that is not two ASCII bytes (such a fan-out is always listed, never vouched for).
+    static func fanoutTag(_ name: String) -> UInt16 {
+        var bytes = name.utf8.makeIterator()
+        guard let first = bytes.next(), let second = bytes.next(), bytes.next() == nil,
+              first < 0x80, second < 0x80
+        else { return .max }
+        return UInt16(first) << 8 | UInt16(second)
+    }
+
+    /// The fan-out directory names under a blob root, sorted: what the whole-project listing
+    /// iterated, without `quarantine` and hidden entries. Empty for a missing root; nil for an
+    /// unreadable one (or one that is not a directory).
+    static func fanoutNames(in rootPath: String) -> [String]? {
+        autoreleasing { () -> [String]? in
+            let listed: [String]
+            do {
+                listed = try FileManager.default.contentsOfDirectory(atPath: rootPath)
+            } catch {
+                return FileManager.default.fileExists(atPath: rootPath) ? nil : []
+            }
+            var names: [String] = []
+            names.reserveCapacity(listed.count)
+            for name in listed where name != "quarantine" && !name.hasPrefix(".") {
+                names.append(name)
+            }
+            names.sort()
+            return names
+        }
+    }
+
+    /// True when every named entry under `rootPath` is a directory: the check the whole-project
+    /// listing made of each fan-out before reading it (anything else blocks the pass).
+    static func allDirectories(_ names: [String], in rootPath: String) -> Bool {
+        for name in names where HydrangeaGCDirectoryStamp(path: rootPath + "/" + name) == nil {
+            return false
+        }
+        return true
+    }
+
+    /// One fan-out's blob file names, unsorted, without hidden entries (which covers `.tmp-`
+    /// residue). nil when it cannot be listed. The listing's temporaries are freed with the pool.
+    static func blobNames(inFanout path: String) -> [String]? {
+        autoreleasing { () -> [String]? in
+            guard let listed = try? FileManager.default.contentsOfDirectory(atPath: path)
+            else { return nil }
+            var names: [String] = []
+            names.reserveCapacity(listed.count)
+            for name in listed where !name.hasPrefix(".") {
+                names.append(name)
+            }
+            return names
+        }
+    }
+
+    /// Whether anything is at `path` (not following a final symlink).
+    static func entryExists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
+    }
+
+    /// The mark's presence check: a regular file of exactly `byteCount` bytes at `path`. Metadata
+    /// only, the same answer `resourceValues([.isRegularFileKey, .fileSizeKey])` gave (neither
+    /// follows a final symlink) without an `NSURL` and its resource cache per shard.
+    static func isRegularFile(atPath path: String, byteCount: UInt64) -> Bool {
+        var st = stat()
+        guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return false }
+        return UInt64(truncatingIfNeeded: st.st_size) == byteCount
+    }
 }
 
 /// Consecutive passes over one project whose tail wait ran out, for the hourly notice.
@@ -810,6 +1056,43 @@ struct HydrangeaManifestGraphCache {
     var tailExhaustions: [UUID: HydrangeaGCTailExhaustion] = [:]
     /// The `gc: … could not get …` notices logged, newest last. Test observability.
     private(set) var tailNoticeLines: [String] = []
+
+    // MARK: Persisted graph cache (1042)
+    //
+    // See `HydrangeaShardStoreGCGraphCache.swift`. All of it is an accelerator: with the switch off,
+    // or with every file ignored, a pass is exactly the pass of 1041.
+
+    /// The kill switch: false disables both loading and saving. On by default; the environment
+    /// variable `HYDRANGEA_GC_GRAPH_CACHE=0` turns it off for a process, and
+    /// ``HydrangeaShardStore/setGarbageCollectionGraphCachePersistence(enabled:)`` sets it.
+    var persistGraphs = ProcessInfo.processInfo.environment["HYDRANGEA_GC_GRAPH_CACHE"] != "0"
+    /// The store root the persisted files live under, recorded by the first pass (the store's
+    /// root is private to its own file).
+    var graphCacheStoreRoot: URL?
+    /// Projects whose persisted file this process has already looked at: only the first pass
+    /// for a project in a process loads.
+    var graphCacheLoadAttempted: Set<UUID> = []
+    /// Per project, nodes seeded from the persisted file this process (`cacheSeeded=`).
+    var graphCacheSeeded: [UUID: Int] = [:]
+    /// Projects whose in-memory graph differs from (or was never written to) their file.
+    var graphCacheDirty: Set<UUID> = []
+    /// Projects whose last pass completed with a dirty graph but fell inside the save interval:
+    /// what a shutdown flush may still write. Cleared by any later pass that moves the graph
+    /// without completing, so a flush never writes a graph an aborted pass left behind.
+    var graphCacheSavable: Set<UUID> = []
+    /// When each project's file was last written by this process (the `clock` above).
+    var graphCacheLastSave: [UUID: Date] = [:]
+    /// At most one save per project per this many seconds. Replaced by tests.
+    var graphCacheSaveInterval: TimeInterval = 600
+    /// The save in flight (or last finished) per project; each save waits for the one before it.
+    var graphCacheSaves: [UUID: Task<Void, Never>] = [:]
+    /// The `gc graph cache: …` lines logged, newest last (at most 32). Test observability.
+    var graphCacheLines: [String] = []
+
+    mutating func noteGraphCacheLine(_ line: String) {
+        graphCacheLines.append(line)
+        if graphCacheLines.count > 32 { graphCacheLines.removeFirst(graphCacheLines.count - 32) }
+    }
 
     /// Counts a pass that could not get its gap and returns the notice to log, at most one per
     /// project per hour and only from the second attempt in a row:
@@ -933,8 +1216,341 @@ extension HydrangeaShardStore {
         manifestGraphCache.warmStates[project]
     }
 
+    /// What the GC cache keeps for `project` between passes (1041): the graph's table bytes, the
+    /// heap objects it holds beyond its flat tables (interned strings and exotic ids — never one
+    /// per manifest), and the warm state's entries (one per walked fan-out, no listing). Test
+    /// observability for "no decoded manifest, blob or URL list outlives a pass".
+    func garbageCollectionRetained(
+        project: UUID
+    ) -> (graphBytes: Int, graphObjects: Int, warmEntries: Int) {
+        let graph = manifestGraphCache.graphs[project]
+        return (graph?.approximateBytes ?? 0, graph?.retainedObjectCount ?? 0,
+                manifestGraphCache.warmStates[project]?.walked.count ?? 0)
+    }
+
     /// The `gc: … could not get … without activity …` notices logged. Test observability.
     func garbageCollectionTailNotices() -> [String] {
         manifestGraphCache.tailNoticeLines
+    }
+}
+
+// MARK: - Persisted graph cache: the graph's half of the codec (1042)
+//
+// The file format, the header checks, the IO and the store integration live in
+// `HydrangeaShardStoreGCGraphCache.swift`; this half reads and writes the graph's own tables,
+// which are private to this file. Nothing here decides what the collector may delete: a restored
+// graph is only ever a set of nodes the next pass re-checks by file stamp, exactly as it re-checks
+// the nodes an earlier pass of the same process left in memory.
+
+extension HydrangeaManifestFileStamp {
+    /// A stamp read back from a persisted graph cache. It compares equal only to a file whose
+    /// device, size, mtime and ctime are all exactly the recorded ones, as the in-memory stamp does.
+    static func persisted(
+        device: UInt64, size: UInt64, modifiedNs: Int64, changedNs: Int64
+    ) -> HydrangeaManifestFileStamp {
+        HydrangeaManifestFileStamp(
+            device: device, size: size, modifiedNs: modifiedNs, changedNs: changedNs)
+    }
+}
+
+extension HydrangeaManifestGraph {
+    /// The counts a persisted file's header carries, and the device most stamps share (written
+    /// once in the header instead of once per node).
+    struct PersistedShape: Sendable, Equatable {
+        var nodes = 0
+        var refs = 0
+        var shardRefs = 0
+        var shards = 0
+        var strings = 0
+        var exotics = 0
+        var commonDevice: UInt64 = 0
+    }
+
+    /// A node record's flag byte: bits 0-3 below, bits 4-6 the stream code.
+    static let persistedPresent: UInt8 = 0x01
+    static let persistedExotic: UInt8 = 0x02
+    static let persistedStamped: UInt8 = 0x04
+    static let persistedOtherDevice: UInt8 = 0x08
+
+    /// Fixed codes, independent of the enum's declaration order.
+    static func persistedStreamCode(_ stream: HydrangeaStreamKind) -> UInt8 {
+        switch stream {
+        case .worktreeSnapshot: return 0
+        case .history: return 1
+        case .nativeTranscript: return 2
+        case .lock: return 3
+        case .trace: return 4
+        }
+    }
+
+    static func persistedStream(_ code: UInt8) -> HydrangeaStreamKind? {
+        switch code {
+        case 0: return .worktreeSnapshot
+        case 1: return .history
+        case 2: return .nativeTranscript
+        case 3: return .lock
+        case 4: return .trace
+        default: return nil
+        }
+    }
+
+    /// What `persist(into:map:shape:)` writes: the file index of every node it keeps (-1 for one
+    /// it drops) and the header's counts. Kept: every present node, and every placeholder a
+    /// present node names as its parent (so a walk that fails still names the missing parent);
+    /// forgotten nodes nobody points at are dropped, and so are dead references.
+    func persistedPlan() -> (map: [Int32], shape: PersistedShape) {
+        var keep = [Bool](repeating: false, count: nodes.count)
+        var shape = PersistedShape()
+        var deviceKnown = false
+        for index in nodes.indices where nodes[index].present {
+            keep[index] = true
+            let parent = nodes[index].parent
+            if parent >= 0 { keep[Int(parent)] = true }
+            shape.refs += Int(nodes[index].refCount)
+            if !deviceKnown, nodes[index].stamp != .unknown {
+                shape.commonDevice = nodes[index].stamp.device
+                deviceKnown = true
+            }
+        }
+        var map = [Int32](repeating: -1, count: nodes.count)
+        var next: Int32 = 0
+        for index in nodes.indices where keep[index] {
+            map[index] = next
+            next += 1
+        }
+        shape.nodes = Int(next)
+        shape.shardRefs = shardRefs.count
+        shape.shards = shardIDs.count
+        shape.strings = strings.count
+        shape.exotics = exoticIDs.count
+        return (map, shape)
+    }
+
+    /// Writes the body of a persisted file: strings, exotic ids, shard ids, shard references,
+    /// then one record per kept node with its references inline (so a node's edge range is
+    /// rebuilt as it is read). Stamps are written exactly as held: a stamp that had not settled
+    /// was never recorded, so it is written as none and the next pass reads that manifest again.
+    func persist(
+        into writer: inout HydrangeaGraphCacheWriter, map: [Int32], shape: PersistedShape
+    ) throws {
+        for value in strings { try writer.utf8(value) }
+        for value in exoticIDs { try writer.utf8(value) }
+        for id in shardIDs { try Self.persistTaggedID(id, into: &writer) }
+        for ref in shardRefs {
+            try writer.varint(UInt64(ref.shard))
+            try writer.varint(ref.byteCount)
+        }
+        for index in nodes.indices where map[index] >= 0 {
+            let node = nodes[index]
+            let stamped = node.present && node.stamp != .unknown
+            let otherDevice = stamped && node.stamp.device != shape.commonDevice
+            var flags = Self.persistedStreamCode(node.stream) << 4
+            if node.present { flags |= Self.persistedPresent }
+            if node.id.exotic >= 0 { flags |= Self.persistedExotic }
+            if stamped { flags |= Self.persistedStamped }
+            if otherDevice { flags |= Self.persistedOtherDevice }
+            try writer.u8(flags)
+            if node.id.exotic >= 0 {
+                try writer.varint(UInt64(node.id.exotic))
+            } else {
+                try writer.u64(node.id.w0)
+                try writer.u64(node.id.w1)
+                try writer.u64(node.id.w2)
+                try writer.u64(node.id.w3)
+            }
+            guard node.present else { continue }
+            let parent: Int32 = node.parent < 0 ? -1 : map[Int(node.parent)]
+            try writer.varint(UInt64(Int64(parent) + 1))
+            try writer.varint(UInt64(node.refCount))
+            let first = Int(node.firstRef)
+            for position in first..<first + Int(node.refCount) {
+                try writer.varint(UInt64(refs[position]))
+            }
+            try writer.varint(UInt64(Int64(node.owner) + 1))
+            try writer.varint(UInt64(Int64(node.session) + 1))
+            try writer.u16(node.fanoutTag)
+            try writer.varint(node.ownerGeneration)
+            try writer.varint(node.snapshotSeq)
+            if stamped {
+                if otherDevice { try writer.u64(node.stamp.device) }
+                try writer.varint(node.stamp.size)
+                try writer.i64(node.stamp.modifiedNs)
+                try writer.i64(node.stamp.changedNs)
+            }
+        }
+    }
+
+    /// Reads a body `persist` wrote straight into a new graph's tables: no intermediate decoded
+    /// form, and every index bounds-checked against the header's counts (which the caller has
+    /// already bounded by the file's size) before it is stored, so a corrupt file fails with an
+    /// error rather than a trap. The trailing checksum is checked by the caller afterwards; a
+    /// graph from a file that fails it is discarded. Reservations are bounded by `bodyBytes`
+    /// (what the file's body could hold at the smallest record of each kind), so a corrupt
+    /// header can never reserve more than a few times the file's size.
+    static func restore(
+        from reader: inout HydrangeaGraphCacheReader, shape: PersistedShape,
+        key: HydrangeaCrypto.ProjectKey, bodyBytes: Int
+    ) throws -> HydrangeaManifestGraph {
+        var graph = HydrangeaManifestGraph(key: key)
+        // A canonical node record or shard id is at least 33 bytes; a shard ref and a ref at
+        // least 2 and 1.
+        let nodeReserve = Swift.min(shape.nodes, bodyBytes / 33)
+        let shardReserve = Swift.min(shape.shards, bodyBytes / 33)
+        let shardRefReserve = Swift.min(shape.shardRefs, bodyBytes / 2)
+        graph.nodeIndex.reserveCapacity(nodeReserve)
+        graph.shardIndex.reserveCapacity(shardReserve)
+        graph.shardRefIndex.reserveCapacity(shardRefReserve)
+        graph.strings.reserveCapacity(Swift.min(shape.strings, bodyBytes))
+        for index in 0..<shape.strings {
+            let value = try reader.utf8()
+            guard graph.stringIndex.updateValue(Int32(index), forKey: value) == nil else {
+                throw HydrangeaGraphCacheError.corrupt("duplicateString")
+            }
+            graph.strings.append(value)
+        }
+        graph.exoticIDs.reserveCapacity(Swift.min(shape.exotics, bodyBytes))
+        for index in 0..<shape.exotics {
+            let value = try reader.utf8()
+            guard HydrangeaGraphID.canonical(value) == nil,
+                  graph.exoticIndex.updateValue(Int32(index), forKey: value) == nil
+            else { throw HydrangeaGraphCacheError.corrupt("exoticID") }
+            graph.exoticIDs.append(value)
+        }
+        graph.shardIDs.reserveCapacity(shardReserve)
+        for ordinal in 0..<shape.shards {
+            let id = try restoreTaggedID(from: &reader, exotics: shape.exotics)
+            guard graph.shardIndex.updateValue(UInt32(ordinal), forKey: id) == nil else {
+                throw HydrangeaGraphCacheError.corrupt("duplicateShard")
+            }
+            graph.shardIDs.append(id)
+        }
+        graph.shardRefs.reserveCapacity(shardRefReserve)
+        for index in 0..<shape.shardRefs {
+            let shard = try reader.varint()
+            let byteCount = try reader.varint()
+            guard shard < UInt64(shape.shards) else {
+                throw HydrangeaGraphCacheError.corrupt("shardOrdinal")
+            }
+            let ref = ShardRef(shard: UInt32(shard), byteCount: byteCount)
+            guard graph.shardRefIndex.updateValue(UInt32(index), forKey: ref) == nil else {
+                throw HydrangeaGraphCacheError.corrupt("duplicateShardRef")
+            }
+            graph.shardRefs.append(ref)
+        }
+        graph.nodes.reserveCapacity(nodeReserve)
+        graph.refs.reserveCapacity(Swift.min(shape.refs, bodyBytes))
+        for index in 0..<shape.nodes {
+            let flags = try reader.u8()
+            let id: HydrangeaGraphID
+            if flags & persistedExotic != 0 {
+                let exotic = try reader.varint()
+                guard exotic < UInt64(shape.exotics) else {
+                    throw HydrangeaGraphCacheError.corrupt("nodeExotic")
+                }
+                id = HydrangeaGraphID(w0: 0, w1: 0, w2: 0, w3: 0, exotic: Int32(exotic))
+            } else {
+                let w0 = try reader.u64()
+                let w1 = try reader.u64()
+                let w2 = try reader.u64()
+                let w3 = try reader.u64()
+                id = HydrangeaGraphID(w0: w0, w1: w1, w2: w2, w3: w3, exotic: -1)
+            }
+            guard graph.nodeIndex.updateValue(Int32(index), forKey: id) == nil else {
+                throw HydrangeaGraphCacheError.corrupt("duplicateNode")
+            }
+            var node = Node(id: id)
+            if flags & persistedPresent != 0 {
+                let parent = try reader.varint()
+                guard parent <= UInt64(shape.nodes) else {
+                    throw HydrangeaGraphCacheError.corrupt("parent")
+                }
+                node.parent = Int32(parent) - 1
+                let refCount = try reader.varint()
+                guard refCount <= UInt64(shape.refs - graph.refs.count) else {
+                    throw HydrangeaGraphCacheError.corrupt("refCount")
+                }
+                node.firstRef = UInt32(graph.refs.count)
+                node.refCount = UInt32(refCount)
+                for _ in 0..<Int(refCount) {
+                    let ref = try reader.varint()
+                    guard ref < UInt64(shape.shardRefs) else {
+                        throw HydrangeaGraphCacheError.corrupt("ref")
+                    }
+                    graph.refs.append(UInt32(ref))
+                }
+                let owner = try reader.varint()
+                let session = try reader.varint()
+                guard owner <= UInt64(shape.strings), session <= UInt64(shape.strings) else {
+                    throw HydrangeaGraphCacheError.corrupt("string")
+                }
+                node.owner = Int32(owner) - 1
+                node.session = Int32(session) - 1
+                node.fanoutTag = try reader.u16()
+                node.ownerGeneration = try reader.varint()
+                node.snapshotSeq = try reader.varint()
+                guard let stream = persistedStream((flags >> 4) & 0x07) else {
+                    throw HydrangeaGraphCacheError.corrupt("stream")
+                }
+                node.stream = stream
+                node.present = true
+                if flags & persistedStamped != 0 {
+                    let device: UInt64
+                    if flags & persistedOtherDevice != 0 {
+                        device = try reader.u64()
+                    } else {
+                        device = shape.commonDevice
+                    }
+                    let size = try reader.varint()
+                    let modifiedNs = try reader.i64()
+                    let changedNs = try reader.i64()
+                    node.stamp = HydrangeaManifestFileStamp.persisted(
+                        device: device, size: size, modifiedNs: modifiedNs, changedNs: changedNs)
+                }
+                graph.presentCount += 1
+            } else if flags & (persistedStamped | persistedOtherDevice) != 0 {
+                throw HydrangeaGraphCacheError.corrupt("placeholder")
+            }
+            graph.nodes.append(node)
+        }
+        guard graph.refs.count == shape.refs else {
+            throw HydrangeaGraphCacheError.corrupt("refTotal")
+        }
+        return graph
+    }
+
+    private static func persistTaggedID(
+        _ id: HydrangeaGraphID, into writer: inout HydrangeaGraphCacheWriter
+    ) throws {
+        if id.exotic >= 0 {
+            try writer.u8(1)
+            try writer.varint(UInt64(id.exotic))
+        } else {
+            try writer.u8(0)
+            try writer.u64(id.w0)
+            try writer.u64(id.w1)
+            try writer.u64(id.w2)
+            try writer.u64(id.w3)
+        }
+    }
+
+    private static func restoreTaggedID(
+        from reader: inout HydrangeaGraphCacheReader, exotics: Int
+    ) throws -> HydrangeaGraphID {
+        switch try reader.u8() {
+        case 0:
+            let w0 = try reader.u64()
+            let w1 = try reader.u64()
+            let w2 = try reader.u64()
+            let w3 = try reader.u64()
+            return HydrangeaGraphID(w0: w0, w1: w1, w2: w2, w3: w3, exotic: -1)
+        case 1:
+            let exotic = try reader.varint()
+            guard exotic < UInt64(exotics) else {
+                throw HydrangeaGraphCacheError.corrupt("shardExotic")
+            }
+            return HydrangeaGraphID(w0: 0, w1: 0, w2: 0, w3: 0, exotic: Int32(exotic))
+        default:
+            throw HydrangeaGraphCacheError.corrupt("idTag")
+        }
     }
 }

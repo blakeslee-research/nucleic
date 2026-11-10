@@ -282,10 +282,15 @@ public final class HydrangeadDaemon: @unchecked Sendable {
             startGateEvents(gate)
         }
         try await toolServer.listen(unixSocketPath: configuration.toolSocketPath)
+        // The control socket's clients (node tenancy T1): `<stateDirectory>/clients.json`, with the
+        // ownership of sessions that no longer exist dropped now that the stored ones are back.
+        let clients = HydrangeadClientRegistry.inStateDirectory(
+            configuration.stateDirectory, daemonUID: authorizer.daemonUID)
+        clients.retainSessions(Set(await sessionController.list().map(\.sessionID)))
         let control = HydrangeadControlEndpoint(daemon: self)
         try control.start(
             path: configuration.controlSocketPath, authorizer: authorizer,
-            credentials: peerCredentials, group: controlGroup)
+            credentials: peerCredentials, group: controlGroup, clients: clients)
         lock.withLock { self.control = control }
         if configuration.control.legacyV0 {
             let legacy = HydrangeadControlServer(daemon: self)

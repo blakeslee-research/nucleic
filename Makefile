@@ -199,6 +199,11 @@ clean-test-scratch:
 list-stray-knowledge-stores:
 	python3 ./scripts/clean-test-scratch.py --list-stray-knowledge-stores
 
+.PHONY: move-stray-knowledge-stores
+## move-stray-knowledge-stores: MOVE (never delete) exactly the dirs list-stray-knowledge-stores reports into <data root>/stray-knowledge-stores-<stamp>/. Dry run by default; CONFIRM=1 moves; FORCE=1 skips the running-app check
+move-stray-knowledge-stores:
+	python3 ./scripts/clean-test-scratch.py --move-stray-knowledge-stores $(if $(filter 1,$(CONFIRM)),--confirm) $(if $(filter 1,$(FORCE)),--force)
+
 # --- nucleic-edge cloud service (Cloudflare Worker; cloud/nucleic-edge) -------
 # Build = typecheck + bundle via wrangler's dry-run (no upload, no auth).
 # Deploy = `wrangler deploy` (needs Cloudflare auth; see cloud/nucleic-edge/README.md).
