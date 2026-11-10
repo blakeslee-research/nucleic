@@ -166,7 +166,8 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(elector.graceExtensions == 0)
         let line = elector.notices.first?.line ?? ""
         #expect(line == "standby: set aside a for session chat-1 after 120 s without coverage "
-            + "(reset progress: none), held out 600 s")
+            + "(reset progress: none; peer card: 0 coverage entries, session absent, card age 120 s), "
+            + "held out 600 s")
         // Held out for 600 s, then tried again from a fresh grace.
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 719)[session.sessionID] == nil)
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 721)[session.sessionID] == "a")
@@ -189,17 +190,19 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(aside.hasSuffix("held out 600 s"), "\(aside)")
         let keep = elector.notices.first { $0.key.hasPrefix("keep|") }?.line ?? ""
         #expect(keep == "standby: keeping a for session chat-1 despite no coverage after 120 s "
-            + "(no alternative); named 120 s without coverage, 1 set-asides overridden", "\(keep)")
+            + "(no alternative); named 120 s without coverage, 0 graces since its set-aside; "
+            + "peer card: 0 coverage entries, session absent, card age 120 s", "\(keep)")
         #expect(elector.keptWithoutCoverage[session.sessionID]?.deviceID == "a")
         // Every later pass names it too, silently, from a fresh grace that started at the keep.
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 122)[session.sessionID] == "a")
         #expect(elector.notices.isEmpty)
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 239)[session.sessionID] == "a")
-        // That grace runs out: set aside and kept again; the keep line waits out its 10 minutes.
+        // That grace runs out: judged again and kept again, but (Canary 1039) neither logged as
+        // another set-aside nor counted; the keep line waits out its 10 minutes.
         #expect(elector.run(sessions: [session], inputs: graceInputs(peers), now: epoch + 240)[session.sessionID] == "a")
-        #expect(elector.setAsideCount == 2)
-        #expect(elector.keepsWithoutAlternative == 2)
-        #expect(elector.notices.contains { $0.key.hasPrefix("aside|") })
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.keepsWithoutAlternative == 1)
+        #expect(!elector.notices.contains { $0.key.hasPrefix("aside|") })
         #expect(!elector.notices.contains { $0.key.hasPrefix("keep|") })
         // Ten minutes after the first, the keep line says how long the session ran on it.
         var now = epoch + 240
@@ -211,8 +214,10 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         }
         #expect(last.first { $0.key.hasPrefix("keep|") }?.line
             == "standby: keeping a for session chat-1 despite no coverage after 120 s "
-                + "(no alternative); named 720 s without coverage, 6 set-asides overridden")
-        #expect(elector.keepsWithoutAlternative == 6)
+                + "(no alternative); named 720 s without coverage, 5 graces since its set-aside; "
+                + "peer card: 0 coverage entries, session absent, card age 720 s")
+        #expect(!last.contains { $0.key.hasPrefix("aside|") })
+        #expect(elector.keepsWithoutAlternative == 1)
         // It covers at last: the set-aside is over and the keep with it.
         let coverage = [HydrangeaStandbyCoverage(
             sessionID: session.sessionID, ownerDeviceID: "owner", ownerGeneration: 1)]
@@ -220,7 +225,7 @@ private let epoch = Date(timeIntervalSince1970: 1_800_000_000)
         #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: now + 10)[session.sessionID] == "a")
         #expect(elector.keptWithoutCoverage.isEmpty)
         #expect(elector.run(sessions: [session], inputs: graceInputs(covering), now: now + 1000)[session.sessionID] == "a")
-        #expect(elector.setAsideCount == 6)
+        #expect(elector.setAsideCount == 1)
     }
 
     @Test func theResetGraceExtensionIsCapped() {
@@ -503,7 +508,8 @@ extension HydrangeaStandbyElectionTests {
         #expect(elector.notices.first { $0.key.hasPrefix("aside|") }?.line
             == "standby: set aside atlas for session chat-1 after 172 s without coverage (reset acked "
                 + "120 s ago; extension 0 s of 1800 s granted, 172 s since elected; coverage never "
-                + "published within 120 s of the reset ack), held out 600 s")
+                + "published within 120 s of the reset ack; peer card: 0 coverage entries, session "
+                + "absent, card age 172 s), held out 600 s")
 
         // Coverage inside the window: never set aside, and the grace restarts from it.
         var covered = HydrangeaStandbyElector()
@@ -531,8 +537,9 @@ extension HydrangeaStandbyElectionTests {
                 == "atlas", "pass at \(Int(pass)) s")
             pass += 2
         }
-        #expect(elector.setAsideCount >= 9)
-        #expect(elector.keepsWithoutAlternative == elector.setAsideCount)
+        // Canary 1039: one set-aside and one keep, however many graces the keep runs through.
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.keepsWithoutAlternative == 1)
         #expect(elector.keptWithoutCoverage[session.sessionID]?.deviceID == "atlas")
         #expect(elector.noStandbyMisses.isEmpty)
 
@@ -555,5 +562,94 @@ extension HydrangeaStandbyElectionTests {
         _ = silent.run(sessions: [session], inputs: settleInputs(only), now: epoch)
         #expect(silent.run(sessions: [session], inputs: settleInputs(only), now: epoch + 120)[session.sessionID] == nil)
         #expect(silent.keepsWithoutAlternative == 0)
+    }
+}
+
+/// Canary 1039 (host, CAAF084B to atlas, 15:43-16:54): atlas worked, never covered, and no other
+/// peer qualified, so the owner kept it; but every 120 s grace also logged a full `set aside ...
+/// held out 600 s` line and counted another set-aside (36 lines, "35 set-asides overridden"),
+/// and no line said what the owner held of atlas's card. Now the set-aside is logged once, the
+/// keep line alone repeats (every 10 minutes), and both say what the peer's card holds.
+extension HydrangeaStandbyElectionTests {
+    @Test func aKeptStandbyIsSetAsideOnceThenOnlyTheKeepLineRepeatsEveryTenMinutes() {
+        var elector = HydrangeaStandbyElector()
+        let only = [peer("atlas")]
+        _ = elector.run(sessions: [session], inputs: settleInputs(only), now: epoch)
+        // Frames left until 40 s in, then stopped: stale at the grace, so atlas worked.
+        let stale = settleInputs(only, progress: ["atlas": epoch + 40])
+        var asides: [String] = []
+        var keeps: [String] = []
+        var pass: TimeInterval = 2
+        while pass <= 4500 {
+            #expect(elector.run(sessions: [session], inputs: stale, now: epoch + pass)[session.sessionID]
+                == "atlas", "pass at \(Int(pass)) s")
+            asides += elector.notices.filter { $0.key.hasPrefix("aside|") }.map(\.line)
+            keeps += elector.notices.filter { $0.key.hasPrefix("keep|") }.map(\.line)
+            pass += 2
+        }
+        // One set-aside line, at the first grace; keep lines at 120 s and every 600 s after.
+        #expect(asides.count == 1, "\(asides)")
+        #expect(asides.first?.hasPrefix("standby: set aside atlas for session chat-1 after 120 s ") == true)
+        #expect(keeps.count == 8, "\(keeps)")
+        #expect(elector.setAsideCount == 1)
+        #expect(elector.keepsWithoutAlternative == 1)
+        // Each keep line falls on a grace that ran out (they come every 120 s from the keep).
+        #expect(keeps.last == "standby: keeping atlas for session chat-1 despite no coverage after 120 s "
+            + "(no alternative); named 4320 s without coverage, 35 graces since its set-aside; "
+            + "peer card: 0 coverage entries, session absent, card age 4320 s", "\(keeps.last ?? "")")
+        #expect(elector.keptWithoutCoverage[session.sessionID]?.deviceID == "atlas")
+
+        // A peer that qualifies turns up at a grace: the keep ends, and the set-aside that ended
+        // it is logged and counted as one.
+        var ending = HydrangeaStandbyElector()
+        _ = ending.run(sessions: [session], inputs: settleInputs(only), now: epoch)
+        #expect(ending.run(sessions: [session], inputs: stale, now: epoch + 120)[session.sessionID] == "atlas")
+        #expect(ending.run(sessions: [session], inputs: stale, now: epoch + 240)[session.sessionID] == "atlas")
+        #expect(ending.setAsideCount == 1)
+        let two = settleInputs([peer("atlas"), peer("bravo")], progress: ["atlas": epoch + 40])
+        #expect(ending.run(sessions: [session], inputs: two, now: epoch + 360)[session.sessionID] == "bravo")
+        #expect(ending.setAsideCount == 2)
+        #expect(ending.notices.contains {
+            $0.key.hasPrefix("aside|") && $0.line.hasPrefix("standby: set aside atlas for session chat-1 ")
+        })
+        #expect(ending.keptWithoutCoverage.isEmpty)
+    }
+
+    @Test func theSetAsideAndKeepLinesSayWhatTheOwnerHoldsOfThePeerCard() {
+        let owner = "owner-device-0123456789"
+        let session = HydrangeaStandbySession(
+            sessionID: SessionID(rawValue: "chat-1"), projectID: "proj",
+            projectUUID: Self.projectUUID, ownerGeneration: 2)
+        // The peer's card lists the session, but at the generation before the owner's.
+        let coverage = [
+            HydrangeaStandbyCoverage(sessionID: SessionID(rawValue: "chat-0"), ownerDeviceID: owner, ownerGeneration: 1),
+            HydrangeaStandbyCoverage(sessionID: SessionID(rawValue: "chat-1"), ownerDeviceID: owner, ownerGeneration: 1),
+            HydrangeaStandbyCoverage(sessionID: SessionID(rawValue: "chat-2"), ownerDeviceID: owner, ownerGeneration: 1),
+        ]
+        let atlas = peer("atlas", Self.card(coverage: coverage))
+        let policy = HydrangeaStandbyElectionPolicy(coverageGraceSeconds: 120, setAsideSeconds: 600)
+        let atStart = HydrangeaStandbyElectionInputs(
+            policy: policy, localDeviceID: owner, ownerPresence: Self.card(), pin: nil, peers: [atlas])
+        let atGrace = HydrangeaStandbyElectionInputs(
+            policy: policy, localDeviceID: owner, ownerPresence: Self.card(), pin: nil, peers: [atlas],
+            resetProgress: [session.sessionID: ["atlas": epoch + 30]])
+        var elector = HydrangeaStandbyElector()
+        #expect(elector.run(sessions: [session], inputs: atStart, now: epoch)[session.sessionID] == "atlas")
+        #expect(elector.run(sessions: [session], inputs: atGrace, now: epoch + 120)[session.sessionID] == "atlas")
+        let facts = "peer card: 3 coverage entries, session present, entry owner=owner-de gen=1 "
+            + "vs expected owner=owner-de gen=2, card age 120 s"
+        let aside = elector.notices.first { $0.key.hasPrefix("aside|") }?.line ?? ""
+        #expect(aside.contains("; " + facts + "), held out 600 s"), "\(aside)")
+        let keep = elector.notices.first { $0.key.hasPrefix("keep|") }?.line ?? ""
+        #expect(keep.hasSuffix("0 graces since its set-aside; " + facts), "\(keep)")
+
+        // The other shapes: the session absent from the card, and no card at all.
+        #expect(HydrangeaStandbyElector.peerCardFacts(
+            peer("atlas", Self.card(coverage: [coverage[0]])), sessionID: session.sessionID,
+            ownerDeviceID: owner, generation: 2, now: epoch + 45)
+            == "peer card: 1 coverage entries, session absent, card age 45 s")
+        #expect(HydrangeaStandbyElector.peerCardFacts(
+            nil, sessionID: session.sessionID, ownerDeviceID: owner, generation: 2, now: epoch)
+            == "peer card: none")
     }
 }

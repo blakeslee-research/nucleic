@@ -328,6 +328,10 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     /// made before a write is in force before any event that write causes is routed.
     private let selfWriteLock = NSLock()
     private var selfWrites: [String: UInt64] = [:]
+    /// Canary 1039: directories (absolute) in which an entry named with the announcer's temporary
+    /// prefix is the announcer's own until the time held, and that prefix (`expectSelfWrites`'s
+    /// `temporaryPrefix`; a replica writes each file through `<dir>/.lane-<uuid>` and a rename).
+    private var selfWriteTempDirectories: [String: (until: UInt64, prefix: String)] = [:]
     private var selfWritesDropped = 0
     /// Announced paths held at most; beyond it announcements are ignored (events count as usual).
     static let maxSelfWrites = 1 << 20
@@ -337,13 +341,32 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     /// caller's own and are dropped here, so a replica's reset of a large tree is neither counted
     /// as a storm nor re-captured. A write by anyone else to a path not announced still counts;
     /// the same path inside the window is taken to be the announcer's.
-    public func expectSelfWrites(root: String, paths: [String], for duration: TimeInterval) {
+    ///
+    /// Canary 1039, `temporaryPrefix`: the caller writes each path through a temporary entry
+    /// beside it whose name starts with the prefix, then renames it into place (a lane replica's
+    /// `.lane-<uuid>`, `LaneReplica.temporaryPrefix`). Such an entry directly inside the directory
+    /// of an announced path (the root included, for a path at the top) is the caller's too for
+    /// the same window; any other name there still counts.
+    public func expectSelfWrites(
+        root: String, paths: [String], for duration: TimeInterval, temporaryPrefix: String? = nil
+    ) {
         let root = HydrangeaTreeWatchPath.trimmed(root)
         let at = now()
         let until = at &+ UInt64(max(0, duration) * 1_000_000_000)
+        let prefix = temporaryPrefix.flatMap { $0.isEmpty ? nil : $0 }
         selfWriteLock.withLock {
             if selfWrites.count > 0 { selfWrites = selfWrites.filter { $0.value > at } }
+            if selfWriteTempDirectories.count > 0 {
+                selfWriteTempDirectories = selfWriteTempDirectories.filter { $0.value.until > at }
+            }
             for path in paths where !path.isEmpty {
+                if let prefix, selfWriteTempDirectories.count < Self.maxSelfWrites {
+                    let directory = path.utf8.lastIndex(of: UInt8(ascii: "/"))
+                        .map { Self.absolute(root, String(Substring(path.utf8[..<$0]))) } ?? root
+                    if (selfWriteTempDirectories[directory]?.until ?? 0) < until {
+                        selfWriteTempDirectories[directory] = (until, prefix)
+                    }
+                }
                 var current = path
                 while selfWrites.count < Self.maxSelfWrites {
                     let absolute = Self.absolute(root, current)
@@ -354,6 +377,18 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
                 }
             }
         }
+    }
+
+    /// Whether `absolute` is a temporary entry (`expectSelfWrites`'s `temporaryPrefix`) directly
+    /// inside a directory announced at `at`. Under `selfWriteLock`.
+    private func isAnnouncedTemporary(_ absolute: String, at: UInt64) -> Bool {
+        guard !selfWriteTempDirectories.isEmpty,
+            let slash = absolute.utf8.lastIndex(of: UInt8(ascii: "/"))
+        else { return false }
+        let name = Substring(absolute.utf8[absolute.utf8.index(after: slash)...])
+        let parent = slash == absolute.utf8.startIndex ? "/" : String(Substring(absolute.utf8[..<slash]))
+        guard let held = selfWriteTempDirectories[parent], held.until > at else { return false }
+        return name.hasPrefix(held.prefix)
     }
 
     /// Events dropped as announced self-writes since the registry began.
@@ -368,10 +403,13 @@ public final class HydrangeaTreeWatchRegistry: HydrangeaTreeChangeSource, @unche
     ) -> [HydrangeaTreeWatchEvent] {
         selfWriteLock.lock()
         defer { selfWriteLock.unlock() }
-        guard !selfWrites.isEmpty else { return events }
+        guard !selfWrites.isEmpty || !selfWriteTempDirectories.isEmpty else { return events }
         let kept = events.filter { event in
             if event.isRescan || event.path.isEmpty { return true }
-            guard let until = selfWrites[Self.absolute(root, event.path)], until > at else { return true }
+            let absolute = Self.absolute(root, event.path)
+            guard let until = selfWrites[absolute], until > at else {
+                return !isAnnouncedTemporary(absolute, at: at)
+            }
             return false
         }
         selfWritesDropped += events.count - kept.count

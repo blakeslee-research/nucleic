@@ -234,4 +234,103 @@ import HydrangeaProtocol
         #expect(h.registry.diagnostics.events == 1)
         await inbox.cancel()
     }
+
+    // MARK: - Canary 1039: what 1038 left unannounced (atlas: 8829 and 15750 events during applies)
+
+    @Test func aReplicasTemporaryEntryBesideAnAnnouncedPathIsItsOwnToo() async throws {
+        let h = Harness(stormThreshold: 100)
+        let inbox = Collector(h.registry.changes(under: "/p"))
+        h.drain()
+        h.registry.expectSelfWrites(
+            root: "/p/tree", paths: ["a.swift", "dir/b.swift"], for: 60,
+            temporaryPrefix: LaneReplica.temporaryPrefix)
+        // Each write goes through `<dir>/.lane-<uuid>` and a rename: both names are the writer's,
+        // at the top of the tree too.
+        h.emit(["tree/.lane-1", "tree/a.swift", "tree/dir/.lane-2", "tree/dir/b.swift"], from: "/p")
+        #expect(h.registry.diagnostics.events == 0)
+        #expect(h.registry.selfWritesDroppedCount == 4)
+        // Another name in an announced directory, a temporary entry in a directory nobody
+        // announced, or one nested below an announced one, still counts.
+        h.emit(["tree/dir/theirs.swift", "tree/other/.lane-3", "tree/dir/sub/.lane-4"], from: "/p")
+        #expect(h.registry.diagnostics.events == 3)
+        // An announcement with no prefix covers no temporary entry.
+        h.registry.expectSelfWrites(root: "/p/plain", paths: ["c.swift"], for: 60)
+        h.emit(["plain/.lane-5", "plain/c.swift"], from: "/p")
+        #expect(h.registry.diagnostics.events == 4)
+        // And the temporary entries lapse with the window.
+        h.clock.advance(seconds: 61)
+        h.emit(["tree/.lane-6"], from: "/p")
+        #expect(h.registry.diagnostics.events == 5)
+        await inbox.cancel()
+    }
+
+    /// The paths a replica announced, in order.
+    private final class Announced: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [[String]] = []
+        func add(_ paths: [String]) { lock.withLock { items.append(paths) } }
+        var all: [[String]] { lock.withLock { items } }
+    }
+
+    @Test func aReplicaAnnouncesTheOpsItAppliesAfterACursorResumeWhenAsked() async throws {
+        typealias Stream = LaneOpStreamTests
+        var pair = try await Stream.pair()
+        defer { pair.repo.cleanup() }
+        _ = Stream.pump(
+            pair.publisher.attach(peer: "standby", request: Stream.request(cursor: nil), now: Stream.at),
+            &pair)
+        let announced = Announced()
+        pair.replica.announcesWrites = { announced.add($0) }
+        let root = URL(fileURLWithPath: pair.repo.root)
+        // Off (a lease's write-back lane): an op applies unannounced, as before 1039.
+        try Data("x\n".utf8).write(to: root.appendingPathComponent("x.txt"))
+        let quietFrames = await Stream.publish(&pair, scope: ["x.txt"])
+        let quiet = Stream.pump(quietFrames, &pair)
+        #expect(quiet.reduce(0) { $0 + $1.opsApplied } >= 1)
+        #expect(announced.all.isEmpty)
+        // On: the ops about to apply are announced once, before the tree changes.
+        pair.replica.announcesAppliedOps = true
+        try Data("y\n".utf8).write(to: root.appendingPathComponent("y.txt"))
+        try FileManager.default.removeItem(at: root.appendingPathComponent("x.txt"))
+        let appliedFrames = await Stream.publish(&pair, scope: ["x.txt", "y.txt"])
+        let applied = Stream.pump(appliedFrames, &pair)
+        #expect(applied.reduce(0) { $0 + $1.opsApplied } >= 2)
+        #expect(Set(announced.all.flatMap { $0 }) == ["x.txt", "y.txt"])
+        #expect(pair.file("y.txt") == Data("y\n".utf8))
+        #expect(pair.file("x.txt") == nil)
+        #expect(LaneReplica.appliedOpPaths(
+            [3: .write(path: "a", executable: false, size: 0, digest: "d", chunks: nil),
+             4: .rename(from: "a", to: "b"), 6: .delete(path: "c")], after: 2) == ["a", "b"])
+    }
+
+    @Test func aResumedReplicasOwnWritesNeverReachTheStormCount() async throws {
+        typealias Stream = LaneOpStreamTests
+        var pair = try await Stream.pair()
+        defer { pair.repo.cleanup() }
+        _ = Stream.pump(
+            pair.publisher.attach(peer: "standby", request: Stream.request(cursor: nil), now: Stream.at),
+            &pair)
+        let h = Harness(stormThreshold: 100)
+        let tree = pair.replica.treeRoot.path
+        let inbox = Collector(h.registry.changes(under: tree))
+        h.drain()
+        let registry = h.registry
+        // As the node wires it (`HydrangeaNodeLanes.announceSelfWrites`).
+        pair.replica.announcesWrites = { paths in
+            registry.expectSelfWrites(
+                root: tree, paths: paths, for: 120, temporaryPrefix: LaneReplica.temporaryPrefix)
+        }
+        pair.replica.announcesAppliedOps = true
+        try Data("y\n".utf8).write(to: URL(fileURLWithPath: pair.repo.root).appendingPathComponent("y.txt"))
+        let frames = await Stream.publish(&pair, scope: ["y.txt"])
+        _ = Stream.pump(frames, &pair)
+        #expect(pair.file("y.txt") == Data("y\n".utf8))
+        // What the platform reports for that write: its temporary entry, then the rename.
+        h.emit([".lane-0F1E2D3C", "y.txt"], from: tree)
+        #expect(h.registry.diagnostics.events == 0)
+        // An edit by anyone else is still an external change.
+        h.emit(["z.txt"], from: tree)
+        #expect(h.registry.diagnostics.events == 1)
+        await inbox.cancel()
+    }
 }

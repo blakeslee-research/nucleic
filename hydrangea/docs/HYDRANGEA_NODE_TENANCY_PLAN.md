@@ -44,6 +44,23 @@ owner decisions with defaults.
 >    DevTools and scripting disabled). Sessions that hold standing-grant fills boot from it; today's base is unchanged. Vault plan
 >    work.
 
+> **Owner decisions (2026-11-10, third round).**
+>
+> h. **The §6 wire and SDK changes are approved, except item 11.** Items 1 to 10 and 12 are approved: `PeerKind` `headless`;
+>    optional `trust` and `grant` on `PairedDevice` and roster entries; the signed `GuestGrant` record and the `guest-grant/v1`
+>    corpus; `Hello.requestedGrants` and `Welcome.grant`; `canHoldGuests`; `WireSessionSummary.startedByDeviceID`;
+>    `RunnerPresence.isolation`; the dispatch delegate split; the new `hydrangead-control/v1` verbs with `hello.clientVersion`,
+>    `welcome.client` and the error codes; the JSON-lines socket with its CDDL schema; and the app UI item. Item 11,
+>    `hydrangead-control/v2` for Stage 2, is not approved yet: it comes back to the owner when Stage 2 is designed in detail. The
+>    `HydrangeaLockClient` seam in item 8 is Stage 2 work and waits with it. T1 starts in the next wave.
+> i. **All 15 §11 open decisions are accepted with their defaults as written.**
+> j. **In-guest typing is allowed (clarifies decision f).** Decision f bans host-side synthetic keystrokes only. When a field
+>    cannot be set through accessibility, the guest agent may type into the attested process with `CGEventPostToPid`, after
+>    focusing the field, under the workspace input lock, re-checking focus afterwards. The vault plan carries the detail (§3.7).
+> k. **Refresh-token rotation (platform open question 8).** The owner's own member `hydrangead` hosts and runner boxes may take
+>    the refresh lease and send rotations back sealed, so unattended meshes keep working. Guests stay access-only, with the
+>    granting Mac re-sealing before expiry (§11 decision 4).
+
 **History.** SDK plan decision 2026-08-12 (KG `HydrangeaSDKPlan` obs 358): "Nucleic is to become a GUI client of the Hydrangea
 system". 2026-08-14 (obs 690): `hydrangead` as a reverse-RPC companion executor, superseded on 2026-10-08 by plugins in the SDK
 (D1 plan inputs). D2 kept the app's in-process node (`PLAN:1969-1971`). This plan makes the 2026-08-12 direction concrete and
@@ -522,6 +539,10 @@ Stage 2 reuses.
 
 Every item is additive: absent means today's behaviour, and every existing `protocol-abi` vector stays byte-identical.
 
+**Approval status (owner, 2026-11-10).** Items 1 to 10 and 12 are APPROVED. Item 11 (`hydrangead-control/v2`, Stage 2) is NOT yet
+approved and comes back to the owner when Stage 2 is designed in detail; the `HydrangeaLockClient` seam in item 8 is Stage 2 work
+and waits with it. T1 starts in the next wave.
+
 | # | Surface | Change | Fixtures |
 |---|---|---|---|
 | 1 | `PeerKind` | raw value `headless`; `hydrangead`'s default `node.kind` becomes `headless` (decision e; configuration, not wire) | round-trip vector |
@@ -555,7 +576,7 @@ follows it.
 | T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) | Lands before D2 closes (Stage 2 reuses T1-T3); guest rules follow the S1, S2 and S3 app waves |
 | T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors | Track S S2 and S3 follow-ups (the values map and project settings it serves) |
 | T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) | D2, as T7's prerequisite |
-| T6 Credentials to headless devices | M | 5 | Recipient filter by grant kinds on Macs, consent UI, guest sender refusal (1.5). Access-only codecs for the rotating kinds and the Mac's re-seal before expiry (1.5). The `vault-entry/*` grant pattern intersected with the vault's per-entry `delivery` and `canHoldVaultEntries`, `credentialStatus`, `credentialRead` behind `credentials.read`, audit (1). Tests (1) | S1's `mcp-secret-bundle` kind and platform open question 8; vault part after V2 |
+| T6 Credentials to headless devices | M | 5 | Recipient filter by grant kinds on Macs, consent UI, guest sender refusal (1.5). Access-only codecs for the rotating kinds and the Mac's re-seal before expiry, for guests only (1.5). Member `hydrangead` hosts and runner boxes take the refresh lease and send rotations back sealed (owner, 2026-11-10; sized when T6 is scheduled). The `vault-entry/*` grant pattern intersected with the vault's per-entry `delivery` and `canHoldVaultEntries`, `credentialStatus`, `credentialRead` behind `credentials.read`, audit (1). Tests (1) | S1's `mcp-secret-bundle` kind and platform open question 8 (decided 2026-11-10); vault part after V2 |
 | T7 Runner on `hydrangead` (shared with D2) | L | 10 | `HydrangeadProjects` with clones and worktrees on `HydrangeaCore` (3). Runner delegate: `runDispatchedChat` into the session controller, `materializeProject`, card with `isolation`, no rebalance (3). Per-dispatch keys and Git bundles to runner guests with consent (2). Tests incl. a Linux two-node dispatch e2e (2) | Is D2's runner switch, counted once |
 | T8 Non-Swift clients | S | 3 | CDDL and its corpus check (1). `json.sock` (0.75). Python and TypeScript reference clients with examples (1.25) | Any time after T1, beside T2 and T3 |
 | T9 Stage 1 acceptance | S | 3 | Drills A, B, C and D (§8), Linux suite serially in a scratch container, Darwin `make test` | D2's acceptance (M4) |
@@ -574,13 +595,13 @@ Size labels are the nearest tracker bucket (S=2, M=5, L=10, KG obs 5047); days a
 **Dependencies.** T0 and T1 need nothing. T2 needs T1 only for the control side of pairing. T3 needs T2. T4 and T5 need T2 (the
 guest must be served). T6 needs T2 and T3, and the vault plan's `delivery` admission and `canHoldVaultEntries` for its vault part (the rest proceeds without). T7 needs
 T5's delegate split and lands D2's runner gap with it. T8 can run after T1. Stage 2 needs D2 (§5.6) and T1-T3. Platform open
-question 8 gates T6's rotation default.
+question 8 is decided (2026-11-10), and T6 implements that decision rather than being gated by it: member `hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed; guests stay access-only.
 
 **Owner steps.**
-1. Approve the §6 list (or strike items) and answer §11 (the defaults let T0-T2 proceed).
+1. Approve the §6 list (or strike items) and answer §11 (the defaults let T0-T2 proceed). Done 2026-11-10: §6 items 1 to 10 and 12 approved, item 11 held for Stage 2's detailed design, all 15 §11 defaults accepted.
 2. After T0, install `hydrangead` in agent mode on octopus beside Nucleic and send `--check`.
 3. After T3, pair it as a guest from octopus with view and dispatch, and run drill A.
-4. Before T6, answer platform open question 8 (decision 4 proposes access-only for guests).
+4. Before T6, answer platform open question 8 (decision 4 proposes access-only for guests). Done 2026-11-10: guests stay access-only with the granting Mac re-sealing before expiry; member `hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed (decision k).
 5. Before T14, confirm the Developer account can sign a bundled helper with the Keychain access group.
 
 ## 8. Acceptance drills
@@ -661,28 +682,30 @@ fallback, lock latency, and drills A to F.
 
 ## 11. Open decisions for the owner (each with a default)
 
+All 15 defaults ACCEPTED by the owner on 2026-11-10 (decision i); each item below is marked decided with its default.
+
 1. **Rights model.** Default: `DeviceScope` stays the floor and guests carry grant bits (§3.3). Alternative: new scope levels
-   (breaks old decoders; cannot express credentials without dispatch).
+   (breaks old decoders; cannot express credentials without dispatch). Decided 2026-11-10 (default).
 2. **Guest roster view.** Default: Macs (and cloud runners for runner guests) only, no phones, guests or tombstones.
-   Alternative: the whole roster.
+   Alternative: the whole roster. Decided 2026-11-10 (default).
 3. **Project scoping.** Default: the user picks projects at pairing, with an "All projects" toggle; presence cards are shown whole.
-   Alternatives: always all projects; or also redact cards to granted projects.
+   Alternatives: always all projects; or also redact cards to granted projects. Decided 2026-11-10 (default).
 4. **Rotating logins for guests.** Default: access-only copies, the granting Mac re-seals before expiry (settles platform open
-   question 8 for guests). Alternative: the full login file, with the guest refreshing and returning rotations.
-5. **`credentialRead` to local clients.** Default: off; a per-client right, logged on every read. Alternative: never offered.
+   question 8 for guests). Alternative: the full login file, with the guest refreshing and returning rotations. Decided 2026-11-10 (default accepted; for guests only: the owner's own member `hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed, decision k).
+5. **`credentialRead` to local clients.** Default: off; a per-client right, logged on every read. Alternative: never offered. Decided 2026-11-10 (default).
 6. **Who may grant and revoke.** Default: any member Mac; signed revisions, a revocation dominates. Alternative: only the Mac that
-   paired the guest.
-7. **`hydrangead` on a Mac.** Default: per-user LaunchAgent. Alternative: the system LaunchDaemon only.
-8. **Non-Swift transport.** Default: CDDL plus JSON lines on `json.sock`. Alternative: an HTTP/JSON adapter.
+   paired the guest. Decided 2026-11-10 (default).
+7. **`hydrangead` on a Mac.** Default: per-user LaunchAgent. Alternative: the system LaunchDaemon only. Decided 2026-11-10 (default).
+8. **Non-Swift transport.** Default: CDDL plus JSON lines on `json.sock`. Alternative: an HTTP/JSON adapter. Decided 2026-11-10 (default).
 9. **Unknown local clients.** Default: pending until approved for mesh verbs; today's v1 verbs on own sessions keep working.
-   Alternative: any same-uid client gets every right.
-10. **Stage 2 identity.** Default: a Team-ID-signed bundled helper reading the Keychain item. Alternative: export to daemon files.
-11. **Stage 2 start.** Default: after D2's items in §5.6 and T1-T3. Alternative: start T10 in parallel with Stage 1.
-12. **Tracker placement.** Default: a new "Track T: Node tenancy" in the platform plan, with T7 cross-listed under D2.
+   Alternative: any same-uid client gets every right. Decided 2026-11-10 (default).
+10. **Stage 2 identity.** Default: a Team-ID-signed bundled helper reading the Keychain item. Alternative: export to daemon files. Decided 2026-11-10 (default).
+11. **Stage 2 start.** Default: after D2's items in §5.6 and T1-T3. Alternative: start T10 in parallel with Stage 1. Decided 2026-11-10 (default).
+12. **Tracker placement.** Default: a new "Track T: Node tenancy" in the platform plan, with T7 cross-listed under D2. Decided 2026-11-10 (default).
 13. **Project settings to runner guests.** Default: read-only S3 records for granted projects, executable keys stripped.
-    Alternative: none.
-14. **Guest approvals.** Default: only on sessions the guest started. Alternative: all sessions in granted projects with `mesh.dispatch`.
-15. **Durability placement.** Default: a guest is never a placement member. Alternative: runner guests may hold encrypted shards.
+    Alternative: none. Decided 2026-11-10 (default).
+14. **Guest approvals.** Default: only on sessions the guest started. Alternative: all sessions in granted projects with `mesh.dispatch`. Decided 2026-11-10 (default).
+15. **Durability placement.** Default: a guest is never a placement member. Alternative: runner guests may hold encrypted shards. Decided 2026-11-10 (default).
 
 ## 12. Tracker summary (Track T)
 
@@ -700,5 +723,5 @@ Stage 2: the app is the primary client of one per-user hydrangead (bundled, Team
 in-process node kept as fallback behind nucleic.hydrangea.nodeHost.
 Wire (owner approval): PeerKind headless, trust and GuestGrant on roster entries, requestedGrants/grant in Hello/Welcome,
 canHoldGuests, startedByDeviceID, RunnerPresence isolation, dispatch delegate split, control v1 tags, json.sock, control v2.
-Vault: HYDRANGEA_CREDENTIAL_VAULT_PLAN.md (separate). Open: 15 owner decisions with defaults.
+Vault: HYDRANGEA_CREDENTIAL_VAULT_PLAN.md (separate). Decided 2026-11-10: all 15 owner decisions with defaults; the §6 SDK list is approved except item 11.
 ```

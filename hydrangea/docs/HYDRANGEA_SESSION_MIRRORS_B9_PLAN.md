@@ -1,6 +1,6 @@
 # B9: Session worktree mirrors on every holding Mac
 
-Status: PLANNED, 2026-11-01 (revised after review); W0 LANDED 2026-11-02 (`748c70cbb`); W1 LANDED 2026-11-03 (`9a26a29fc`, dark by default); W2 PARTLY LANDED 2026-11-04 (`47fedd206`); W3 LARGELY LANDED 2026-11-05 (`5618f38a5`), switch default off. Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `4255302d2`; nothing
+Status: PLANNED, 2026-11-01 (revised after review); W0 LANDED 2026-11-02 (`748c70cbb`); W1 LANDED 2026-11-03 (`9a26a29fc`, dark by default); W2 PARTLY LANDED 2026-11-04 (`47fedd206`); W3 LARGELY LANDED 2026-11-05 (`5618f38a5`), switch default off (owner, 2026-11-10: it flips to default on in the build after the two-Mac mirror drill passes; the owner runs the drill on 1040, see open decision 3). Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `4255302d2`; nothing
 built. Tracker note: the tracker's B9 row is currently "Drills for B2–B8" (`PLAN:529`, `:940`, `:2065`); see decision 10.
 
 Every Mac holding a project keeps a live, read-only mirror of every live session worktree of that project at the session's real
@@ -337,7 +337,7 @@ checkouts are untouched, and there is no write-back, no new wire kind and no new
   `followsRootLanes()` (`HydrangeaConvergenceHostDelegate.swift:212`, `:232`), so hydrangead and the iPhone host never mirror.
   Off: nothing followed or served (`canServeLaneMirrors` false); existing trees are set down and go as their sessions leave the
   ledger. S2's registry test (S `:270`) needs the key classified `local`.
-- **Default: ON from the first canary carrying W1 and W2** (decision 3), against precedent: the 2026-10-28 containment switches
+- **Default: ON only after the two-Mac mirror drill passes** (decision 3, decided 2026-11-10: the owner runs the drill on Canary 1040 and the default flips in the following build; the earlier proposal, ON from the first canary carrying W1 and W2, is superseded), against precedent: the 2026-10-28 containment switches
   stayed off one more canary (`PLAN:2008-2010`), and S keeps `repoConfig` off because it "writes into real repos" (S `:400`). Here
   the owner asked for this; mirrors write only trees the node created, never a root checkout or repo config; local edits are
   backed up first and a failed backup blocks; every byte is admitted under a ceiling below the standby's; OFF gathers no evidence.
@@ -463,31 +463,33 @@ switch, opt-out, `followsSessionMirrors`, sweeper skips), Mesh Viewer and Networ
 
 ## 6. Open decisions for the owner (each with a default)
 
+Owner, 2026-11-10: defaults ACCEPTED as written for 1, 2, 4, 5, 6, 7, 8, 9, 11 and 12; decision 3 is decided with a changed rule (below); 10 was resolved 2026-11-01. Each item is marked.
+
 1. **Local edits in a mirror.** Default: the host wins, with a backup. Alternative: B6's adopt-and-park, where the local version
-   wins and the mirror silently diverges until resolved.
+   wins and the mirror silently diverges until resolved. Decided 2026-11-10 (default).
 2. **Start rule.** Default: immediately, every live session within the caps, most recently updated first (the literal decision).
-   Alternatives: only the last 7 days, or only sessions with `diffStat.filesChanged > 0`.
+   Alternatives: only the last 7 days, or only sessions with `diffStat.filesChanged > 0`. Decided 2026-11-10 (default).
 3. **Kill-switch default.** Default: ON from the W1+W2 canary (§3.9 explains the departure from precedent). Alternative: OFF until
-   a soak.
+   a soak. Decided 2026-11-10, not the default: ON only AFTER the two-Mac mirror drill passes. The owner runs the drill on 1040, and the default flips to on in the following build if it passes; until then the switch stays off. Supersedes "ON from the W1+W2 canary".
 4. **Opt-out.** Default: reuse the resuscitation opt-out. Alternative: a separate "keep chats on this Mac" opt-out, for which the
-   follower reads `PeerPresence.sessions`; still no live view.
+   follower reads `PeerPresence.sessions`; still no live view. Decided 2026-11-10 (default).
 5. **Read-only marker.** Default: the lock reason, the staging record and the app guard. Alternative: also clear write bits,
-   though every apply and adoption must restore them.
+   though every apply and adoption must restore them. Decided 2026-11-10 (default).
 6. **Settled sessions** (finished, interrupted or errored, unarchived). Default: mirror once per change, then detach (W3).
-   Alternative: non-terminal sessions only.
+   Alternative: non-terminal sessions only. Decided 2026-11-10 (default).
 7. **Adoption.** Default: W4 adopts transfers and tombstoned same-session trees in place when clean. Alternative: always yield and
-   check out again.
+   check out again. Decided 2026-11-10 (default).
 8. **Mirror backups.** Default: pruned after 14 days or past 1 GiB per Mac, oldest first; the Mesh Viewer counts them, with
-   Restore and Discard. Alternative: never auto-deleted.
-9. **Manual promotion of a mirror.** Default: never. Alternative: a manual Resuscitate may adopt one when no standby is reachable.
+   Restore and Discard. Alternative: never auto-deleted. Decided 2026-11-10 (default).
+9. **Manual promotion of a mirror.** Default: never. Alternative: a manual Resuscitate may adopt one when no standby is reachable. Decided 2026-11-10 (default).
 10. **Naming.** Resolved 2026-11-01: the drills row is B10. The tracker's former B9 ("Drills for B2–B8") was renumbered "B10 Drills for B2–B9", so this file's name holds.
     Code: role raw value `mirror`, node types `…WorktreeMirror…`. "Mirror" already means the
     transcript mirror (`HydrangeaNodeLanes.swift:9`, `:46`) and S's write-into-home opt-in (S `:180`); users see "mirror", and
     code avoids `HydrangeaSessionMirror`.
 11. **Sandbox exposure.** Default: mirrors stay in the worktree base the sandboxes mount; writes are overwritten with a backup
     (§3.2). Alternatives: mirrors outside the mounted base (breaks the real-path decision), or narrow each mount to the session's
-    own worktree.
-12. **Pre-images of unmodified copies in a mirror** (INCIDENT `:475-477`). Default: none (§3.8). Alternative: keep one, as root lanes do.
+    own worktree. Decided 2026-11-10 (default).
+12. **Pre-images of unmodified copies in a mirror** (INCIDENT `:475-477`). Default: none (§3.8). Alternative: keep one, as root lanes do. Decided 2026-11-10 (default).
 
 ## 7. Tracker summary (B9)
 
@@ -499,7 +501,7 @@ Roles: the owner writes; the B6 standby stays the one promotable copy; mirrors a
 A mirror is a locked, detached, registered worktree at the final path; tree ops only (no transcript, native file or checkpoints); local edits backed up, then overwritten.
 Wire: raw role value `mirror` plus the additive `canServeLaneMirrors` bit; no new kind or live view; protocol-abi 541/541 byte-identical.
 Budgets (proposed): <=32 mirror lanes per Mac, <=4 per session and <=64 per owner, a 32/128 MiB admission ceiling under the standby's, seeded first resets, drift sweep, mass-omission rule.
-Flags: nucleic.convergence.sessionMirrors (ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
+Flags: nucleic.convergence.sessionMirrors (ON only after the two-Mac mirror drill passes, in the build after Canary 1040; supersedes ON from the W1+W2 canary); resuscitation opt-out reused; root-lane destructive pause unchanged.
 Waves: W0 miss visibility 1 d, W1 core 7 d, W2 cost and safety 5.5 d, W3 app and surfaces 4 d, W4 adoption and Darwin acceptance 3.5 d.
 Open: 12 owner decisions with defaults. The tracker's former B9 ("Drills for B2–B8") row was renumbered B10 on 2026-11-01.
 ```

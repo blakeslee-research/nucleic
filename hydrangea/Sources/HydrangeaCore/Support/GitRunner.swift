@@ -143,7 +143,8 @@ public struct GitRunner: Sendable {
     /// the spawn gate.
     public static let spawnSlotTimeoutCeiling: TimeInterval = 120
 
-    static let spawnGate = GitSpawnGate(limit: maxConcurrentSpawns)
+    static let spawnGate = GitSpawnGate(
+        limit: maxConcurrentSpawns, hostCap: { HydrangeaHostGitCap.shared })
 
     /// Whether a call with this `timeout` is bounded by ``spawnGate``.
     static func takesSpawnSlot(timeout: TimeInterval) -> Bool {
@@ -1562,10 +1563,57 @@ final class GitSpawnGate: @unchecked Sendable {
     private var waiters: [Waiter] = []
     private var nextID: UInt64 = 0
 
-    init(limit: Int) {
+    /// The host-wide cap consulted after the in-process slot is taken (node tenancy T0); nil
+    /// keeps the in-process gate alone. Read per acquisition, so a host can install it late.
+    private let hostCap: @Sendable () -> HydrangeaHostGitCap?
+    /// Host slots taken by current holders, with the cap each came from. Any holder's release
+    /// gives one back: host slots are interchangeable, and a holder that fell back to the
+    /// in-process gate holds none, so the count can only run short of the holders, never over.
+    private var hostSlots: [(cap: HydrangeaHostGitCap, slot: HydrangeaHostGitCap.Slot)] = []
+
+    init(limit: Int, hostCap: @escaping @Sendable () -> HydrangeaHostGitCap? = { nil }) {
         precondition(limit > 0, "a spawn gate needs at least one slot")
         self.limit = limit
         self.available = limit
+        self.hostCap = hostCap
+    }
+
+    /// Host slots held through this gate right now (for tests and diagnostics).
+    var hostSlotsHeld: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return hostSlots.count
+    }
+
+    /// The in-process slot first (FIFO), then a host slot when a cap is installed. A host wait
+    /// that is cancelled gives the in-process slot back; one that times out or finds the cap
+    /// unusable proceeds on the in-process slot alone.
+    func acquire() async throws {
+        try await acquireLocal()
+        guard let cap = hostCap() else { return }
+        do {
+            if let slot = try await cap.acquire() { recordHostSlot(cap, slot) }
+        } catch {
+            releaseLocal()
+            throw error
+        }
+    }
+
+    func release() {
+        if let held = takeHostSlot() { held.cap.release(held.slot) }
+        releaseLocal()
+    }
+
+    private func recordHostSlot(_ cap: HydrangeaHostGitCap, _ slot: HydrangeaHostGitCap.Slot) {
+        lock.lock()
+        hostSlots.append((cap, slot))
+        lock.unlock()
+    }
+
+    private func takeHostSlot() -> (cap: HydrangeaHostGitCap, slot: HydrangeaHostGitCap.Slot)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return hostSlots.popLast()
     }
 
     /// Holders right now (for tests and diagnostics).
@@ -1591,7 +1639,7 @@ final class GitSpawnGate: @unchecked Sendable {
         return (true, nextID)
     }
 
-    func acquire() async throws {
+    private func acquireLocal() async throws {
         let (took, id) = takeFastPath()
         if took { return }
         try await withTaskCancellationHandler {
@@ -1622,7 +1670,7 @@ final class GitSpawnGate: @unchecked Sendable {
         }
     }
 
-    func release() {
+    private func releaseLocal() {
         lock.lock()
         if waiters.isEmpty {
             available = min(available + 1, limit)

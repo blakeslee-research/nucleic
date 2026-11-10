@@ -1625,4 +1625,92 @@ struct HydrangeaShardStoreUsageWalkTests {
         tasks.end(apply)
         #expect(!tasks.isUsageWalkPauseBusy)
     }
+
+    // MARK: - Bulk directory listing (canary 1039)
+
+    /// The synthetic store plus nested directories, an empty directory and a 3,000-entry one, for
+    /// the readdir/fstatat listing to be held against the per-entry reference.
+    private func populateBulkFixture(_ projectDir: URL) throws {
+        try populateSyntheticStore(projectDir)
+        try FileManager.default.createDirectory(
+            at: projectDir.appendingPathComponent("objects/empty", isDirectory: true),
+            withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: projectDir.appendingPathComponent("manifests/zz/empty-nested/deeper", isDirectory: true),
+            withIntermediateDirectories: true)
+        for index in 0..<3_000 {
+            try write(1 + index % 11, to: "objects/big/s\(index)", in: projectDir)
+        }
+        for index in 0..<20 { try write(index + 2, to: "objects/big/.t\(index)", in: projectDir) }
+    }
+
+    @Test func theBulkListingMeasuresLikeAPerEntryWalkOverNestedEmptyAndLargeDirectories() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try populateBulkFixture(projectDir)
+        let expected = try referenceAccount(projectDir)
+        #expect(expected.shardCount > 3_000 && expected.quarantinedCount > 0)
+
+        // Launch measure: one synchronous job.
+        let store = makeStore(root: root)
+        let usage = await store.usage(project: project)
+        #expect(usage.shardCount == expected.shardCount)
+        #expect(usage.manifestCount == expected.manifestCount)
+        #expect(usage.quarantinedCount == expected.quarantinedCount)
+        #expect(usage.bytes == expected.blobBytes)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.totalBytes)
+
+        // Deferred walk, the large directory in chunks: the same figures, one handle at a time.
+        let restored = await restoringStore(root: root)
+        _ = await restored.usage(project: project)
+        await restored.setUsageWalkChunkEntries(500)
+        #expect(await restored.verifyRestoredUsage() == [project])
+        #expect(try await restored.strictTotalUsage().bytesTotal == expected.totalBytes)
+        #expect(await restored.usageWalkOpenHandlePeak == 1)
+        let line = try #require(await restored.usageWalkCompletedLines[project])
+        #expect(lineValue(line, "files") == (try referenceTotals(projectDir)).files, "\(line)")
+    }
+
+    @Test func aSymlinkStillFailsTheBulkListing() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try write(10, to: "objects/aa/shard", in: projectDir)
+        try FileManager.default.createSymbolicLink(
+            at: projectDir.appendingPathComponent("objects/aa/dirlink"),
+            withDestinationURL: projectDir.appendingPathComponent("objects"))
+        let store = makeStore(root: root)
+        await #expect(throws: HydrangeaStoreError.self) { try await store.strictTotalUsage() }
+    }
+
+    /// A directory the walk queued and the store (or anything) removed before the walk got there is
+    /// an empty directory, not a failed walk — the figures are those of what remains.
+    @Test func aDirectoryThatDisappearsMidWalkIsAnEmptyOneAsBefore() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try populateBulkFixture(projectDir)
+        try write(9, to: "scratch/gone/file", in: projectDir)
+        _ = await makeStore(root: root).usage(project: project)
+        let store = await restoringStore(root: root)
+        _ = await store.usage(project: project)
+        let removed = Counter()
+        // The project directory is listed first, queueing `scratch`; it is gone before it is listed.
+        await store.setUsageWalkStepHook { _, _ in
+            guard removed.count == 0 else { return }
+            removed.bump()
+            try? FileManager.default.removeItem(at: projectDir.appendingPathComponent("scratch"))
+        }
+
+        #expect(await store.verifyRestoredUsage() == [project])
+        #expect(removed.count == 1)
+        // `referenceTotals`, not `referenceAccount`: the stores above persisted
+        // `usage-account.json` in the project directory, which the walk leaves out and
+        // `referenceAccount` (a fixture walk meant for a store that has not run yet) would count.
+        let expected = try referenceTotals(projectDir)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(lineValue(line, "files") == expected.files, "\(line)")
+    }
 }

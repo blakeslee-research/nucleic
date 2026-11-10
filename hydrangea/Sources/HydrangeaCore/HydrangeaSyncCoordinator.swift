@@ -875,7 +875,10 @@ public actor HydrangeaSyncCoordinator {
     /// How long a chain sync waits at the boundary for a wanted GC pass before it goes ahead
     /// regardless. A pass over the largest project (278,967 manifests on the 1034 host) warms for
     /// about 30 s, and the producer may be mid-pass over another project first; five minutes covers
-    /// both several times over, and a sync is never held longer than this by GC.
+    /// both several times over, and a sync is never held longer than this by GC — except while
+    /// the pass waits at its tail's door (1040), which the window does not cut short: that wait
+    /// is bounded on its own (`HydrangeaShardStore.defaultGCTailLeaseWait`, 90 s), and the gap
+    /// it waits for is the one this window holds open.
     static let defaultGCWindowMaxWait: Duration = .seconds(5 * 60)
     /// After a window that ended without a pass getting through (a lease some other caller took
     /// in the gap, or a timeout), how long before the same project may stall a sync again. 15 min
@@ -911,8 +914,17 @@ public actor HydrangeaSyncCoordinator {
             return true
         }
         if let until = gcWindowCooldownUntil[project] {
-            if ContinuousClock.now < until { return false }
+            // A pass already waiting at its tail's door (1040) is not a fresh stall: its wait is
+            // bounded on its own, and this boundary is the gap it is waiting for.
+            if ContinuousClock.now < until, await !self.store.gcTailWaiting(project: project) {
+                return false
+            }
             gcWindowCooldownUntil[project] = nil
+        }
+        // The cooldown check may have suspended: another chain may have opened the window.
+        if let open = gcWindows[project] {
+            _ = await awaitGCWindow(open)
+            return true
         }
         let store = self.store
         let maxWait = gcWindowMaxWait

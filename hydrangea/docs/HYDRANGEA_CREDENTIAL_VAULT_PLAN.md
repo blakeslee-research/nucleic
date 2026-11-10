@@ -48,6 +48,22 @@ approval are listed in §8.
 >    session, DevTools and scripting disabled). Sessions that hold standing-grant fills boot from it; today's base is unchanged
 >    (§3.6, wave V5b).
 
+> **Owner decisions (2026-11-10, third round).**
+>
+> h. **All ten §8 wire and SDK changes are approved.** Items 7 (the executor contract) and 9 (the guest agent protocol versions)
+>    are built only after the V0 spike has measured the executor paths; if V0 changes their shape they come back to the owner.
+> i. **All 14 open §10 defaults are accepted as written** (1 to 13 and 15; 14 was already decided by decision g).
+> j. **Companion items E1 to E4 (§4): GO, after V3, all four, E1 first,** each riding with the related work the plan names.
+> k. **In-guest typing is allowed (clarifies decision f).** Decision f bans host-side synthetic keystrokes only. When a field
+>    cannot be set through accessibility, the guest agent may type into the attested process with `CGEventPostToPid`, after
+>    focusing the field, under the workspace input lock, re-checking focus afterwards (§3.7).
+> l. **The V0 spike runs once from the Orchestra session.** The owner lifted the no-VM rule one time, so the supervisor runs V0
+>    with the VM tools and accepts the crash risk. It runs after the 1040 wave, once 1040 is deployed and its soak fixes are
+>    committed, so nothing is in flight (§6).
+> m. **Refresh-token rotation (platform open question 8) is decided,** and E2 rides with it: the owner's own member `hydrangead`
+>    hosts and runner boxes may take the refresh lease and send rotations back sealed, so unattended meshes keep working; guests
+>    stay access-only, with the granting Mac re-sealing before expiry (`HYDRANGEA_NODE_TENANCY_PLAN.md` §11 decision 4).
+
 ---
 
 ## 1. Goal and non-goals
@@ -465,6 +481,11 @@ also put the secret into the host app's input path. A fill is set only by the gu
 (including its in-guest `CGEventPostToPid` path, aimed at the attested process). The host's role is the input lock: while a fill
 runs, the VM engine blocks every other computer-use action for that VM, so the agent cannot move focus mid-fill.
 
+**Clarification of decision f (owner, 2026-11-10).** Decision f bans host-side synthetic keystrokes only. In-guest typing is
+allowed: when a field cannot be set through accessibility (`AXUIElementSetAttributeValue` fails or a web form ignores it), the
+guest agent may type into the attested process with `CGEventPostToPid`, after focusing the field, under the workspace input lock,
+re-checking focus afterwards. If it still cannot attest and set the field, the outcome stays operator handoff.
+
 **Linux AT-SPI agent** (`guest/nucleic-a11y-agent`, class `nucleic.linux-guest-atspi`). The same three ops. Role `password text`;
 origin from the document's `DocURL` (Firefox and Chromium); app identity from the a11y bus connection's unix process ID, then
 `/proc/<pid>/exe` matched against root-owned browser paths; foreground from `StateActive` on the frame and `Showing` plus `Visible`
@@ -502,7 +523,7 @@ anything, and the natural executor for an agent product without VMs.
   registry). Off: no tools served, no fills, entries stay stored and replicating. The tools are also absent from a session whose
   host has no admitted executor.
 
-## 4. Companion item (recommended, pending owner): no plaintext credentials in the container
+## 4. Companion item (approved 2026-11-10, after V3): no plaintext credentials in the container
 
 The vault keeps website logins out of the agent, but today's provider and git credentials are still plaintext next to it (§2): the
 Claude OAuth token in env, the Codex and Grok `auth.json` including refresh tokens, the GitHub token in a file and `GH_TOKEN`, SSH
@@ -518,6 +539,11 @@ the vault is not the weakest link in the box, so its guarantees hold for vault s
 | E4 Egress | a per-session egress policy on the container's NAT: default allow with DNS and connection tracing (C3), and an allowlist mode that bound sessions and Tier B VMs can require | 6 |
 
 About 17 eng-days, independent of the vault waves except that E4's allowlist mode strengthens Tier B.
+
+**Status (owner, 2026-11-10): GO,** after V3, all four items, E1 first, each riding with the related work §6 names (E2 with platform
+open question 8, E3 with the S5 follow-up, E4 with C3's A5 DNS wiring). Open question 8 is decided: the owner's own member
+`hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed, so E2's host proxy and
+`CredentialRefreshLease` serve those hosts too, while guests stay access-only with the granting Mac re-sealing before expiry.
 
 ## 5. Acceptance drills
 
@@ -556,7 +582,7 @@ each wave rides with, as in the platform plan's Track V Placement paragraph.
 
 | Wave | Size | Days | Scope | Rides with (2026-11-09) |
 |---|---|---|---|---|
-| V0 Spike (Darwin and Linux VMs) | S | 2 | Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths | Now, beside the B9 W4 two-Mac drill and the 1036 soak |
+| V0 Spike (Darwin and Linux VMs) | S | 2 | Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths, and whether §8 items 7 and 9 keep their shape | Scheduled after the 1040 wave (owner, 2026-11-10): run by the supervisor from the Orchestra session with the VM tools, under a one-time exception to the no-VM rule, once 1040 is deployed and its soak fixes are committed so nothing is in flight; the crash risk is accepted |
 | V1 Store and model (portable) | M | 5 | `EnumerableSecretStore` on Keychain, file and both wrappers, plus the Managed Git presence cache retired (1.5). Canonical `VaultEntry`, bindings with a bundled PSL snapshot and exact-host or registrable-domain matching (1.5). Grant, limits and lease evaluator (1). `fixtures/vault-entry/v1` and tests (1) | Track S S5's presence-only Keychain follow-up, which it closes |
 | V2 Replication (portable) | M | 6 | `vault-entry/<uuid>` kinds, prefix admission in the SDK and `hydrangead`, `canHoldVaultEntries`, plaintext version and clock checks, widening classifier and held store, `autoAccept` honoured only for member-Mac authors (a `hydrangead`-authored widening held until confirmed on a Mac, confirm re-signs), withdrawn stubs, tombstones, conflict rule with `history` (3.5). Grant lease renewed by member heartbeats (never the broker's own), hard expiry, per-entry kill switch (1). Audit hash chain and the `vault.audit` cast channel with per-recipient filtering for guests (1.5) | After V1 and Track T's T2, with S1's sealed `mcp-secret-bundle` kind |
 | V3 Broker and tools (portable) | M | 6 | `HydrangeaVault` module: `credentials_list`, `credentials_fill`, `credentials_request_operator` on the tool endpoint, session-scoped handles, the decision pipeline with reason codes, nonces, token buckets, breaker (2.5). Executor registry and `vault.executors` channel (automatic class admission on member Macs only), signed attestations and receipts, the `org.hydrangea.vault.fill` live view admitting control scope or `credentials.receive` (2). Private-result marker, log redaction, TOTP, `fixtures/vault-fill/v1`, a fake executor and the conformance suite (1.5) | A3 (approvals and session control in the SDK), after V2 |
@@ -568,7 +594,7 @@ each wave rides with, as in the platform plan's Track V Placement paragraph.
 | V8 Acceptance | M | 6 | Drills D1 to D7, Darwin `make test`, a cross-device run (3). A minimal relay of computer-use actions over the workspace-lease view for D1's cross-host leg, unless C5 carries computer-use frames first (3) | D2's acceptance and C5's VM lease acceptance (M4, M5) |
 | **Core total** | | **49** | | |
 | V9 Host-side browser executor (optional, Tier A) | M | 6 | Playwright outside the container, the constrained action API, DOM attestation, conformance | After V8 |
-| E1-E4 Companion (recommended, pending owner) | L | 17 | §4 | E2 with platform open question 8, E3 with the S5 follow-up, E4 with C3's A5 DNS wiring; E1 after V8 |
+| E1-E4 Companion (approved 2026-11-10: GO after V3, E1 first) | L | 17 | §4 | E2 with platform open question 8, E3 with the S5 follow-up, E4 with C3's A5 DNS wiring; E1 after V8 |
 
 Size labels are the nearest tracker bucket (S=2, M=5, L=10, B9 §4); days allow for the review rounds recent waves took.
 
@@ -579,7 +605,7 @@ Darwin). V5, V5b, V7 and the drills need the macOS VM and Darwin `make test`.
 machinery is reused for held arrivals. Cross-host computer use is needed by D1 only, and V8 builds the minimal relay itself (counted)
 unless C5 has it first. V5b needs V0's profile results; D1 needs V5b. E4's allowlist mode strengthens Tier B but does not block it.
 
-**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes; after V5b, build the Tier B base and install the
+**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes (done 2026-11-10: all ten approved, all open defaults accepted); after V5b, build the Tier B base and install the
 canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) with a test site and a throwaway account.
 
 ## 7. Tests
@@ -610,6 +636,9 @@ canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) w
   `vault-audit/v1` and the `hydrangead-control` additions; purity and convergence checkers stay green.
 
 ## 8. Wire and SDK changes needing owner approval
+
+**Approval status (owner, 2026-11-10): all ten items APPROVED.** Items 7 (executor contract) and 9 (guest agent protocol versions)
+are built only after the V0 spike has measured the executor paths, and come back to the owner if V0 changes their shape.
 
 1. **New `CredentialKind` family** `vault-entry/<uuid>`, and prefix-based admission in `managedCredentialKinds` and in
    `hydrangead`'s accept list (today both are fixed lists).
@@ -666,34 +695,36 @@ message kind.
 
 ## 10. Open decisions for the owner (each with a default)
 
-1. **Minimum tier for standing grants.** Default: B. Alternative: allow C with a per-entry warning.
+All open defaults (1 to 13 and 15) ACCEPTED by the owner on 2026-11-10 (decision i); 14 was decided 2026-11-08. Each item below is marked.
+
+1. **Minimum tier for standing grants.** Default: B. Alternative: allow C with a per-entry warning. Decided 2026-11-10 (default).
 2. **Grant lease.** Default: 7 days, renewed by the heartbeat of any member device other than the broker (a Mac or a member
    `hydrangead`), so unattended bots on a headless-only mesh keep running with no Mac online; plus an optional hard expiry per entry
    (default none) and a per-entry kill switch. Trade-off: machine renewal keeps bots alive without a human, at the cost that a
    partitioned broker still in touch with any member keeps filling until a revocation reaches that member (R12); the hard expiry is
    the user's bound when that matters. Alternatives: renewal by Macs only (bots stop within 7 days of the last Mac going offline),
-   24 hours, or none.
+   24 hours, or none. Decided 2026-11-10 (default).
 3. **Audit reach.** Default: replicated to Macs and `hydrangead` hosts, 90 days; phones notified of refusals and breaker trips only.
-   Alternative: phones also notified of every standing fill.
-4. **Username visibility.** Default: a masked hint. Alternative: hidden entirely, or shown per entry.
-5. **Submit by default.** Default: a password fill submits. Alternative: the agent presses the button itself.
+   Alternative: phones also notified of every standing fill. Decided 2026-11-10 (default).
+4. **Username visibility.** Default: a masked hint. Alternative: hidden entirely, or shown per entry. Decided 2026-11-10 (default).
+5. **Submit by default.** Default: a password fill submits. Alternative: the agent presses the button itself. Decided 2026-11-10 (default).
 6. **`autoAccept` default for headless devices.** Default: off, ticked per entry and per device. Alternative: on when the delivery
-   is to a `hydrangead` host. Either way, `autoAccept` applies only to widenings authored on a member Mac (§3.3).
-7. **Binding default.** Default: exact host; registrable domain is opt-in per binding.
+   is to a `hydrangead` host. Either way, `autoAccept` applies only to widenings authored on a member Mac (§3.3). Decided 2026-11-10 (default).
+7. **Binding default.** Default: exact host; registrable domain is opt-in per binding. Decided 2026-11-10 (default).
 8. **Companion item.** Default: approve E1 to E4 after V3, E1 first (smallest, removes the most widely held token). Alternative:
-   defer.
+   defer. Decided 2026-11-10 (default; owner: GO after V3, all four, E1 first, decision j).
 9. **External password-manager import.** Default: a one-time, file-based import on the Mac (1Password `.1pux`, Bitwarden JSON, CSV)
    of entries the user selects, each landing as `perUse` with exact-host bindings; no live bridge in v1. Alternative: a host-side
    bridge to the 1Password or Bitwarden CLI as a read-only source the broker opens per fill, so the vault never copies those
-   secrets.
-10. **Third-party executor admission.** Default: once per executor on an authoring device, by fingerprint. Alternative: per class.
-11. **Per-use approvals from the phone.** Default: allowed, biometric (risk `.network`). Alternative: Macs only.
+   secrets. Decided 2026-11-10 (default).
+10. **Third-party executor admission.** Default: once per executor on an authoring device, by fingerprint. Alternative: per class. Decided 2026-11-10 (default).
+11. **Per-use approvals from the phone.** Default: allowed, biometric (risk `.network`). Alternative: Macs only. Decided 2026-11-10 (default).
 12. **A rotation verb** (the executor generates a new password, fills old and new fields, and the vault stores it). Default:
-    deferred.
-13. **Passkeys.** Default: out of scope; a later item would make the broker a WebAuthn authenticator for executor-owned browsers.
+    deferred. Decided 2026-11-10 (default).
+13. **Passkeys.** Default: out of scope; a later item would make the broker a WebAuthn authenticator for executor-owned browsers. Decided 2026-11-10 (default).
 14. **Tier B "no exec" rule.** Decided 2026-11-08 (decision g): a session holding standing-grant fills boots the hardened Tier B
     base and is computer-use only; `mac_vm_exec` and `linux_vm_exec` are not bound. Kept here so the numbering holds.
-15. **Naming.** Default: "Passwords" in the Mac UI, `vault` in code and CLI, proposed tracker label Track V.
+15. **Naming.** Default: "Passwords" in the Mac UI, `vault` in code and CLI, proposed tracker label Track V. Decided 2026-11-10 (default).
 
 ## 11. Tracker summary (Track V)
 
@@ -705,5 +736,5 @@ Entries: one CredentialKind per entry (vault-entry/<uuid>) on SecretStore, seale
 Broker: agents hold session handles; credentials_list / credentials_fill / credentials_request_operator (SDK tool endpoint, and on the Nucleic side through MCPApprovalServer / NucleicToolEndpoint); no read verb; executor attests app, origin and secure field over org.hydrangea.vault.fill (admits control scope or credentials.receive), re-verifies before set, watches after; tiers A/B/C, standing needs B.
 Wire: new kinds family, canHoldVaultEntries + canHostVaultExecutors bits, two cast channels, one SDK live view, EnumerableSecretStore (closes S5 presence gap); protocol-abi byte-identical.
 Waves: V0 spike 2, V1 store 5, V2 replication 6, V3 broker 6, V4 hydrangead 3, V5 macOS executor 6, V5b Tier B base image 4, V6 Linux executor 3, V7 Mac UI and Nucleic-side tools 8, V8 acceptance with the cross-host computer-use relay 6; optional V9 browser executor 6; companion E1-E4 (no plaintext creds in containers, egress policy) 17.
-Open: 14 owner decisions with defaults (Q14 decided by g), including external password-manager import.
+Decided 2026-11-10: all 14 owner decisions with defaults (Q14 decided by g), including external password-manager import; the §8 SDK list is approved and the companion item is a GO.
 ```

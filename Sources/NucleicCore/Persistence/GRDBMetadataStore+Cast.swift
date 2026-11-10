@@ -113,60 +113,90 @@ extension GRDBMetadataStore: CastPersisting {
     public func castStateSnapshotTimed(
         channel: String
     ) async throws -> (casts: [WireCast], readMilliseconds: Int) {
-        try await writer.read { db in
-            let clock = ContinuousClock()
-            let began = clock.now
-            let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
-                .map(Self.cast(from:))
-            let parts = began.duration(to: clock.now).components
-            let milliseconds = Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
-            // The launch presence seed rides this read: a SQL that itself exceeds 1 s says the
-            // store, not the node actor or the cooperative pool, is what held the seed.
-            if channel == MeshCastChannel.runnerPresence, milliseconds > 1_000 {
-                Logger(subsystem: "com.nucleic", category: "mesh-lifecycle").notice(
-                    "presence seed read slow: sql=\(milliseconds, privacy: .public) ms rows=\(casts.count, privacy: .public)")
-            }
-            return (casts, milliseconds)
+        let read = try await writer.read(label: "castStateSnapshotTimed:\(channel)") { db in
+            try Self.timedChannelRead(db, channel: channel, monitor: nil, ticket: nil)
         }
+        return (read.casts, read.readMilliseconds)
     }
 
-    /// `castStateSnapshotTimed` through GRDB's own asynchronous read (`asyncRead`: a reader-pool
-    /// dispatch queue, no Swift concurrency anywhere in it). The read body runs on the reader's
-    /// queue and `deliver` is called from that same queue, so a saturated cooperative pool delays
-    /// neither the read nor the stamps: `enteredAt` is taken the moment the body starts (after the
-    /// reader was acquired), `readMilliseconds` covers the SQL and decode only, `deliveredAt` is
-    /// taken right before `deliver`. The 1037 launch's seed read 0 ms of SQL and still took 17.5 s;
-    /// the caller can now tell the spawn, the reader acquisition and the pool apart.
+    /// One channel read, timed from its first line: the query and row decode only.
+    private struct TimedChannelRead: Sendable {
+        var casts: [WireCast]
+        var enteredAt: ContinuousClock.Instant
+        var readMilliseconds: Int
+    }
+
+    /// The read body shared by the pool and dedicated-reader paths. With a `monitor`/`ticket` it
+    /// reports the read as started (ending the slow-acquire wait) and finished.
+    private static func timedChannelRead(
+        _ db: Database, channel: String, monitor: StoreReadMonitor?,
+        ticket: StoreReadMonitor.Ticket?, holdsPoolReader: Bool = true
+    ) throws -> TimedChannelRead {
+        let clock = ContinuousClock()
+        let entered = clock.now
+        if let monitor, let ticket { monitor.entered(ticket, holdsPoolReader: holdsPoolReader) }
+        defer { if let monitor, let ticket { monitor.finished(ticket) } }
+        let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
+            .map(Self.cast(from:))
+        let milliseconds = StoreReadMonitor.milliseconds(entered.duration(to: clock.now))
+        // The launch presence seed rides this read: a SQL that itself exceeds 1 s says the
+        // store, not the node actor or the cooperative pool, is what held the seed.
+        if channel == MeshCastChannel.runnerPresence, milliseconds > 1_000 {
+            Logger(subsystem: "com.nucleic", category: "mesh-lifecycle").notice(
+                "presence seed read slow: sql=\(milliseconds, privacy: .public) ms rows=\(casts.count, privacy: .public)")
+        }
+        return TimedChannelRead(casts: casts, enteredAt: entered, readMilliseconds: milliseconds)
+    }
+
+    /// `castStateSnapshotTimed` for the launch presence seed, on the store's DEDICATED read-only
+    /// connection (`LaunchReader`: a second `DatabaseQueue` on the same WAL file, GCD only), with
+    /// the pool's `asyncRead` as the fallback when that connection is unavailable (an in-memory
+    /// store, or the file could not be opened). Nothing here awaits: the read begins at once
+    /// whatever the cooperative pool is doing, and it needs no pool reader — the 1037 and 1039
+    /// launches' seed read 0 ms of SQL and still started 17.4 s late, behind the pool's readers.
+    /// `deliver` runs once, from the reader's own queue and (on the dedicated connection) after
+    /// the read transaction ended, with the read's stamps: `enteredAt` is taken the moment the
+    /// body starts, `readMilliseconds` covers the SQL and decode only, `deliveredAt` is taken
+    /// right before `deliver`.
     public func castStateSnapshotOnReaderQueue(
         channel: String,
         deliver: @escaping @Sendable (Result<CastStateSnapshotRead, Error>) -> Void
     ) {
-        writer.asyncRead { dbResult in
-            let clock = ContinuousClock()
-            let entered = clock.now
-            let db: Database
-            do {
-                db = try dbResult.get()
-            } catch {
-                deliver(.failure(error))
-                return
-            }
-            do {
-                let casts = try Row.fetchAll(db, sql: Self.channelSnapshotSQL, arguments: [channel])
-                    .map(Self.cast(from:))
-                let parts = entered.duration(to: clock.now).components
-                let milliseconds = Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
-                if channel == MeshCastChannel.runnerPresence, milliseconds > 1_000 {
-                    Logger(subsystem: "com.nucleic", category: "mesh-lifecycle").notice(
-                        "presence seed read slow: sql=\(milliseconds, privacy: .public) ms rows=\(casts.count, privacy: .public)")
-                }
-                deliver(.success(CastStateSnapshotRead(
-                    casts: casts, readMilliseconds: milliseconds,
-                    enteredAt: entered, deliveredAt: clock.now)))
-            } catch {
-                deliver(.failure(error))
-            }
+        let monitor = readMonitor
+        let ticket = monitor.begin(label: "castStateSnapshotOnReaderQueue:\(channel)")
+        let base = writer.base
+        @Sendable func deliverRead(_ read: TimedChannelRead) {
+            deliver(.success(CastStateSnapshotRead(
+                casts: read.casts, readMilliseconds: read.readMilliseconds,
+                enteredAt: read.enteredAt, deliveredAt: ContinuousClock.now)))
         }
+        launchReader.read({ db in
+            try Self.timedChannelRead(
+                db, channel: channel, monitor: monitor, ticket: ticket, holdsPoolReader: false)
+        }, completion: { result in
+            switch result {
+            case let .success(read):
+                deliverRead(read)
+            case let .failure(error) where error is LaunchReader.Unavailable:
+                base.asyncRead { dbResult in
+                    switch dbResult {
+                    case let .failure(error):
+                        monitor.abandoned(ticket)
+                        deliver(.failure(error))
+                    case let .success(db):
+                        do {
+                            deliverRead(try Self.timedChannelRead(
+                                db, channel: channel, monitor: monitor, ticket: ticket))
+                        } catch {
+                            deliver(.failure(error))
+                        }
+                    }
+                }
+            case let .failure(error):
+                monitor.abandoned(ticket)
+                deliver(.failure(error))
+            }
+        })
     }
 
     public func removeCasts(origin: String) async throws {

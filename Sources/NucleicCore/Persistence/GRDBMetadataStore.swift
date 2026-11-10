@@ -3,19 +3,347 @@ import GRDB
 import HydrangeaCore
 import HydrangeaTransfer
 import HydrangeaNode
+import os
+
+// MARK: - Read bookkeeping, the instrumented writer and the dedicated launch reader
+
+/// Who holds the store's pool readers, and the one notice for a read that waited too long for one.
+///
+/// The 1037/1039 host launches showed the runner-presence seed's read starting ~17.4 s after it was
+/// requested (`acquire=17375 ms`, SQL 0 ms): something kept GRDB's reader pool from handing out a
+/// reader. Each labelled read registers here when its closure starts holding a reader and
+/// unregisters when it stops. A read that is still waiting `thresholdMilliseconds` after it was
+/// asked for has the holders captured by a one-shot timer (GCD, so a saturated cooperative pool
+/// cannot delay it), and when it finally starts it logs, once:
+/// `db read waited <n> ms for a reader (label=<label>, inFlight=<up to 5 holders' labels>)`.
+final class StoreReadMonitor: @unchecked Sendable {
+    typealias Sink = @Sendable (String) -> Void
+
+    /// One read, from the moment it was asked for until it stops holding a reader.
+    final class Ticket: @unchecked Sendable {
+        fileprivate let id: UInt64
+        fileprivate let label: String
+        fileprivate let asked = ContinuousClock.now
+        // Everything below is guarded by the monitor's lock.
+        fileprivate var holdersAtThreshold: [String]?
+        fileprivate var timer: DispatchWorkItem?
+        fileprivate var waitOver = false
+        fileprivate var holdsPoolReader = false
+
+        fileprivate init(id: UInt64, label: String) {
+            self.id = id
+            self.label = label
+        }
+    }
+
+    /// The most holders a notice names.
+    static let maxNamedHolders = 5
+
+    private let lock = NSLock()
+    private var nextID: UInt64 = 0
+    private var holders: [(id: UInt64, label: String)] = []
+    private var thresholdMilliseconds: Int
+    private var sink: Sink
+
+    init(thresholdMilliseconds: Int = 1_000, sink: @escaping Sink = StoreReadMonitor.logNotice) {
+        self.thresholdMilliseconds = thresholdMilliseconds
+        self.sink = sink
+    }
+
+    /// Replaces the threshold and the notice sink (the tests capture the notice and use a short
+    /// threshold; the app keeps the 1 s / `Logger` defaults).
+    func configure(thresholdMilliseconds: Int? = nil, sink: Sink? = nil) {
+        locked {
+            if let thresholdMilliseconds { self.thresholdMilliseconds = thresholdMilliseconds }
+            if let sink { self.sink = sink }
+        }
+    }
+
+    /// Labels of the reads currently holding a pool reader, oldest first.
+    func inFlightLabels() -> [String] {
+        locked { holders.map(\.label) }
+    }
+
+    /// A read was asked for. Arms the one-shot timer that captures the holders if it is still
+    /// waiting at the threshold.
+    func begin(label: String) -> Ticket {
+        let threshold: Int = locked { thresholdMilliseconds }
+        let ticket: Ticket = locked {
+            nextID += 1
+            return Ticket(id: nextID, label: label)
+        }
+        let timer = DispatchWorkItem { [weak self] in self?.captureHolders(for: ticket) }
+        locked { ticket.timer = timer }
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + .milliseconds(threshold), execute: timer)
+        return ticket
+    }
+
+    /// The read's closure started: the wait is over. Logs the notice if it exceeded the threshold,
+    /// then (for a pool read) counts the read as holding a reader until `finished`.
+    func entered(_ ticket: Ticket, holdsPoolReader: Bool = true) {
+        let waited = Self.milliseconds(ticket.asked.duration(to: ContinuousClock.now))
+        var notice: (message: String, sink: Sink)?
+        locked {
+            ticket.timer?.cancel()
+            ticket.timer = nil
+            ticket.waitOver = true
+            if waited > thresholdMilliseconds {
+                notice = (
+                    Self.noticeText(
+                        waited: waited, label: ticket.label,
+                        inFlight: ticket.holdersAtThreshold ?? holders.map(\.label)),
+                    sink)
+            }
+            if holdsPoolReader {
+                ticket.holdsPoolReader = true
+                holders.append((ticket.id, ticket.label))
+            }
+        }
+        if let notice { notice.sink(notice.message) }
+    }
+
+    /// The read stopped holding its reader.
+    func finished(_ ticket: Ticket) {
+        locked {
+            guard ticket.holdsPoolReader else { return }
+            ticket.holdsPoolReader = false
+            holders.removeAll { $0.id == ticket.id }
+        }
+    }
+
+    /// The read will never start (no reader could be opened, or it failed first): drop its timer.
+    func abandoned(_ ticket: Ticket) {
+        locked {
+            ticket.timer?.cancel()
+            ticket.timer = nil
+            ticket.waitOver = true
+        }
+    }
+
+    /// The notice text; the format the soak greps for.
+    static func noticeText(waited: Int, label: String, inFlight: [String]) -> String {
+        var named = inFlight.prefix(maxNamedHolders).joined(separator: ", ")
+        if named.isEmpty { named = "none" }
+        if inFlight.count > maxNamedHolders { named += " (+\(inFlight.count - maxNamedHolders) more)" }
+        return "db read waited \(waited) ms for a reader (label=\(label), inFlight=\(named))"
+    }
+
+    @Sendable static func logNotice(_ message: String) {
+        Logger(subsystem: "com.nucleic", category: "db").notice("\(message, privacy: .public)")
+    }
+
+    static func milliseconds(_ duration: Duration) -> Int {
+        let parts = duration.components
+        return Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
+    }
+
+    private func captureHolders(for ticket: Ticket) {
+        locked {
+            guard !ticket.waitOver else { return }
+            ticket.holdersAtThreshold = holders.map(\.label)
+        }
+    }
+
+    private func locked<R>(_ body: () -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+}
+
+/// The store's connection, with every read labelled and timed (`StoreReadMonitor`). A drop-in for
+/// the `DatabaseWriter` the store's methods call (`read`, `write`, `path`): `label` defaults to the
+/// calling function's name (`#function`), so the ~50 existing call sites are labelled without an
+/// edit; anything else GRDB offers is reached through `base`.
+///
+/// `read` is GRDB's async read re-expressed over `asyncRead`. GRDB's own async `read` takes a pool
+/// reader on a dispatch queue, hops back onto the Swift cooperative pool to run the closure's
+/// `await`, and hands the reader back only when the caller resumes — also on the cooperative pool.
+/// While the pool is saturated (the launch durability pass) every reader in that state is held by a
+/// task waiting for a thread, the five-reader semaphore runs dry, and the next read cannot start
+/// until a thread frees up. `asyncRead` acquires, runs and releases the reader on GCD queues only;
+/// the result then crosses to the caller through a continuation, after the reader is already back.
+struct InstrumentedWriter: Sendable {
+    let base: any DatabaseWriter
+    let monitor: StoreReadMonitor
+
+    var path: String { base.path }
+
+    func read<T: Sendable>(
+        label: String = #function,
+        _ value: @Sendable (Database) throws -> T
+    ) async throws -> T {
+        let ticket = monitor.begin(label: label)
+        let cancelled = ReadCancelFlag()
+        let monitor = monitor
+        let base = base
+        return try await withoutActuallyEscaping(value) { run in
+            // GRDB's callback closure outlives the continuation's resume by a moment, so it must
+            // not own `run` (`withoutActuallyEscaping` traps if the escaped closure is still
+            // referenced when this block ends): the slot owns it and is emptied before resuming.
+            let slot = ReadBodySlot<T>(run)
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
+                    base.asyncRead { dbResult in
+                        switch dbResult {
+                        case .failure(let error):
+                            slot.discard()
+                            monitor.abandoned(ticket)
+                            continuation.resume(throwing: error)
+                        case .success(let db):
+                            monitor.entered(ticket)
+                            let outcome: Result<T, Error>
+                            if cancelled.isCancelled {
+                                slot.discard()
+                                outcome = .failure(CancellationError())
+                            } else {
+                                outcome = slot.runAndDiscard(db)
+                            }
+                            monitor.finished(ticket)
+                            continuation.resume(with: outcome)
+                        }
+                    }
+                }
+            } onCancel: {
+                cancelled.cancel()
+            }
+        }
+    }
+
+    func write<T: Sendable>(_ updates: @Sendable (Database) throws -> T) async throws -> T {
+        try await base.write(updates)
+    }
+}
+
+/// Owns a read's closure from the caller's `await` until the read body has run (or been skipped).
+/// Touched only from the reader's callback, once.
+private final class ReadBodySlot<T: Sendable>: @unchecked Sendable {
+    private var body: (@Sendable (Database) throws -> T)?
+
+    init(_ body: @escaping @Sendable (Database) throws -> T) { self.body = body }
+
+    func discard() { body = nil }
+
+    func runAndDiscard(_ db: Database) -> Result<T, Error> {
+        guard let body else { return .failure(CancellationError()) }
+        self.body = nil
+        return Result { try body(db) }
+    }
+}
+
+/// A task cancelled while its read is still queued for a reader skips the read (GRDB's own async
+/// read throws `CancellationError` before running the closure).
+private final class ReadCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
+    }
+
+    func cancel() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+}
+
+/// The launch-critical small reads' own connection: a second, read-only `DatabaseQueue` on the same
+/// WAL file, opened on first use and closed with the store. It shares nothing with the
+/// `DatabasePool` — no reader semaphore, no reader dispatch queues, no cooperative-pool hop — so
+/// five pool readers parked in long reads, or a starved cooperative pool, cannot delay it, and
+/// (WAL) neither can a write transaction: readers read the last committed snapshot and never take
+/// the writer's lock. Reads run one at a time on a private serial queue and complete outside the
+/// read transaction.
+final class LaunchReader: @unchecked Sendable {
+    struct Unavailable: Error {}
+
+    private let path: String?
+    private let queue = DispatchQueue(label: "com.nucleic.metadata.launch-reader", qos: .userInitiated)
+    private let lock = NSLock()
+    private var connection: DatabaseQueue?
+    private var isClosed = false
+
+    /// `path == nil` (an in-memory store) has no file to open a second connection on; every read
+    /// then reports `Unavailable`.
+    init(path: String?) {
+        self.path = path
+    }
+
+    /// Runs `work` in a read transaction on the dedicated connection and calls `completion` with
+    /// its result from the reader's own queue. Completes with `Unavailable` — without having run
+    /// `work` — when there is no file or the connection cannot be opened, so the caller falls back
+    /// to the pool.
+    func read<T: Sendable>(
+        _ work: @escaping @Sendable (Database) throws -> T,
+        completion: @escaping @Sendable (Result<T, Error>) -> Void
+    ) {
+        guard path != nil else {
+            completion(.failure(Unavailable()))
+            return
+        }
+        queue.async {
+            guard let connection = self.openIfNeeded() else {
+                completion(.failure(Unavailable()))
+                return
+            }
+            completion(Result { try connection.read(work) })
+        }
+    }
+
+    /// Closes the connection (after any read already running on it); later reads are
+    /// `Unavailable`.
+    func close() {
+        let connection: DatabaseQueue? = {
+            lock.lock()
+            defer { lock.unlock() }
+            isClosed = true
+            defer { self.connection = nil }
+            return self.connection
+        }()
+        try? connection?.close()
+    }
+
+    private func openIfNeeded() -> DatabaseQueue? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, let path else { return nil }
+        if let connection { return connection }
+        var config = Configuration()
+        config.readonly = true
+        config.label = "com.nucleic.metadata.launch-reader"
+        config.qos = .userInitiated
+        // A WAL reader is only ever busy while the file is being recovered or its last connection
+        // closes; wait that out briefly rather than failing the seed.
+        config.busyMode = .timeout(2)
+        guard let opened = try? DatabaseQueue(path: path, configuration: config) else { return nil }
+        connection = opened
+        return opened
+    }
+}
 
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
 /// `Database` type used inside the read/write closures.
 public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPersistence {
     /// Internal (not private) so same-module extensions in sibling files — e.g. the cast table
-    /// (`GRDBMetadataStore+Cast.swift`) — share the one connection/migration lifecycle.
-    let writer: any DatabaseWriter
+    /// (`GRDBMetadataStore+Cast.swift`) — share the one connection/migration lifecycle. Every
+    /// `read` through it is labelled and timed (`StoreReadMonitor`); the raw GRDB connection is
+    /// `writer.base`.
+    let writer: InstrumentedWriter
+    /// Who holds the pool's readers, and the slow-acquire notice (`db read waited …`).
+    let readMonitor: StoreReadMonitor
+    /// The dedicated read-only connection for launch-critical small reads (the presence seed).
+    let launchReader: LaunchReader
 
     /// Opens (and migrates) the store. `path == nil` → an in-memory queue (tests);
     /// a path → a WAL-mode `DatabasePool` under `Application Support/Nucleic`.
     /// Read-only disk opens skip migrations, including the newer-schema migration check.
     public init(path: String?, readOnly: Bool = false) throws {
+        let base: any DatabaseWriter
         if let path {
             if !readOnly {
                 try FileManager.default.createDirectory(
@@ -25,12 +353,18 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             var config = Configuration()
             config.readonly = readOnly
             config.prepareDatabase { try $0.execute(sql: "PRAGMA foreign_keys = ON") }
-            writer = try DatabasePool(path: path, configuration: config)
+            base = try DatabasePool(path: path, configuration: config)
         } else {
-            writer = try DatabaseQueue()
+            base = try DatabaseQueue()
         }
-        if !readOnly { try Self.migrator.migrate(writer) }
+        let monitor = StoreReadMonitor()
+        readMonitor = monitor
+        writer = InstrumentedWriter(base: base, monitor: monitor)
+        launchReader = LaunchReader(path: path)
+        if !readOnly { try Self.migrator.migrate(base) }
     }
+
+    deinit { launchReader.close() }
 
     // MARK: - Schema (RUNTIME §4; device table deferred to M4)
 

@@ -403,6 +403,9 @@ actor HydrangeaNodeLanes {
         // sizing it would mean encoding it.
         var queuedBytes = 0
         var sentBytes = 0
+        /// Canary 1039: the frames behind `sentBytes` (those that carried payload bytes), so a
+        /// figure of bytes and frames reads one counter (`servedResetFacts`).
+        var sentPayloadFrames = 0
         var peakPendingBytes = 0
         var peakPendingFrames = 0
         var refusals = 0
@@ -3278,6 +3281,7 @@ actor HydrangeaNodeLanes {
         guard var outbox = outboxes[key], outbox.generation == generation else { return }
         outbox.sent += 1
         outbox.sentBytes += bytes
+        if bytes > 0 { outbox.sentPayloadFrames += 1 }
         outbox.inSinkReserved = 0
         outboxes[key] = outbox
         let sent = outbox.sent
@@ -3966,7 +3970,40 @@ actor HydrangeaNodeLanes {
             // as the grantor acks it.
             followed[subject]?.published = [:]
         }
+        // Canary 1039: the lane an earlier run left, retained since the relaunch, opened over
+        // what it holds: its attach offers the cursor (`attach=resume`, or a reset seeded from
+        // the tree when the owner's ring moved on), never a first attach.
+        if case .session(let sessionID) = subject,
+            let retained = retainedEarlierLanes.removeValue(forKey: sessionID)
+        {
+            await noteRetainedEarlierLaneOpened(
+                sessionID, retained, cursor: replica.cursor, staged: staged != nil, repo: wanted.repo)
+        }
         return true
+    }
+
+    /// Canary 1039: a retained lane (`RetainedEarlierLane`) opened again: the resume line, with
+    /// the cursor it attaches with. Retained staged and opened unstaged (the owner names nobody
+    /// now and this host's "Standby Mac" stands in), the staged state describes no lane any more
+    /// and goes, as it did at the start before 1039.
+    private func noteRetainedEarlierLaneOpened(
+        _ id: SessionID, _ retained: RetainedEarlierLane, cursor: LaneCursor?, staged: Bool,
+        repo: String?
+    ) async {
+        if let cursor {
+            await environment.log(
+                "lanes: resumed session \(id.rawValue) from the state an earlier run left "
+                    + "(cursor \(cursor.epoch)/\(cursor.opSeq))")
+        } else {
+            await environment.log(
+                "lanes: session \(id.rawValue)'s lane from an earlier run held no cursor for the "
+                    + "lane opened now; it resets over the tree it holds")
+        }
+        if retained.staged, !staged {
+            await removeEarlierLane(
+                id, project: retained.project, repo: repo, desired: [:],
+                reason: "the session is followed unstaged now", unstaged: false)
+        }
     }
 
     private func attach(_ subject: LaneSubject) async {
@@ -4175,10 +4212,7 @@ actor HydrangeaNodeLanes {
         // The registry drops the events this apply's own writes cause (a reset can rewrite
         // hundreds of roots); a source that is not the shared registry has nothing to tell.
         if let registry = source as? HydrangeaTreeWatchRegistry {
-            let treeRoot = follow.replica.treeRoot.path
-            follow.replica.announcesWrites = { paths in
-                registry.expectSelfWrites(root: treeRoot, paths: paths, for: 120)
-            }
+            Self.announceSelfWrites(follow.replica, frame.subject, role: follow.role, to: registry)
         }
         let listedOnlyBefore = follow.replica.seededListingOnly
         var receipt = follow.replica.receive(frame, sealer: sealer, ready: ready)
@@ -4254,6 +4288,38 @@ actor HydrangeaNodeLanes {
                 sealer: follow.sealer, from: follow.owner)
         }
         if !filled.isEmpty { await resumeAwaitingLanes(landed: filled) }
+    }
+
+    /// Canary 1039: wires `replica`'s self-write announcements to the shared registry. 1038 told
+    /// it only a reset's paths, under the replica's own spelling of its tree; atlas still stormed
+    /// (8829 and 15750 events) through root-lane and session applies. Now:
+    /// - each path's temporary entry (`LaneReplica.temporaryPrefix`, written beside it then
+    ///   renamed into place) is announced with it: half of every file write's events;
+    /// - ordinary ops (after a cursor resume, a root lane's steady stream) are announced as they
+    ///   apply (`announcesAppliedOps`), except a lease's write-back lane or a lane followed as a
+    ///   lease, whose writes into a worktree the owner serves a capture there must still see;
+    /// - the tree is announced under its canonical spelling too (standardized, symlinks resolved:
+    ///   `/var` against `/private/var`, a staged tree under a linked worktree base) when that
+    ///   differs, since a watch matches the spelling its subscriber gave, not the replica's.
+    /// Pure: what it captures is copied in, and it changes nothing of the service's.
+    private static func announceSelfWrites(
+        _ replica: LaneReplica, _ subject: LaneSubject, role: LaneFollowRole,
+        to registry: HydrangeaTreeWatchRegistry
+    ) {
+        let given = replica.treeRoot.path
+        let canonical = canonicalTreePath(given)
+        let roots = canonical == given ? [given] : [given, canonical]
+        let prefix = LaneReplica.temporaryPrefix
+        replica.announcesWrites = { paths in
+            for root in roots {
+                registry.expectSelfWrites(root: root, paths: paths, for: 120, temporaryPrefix: prefix)
+            }
+        }
+        if case .lease = subject {
+            replica.announcesAppliedOps = false
+        } else {
+            replica.announcesAppliedOps = role != .lease
+        }
     }
 
     /// What an apply wrote, settled right after it, before anything else may run: guest-write
@@ -4735,7 +4801,10 @@ actor HydrangeaNodeLanes {
             result.append(HydrangeaStandbyCoverage(
                 sessionID: id, ownerDeviceID: follow.owner, ownerGeneration: shared.ownerGeneration))
         }
-        return HydrangeaStandbyCoverage.normalized(result)
+        // Canary 1039: sorted and unique, never capped here: `normalized` would keep the 256
+        // lowest session IDs, and the registry's ranking (lane owners before sharers) would never
+        // see a lane owner sorting past them (atlas, CAAF084B under 316 sharers).
+        return HydrangeaStandbyRegistry.uncapped(result)
     }
 
     /// Whether this host follows `writer`'s root lane in `namespace` live: attached, and past its
@@ -4867,7 +4936,10 @@ actor HydrangeaNodeLanes {
         var facts = "lane reset: \(phase), resets begun \(follower.resetsBegun), "
             + "frames \(follower.frameSeq), missing chunks queued \(follower.queuedMissingChunks)"
         if let outbox = outboxes[key] {
-            facts += ", sent \(outbox.sentBytes) B in \(outbox.sent) frames, pending \(outbox.pending) frames"
+            // Canary 1039: bytes and frames from one counter (payload-bearing frames), then
+            // every frame handed off, header-only and event frames included.
+            facts += ", sent \(outbox.sentBytes) B in \(outbox.sentPayloadFrames) payload frames"
+                + " (\(outbox.sent) frames in all), pending \(outbox.pending) frames"
                 + " (\(max(0, outbox.queuedBytes - outbox.sentBytes)) B)" + (outbox.parked ? ", parked" : "")
         } else {
             facts += ", no outbox"
@@ -5069,6 +5141,28 @@ actor HydrangeaNodeLanes {
     private var loggedPeerLanes: [String: String] = [:]
     /// Sessions whose lanes from an earlier run this run has looked for (`collectEarlierLanes`).
     private var sweptEarlierLanes: Set<SessionID> = []
+
+    /// Canary 1039: a standby lane an earlier run left (staged or not, with a cursor) for a
+    /// session whose owner does not name this host on the first passes after a relaunch: kept as
+    /// it is, tree, state and record, until the owner names this host again (`open` resumes it by
+    /// cursor) or `retainedEarlierLaneEnd` says it goes.
+    private struct RetainedEarlierLane {
+        var project: UUID
+        /// The owner the ledger named for the session when it was retained.
+        var owner: String
+        /// A staged lane's state was there (`sessions/<id>/state`), and the tree its record names.
+        var staged: Bool
+        var stagedTree: String?
+        /// The pass that retained it (the ledger had loaded), and the first pass that saw its
+        /// owner connected: the window runs from there.
+        var since: Date
+        var ownerSeenAt: Date?
+    }
+
+    private var retainedEarlierLanes: [SessionID: RetainedEarlierLane] = [:]
+    /// How long a retained lane waits once its owner was seen, and at most when it never was.
+    static let retainedEarlierLaneWindow: TimeInterval = 600
+    static let retainedEarlierLaneUnseenWindow: TimeInterval = 1800
     /// The lane each promoted session was promoted from: its own, or its lane owner's.
     private var promotionLanes: [SessionID: SessionID] = [:]
     /// Frames being received, per lane: a lane does not move while one is (`rekeyFollowed`).
@@ -5113,6 +5207,7 @@ actor HydrangeaNodeLanes {
         loggedShares.removeAll()
         loggedPeerLanes.removeAll()
         sweptEarlierLanes.removeAll()
+        retainedEarlierLanes.removeAll()
         sharedLanes.removeAll()
         laneGroupOwners.removeAll()
         laneGroupMembers.removeAll()
@@ -5693,7 +5788,13 @@ actor HydrangeaNodeLanes {
     /// when it is still a lane no lane followed here holds (`isLaneTree`), tree. A staged one
     /// becomes its group's lane instead when that lane will be staged and has no state of its own
     /// yet, and its tree is still a lane: the tree is at the final path every member shares.
+    ///
+    /// Canary 1039: the lane owner of a group this host does not follow *now* may be one its owner
+    /// names again a pass later (a relaunch: the owner set this host aside while it was down).
+    /// Its lane, when it holds a cursor and no other role follows the session here, is retained
+    /// (`RetainedEarlierLane`) instead, and goes only as `resolveRetainedEarlierLanes` says.
     private func collectEarlierLanes(_ desired: [LaneSubject: Desired]) async {
+        await resolveRetainedEarlierLanes(desired)
         let fm = FileManager.default
         var projects: [HydrangeaConvergenceProject]?
         let sessions = Set(sharedLanes.keys).union(lanelessSessions.keys)
@@ -5711,53 +5812,177 @@ actor HydrangeaNodeLanes {
             let staged = stagedStateRoot(id)
             // B9 W4: the session's directory is a staged lane's only while it is marked so; a
             // mirror's state there is the mirror sweep's (`collectMirrors`).
-            let stagedHere = {
-                fm.fileExists(atPath: staged.path)
-                    && HydrangeaLaneSessionDirectories.role(atState: staged) == .standby
-            }
-            guard fm.fileExists(atPath: unstaged.path) || stagedHere() else { continue }
-            if projects == nil { projects = await environment.delegate.convergenceProjects() }
-            let repo = projects?.first { $0.namespaces.contains(project) }?.rootPath
-            if await removeUnstagedLane(id, project: project, repo: repo) {
-                await environment.log("lanes: removed session \(id.rawValue)'s lane from an earlier run")
-            }
-            guard stagedHere() else { continue }
-            let tree = StagingRecord.read(staged).map { URL(fileURLWithPath: $0.treePath) }
-            if let tree, let shared = sharedLanes[id],
-                desired[.session(sessionID: shared.laneOwner)]?.elected == true,
-                await isLaneTree(tree) == .lane,
-                followed[.session(sessionID: shared.laneOwner)] == nil,
-                setDownStaged[shared.laneOwner] == nil,
-                !fm.fileExists(atPath: stagedStateRoot(shared.laneOwner).path), !isFollowedTree(tree),
-                (try? fm.createDirectory(
-                    at: stagedStateRoot(shared.laneOwner).deletingLastPathComponent(),
-                    withIntermediateDirectories: true)) != nil,
-                (try? fm.moveItem(at: staged, to: stagedStateRoot(shared.laneOwner))) != nil
-            {
-                let state = stagedStateRoot(shared.laneOwner)
-                Self.rekeyLaneState(at: state, to: .session(sessionID: shared.laneOwner))
-                if let record = StagingRecord.read(state) {
-                    StagingRecord(
-                        treePath: record.treePath, workspaceGeneration: record.workspaceGeneration + 1
-                    ).write(state)
-                }
+            let stagedThere = fm.fileExists(atPath: staged.path)
+                && HydrangeaLaneSessionDirectories.role(atState: staged) == .standby
+            guard fm.fileExists(atPath: unstaged.path) || stagedThere else { continue }
+            if retainsEarlierLane(id, desired, unstaged: unstaged, staged: stagedThere ? staged : nil) {
+                let record = stagedThere ? StagingRecord.read(staged) : nil
+                retainedEarlierLanes[id] = RetainedEarlierLane(
+                    project: project, owner: standbyCandidateOwners[id] ?? "",
+                    staged: stagedThere,
+                    stagedTree: record.map { URL(fileURLWithPath: $0.treePath).standardizedFileURL.path },
+                    since: environment.clock.now(), ownerSeenAt: nil)
                 await environment.log(
-                    "lanes: session \(id.rawValue)'s staged lane from an earlier run moved to session "
-                        + "\(shared.laneOwner.rawValue) for \(HydrangeaSessionLaneGroups.basename(tree.path))")
+                    "lanes: retained session \(id.rawValue)'s \(stagedThere ? "staged lane" : "lane") "
+                        + "from an earlier run, awaiting its owner")
                 continue
             }
-            if let tree, !isFollowedTree(tree),
-                // Paths, not URLs: a URL made for a directory that exists ends in a slash.
-                !promotions.values.contains(where: {
-                    $0.adopted.worktree.standardizedFileURL.path == tree.standardizedFileURL.path
-                })
-            {
-                await removeStagedTree(id, SetDownLane(tree: tree, stateRoot: staged, repo: repo))
-            } else {
-                try? fm.removeItem(at: staged)
-            }
-            await environment.log("lanes: removed session \(id.rawValue)'s staged lane from an earlier run")
+            if projects == nil { projects = await environment.delegate.convergenceProjects() }
+            let repo = projects?.first { $0.namespaces.contains(project) }?.rootPath
+            await removeEarlierLane(id, project: project, repo: repo, desired: desired, reason: nil)
         }
+    }
+
+    /// Canary 1039: whether `id`'s lane from an earlier run is retained rather than removed: the
+    /// ledger offers the session (it has loaded) with a lane of its own whose owner names another
+    /// host or none for now, no role follows it here this pass, and the lane can resume (its saved
+    /// state, staged or not, holds a cursor). Retained, it counts against
+    /// `maxSessionLanesPerPeer` only once it opens again (`planSessionLanes` plans only lanes the
+    /// owner names), and it takes no disk beyond what it holds.
+    private func retainsEarlierLane(
+        _ id: SessionID, _ desired: [LaneSubject: Desired], unstaged: URL, staged: URL?
+    ) -> Bool {
+        guard unfollowedLaneOwners[id] != nil, sharedLanes[id] == nil, lanelessSessions[id] == nil,
+            desired[.session(sessionID: id)] == nil, standbyCandidateSessions?.contains(id) == true,
+            standbyCandidateOwners[id] != nil
+        else { return false }
+        if let staged, Self.savedLaneState(staged)?.cursor != nil { return true }
+        return Self.savedLaneState(unstaged)?.cursor != nil
+    }
+
+    /// Canary 1039: each retained lane is resumed (`open`, which resolves it), or goes here, with
+    /// the reason on its removal line (`retainedEarlierLaneEnd`), or waits on. Its owner's first
+    /// pass connected starts its window.
+    private func resolveRetainedEarlierLanes(_ desired: [LaneSubject: Desired]) async {
+        guard !retainedEarlierLanes.isEmpty else { return }
+        let now = environment.clock.now()
+        let connected = await environment.connectedPeerIDs()
+        for id in retainedEarlierLanes.keys.sorted(by: { $0.rawValue < $1.rawValue }) {
+            guard var lane = retainedEarlierLanes[id] else { continue }
+            // A lane followed for the session now (one moved to it, or opened over it) holds what
+            // there is: nothing is retained for it any more.
+            if followed[.session(sessionID: id)] != nil || promotions[id] != nil {
+                retainedEarlierLanes[id] = nil
+                continue
+            }
+            if lane.ownerSeenAt == nil, connected.contains(lane.owner) {
+                lane.ownerSeenAt = now
+                retainedEarlierLanes[id] = lane
+            }
+            guard let reason = retainedEarlierLaneEnd(id, lane, desired, now: now) else { continue }
+            retainedEarlierLanes[id] = nil
+            let project = lane.project
+            let repo = await environment.delegate.convergenceProjects()
+                .first { $0.namespaces.contains(project) }?.rootPath
+            // Read again past the await: a pass may have opened the lane meanwhile.
+            guard followed[.session(sessionID: id)] == nil, setDownStaged[id] == nil,
+                promotions[id] == nil
+            else { continue }
+            await removeEarlierLane(id, project: project, repo: repo, desired: desired, reason: reason)
+        }
+    }
+
+    /// Canary 1039: why a retained lane goes now, or nil while it waits on: wanted here in
+    /// another role, the session left the ledger (archived, removed or tombstoned), carries no
+    /// lane of its own now, or moved to another owner, or its window ran out:
+    /// `retainedEarlierLaneWindow` from the first pass that saw its owner connected, else
+    /// `retainedEarlierLaneUnseenWindow` from the pass that retained it. Wanted as a standby
+    /// again, it waits for `open`.
+    private func retainedEarlierLaneEnd(
+        _ id: SessionID, _ lane: RetainedEarlierLane, _ desired: [LaneSubject: Desired], now: Date
+    ) -> String? {
+        if let wanted = desired[.session(sessionID: id)] {
+            return wanted.role == .standby ? nil : "followed here as a \(wanted.role.rawValue) now"
+        }
+        if let offered = standbyCandidateSessions, !offered.contains(id) {
+            return "the session left the ledger (archived, removed or tombstoned)"
+        }
+        if let shared = sharedLanes[id] { return "it shares \(shared.laneOwner.rawValue)'s lane now" }
+        if lanelessSessions[id] != nil { return "it has no session lane now (finished, or in the trunk)" }
+        if let owner = standbyCandidateOwners[id], owner != lane.owner {
+            return "the session moved to \(owner)"
+        }
+        let window = lane.ownerSeenAt == nil
+            ? Self.retainedEarlierLaneUnseenWindow : Self.retainedEarlierLaneWindow
+        guard now.timeIntervalSince(lane.ownerSeenAt ?? lane.since) >= window else { return nil }
+        return lane.ownerSeenAt == nil
+            ? "its owner \(lane.owner) was not seen within \(Int(window / 60)) min"
+            : "its owner did not name this host its standby again within \(Int(window / 60)) min"
+    }
+
+    /// Canary 1039: whether `tree` is the staged tree a retained lane other than `id`'s holds:
+    /// never removed or handed to another session's lane meanwhile.
+    private func isRetainedTree(_ tree: URL, besides id: SessionID) -> Bool {
+        let path = tree.standardizedFileURL.path
+        return retainedEarlierLanes.contains { $0.key != id && $0.value.stagedTree == path }
+    }
+
+    /// What an earlier run left for `id` goes: its unstaged lane (`removeUnstagedLane`), unless
+    /// `unstaged` is false, then its staged one, which becomes its group's lane instead when that
+    /// lane will be staged and has no state of its own yet (`collectEarlierLanes`). `reason`, when
+    /// given, ends each removal line (`: <reason>`).
+    private func removeEarlierLane(
+        _ id: SessionID, project: UUID, repo: String?, desired: [LaneSubject: Desired],
+        reason: String?, unstaged: Bool = true
+    ) async {
+        let fm = FileManager.default
+        let suffix = reason.map { ": " + $0 } ?? ""
+        let staged = stagedStateRoot(id)
+        let stagedHere = {
+            fm.fileExists(atPath: staged.path)
+                && HydrangeaLaneSessionDirectories.role(atState: staged) == .standby
+        }
+        if unstaged {
+            if await removeUnstagedLane(id, project: project, repo: repo) {
+                await environment.log(
+                    "lanes: removed session \(id.rawValue)'s lane from an earlier run" + suffix)
+            }
+        }
+        // A lane opened over the staged state meanwhile holds it: it is not an earlier run's.
+        guard stagedHere(),
+            !followed.values.contains(where: {
+                $0.replica.stateRoot.standardizedFileURL.path == staged.standardizedFileURL.path
+            })
+        else { return }
+        let tree = StagingRecord.read(staged).map { URL(fileURLWithPath: $0.treePath) }
+        if let tree, let shared = sharedLanes[id],
+            desired[.session(sessionID: shared.laneOwner)]?.elected == true,
+            await isLaneTree(tree) == .lane,
+            followed[.session(sessionID: shared.laneOwner)] == nil,
+            setDownStaged[shared.laneOwner] == nil,
+            !fm.fileExists(atPath: stagedStateRoot(shared.laneOwner).path), !isFollowedTree(tree),
+            !isRetainedTree(tree, besides: id),
+            (try? fm.createDirectory(
+                at: stagedStateRoot(shared.laneOwner).deletingLastPathComponent(),
+                withIntermediateDirectories: true)) != nil,
+            (try? fm.moveItem(at: staged, to: stagedStateRoot(shared.laneOwner))) != nil
+        {
+            let state = stagedStateRoot(shared.laneOwner)
+            Self.rekeyLaneState(at: state, to: .session(sessionID: shared.laneOwner))
+            if let record = StagingRecord.read(state) {
+                StagingRecord(
+                    treePath: record.treePath, workspaceGeneration: record.workspaceGeneration + 1
+                ).write(state)
+            }
+            await environment.log(
+                "lanes: session \(id.rawValue)'s staged lane from an earlier run moved to session "
+                    + "\(shared.laneOwner.rawValue) for \(HydrangeaSessionLaneGroups.basename(tree.path))")
+            return
+        }
+        // Canary 1039: a tree a retained lane of another session holds (its group's final path)
+        // stays; only this session's state goes.
+        if let tree, !isFollowedTree(tree), !isRetainedTree(tree, besides: id),
+            // Paths, not URLs: a URL made for a directory that exists ends in a slash.
+            !promotions.values.contains(where: {
+                $0.adopted.worktree.standardizedFileURL.path == tree.standardizedFileURL.path
+            })
+        {
+            await removeStagedTree(id, SetDownLane(tree: tree, stateRoot: staged, repo: repo))
+        } else {
+            try? fm.removeItem(at: staged)
+        }
+        await environment.log(
+            "lanes: removed session \(id.rawValue)'s staged lane from an earlier run" + suffix)
     }
 
     /// Removes the unstaged lane an earlier run left for `id`: its state, and its tree when that

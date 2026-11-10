@@ -235,14 +235,19 @@ public struct HydrangeaListenerFactory: Sendable {
             : { @Sendable port in advertised.map { WireLANEndpoint(host: $0, port: port) } }
         #if canImport(Network)
         let listener: LANListener
+        let serviceName = configuration?.serviceName
         if let port = configuration?.port {
-            // NWListener has no strict bind here; the configured port leads the usual ladder.
+            // Strict, as `LANListenerConfiguration.port` documents (node tenancy T0): a busy port
+            // fails the LAN transport, which the host's supervision rebinds, instead of falling to
+            // the app's channel port or an ephemeral one. Zero is an ephemeral port.
             listener = LANListener(
-                preferredPorts: [port] + ladder, identityFingerprint: identity.fingerprint)
+                preferredPorts: port == 0 ? [] : [port], identityFingerprint: identity.fingerprint,
+                serviceName: serviceName, strict: port != 0)
         } else {
+            // The same ladder as `LANListener(preferredPort:identityFingerprint:)`.
             listener = LANListener(
-                preferredPort: persisted,
-                identityFingerprint: identity.fingerprint)
+                preferredPorts: ladder, identityFingerprint: identity.fingerprint,
+                serviceName: serviceName)
         }
         return HydrangeaLANListenerCandidate(
             listener: listener,

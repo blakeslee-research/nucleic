@@ -1714,4 +1714,125 @@ struct AppStoreHydrangeaNodeLifecycleTests {
             or hydrangeaNodeBuilt is false.
             """)
     }
+
+    // MARK: Store-root claim (node tenancy plan §3.11, wave T0)
+
+    private final class StoreRootLogLines: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: [String] = []
+        func append(_ line: String) { lock.withLock { stored.append(line) } }
+        var lines: [String] { lock.withLock { stored } }
+    }
+
+    /// A store root another process holds keeps the node off, names the holder on the off state,
+    /// and the next attempt after the holder exits starts it.
+    @Test func storeRootHeldByAnotherProcessKeepsTheNodeOffUntilItIsReleased() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        runtime.installOverride()
+        let log = StoreRootLogLines()
+        AppStore.hydrangeaStoreRootClaimOverride = true
+        // Long: this test restarts by hand, and the retry task must not race it.
+        AppStore.hydrangeaStoreRootRetryInterval = .seconds(3600)
+        AppStore.meshLifecycleLogSink = { _, message in log.append(message) }
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+            AppStore.hydrangeaStoreRootClaimOverride = nil
+            AppStore.hydrangeaStoreRootRetryInterval = .seconds(30)
+            AppStore.meshLifecycleLogSink = nil
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let root = store.hydrangeaDurabilityStoreRoot
+        // Stands in for a `hydrangead` (another open file description, as another process has).
+        let other = try HydrangeaStoreRootLock.acquire(
+            storeRoot: root,
+            holder: HydrangeaStoreRootHolder(pid: 4242, program: "hydrangead", version: "1.2.3"))
+        defer {
+            other.release()
+            store.releaseHydrangeaStoreRootClaim()
+        }
+
+        await store.startSyncServer()
+
+        let off = try #require(store.hydrangeaMeshOffState)
+        #expect(off.kind == .startFailed)
+        #expect(off.reason.contains("Hydrangea store in use by hydrangead (pid 4242) since "))
+        #expect(off.reason.hasSuffix("the mesh is off until it exits"))
+        #expect(off.summary.hasPrefix("Remote access couldn't start: Hydrangea store in use by"))
+        #expect(store.lastError == off.reason)
+        #expect(store.syncRunning == false)
+        #expect(log.lines.contains("mesh: store root held by hydrangead pid=4242; node not started"))
+        #expect(store.syncHost == nil)
+        #expect(HydrangeaStoreRootLock.processClaim(storeRoot: root) == nil)
+
+        // The holder exits: the next start takes the root and clears the refusal.
+        other.release()
+        await store.startSyncServer()
+        #expect(store.hydrangeaMeshOffState == nil)
+        #expect(store.lastError == nil)
+        #expect(store.syncRunning)
+        let claim = try #require(HydrangeaStoreRootLock.processClaim(storeRoot: root))
+        #expect(claim.holder.pid == getpid())
+        #expect(claim.holder.program == "Nucleic")
+
+        await store.stopSyncServer()
+    }
+
+    /// A refused claim retries on its own and starts the node when the holder lets go.
+    @Test func refusedStoreRootClaimRetriesAndStartsTheNodeWhenReleased() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        runtime.installOverride()
+        AppStore.hydrangeaStoreRootClaimOverride = true
+        AppStore.hydrangeaStoreRootRetryInterval = .milliseconds(50)
+        defer {
+            AppStore.hydrangeaNodeServerDependenciesOverride = nil
+            AppStore.hydrangeaStoreRootClaimOverride = nil
+            AppStore.hydrangeaStoreRootRetryInterval = .seconds(30)
+        }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let other = try HydrangeaStoreRootLock.acquire(
+            storeRoot: store.hydrangeaDurabilityStoreRoot,
+            holder: HydrangeaStoreRootHolder(pid: 4243, program: "hydrangead", version: "1.2.3"))
+        defer {
+            other.release()
+            store.releaseHydrangeaStoreRootClaim()
+        }
+
+        await store.startSyncServer()
+        #expect(store.hydrangeaMeshOffState?.kind == .startFailed)
+        #expect(store.syncRunning == false)
+
+        other.release()
+        #expect(await hydrangeaEventually { await MainActor.run { store.syncRunning } })
+        #expect(store.hydrangeaMeshOffState == nil)
+
+        await store.stopSyncServer()
+    }
+
+    /// Without the seam a test store takes no claim, so `swift test` never contends with a
+    /// running Nucleic and a held root changes nothing.
+    @Test func storeRootClaimIsOffUnderTestsByDefault() async throws {
+        let runtime = AppHydrangeaNodeRuntime(lanSucceeds: true)
+        runtime.installOverride()
+        defer { AppStore.hydrangeaNodeServerDependenciesOverride = nil }
+
+        let fixture = try await AppStoreHydrangeaFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        #expect(store.hydrangeaStoreRootClaimEnabled == false)
+        let other = try HydrangeaStoreRootLock.acquire(
+            storeRoot: store.hydrangeaDurabilityStoreRoot,
+            holder: HydrangeaStoreRootHolder(pid: 4244, program: "hydrangead", version: "1.2.3"))
+        defer { other.release() }
+
+        await store.startSyncServer()
+        #expect(store.hydrangeaMeshOffState == nil)
+        #expect(store.syncRunning)
+        await store.stopSyncServer()
+    }
 }

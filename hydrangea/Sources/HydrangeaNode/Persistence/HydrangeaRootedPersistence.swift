@@ -28,15 +28,22 @@ extension HydrangeaPersistenceRuntime {
     /// directory.
     public static func live(root: URL) -> HydrangeaPersistenceRuntime {
         let layout = HydrangeaRootedPersistenceLayout(root: root)
+        // The store-root claim (node tenancy §3.11, T0): held for the process's lifetime before
+        // anything below the root is read. A root another process holds yields a runtime that
+        // fails closed, every secret read, legacy document and preparation answering the refusal
+        // that names the holder, instead of a second writer wedging the lock ledger.
+        let refusal = claimStoreRoot(root)
         let markers = HydrangeaImportMarkerStore(url: layout.paths.importMarkers)
-        let secrets = HydrangeaRootedFileSecretStore(directory: layout.secretsDirectory)
+        let secrets = HydrangeaRootedFileSecretStore(
+            directory: layout.secretsDirectory, refusal: refusal)
         return HydrangeaPersistenceRuntime(
             // Never read or written: the rooted legacy port below does not use user defaults.
             verifyingDefaults: HydrangeaVerifyingUserDefaults(
                 defaults: UserDefaults(suiteName: "org.hydrangea.node.rooted") ?? .standard,
                 domainName: "org.hydrangea.node.rooted"),
-            legacyPortFactory: { _ in
-                HydrangeaRootedLegacyPersistencePort(
+            legacyPortFactory: { _ -> any HydrangeaLegacyPersistencePort in
+                if let refusal { return HydrangeaRefusedLegacyPersistencePort(reason: refusal) }
+                return HydrangeaRootedLegacyPersistencePort(
                     documentsDirectory: layout.legacyDirectory,
                     pairedDevicesURL: layout.legacyPairedDevices)
             },
@@ -45,9 +52,40 @@ extension HydrangeaPersistenceRuntime {
             persistencePaths: layout.paths,
             legacyPairedDevicesURL: layout.legacyPairedDevices,
             importMarkers: markers,
-            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { true }),
+            dispatchPreparation: HydrangeaPersistencePreparation(prepare: { refusal == nil }),
             dispatchServingGate: HydrangeaPersistenceServingControl(
-                enable: {}, disable: {}, isEnabled: { true }))
+                enable: {}, disable: {}, isEnabled: { refusal == nil }))
+    }
+
+    /// Claim `root` for this process (reusing this process's claim when it already holds one, as
+    /// the daemon does from its start). Nil when claimed; otherwise the refusal, naming the holder.
+    static func claimStoreRoot(_ root: URL) -> String? {
+        do {
+            _ = try HydrangeaStoreRootLock.claimForProcess(storeRoot: root)
+            return nil
+        } catch {
+            return String(describing: error)
+        }
+    }
+}
+
+/// The legacy-document medium of a rooted runtime whose store root another process holds: every
+/// read and write fails with the store-root refusal.
+struct HydrangeaRefusedLegacyPersistencePort: HydrangeaLegacyPersistencePort {
+    struct Refused: Error, CustomStringConvertible {
+        let description: String
+    }
+
+    let reason: String
+
+    func readDocument(for source: HydrangeaPersistenceSourceID) async throws -> Data? {
+        throw Refused(description: reason)
+    }
+
+    func replaceDocument(
+        _ document: Data?, for source: HydrangeaPersistenceSourceID
+    ) async throws {
+        throw Refused(description: reason)
     }
 }
 
@@ -97,12 +135,16 @@ struct HydrangeaRootedPersistenceLayout: Sendable, Equatable {
 /// daemon's own account owns is what its state directory already is.
 struct HydrangeaRootedFileSecretStore: VerifiedSecretStore {
     let directory: URL
+    /// Set when the store root is held by another process (the store-root claim, T0): every
+    /// operation fails with it and nothing below the root is touched.
+    var refusal: String? = nil
 
     private func url(for account: String) -> URL {
         directory.appendingPathComponent(account.replacingOccurrences(of: "/", with: "_"))
     }
 
     func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        if let refusal { return .failure(SecretStoreFailure(operation: .read, message: refusal)) }
         do {
             return .present(try Data(contentsOf: url(for: account)))
         } catch {
@@ -120,6 +162,7 @@ struct HydrangeaRootedFileSecretStore: VerifiedSecretStore {
     func writeSecret(
         service: String?, account: String, data: Data
     ) -> SecretStoreMutationStatus {
+        if let refusal { return .failure(SecretStoreFailure(operation: .write, message: refusal)) }
         do {
             try SecretFile.createDirectory(at: directory)
             try SecretFile.write(data, to: url(for: account))
@@ -132,6 +175,7 @@ struct HydrangeaRootedFileSecretStore: VerifiedSecretStore {
     }
 
     func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        if let refusal { return .failure(SecretStoreFailure(operation: .remove, message: refusal)) }
         do {
             try FileManager.default.removeItem(at: url(for: account))
             return .success

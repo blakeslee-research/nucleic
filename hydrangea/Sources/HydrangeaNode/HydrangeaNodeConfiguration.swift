@@ -42,11 +42,20 @@ public struct LANListenerConfiguration: Codable, Sendable, Equatable {
     /// The hosts published for this listener, in preference order, instead of the interface
     /// scan. Nil or empty keeps the scan.
     public var advertisedHosts: [String]?
+    /// The Bonjour instance name to advertise (additive, node tenancy T0). Nil lets the system
+    /// name the service after the computer, as before. Honoured where the LAN listener is
+    /// Network.framework; NIO advertises nothing. Discovery matches peers by the TXT record's key
+    /// fingerprint, never by this name.
+    public var serviceName: String?
 
-    public init(bindHost: String? = nil, port: UInt16? = nil, advertisedHosts: [String]? = nil) {
+    public init(
+        bindHost: String? = nil, port: UInt16? = nil, advertisedHosts: [String]? = nil,
+        serviceName: String? = nil
+    ) {
         self.bindHost = bindHost
         self.port = port
         self.advertisedHosts = advertisedHosts
+        self.serviceName = serviceName
     }
 }
 

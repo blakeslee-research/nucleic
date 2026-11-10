@@ -330,11 +330,214 @@ extension AppStore {
         return dependencies
     }
 
+    // MARK: Store-root claim (node tenancy plan §3.11, wave T0)
+
+    /// Test seam: nil decides from the process (the real app only); true or false forces the claim
+    /// on or off. The app's tests build many stores over temp roots and a developer's running
+    /// Nucleic must never collide with `swift test`, so they claim nothing unless a test asks.
+    static var hydrangeaStoreRootClaimOverride: Bool?
+
+    /// How long a refused claim waits before it tries again. A test shortens it.
+    static var hydrangeaStoreRootRetryInterval: Duration = .seconds(30)
+
+    private static var hydrangeaStoreRootRetryTasks: [String: Task<Void, Never>] = [:]
+    /// The refusal text last surfaced for a root, so a retry that finds the same holder neither
+    /// logs nor re-publishes it.
+    private static var hydrangeaStoreRootRefusalTexts: [String: String] = [:]
+
+    /// The same test-host check the proxy health log uses (`swift test` runs under `xctest` or
+    /// `swiftpm-testing-helper`).
+    private static var isRunningUnderTestHost: Bool {
+        let environment = ProcessInfo.processInfo.environment
+        let processName = ProcessInfo.processInfo.processName
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestBundlePath"] != nil
+            || processName.hasSuffix("xctest") || processName.contains("swiftpm-testing-helper")
+    }
+
+    /// Whether this store takes the store-root claim: only the real app. Not under tests (an
+    /// `AppStoreTestScope`, a faked node, a test host process).
+    var hydrangeaStoreRootClaimEnabled: Bool {
+        if let forced = Self.hydrangeaStoreRootClaimOverride { return forced }
+        guard AppStoreTestScope.current == nil,
+              Self.hydrangeaNodeServerDependenciesOverride == nil,
+              !Self.isRunningUnderTestHost
+        else { return false }
+        return true
+    }
+
+    private var hydrangeaStoreRootKey: String {
+        hydrangeaDurabilityStoreRoot.standardizedFileURL.path
+    }
+
+    /// Take (or keep) this process's claim on the Hydrangea store root, then record this Mac's host
+    /// id under it the way the daemon does. Nil when claimed (or when the claim is off); otherwise
+    /// the refusal. A root last claimed under another host id is refused and its claim given back,
+    /// so a refused app never keeps the lock from the node that owns the root.
+    func claimHydrangeaStoreRoot() -> HydrangeaStoreRootLockError? {
+        guard hydrangeaStoreRootClaimEnabled else { return nil }
+        let root = hydrangeaDurabilityStoreRoot
+        let claim: HydrangeaStoreRootLock
+        do {
+            claim = try HydrangeaStoreRootLock.claimForProcess(
+                storeRoot: root, holder: .current(program: "Nucleic"))
+        } catch let error as HydrangeaStoreRootLockError {
+            return error
+        } catch {
+            return .unavailable(root: root.path, reason: String(describing: error))
+        }
+        // A first launch has no identity yet: the node records it once it resolves one
+        // (`recordHydrangeaStoreRootHostID`). Reading never creates one.
+        guard let identity = try? HostIdentityStore.load(
+            from: hydrangeaPersistenceRuntime.identitySecretStore)
+        else { return nil }
+        do {
+            try claim.recordHostID(identity.hostID)
+        } catch let error as HydrangeaStoreRootLockError {
+            // The app's own earlier identity (a deliberate identity reset) is not another node.
+            if case .foreignHost = error, claim.previousHolder?.program == "Nucleic" {
+                logMeshLifecycle(.notice,
+                    "mesh: store root last claimed by this app under another host id; keeping it")
+                return nil
+            }
+            HydrangeaStoreRootLock.releaseProcessClaim(storeRoot: root)
+            return error
+        } catch {
+            return nil
+        }
+        return nil
+    }
+
+    /// The user-facing sentence for a refusal, and the one log line for it.
+    static func hydrangeaStoreRootRefusalMessage(
+        _ error: HydrangeaStoreRootLockError
+    ) -> (text: String, logLine: String) {
+        switch error {
+        case .held(_, let holder?):
+            let since = Date(timeIntervalSince1970: holder.acquiredAt)
+                .formatted(date: .abbreviated, time: .shortened)
+            return (
+                "Hydrangea store in use by \(holder.program) (pid \(holder.pid)) since \(since); "
+                    + "the mesh is off until it exits",
+                "mesh: store root held by \(holder.program) pid=\(holder.pid); node not started")
+        case .held(_, nil):
+            return (
+                "Hydrangea store in use by another process; the mesh is off until it exits",
+                "mesh: store root held by an unknown holder; node not started")
+        case .foreignHost(_, let recorded, _):
+            return (
+                "Hydrangea store belongs to another node (host \(recorded)); the mesh is off. "
+                    + "Remove hydrangea/owner.json from the store if this Mac's identity was "
+                    + "reset on purpose",
+                "mesh: store root recorded for host=\(recorded); node not started")
+        case .unavailable(_, let reason):
+            return (
+                "Hydrangea store can't be claimed (\(reason)); the mesh is off",
+                "mesh: store root claim unavailable (\(reason)); node not started")
+        }
+    }
+
+    /// Surface a refused claim where the app already shows a node that cannot start: the
+    /// `startFailed` off state (the Peers status row, with its restart button), the red `lastError`
+    /// bubble and the mesh log. The log line and diagnostic go out once per distinct refusal.
+    func noteHydrangeaStoreRootRefusal(_ error: HydrangeaStoreRootLockError) {
+        let key = hydrangeaStoreRootKey
+        let (text, logLine) = Self.hydrangeaStoreRootRefusalMessage(error)
+        if Self.hydrangeaStoreRootRefusalTexts[key] != text {
+            Self.hydrangeaStoreRootRefusalTexts[key] = text
+            logMeshLifecycle(.error, logLine)
+            meshDiag(.peer, level: .error, "mesh service did not start", detail: text)
+        }
+        if hydrangeaMeshOffState?.failureMessage != text {
+            hydrangeaMeshOffState = HydrangeaMeshOffState(
+                kind: .startFailed, reason: text, failureMessage: text)
+            lastError = text
+        }
+    }
+
+    /// The claim succeeded: take back the refusal this root had published.
+    private func clearHydrangeaStoreRootRefusal() {
+        guard let text = Self.hydrangeaStoreRootRefusalTexts.removeValue(forKey: hydrangeaStoreRootKey)
+        else { return }
+        if hydrangeaMeshOffState?.failureMessage == text { hydrangeaMeshOffState = nil }
+        if lastError == text { lastError = nil }
+    }
+
+    /// The claim check `startSyncServer` makes before it touches the node: true means the store
+    /// root is not ours, the refusal is surfaced, and the caller must return without starting.
+    /// A retry is armed, so the node starts by itself once the holder exits.
+    func hydrangeaStoreRootRefusedAtStart() -> Bool {
+        if let refusal = claimHydrangeaStoreRoot() {
+            noteHydrangeaStoreRootRefusal(refusal)
+            scheduleHydrangeaStoreRootRetry()
+            return true
+        }
+        clearHydrangeaStoreRootRefusal()
+        return false
+    }
+
+    /// Retry a refused claim every ``hydrangeaStoreRootRetryInterval`` and start the node when it
+    /// succeeds. Single-flight per root. It gives up once the refusal is no longer published (the
+    /// user stopped remote access, or a start already cleared it), so a deliberate stop stays
+    /// stopped.
+    private func scheduleHydrangeaStoreRootRetry() {
+        let key = hydrangeaStoreRootKey
+        guard Self.hydrangeaStoreRootRetryTasks[key] == nil else { return }
+        let interval = Self.hydrangeaStoreRootRetryInterval
+        Self.hydrangeaStoreRootRetryTasks[key] = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                guard let text = Self.hydrangeaStoreRootRefusalTexts[key],
+                      self.hydrangeaMeshOffState?.failureMessage == text
+                else {
+                    Self.hydrangeaStoreRootRetryTasks[key] = nil
+                    return
+                }
+                if let refusal = self.claimHydrangeaStoreRoot() {
+                    self.noteHydrangeaStoreRootRefusal(refusal)
+                    continue
+                }
+                Self.hydrangeaStoreRootRetryTasks[key] = nil
+                self.clearHydrangeaStoreRootRefusal()
+                await self.startSyncServer()
+                return
+            }
+        }
+    }
+
+    /// Record this Mac's host id under the claim once the node resolves its identity (a first
+    /// launch had none when the claim was taken). Best effort: the node is already running here.
+    func recordHydrangeaStoreRootHostID(_ hostID: String) {
+        guard hydrangeaStoreRootClaimEnabled,
+              let claim = HydrangeaStoreRootLock.processClaim(storeRoot: hydrangeaDurabilityStoreRoot)
+        else { return }
+        do {
+            try claim.recordHostID(hostID)
+        } catch {
+            logMeshLifecycle(.notice, "mesh: store root host id not recorded: \(error)")
+        }
+    }
+
+    /// Give the claim back for good (a handover, a test). A node restart does not call this, and
+    /// neither does quitting: the kernel drops the lock with the process. Leaving the mesh keeps
+    /// the node running over this store, so it keeps the claim too.
+    func releaseHydrangeaStoreRootClaim() {
+        let key = hydrangeaStoreRootKey
+        Self.hydrangeaStoreRootRetryTasks.removeValue(forKey: key)?.cancel()
+        Self.hydrangeaStoreRootRefusalTexts[key] = nil
+        HydrangeaStoreRootLock.releaseProcessClaim(storeRoot: hydrangeaDurabilityStoreRoot)
+    }
+
     func hydrangeaNodeForStart(
         additionalListeners: [any SyncListener]
     ) -> HydrangeaNode {
         if let hydrangeaNode { return hydrangeaNode }
         if syncHostName == "Mac" { syncHostName = Host.current().localizedName ?? "Mac" }
+        // The store-root claim (node tenancy §3.11), before the node reads the store. A root
+        // another process holds is surfaced and retried; the node is still built (callers need
+        // one) but `startSyncServer` will not start it until the claim succeeds.
+        _ = hydrangeaStoreRootRefusedAtStart()
 
         let hostConditions = hydrangeaHostConditionSource()
         var configuration = HydrangeaNode.Configuration(
@@ -558,6 +761,7 @@ extension AppStore {
                 // The node owns the reading; the UI's synchronous power and battery reads mirror it.
                 HydrangeaLocalHostCondition.shared.update(condition)
             case .identityResolved(let hostID):
+                recordHydrangeaStoreRootHostID(hostID)
                 verifiedHydrangeaIdentityMemo.hostID = hostID
                 verifiedHydrangeaIdentityMemo.checked = true
                 verifiedHydrangeaIdentityMemo.fingerprintChecked = false

@@ -1464,7 +1464,11 @@ enum PurposeFixtures {
 @Suite("Model succession")
 struct ModelSuccessionTests {
     @Test func upgradesRetiredStoredModelAndLeavesOthers() {
-        var s = Session(id: .generate(), projectID: .generate(), backend: .claudeCode, title: "t", transcriptPath: "/t")
+        var s = Session(
+            id: .generate(), projectID: .generate(), backend: .claudeCode, title: "t",
+            transcriptPath: "/t",
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000),
+            updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
         s.model = "claude-fable-5-1"
         #expect(ModelSuccession.upgradeStoredModel(&s))
         #expect(s.model == "claude-fable-5-2")

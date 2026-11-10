@@ -685,12 +685,22 @@ extension HydrangeaNode {
     /// Installed at the head of every GC turn rather than once at start: it is one actor hop,
     /// it survives a runtime replacement, and the first window can only be asked for after a pass
     /// from a turn has been turned away.
+    ///
+    /// With it, the store's tail wait (1040): a pass that warmed under a lease waits up to
+    /// `HydrangeaShardStore.defaultGCTailLeaseWait` at the door of its exclusive tail for the
+    /// project's leases to close, instead of being turned away at the first look. This run never
+    /// holds a project lease around a pass, so the wait cannot be on itself. A pass whose wait
+    /// runs out ends `skippedBusy abortedAt=tail` and is retried on the busy backoff below
+    /// (1, 2, 4, 8, then 15 min), starting at the tail; the store logs the hourly
+    /// `gc: project=… could not get … s without activity in … attempts` notice.
     private func installGarbageCollectionWindowHandler() async {
         let handler: @Sendable (UUID) -> Void = { [weak self] projectUUID in
             Task { await self?.requestGarbageCollectionWindow(projectUUID) }
         }
         _ = await durabilityRuntimeBox.withRuntime { runtime in
-            await runtime.hydrangeaService?.setGarbageCollectionWindowHandler(handler)
+            guard let service = await runtime.hydrangeaService else { return }
+            await service.setGarbageCollectionWindowHandler(handler)
+            await service.store.setGCTailLeaseWait(HydrangeaShardStore.defaultGCTailLeaseWait)
         }
     }
 

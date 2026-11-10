@@ -134,6 +134,28 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         public var transports: [ListenerTransport] = []
         public var inboundPairingPolicy: InboundPairingPolicy = .requireApproval
         public var traceEnabled: Bool = false
+        /// The LAN listener's port, bound strictly: a busy port fails the LAN transport rather
+        /// than moving to another, so peers find the daemon where they last saw it (node tenancy
+        /// §3.11 "Ports"). `0` asks for an ephemeral port. Absent takes
+        /// ``platformDefaultLANPort``: on Darwin a fixed port outside the app's channel-scoped set
+        /// (43760-43764) and the tailnet's 43753, so a daemon beside the app never contends for
+        /// the app's port; elsewhere today's channel-stable ladder (there is no app on Linux).
+        public var lanPort: UInt16?
+        /// The Bonjour instance name the LAN listener advertises (Darwin only; NIO advertises
+        /// nothing). Absent takes `<host> (hydrangead)`, so the app and the daemon on one Mac
+        /// show as two named services; peers match by key fingerprint either way.
+        public var serviceName: String?
+
+        /// The strict port a Darwin daemon binds when `lanPort` is absent.
+        public static let darwinDefaultLANPort: UInt16 = 43_770
+
+        public static var platformDefaultLANPort: UInt16? {
+            #if canImport(Darwin)
+            return darwinDefaultLANPort
+            #else
+            return nil
+            #endif
+        }
 
         public init() {}
 
@@ -148,7 +170,46 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
                 ?? defaults.inboundPairingPolicy
             traceEnabled = try c.decodeIfPresent(Bool.self, forKey: .traceEnabled)
                 ?? defaults.traceEnabled
+            lanPort = try c.decodeIfPresent(UInt16.self, forKey: .lanPort)
+            serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName)
         }
+    }
+
+    /// Git children on a host shared with other Hydrangea processes (node tenancy §3.11 "Git").
+    /// Every field is optional.
+    public struct Git: Codable, Sendable, Equatable {
+        /// `GitRunner.maxConcurrentSpawns`, the in-process gate's size.
+        public static let defaultHostCapLimit = 6
+
+        /// Share a host-wide cap on gated git children with every same-user Hydrangea process
+        /// that uses the same directory (the app included, once it opts in). Absent is off, so a
+        /// daemon under test never touches the user's slot directory; the agent-mode
+        /// configuration `hydrangead install --user` writes turns it on.
+        public var hostCap: Bool?
+        /// How many gated git children all participants together may run. Each process keeps its
+        /// own in-process gate as well, and a failed or slow cap falls back to it.
+        public var hostCapLimit: Int = Git.defaultHostCapLimit
+        /// The slot directory; absent takes `<home>/.hydrangea/run/git-slots`, the one the app
+        /// uses.
+        public var hostCapDirectory: String?
+
+        public init(hostCap: Bool? = nil, hostCapLimit: Int = Git.defaultHostCapLimit,
+                    hostCapDirectory: String? = nil) {
+            self.hostCap = hostCap
+            self.hostCapLimit = hostCapLimit
+            self.hostCapDirectory = hostCapDirectory
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            hostCap = try c.decodeIfPresent(Bool.self, forKey: .hostCap)
+            hostCapLimit = try c.decodeIfPresent(Int.self, forKey: .hostCapLimit)
+                ?? Git.defaultHostCapLimit
+            hostCapDirectory = try c.decodeIfPresent(String.self, forKey: .hostCapDirectory)
+        }
+
+        /// Whether the host cap is on.
+        public var hostCapEnabled: Bool { hostCap ?? false }
     }
 
     /// The local control socket (D1 slice 2).
@@ -403,6 +464,7 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
     public var plugins: Plugins
     public var credentials: Credentials
     public var leases: Leases
+    public var git: Git
 
     public init(
         hostName: String = ProcessInfo.processInfo.hostName, hostID: String? = nil,
@@ -412,8 +474,10 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
         toolEndpoint: ToolEndpoint = ToolEndpoint(), node: Node = Node(),
         control: Control = Control(), sessions: Sessions = Sessions(),
         workspaces: Workspaces = Workspaces(), plugins: Plugins = Plugins(),
-        credentials: Credentials = Credentials(), leases: Leases = Leases()
+        credentials: Credentials = Credentials(), leases: Leases = Leases(),
+        git: Git = Git()
     ) {
+        self.git = git
         self.version = Self.currentVersion
         self.hostName = hostName
         self.hostID = hostID
@@ -460,7 +524,8 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             plugins: try c.decodeIfPresent(Plugins.self, forKey: .plugins) ?? Plugins(),
             credentials: try c.decodeIfPresent(Credentials.self, forKey: .credentials)
                 ?? Credentials(),
-            leases: try c.decodeIfPresent(Leases.self, forKey: .leases) ?? Leases())
+            leases: try c.decodeIfPresent(Leases.self, forKey: .leases) ?? Leases(),
+            git: try c.decodeIfPresent(Git.self, forKey: .git) ?? Git())
         try validate()
     }
 
@@ -538,6 +603,91 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
             throw HydrangeadConfigurationError.invalid(
                 "workspaces", "image, runtime, controlSocketGuestPath and controlBridgePort")
         }
+        if let name = node.serviceName,
+            name.isEmpty || name.utf8.count > Self.maxBonjourInstanceNameBytes
+        {
+            throw HydrangeadConfigurationError.invalid("node.serviceName", name)
+        }
+        guard git.hostCapLimit >= 1 else {
+            throw HydrangeadConfigurationError.invalid("git.hostCapLimit", String(git.hostCapLimit))
+        }
+        if let directory = git.hostCapDirectory, !directory.hasPrefix("/") {
+            throw HydrangeadConfigurationError.invalid("git.hostCapDirectory", directory)
+        }
+    }
+
+    // MARK: Same-machine coexistence (node tenancy §3.11, wave T0)
+
+    /// DNS-SD instance names are at most 63 bytes of UTF-8.
+    public static let maxBonjourInstanceNameBytes = 63
+
+    /// The Bonjour instance name for a host: its first DNS label and ` (hydrangead)`, the label
+    /// cut at a character boundary so the whole fits in 63 bytes.
+    public static func defaultServiceName(hostName: String) -> String {
+        let suffix = " (hydrangead)"
+        let label = hostName.split(separator: ".", omittingEmptySubsequences: true).first
+            .map(String.init) ?? "hydrangead"
+        var kept = ""
+        for character in label {
+            let next = kept + String(character)
+            guard next.utf8.count + suffix.utf8.count <= maxBonjourInstanceNameBytes else { break }
+            kept = next
+        }
+        return (kept.isEmpty ? "hydrangead" : kept) + suffix
+    }
+
+    /// The instance name this daemon advertises.
+    public var serviceName: String {
+        node.serviceName ?? Self.defaultServiceName(hostName: hostName)
+    }
+
+    /// The LAN port the node binds strictly, the platform default applied; nil keeps the
+    /// channel-stable ladder.
+    public var lanPort: UInt16? { node.lanPort ?? Node.platformDefaultLANPort }
+
+    /// The node's LAN listener: the strict port and, on Darwin, the Bonjour instance name. Nil
+    /// (Linux with neither set) keeps the listener's defaults exactly as before T0.
+    public var lanListenerConfiguration: LANListenerConfiguration? {
+        #if canImport(Darwin)
+        let name: String? = serviceName
+        #else
+        let name: String? = nil
+        #endif
+        guard lanPort != nil || name != nil else { return nil }
+        return LANListenerConfiguration(port: lanPort, serviceName: name)
+    }
+
+    /// The longest Unix socket path the platform binds: `sun_path` is 104 bytes on Darwin and
+    /// 108 on Linux, one of which is the terminating NUL.
+    public static var maxSocketPathBytes: Int {
+        #if canImport(Darwin)
+        return 103
+        #else
+        return 107
+        #endif
+    }
+
+    /// Every socket this configuration binds whose path is too long for `sun_path`, spelled out
+    /// (§3.11 "Sockets"). The daemon refuses to start with any, and `--check` lists them.
+    public var socketPathProblems: [String] {
+        var sockets = [("control socket", controlSocketPath), ("tool endpoint", toolSocketPath)]
+        if control.legacyV0 { sockets.append(("v0 control socket", legacyControlSocketPath)) }
+        return sockets.compactMap { name, path in
+            let bytes = path.utf8.count
+            guard bytes > Self.maxSocketPathBytes else { return nil }
+            return "\(name) \(path) is \(bytes) bytes, longer than this platform's "
+                + "\(Self.maxSocketPathBytes)-byte limit; choose a shorter runtimeDirectory"
+        }
+    }
+
+    /// The host git cap's slot directory, or nil when the cap is off.
+    public var hostGitCapDirectory: URL? {
+        guard git.hostCapEnabled else { return nil }
+        if let directory = git.hostCapDirectory {
+            return URL(fileURLWithPath: directory, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".hydrangea/run/git-slots", isDirectory: true)
     }
 
     /// Where the host-kernel engine keeps bundles, rootfs clones and the OCI runtime's state.

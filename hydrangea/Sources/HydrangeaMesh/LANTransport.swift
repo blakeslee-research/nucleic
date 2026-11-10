@@ -17,6 +17,11 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
 
     private let preferredPorts: [NWEndpoint.Port]
     private let fingerprint: String
+    /// The Bonjour instance name; nil lets the system use the computer name (node tenancy T0).
+    private let serviceName: String?
+    /// Bind only `preferredPorts`, never the ephemeral fallback, and keep retrying them after a
+    /// failed bind (node tenancy T0: a daemon's configured port).
+    private let strict: Bool
     private let queue = DispatchQueue(label: "nucleic.sync.listener")
     private var listener: NWListener?
     private var continuation: AsyncStream<any FrameChannel>.Continuation?
@@ -27,13 +32,21 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
     ///     ephemeral port. Duplicates and zero are ignored.
     ///   - identityFingerprint: the host static-key fingerprint, advertised in the TXT record
     ///     so a browsing client can sanity-check before connecting (structural metadata only).
-    public init(preferredPorts: [UInt16] = [], identityFingerprint: String) {
+    ///   - serviceName: the Bonjour instance name; nil (the default) lets the system name it.
+    ///   - strict: bind only `preferredPorts` (no ephemeral fallback, no skipping a port that just
+    ///     failed). False (the default) keeps the ladder described above.
+    public init(
+        preferredPorts: [UInt16] = [], identityFingerprint: String, serviceName: String? = nil,
+        strict: Bool = false
+    ) {
         var seen: Set<UInt16> = []
         self.preferredPorts = preferredPorts.compactMap { raw in
             guard raw > 0, seen.insert(raw).inserted else { return nil }
             return NWEndpoint.Port(rawValue: raw)
         }
         self.fingerprint = identityFingerprint
+        self.serviceName = serviceName
+        self.strict = strict
     }
 
     /// Compatibility initializer for callers that only have one persisted preference.
@@ -44,7 +57,7 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
     }
 
     public func start() throws -> AsyncStream<any FrameChannel> {
-        let (listener, requestedPort) = try Self.bind(bindLadder())
+        let (listener, requestedPort) = try Self.bind(bindLadder(), strict: strict)
         lock.withLock {
             self.listener = listener
             self.requestedPort = requestedPort
@@ -55,7 +68,8 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
             "fp": fingerprint,
             "v": String(SyncProtocol.defaultOutboundVersion),
         ])
-        listener.service = NWListener.Service(type: Self.serviceType, txtRecord: txt)
+        listener.service = NWListener.Service(
+            name: serviceName, type: Self.serviceType, txtRecord: txt)
 
         let stream = AsyncStream<any FrameChannel> { continuation in
             self.continuation = continuation
@@ -157,7 +171,9 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
     /// The last bound port first (a rebind keeps the address peers know), then the configured
     /// ladder, minus any port that just failed to bind.
     private func bindLadder() -> [NWEndpoint.Port] {
-        lock.withLock {
+        // Strict: the configured ports and nothing else, retried after a failure.
+        if strict { return preferredPorts }
+        return lock.withLock {
             var ladder = preferredPorts
             if let lastBound, let port = NWEndpoint.Port(rawValue: lastBound) {
                 ladder.removeAll { $0 == port }
@@ -171,7 +187,9 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
     /// Bind the channel-stable port, then the previous successful port, then an ephemeral port.
     /// Only the final `.any` failure is a true "can't listen". Returns the fixed port asked for,
     /// nil for the ephemeral fallback.
-    private static func bind(_ preferred: [NWEndpoint.Port]) throws -> (NWListener, UInt16?) {
+    private static func bind(
+        _ preferred: [NWEndpoint.Port], strict: Bool = false
+    ) throws -> (NWListener, UInt16?) {
         func make(_ port: NWEndpoint.Port) throws -> NWListener {
             // Enable TCP keepalive on accepted connections (the inbound mirror of `LANDialChannel`):
             // a phone that suspends or drops off Wi-Fi without a FIN/RST otherwise leaves the socket
@@ -190,6 +208,10 @@ public final class LANListener: SupervisedSyncListener, @unchecked Sendable {
         }
         for port in preferred {
             if let listener = try? make(port) { return (listener, port.rawValue) }
+        }
+        if strict {
+            let ports = preferred.map { String($0.rawValue) }.joined(separator: ", ")
+            throw SyncTransportError.listenerFailed("cannot listen on the configured port \(ports)")
         }
         do { return (try make(.any), nil) }
         catch { throw SyncTransportError.listenerFailed("\(error)") }

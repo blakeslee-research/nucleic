@@ -563,6 +563,16 @@ public final class LaneReplica: @unchecked Sendable {
     /// `treeRoot`) it will remove or write, so a tree watch can drop the events those writes cause
     /// (canary 1037: a 736-root reset read as a storm of external changes).
     public var announcesWrites: (@Sendable (_ paths: [String]) -> Void)?
+    /// Canary 1039: whether `announcesWrites` is told the paths of ordinary ops too (a write,
+    /// symlink, removal or rename after a cursor resume), once per drain just before they apply,
+    /// not only a reset's. Off for a lane whose writes a capture of the same tree must see (a
+    /// lease's write-back into its owner's worktree).
+    public var announcesAppliedOps = false
+    /// The name every temporary entry an apply writes beside a path starts with (`writeFile`, a
+    /// symlink's, a parked copy's), then renamed into place: what a tree watch takes as the
+    /// replica's own alongside the announced paths
+    /// (`HydrangeaTreeWatchRegistry.expectSelfWrites`'s `temporaryPrefix`).
+    public static let temporaryPrefix = ".lane-"
     private var touched: [String: String?] = [:]
     private var backedUp: [String] = []
     /// Paths taken by digest only since the frame began (`LaneReceipt.partial`).
@@ -1384,6 +1394,13 @@ public final class LaneReplica: @unchecked Sendable {
             declinesTree = false
         }
         var stopped = false
+        // Canary 1039: the ops about to apply, in order, are announced in one call, as a reset's
+        // paths are (`finishReset`): an op that then waits on a chunk was announced early, which
+        // only lets the window cover it.
+        if announcesAppliedOps, let announcesWrites, pendingOps[state.appliedOpSeq + 1] != nil {
+            let paths = Self.appliedOpPaths(pendingOps, after: state.appliedOpSeq)
+            if !paths.isEmpty { announcesWrites(paths) }
+        }
         while let op = pendingOps[state.appliedOpSeq + 1] {
             let lacking = op.chunkIDs.filter { !cache.contains($0) }
             if !lacking.isEmpty {
@@ -1421,6 +1438,20 @@ public final class LaneReplica: @unchecked Sendable {
             return
         }
         drainFences(&receipt, ready: ready)
+    }
+
+    /// Canary 1039: the tree paths of the ops held from `after + 1` on with no gap (what the next
+    /// drain applies at most), each once, in order: a write's, symlink's or removal's path, both
+    /// of a rename's. Native and base ops touch no tree path.
+    static func appliedOpPaths(_ ops: [UInt64: LaneOp], after: UInt64) -> [String] {
+        var paths: [String] = []
+        var seen = Set<String>()
+        var next = after &+ 1
+        while let op = ops[next] {
+            for path in op.paths where seen.insert(path).inserted { paths.append(path) }
+            next &+= 1
+        }
+        return paths
     }
 
     /// Fences whose ops have all applied, oldest first. A fence whose native bytes or transcript

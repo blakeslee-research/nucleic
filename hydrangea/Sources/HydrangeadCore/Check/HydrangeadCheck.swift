@@ -244,6 +244,9 @@ public struct HydrangeadCheckReport: Sendable {
                 + (control.legacyV0
                     ? "\(configuration.legacyControlSocketPath) (filesystem auth only; removed in a later release)"
                     : "off"))
+        lines.append("")
+        lines.append("coexistence")
+        lines += HydrangeadCoexistence.lines(configuration: configuration)
         return lines.joined(separator: "\n") + "\n"
     }
 
