@@ -51,6 +51,16 @@ public enum ControlRequest: Sendable, Equatable {
     /// Read a running session's events on from a cursor, optionally waiting for one (added to v1 by
     /// D1 slice 4b; a daemon lists it in `welcome.verbs`).
     case sessionEvents(ControlSessionEventsRequest)
+    /// `sessions` with a body (node tenancy T1): the list's scope. The bodiless `.sessions` is the
+    /// v1 form and stays its own case, so its bytes and every caller are unchanged.
+    case sessionsQuery(ControlListQuery)
+    /// `approvals` with a body (T1), as ``sessionsQuery(_:)``.
+    case approvalsQuery(ControlListQuery)
+    /// The client registry (T1): every client with its state and last connection. An approved
+    /// client of the daemon's own uid holding `operator` only.
+    case clients
+    case clientApprove(ControlClientApprove)
+    case clientRevoke(ControlClientRevoke)
     /// A tag this build does not know (a newer client); the daemon answers `unknownVerb`.
     case unknown(String)
 
@@ -61,6 +71,7 @@ public enum ControlRequest: Sendable, Equatable {
         "pairingJoin", "pairedDevices", "pairedDeviceRevoke", "sessions", "sessionStart",
         "sessionInput", "sessionStop",
         "sessionEvents",
+        "clients", "clientApprove", "clientRevoke",
     ]
 
     public var tag: String {
@@ -85,6 +96,11 @@ public enum ControlRequest: Sendable, Equatable {
         case .sessionInput: return "sessionInput"
         case .sessionStop: return "sessionStop"
         case .sessionEvents: return "sessionEvents"
+        case .sessionsQuery: return "sessions"
+        case .approvalsQuery: return "approvals"
+        case .clients: return "clients"
+        case .clientApprove: return "clientApprove"
+        case .clientRevoke: return "clientRevoke"
         case .unknown(let tag): return tag
         }
     }
@@ -115,6 +131,10 @@ public enum ControlReply: Sendable, Equatable {
     case sessionStopped(ControlSessionStopped)
     /// The events of a running session past a cursor (the answer to the `sessionEvents` request).
     case sessionEvents(ControlSessionEvents)
+    /// The client registry (the answer to `clients`, T1).
+    case clients(ControlClients)
+    case clientApproved(ControlClientApproved)
+    case clientRevoked(ControlClientRevoked)
     case error(ControlError)
     /// A tag this build does not know (a newer daemon).
     case unknown(String)
@@ -125,6 +145,7 @@ public enum ControlReply: Sendable, Equatable {
         "pairingJoined", "pairedDevices", "pairedDeviceRevoked", "sessions", "sessionStarted",
         "inputAccepted", "sessionStopped", "error",
         "sessionEvents",
+        "clients", "clientApproved", "clientRevoked",
     ]
 
     public var tag: String {
@@ -149,6 +170,9 @@ public enum ControlReply: Sendable, Equatable {
         case .inputAccepted: return "inputAccepted"
         case .sessionStopped: return "sessionStopped"
         case .sessionEvents: return "sessionEvents"
+        case .clients: return "clients"
+        case .clientApproved: return "clientApproved"
+        case .clientRevoked: return "clientRevoked"
         case .error: return "error"
         case .unknown(let tag): return tag
         }
@@ -176,7 +200,8 @@ extension ControlRequestFrame: Codable {
         case "check": request = .check
         case "leaseOpen": request = .leaseOpen(try body(ControlLeaseOpen.self))
         case "leaseRelease": request = .leaseRelease(try body(ControlLeaseRelease.self))
-        case "approvals": request = .approvals
+        case "approvals":
+            request = c.contains(.body) ? .approvalsQuery(try body(ControlListQuery.self)) : .approvals
         case "approvalResolve": request = .approvalResolve(try body(ControlApprovalResolve.self))
         case "pairingOpen": request = .pairingOpen
         case "pairingClose": request = .pairingClose(try body(ControlPairingClose.self))
@@ -185,11 +210,15 @@ extension ControlRequestFrame: Codable {
         case "pairingJoin": request = .pairingJoin(try body(ControlPairingJoin.self))
         case "pairedDevices": request = .pairedDevices
         case "pairedDeviceRevoke": request = .pairedDeviceRevoke(try body(ControlDeviceRevoke.self))
-        case "sessions": request = .sessions
+        case "sessions":
+            request = c.contains(.body) ? .sessionsQuery(try body(ControlListQuery.self)) : .sessions
         case "sessionStart": request = .sessionStart(try body(ControlSessionStart.self))
         case "sessionInput": request = .sessionInput(try body(ControlSessionInput.self))
         case "sessionStop": request = .sessionStop(try body(ControlSessionStop.self))
         case "sessionEvents": request = .sessionEvents(try body(ControlSessionEventsRequest.self))
+        case "clients": request = .clients
+        case "clientApprove": request = .clientApprove(try body(ControlClientApprove.self))
+        case "clientRevoke": request = .clientRevoke(try body(ControlClientRevoke.self))
         default: request = .unknown(tag)
         }
     }
@@ -211,8 +240,12 @@ extension ControlRequestFrame: Codable {
         case .sessionInput(let body): try c.encode(body, forKey: .body)
         case .sessionStop(let body): try c.encode(body, forKey: .body)
         case .sessionEvents(let body): try c.encode(body, forKey: .body)
+        case .sessionsQuery(let body): try c.encode(body, forKey: .body)
+        case .approvalsQuery(let body): try c.encode(body, forKey: .body)
+        case .clientApprove(let body): try c.encode(body, forKey: .body)
+        case .clientRevoke(let body): try c.encode(body, forKey: .body)
         case .ping, .status, .check, .approvals, .pairingOpen, .pairingRequests, .pairedDevices,
-            .sessions, .unknown:
+            .sessions, .clients, .unknown:
             break
         }
     }
@@ -247,6 +280,9 @@ extension ControlReplyFrame: Codable {
         case "inputAccepted": reply = .inputAccepted
         case "sessionStopped": reply = .sessionStopped(try body(ControlSessionStopped.self))
         case "sessionEvents": reply = .sessionEvents(try body(ControlSessionEvents.self))
+        case "clients": reply = .clients(try body(ControlClients.self))
+        case "clientApproved": reply = .clientApproved(try body(ControlClientApproved.self))
+        case "clientRevoked": reply = .clientRevoked(try body(ControlClientRevoked.self))
         case "error": reply = .error(try body(ControlError.self))
         default: reply = .unknown(tag)
         }
@@ -274,6 +310,9 @@ extension ControlReplyFrame: Codable {
         case .sessionStarted(let body): try c.encode(body, forKey: .body)
         case .sessionStopped(let body): try c.encode(body, forKey: .body)
         case .sessionEvents(let body): try c.encode(body, forKey: .body)
+        case .clients(let body): try c.encode(body, forKey: .body)
+        case .clientApproved(let body): try c.encode(body, forKey: .body)
+        case .clientRevoked(let body): try c.encode(body, forKey: .body)
         case .error(let body): try c.encode(body, forKey: .body)
         case .pong, .done, .inputAccepted, .unknown:
             break

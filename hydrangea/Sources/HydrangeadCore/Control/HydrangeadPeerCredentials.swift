@@ -15,12 +15,19 @@ public struct HydrangeadPeerCredentials: Sendable, Equatable {
     /// `xucred`).
     public var groups: [UInt32]
     public var pid: Int32?
+    /// The peer's audit token (Darwin `LOCAL_PEERTOKEN`, 32 bytes): what a client entry's Team-ID
+    /// pin is checked against (node tenancy T1). Absent elsewhere.
+    public var auditToken: [UInt8]?
 
-    public init(uid: UInt32, gid: UInt32, groups: [UInt32] = [], pid: Int32? = nil) {
+    public init(
+        uid: UInt32, gid: UInt32, groups: [UInt32] = [], pid: Int32? = nil,
+        auditToken: [UInt8]? = nil
+    ) {
         self.uid = uid
         self.gid = gid
         self.groups = groups
         self.pid = pid
+        self.auditToken = auditToken
     }
 }
 
@@ -79,10 +86,16 @@ public struct HydrangeadSystemPeerCredentials: HydrangeadPeerCredentialSource {
         var pid: Int32 = 0
         var pidLength = socklen_t(MemoryLayout<Int32>.size)
         let hasPID = getsockopt(fd, solLocal, localPeerPID, &pid, &pidLength) == 0
+        // `audit_token_t` (eight 32-bit words) at LOCAL_PEERTOKEN, for the Team-ID pin (T1).
+        let localPeerToken: Int32 = 0x006
+        var token = [UInt8](repeating: 0, count: 32)
+        var tokenLength = socklen_t(token.count)
+        let hasToken = getsockopt(fd, solLocal, localPeerToken, &token, &tokenLength) == 0
+            && tokenLength == 32
         // xucred's first group is the effective (primary) group.
         return HydrangeadPeerCredentials(
             uid: cred.uid, gid: groups.first ?? 0, groups: Array(groups.dropFirst()),
-            pid: hasPID ? pid : nil)
+            pid: hasPID ? pid : nil, auditToken: hasToken ? token : nil)
         #else
         return nil
         #endif

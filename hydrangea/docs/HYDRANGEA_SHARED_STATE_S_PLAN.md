@@ -341,8 +341,9 @@ Open: the phone projection of the three display keys, the Settings attribution c
 ## 6. S3 Nucleic per-project settings
 
 **Status: LANDED 2026-11-04 (`ffed45aee`).** Kill switch `nucleic.sharedState.projectSettings`, default on; no protocol-abi change; `hydrangea/fixtures/project-settings/v1` pins the record. Open: the UI for held entries, the leave-mesh reset call (`resetSharedProjectSettings`), and the `canShareState` capability bit.
-Update 2026-11-05 (`132b1787e`): the held-entry UI, the leave-mesh reset and the `canShareState` bit landed with S2. The project-settings consumer is ungated this build so 1031 peers keep syncing; restore the gate in the build after next.
+Update 2026-11-05 (`132b1787e`): the held-entry UI, the leave-mesh reset and the `canShareState` bit landed with S2. The project-settings consumer was left ungated so 1031 peers kept syncing, to be restored in the build after next.
 Decision 2026-11-10 (owner): RESTORE the S3 `canShareState` gate in the wave after 1040 (it has been marked due since 1034, and the platform plan's follow-ups carry it).
+Restored 2026-11-10: S3 is gated on `canShareState` in both directions. `syncProjectSettings` does not open the view on a peer that did not advertise the bit, `HydrangeaProjectSettingsProducer.open` answers such a peer `unsupported`, and the consumer applies nothing from it; a Welcome not held yet reads as no bit. The skip is logged once per peer (`project settings: peer <8> does not advertise canShareState; not syncing`). The kill switch and held entries are unchanged.
 Widening holds as built: a change that widens authority on the receiving Mac is held until confirmed there. Held: sandbox turned off or its image set; autoship turned on or retargeted; the push PR prompt suppressed; an MCP server becoming launchable, auto-allowed or host-placed (resolved through the registry before and after); and the executable `setupScript` and `prelandHook` entries always. Local only: `allowHostExec`, `worktreeBase`, `obsidian`, `resuscitationOptOut`, per-session containers.
 
 - **Shared fields:** `defaultBranch`; `autoShipBranch`, including the push token (`Project.swift:1528-1534`);

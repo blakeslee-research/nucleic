@@ -1,7 +1,9 @@
 # Credential vault and fill broker (proposed Track V)
 
 Status: PLANNED, 2026-11-08. Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `276df7bde`; nothing built. The tracker row is
-written by another worker; "Track V" is a proposed label.
+written by another worker; "Track V" is a proposed label. Wave V0 is DONE (2026-11-10): [docs/spikes/VAULT_V0_RESULTS.md](../../docs/spikes/VAULT_V0_RESULTS.md)
+measured the executor paths in a Linux desktop VM and a macOS VM, §3.5 to §3.7 now state what was measured, §8 items 7 and 9 are
+RETURNED TO THE OWNER with a proposed revised shape, and §10 items 16 to 25 are new UNDECIDED questions from the spike.
 
 The owner's credential store grows from a fixed set of provider logins into a vault of arbitrary entries (website logins, app
 logins, API tokens, TOTP seeds, free-form secrets). An agent never receives a vault secret. It holds an opaque handle and asks for
@@ -9,7 +11,7 @@ a fill; a host-trusted executor outside the agent's reach attests the target fie
 grant, and only then is the secret sealed to that executor for that one element. The Hydrangea package owns the vault, its
 replication, grants, audit and the broker contract, so a mesh with only `hydrangead` on it can hold, replicate and fill
 credentials. Nucleic ships one executor family (its VM guest accessibility agents) and the Mac UI. Eleven waves (V0-V9 plus V5b), about 49 eng-days
-for the core (all but the optional V9), plus V9 as an optional host-side browser executor (6 d) and a recommended companion item
+for the core (all but the optional V9; V0's measurements move three waves, so 52 is proposed, §6, pending the owner's answer on §8 items 7 and 9), plus V9 as an optional host-side browser executor (6 d) and a recommended companion item
 that moves today's plaintext credential deliveries behind the same pattern (E1-E4, about 17 d). protocol-abi stays byte-identical; the SDK additions needing owner
 approval are listed in §8.
 
@@ -415,20 +417,30 @@ the model, not just about the field.
 
 ### 3.5 Anti-misfill checks
 
-Each check is evaluated twice: at attestation, and again inside the executor immediately before set.
+Each check is evaluated twice: at attestation, and again inside the executor immediately before set. The rules below are what V0
+measured (2026-11-10; [VAULT_V0_RESULTS](../../docs/spikes/VAULT_V0_RESULTS.md)), on Safari and macOS 27.0, Chrome for Testing 156 and
+Firefox 159 on macOS, and Firefox ESR 140 and Chromium 149 on Linux (GNOME, Wayland, arm64). Other versions, platforms and browsers
+were not run.
 
 | Check | Rule | Refusal |
 |---|---|---|
-| Secure field | macOS: subrole `AXSecureTextField`; DOM: `input type=password`; AT-SPI: role `password text` | `fieldNotSecure` |
-| Not a plain field | refuse `AXTextField`, `AXSearchField`, `AXTextArea`, combo boxes, `contenteditable`, AT-SPI `text`/`entry` for secret fields | `fieldNotSecure` |
-| Masked now | the value is not readable as plaintext: a secure field reports empty or bullets; a field whose value reads back as typed text is not masked, even if it claims a secure role. Covers "show password" toggles, which flip `type` to `text` and the subrole with it | `fieldUnmasked` |
-| Origin attested | from the browser's web area (`AXURL` on `AXWebArea`, AT-SPI `Document` attribute `DocURL`), never the address-bar text the agent can edit; top and frame both | `originUnattested` |
-| Real app | frontmost pid owns the element; bundle ID plus a valid code signature (Safari, Chrome and Firefox by team ID); a lookalike app the agent built is refused | `appUnverified` |
-| Foreground and visible | app frontmost, window main, element enabled and focusable, and a hit-test at the element's centre returns it or a descendant (not occluded, not off-screen, not zero-size) | `notVisible` |
-| Same element | the fingerprint (pid, window ID, AX element hash, frame) at fill equals the attested one | `elementChanged` |
+| Secure field | The role or subrole is the primary attestation. macOS: `AXTextField` with subrole `AXSecureTextField` (Safari, Chrome, Firefox, including a cross-origin iframe, `autocomplete=off` and a closed shadow root). Linux: role `password text` (Firefox and Chromium, same cases). DOM: `input type=password`, for DOM-capable executors only | `fieldNotSecure` |
+| Not a plain field | refuse `AXTextField` with no subrole, `AXSearchField`, `AXTextArea`, combo boxes, `contenteditable`, AT-SPI `text`/`entry` for secret fields. A CSS look-alike (`type=text` with `-webkit-text-security`) is `AXTextField` with no subrole on macOS and `entry` on Linux, so it is refused here | `fieldNotSecure` |
+| Masked now | the value reads back as empty or bullets with the right length (U+2022 on macOS and in Chromium, U+25CF in Firefox on Linux). This check cannot identify a look-alike: Firefox on both platforms and Chromium on Linux return bullets for the CSS-masked field, while Safari and Chrome on macOS return plaintext. So it never substitutes for the role check. It does catch a shown field: the show-password toggle flips the role or subrole live and the value reads as plaintext | `fieldUnmasked` |
+| Origin attested | from the field's ancestor web areas, never the address-bar text the agent can edit; the nearest web area is the frame and the outermost is the top document, and both are read, so a cross-origin iframe works. macOS: `AXURL` on `AXWebArea`. Linux: `DocURL` on the `document web` node in Firefox, and `URI` in Chromium (its `DocURL` is empty); the executor reads `DocURL`, falls back to `URI` for the Chromium toolkit only, and records which key it used. A field with no web-area ancestor (an address bar, `AXComboBox` `urlbar-input`, the Chromium omnibox) is refused | `originUnattested` |
+| Real app | the process identity is read from the pid and compared with an allowlist. macOS: `AXUIElementGetPid`, bundle ID, and a code signature matched against a designated requirement: Safari by Apple anchor plus identifier (an Apple platform binary with no team ID, run from the App cryptex path), Firefox by team `43AQ936H96`, Google Chrome by Google's team (to record on a real Chrome). Chrome for Testing has no team ID and is refused, as is any other build. V0 called `SecCodeCheckValidity` with no requirement, so the requirements are inferred from the fields read, not evaluated. Linux: the a11y bus connection's process ID, then `/proc/<pid>/exe` against an allowlist (`/usr/lib/firefox-esr/firefox-esr`, `/usr/lib/chromium/chromium` were read); there is no code signature, so this is weaker than macOS, and the paths' root ownership was not checked | `appUnverified` |
+| Foreground and visible | evaluated before focusing, before the set or the typing, and after. macOS: the frontmost app from a fresh query (system-wide `AXFocusedApplication` or the app's `AXFrontmost`, not a long-lived `NSWorkspace` read), the window `AXMain` and not `AXMinimized`, the application's `AXFocusedUIElement` `CFEqual` to the attested field, and the hit-test at the field's centre returning it or a descendant. The field's own `AXFocused` is not evidence: it stayed `true` while Safari's "Save Password?" sheet took the keys. Linux: the frame state `active` plus the element state `focused`; Chromium sets `focused` asynchronously, 0.3 to 0.5 s after `GrabFocus`, so the executor waits for the focus event and re-reads. `showing` and `visible` prove nothing (a minimised or covered window keeps both, with no `iconified` state), and element `focused` alone is not enough (Chromium sets it inside a minimised window). Occlusion and off-screen need the compositor geometry helper or a hit-test, which AT-SPI states cannot give. The Linux gate is shown necessary, not sufficient | `notVisible` |
+| Same element | the fingerprint (pid, URL chain, DOM identifier, frame, and on macOS the window ID and AX element hash) at fill equals the attested one. The AX hash is stable within a page load and changes on reload, and Firefox on macOS replaces the element on every show-password flip, so an invalidated element counts as a watch trip, not only as a mismatch | `elementChanged` |
 | No pixel typing | the secret never travels through `mac_vm_computer` `type` or host HID; `type` text stays agent-visible tool input | (structural) |
-| Read-back | after set, the length matches and the value is still unreadable; otherwise clear the field and refuse | `fieldUnmasked` |
-| Watch | for 15 s or until navigation, an element that turns unmasked or changes role is cleared, then audited and counted by the breaker | `watchTripped` |
+| Read-back | after set, the length matches and the value is still unreadable; otherwise clear the field and refuse. This proves length and masking only: on macOS, AX read-back shows bullets of the right length whether or not the page's framework took the value, unless a render loop reverts it, and on Linux Firefox returned success from `SetTextContents` with no change at all | `fieldUnmasked` |
+| Watch | for 15 s or until navigation (V0 proposes until navigation, capped, §10 Q24), re-resolve the field on every tick by top URL plus nearest URL plus DOM identifier plus frame, and clear it, audit it and count it with the breaker when the role or subrole changes, the value turns readable, or the attested element is invalidated or replaced | `watchTripped` |
+
+**What the checks do not cover (measured).** Any same-user process with Accessibility (macOS) or an AT-SPI client (Linux), which
+includes the guest agent the model drives, can press the page's own show-password control and read the value: macOS `ax_press`
+then `AXValue`, Linux `DoAction` then `Text`. The watch only reacts after the flip, and once the field is shown a screenshot shows
+the plaintext too. No browser policy covers it. Today's `ax_dump` returns `value` verbatim, so the model's normal tool would read
+it. The proposed answer is in §8 item 9 (redact the value of any element the executor filled, by fingerprint, for the life of
+the page, and blank screenshots by the same fingerprint) and §10 Q20 (refuse the toggle during the watch).
 
 **Username.** Non-secret, so it may fill a plain `AXTextField` or `input type=email|text`, but only after the same origin, app,
 foreground and same-element checks, so a username cannot be planted into another site's search box to probe accounts.
@@ -437,6 +449,9 @@ foreground and same-element checks, so a username cannot be planted into another
 so a TOTP fill may target a non-masked field only when the origin matches and either the field declares `autocomplete=one-time-code`
 (visible to DOM-capable executors) or a password fill for the same entry succeeded on the same origin and window in the previous 5
 minutes, and the field is not a search field. A leaked code is valid for one period; the seed is the asset, and it never moves.
+V0 confirmed that `autocomplete` is not exposed through AT-SPI (full attribute list dumped, both Linux browsers) and not found
+through macOS Accessibility under the attribute names queried (`AXInputType`, `AXDOMInputType`, `AXAutocompleteValue`; the full
+list was not enumerated), so only a DOM-capable executor sees `one-time-code`.
 
 **Fallback.** Any refusal the user might want to override is offered as operator handoff, never as a weaker fill mode.
 
@@ -449,7 +464,7 @@ and the grant's `minTier` decides where it may fill.
 | Tier | Workspace | What holds | Default use |
 |---|---|---|---|
 | A, sealed executor | an executor-owned browser (§4.4) the agent drives only through a constrained action API; no script, no DevTools, secure fields blanked in screenshots | the agent has no path to the value short of an executor bug or a site that echoes it | strongest; optional wave |
-| B, hardened guest | a VM whose session has no exec tool into it; the guest user is not an admin, SIP on; a managed profile turns off DevTools (`DeveloperToolsAvailability=2`), JavaScript from Apple Events, extension installs and `javascript:` URLs, and blocks Terminal, Script Editor and `osascript` | every check in §3.5, with the casual read-back paths closed; residual GUI bypasses are R2 | **default `minTier` for standing grants** |
+| B, hardened guest | a VM whose session has no exec tool into it; the guest user is not an admin, SIP on; a managed profile (a configuration profile, not dropped files) sets the per-product browser keys below and blocks Terminal, Script Editor and `osascript` | every check in §3.5, with the casual read-back paths closed; residual GUI bypasses are R2 and the open paths listed below | **default `minTier` for standing grants** |
 | C, open guest | a VM where the agent has `mac_vm_exec`, or any guest without the profile | §3.5 still stops visible and plain fields, but a determined agent can read a filled value back | per-use only; the approval card says so |
 
 Tier is a property of the executor registration (`tier`) plus the workspace's current state (the VM engine reports whether an exec
@@ -459,21 +474,94 @@ tool is bound for the session and whether the profile is installed); the broker 
 auto-login `agent` user is not an admin, and a lockdown profile disables DevTools, JavaScript from Apple Events and scripting
 (Terminal, Script Editor, `osascript`), and the session gets no exec tool into the VM. A session that holds a standing-grant fill
 boots its macOS VM from this base; every other session keeps today's base, whose admin `agent` user (§2) leaves it at Tier C. Built
-in wave V5b.
+in wave V5b. V0 confirmed today's macOS base is Tier C: the `agent` user is an admin with passwordless `sudo`, and processes started
+through `mac_vm_exec` inherit the guest agent's Accessibility, Post Event and Listen Event grants, so they can rewrite every key
+below. No Linux Tier B base exists and the plan defines Tier B for macOS only (decision g): today's Linux base puts `agent` in groups
+`sudo` and `input` with `NOPASSWD:ALL`, so as built it is Tier C, and the V6 executor reports Tier C until a hardened Linux base exists
+(§10 Q17, Q19).
+
+**Tier B keys, as measured (V0, 2026-11-10).** Every key below was forced on the guest and its effect on the named read-back path was
+tested with the key unset and then set.
+
+| Product (measured version) | Key | Closes | Notes |
+|---|---|---|---|
+| Safari (macOS 27.0) | `com.apple.Safari` `AllowJavaScriptFromAppleEvents=false` | `do JavaScript` through Apple Events | with the key unset, a same-user process turned it on by writing Safari's container preferences (no password prompt) and read the value; forced, it stayed blocked with the container preference still true |
+| Safari | `IncludeDevelopMenu=false` | hides the Develop menu | `WebKitDeveloperExtrasEnabledPreferenceKey=false` and `AutoFillPasswords=false` were forced too, but their effect was not recorded |
+| Chrome (Chrome for Testing 156) | `DeveloperToolsAvailability=2` | the DevTools UI, and Apple Events JavaScript | the build has no dedicated Apple Events policy; with the key unset, `browser.allow_javascript_apple_events=true` written into the profile enabled it |
+| Chrome | `RemoteDebuggingAllowed=false` | `--remote-debugging-port` (the port is not opened) | only the product's own policy domain applies, below |
+| Firefox 159 (macOS) | `EnterprisePoliciesEnabled=true` plus `DisableDeveloperTools=true` | the DevTools UI, the debugger server, and the WebDriver BiDi port (`--remote-debugging-port`) | Firefox 159's policy code locks `remote.policy.disabled` |
+| Chromium 149 (Linux) | `/etc/chromium/policies/managed/` `DeveloperToolsAvailability=2`, `RemoteDebuggingAllowed=false` | the DevTools UI, and the debug port | measured with `--no-sandbox` (user namespaces are denied in the guest); Google Chrome on Linux was not run |
+| Firefox ESR 140 (Linux) | `policies.json` `DisableDeveloperTools=true` | the DevTools UI and the debugger server (`--start-debugger-server`) | **does not close `--remote-debugging-port`**: WebDriver BiDi listened and read the filled value; `policies.json` refuses `remote.*` preferences and one autoconfig `lockPref` was rejected. Whether version or platform explains the difference from macOS 159 was not isolated |
+
+**How the keys must be delivered.** As a configuration profile. On macOS, `sudo defaults write` into `/Library/Managed
+Preferences/<domain>` silently created no file; copying a plist in worked and `CFPreferencesAppValueIsForced` reported `true`, but dropped
+files are outside `mdmclient`'s control (whether they survive an `mdmclient` refresh was not tested). A non-admin user could not remove
+or override them (a new non-admin user: `rm` and `touch` in the directory refused, a user-level `defaults write` left the forced value,
+`sudo` asked for a password).
+
+**The Chrome policy domain is per product.** Chrome for Testing read `com.google.ChromeForTesting`; its bundle-ID domain
+`com.google.chrome.for.testing`, and `com.google.Chrome`, left `chrome://policy` at "No policies set". Google Chrome's domain,
+`com.google.Chrome`, comes from Google's documentation and was not measured. So a second Chromium-family app under another domain
+runs unlocked, and only browsers identified by code requirement (§3.5 Real app) may be fill targets.
+
+**Read-back paths that stay open on Tier B, and what each needs.**
+- *The page's own show-password control* (macOS `ax_press` or a click, Linux AT-SPI `DoAction`), then `ax_dump`'s `value` or a
+  screenshot. Needs only Accessibility (macOS) or the AT-SPI bus (Linux), which the guest agent the model drives already has. No
+  key covers it. Only the executor's watch (after the fact), value redaction and screenshot blanking by fingerprint (§8 item 9,
+  §10 Q20) reduce it.
+- *The TCC Automation consent prompt* (macOS). Apple Events from the exec context time out with no prompt, but from Terminal one
+  prompt per target app appeared and was clicked Allow through computer use. It is no barrier to a computer-use agent unless the
+  requesting apps are blocked (Terminal, Script Editor, `osascript`) or Automation is pre-denied by a PPPC profile (not tested,
+  §10 Q25).
+- *Same-user AT-SPI keystroke listeners* (Linux). A `register_keystroke_listener` client received the typed keys of the uinput
+  fill (the unshifted ones it was registered for; a listener for every modifier mask was not run). No policy found; it is a property
+  of GNOME's AT-SPI key forwarding, and closing it needs the agent unable to run a process in the desktop session.
+- *Firefox ESR 140's remote-debugging port* (Linux), as in the table. Needs launch control or excluding ESR 140 (§10 Q18).
+- *The browser's own save-password UI.* Safari's "Save Password?" sheet appears after a filled page navigates and shows the first
+  character in clear (`S••••••••`), so a screenshot or `ax_dump` taken while it is up leaks one character; it also takes keystrokes
+  (§3.7). Needs the browsers' password managers off (§10 Q21); the Safari key's effect was not recorded and the Chrome and Firefox
+  equivalents were not tried.
+- *Not tried, so not known to be closed:* the browsers' saved-password views (Passwords app, `chrome://password-manager`),
+  `safaridriver`, extension installs, app blocking for Terminal, Script Editor and `osascript`, and the rest of the R2 red-team pass
+  (print to PDF, crash reporter).
 
 ### 3.7 Executors
 
 **Nucleic macOS guest agent** (`guest/NucleicVMAgent`, class `nucleic.macos-guest-ax`). New ops `vault_attest`, `vault_fill` and
-`vault_watch`. `ax_dump` gains `bundleID` and, on web areas, `url`, so the agent can pick a target sensibly (the broker still
-re-attests). Attestation reads `AXUIElementGetPid`, `NSRunningApplication.bundleIdentifier`, `SecCodeCopyGuestWithAttributes` plus
-`SecCodeCheckValidity` against a designated requirement, the nearest enclosing and the top `AXWebArea`'s `AXURL`, subrole, value
-readability, `kAXNumberOfCharactersAttribute`, focus and `AXUIElementCopyElementAtPosition` at the centre. Fill tries
-`AXUIElementSetAttributeValue`; when the value is not settable, or a web form ignores it (V0 measures this), it types inside the
-guest with `CGEventPostToPid` to the attested pid, after focusing the element and under the workspace input lock, re-checking focus
-afterwards. If the app exposes no accessible secure field the executor can attest, there is no fill: the outcome is operator handoff
+`vault_watch`. `ax_dump` gains `bundleID`, `pid`, `url` on every web area, `domId`, window `main` and `minimized` and a frontmost
+flag, so the agent can pick a target sensibly (the broker still re-attests); today's dump returns none of these. Attestation reads
+`AXUIElementGetPid`, `NSRunningApplication.bundleIdentifier`, `SecCodeCopyGuestWithAttributes` plus `SecCodeCheckValidity` against a
+designated requirement, the nearest enclosing and the top `AXWebArea`'s `AXURL`, subrole, value readability,
+`kAXNumberOfCharactersAttribute`, the application's `AXFocusedUIElement`, window `AXMain` and `AXMinimized`, and
+`AXUIElementCopyElementAtPosition` at the centre.
+
+*Fill mode, as measured (V0).* The mode is chosen at attestation, per attested app, never inferred from a return code, because the
+executor cannot see whether a web framework took an accessibility set: AX read-back shows bullets of the right length either way,
+and `AXUIElementIsAttributeSettable(kAXValue)` is `true` on every web field, so the shipped `ax_set_value`'s settable check never
+routes a web field to typing.
+- Chrome (Chrome for Testing 156) and Firefox 159: `AXUIElementSetAttributeValue`. It succeeds, the page receives a trusted `input`
+  event (no key events), and page (b)'s React-style controlled input took the value. It is
+  element-targeted, so it cannot land in another element, but it does reach a background window (an AX set reached a background
+  Chrome). Real React and Vue and pages that listen for key events were not run.
+- Safari: in-guest typing with `CGEventPostToPid` to the attested pid. A set on a secure field changes the DOM value but fires no
+  `input` event, so the controlled input reverts to its state, and on a plain field an unfocused set returns `success` and does
+  nothing.
+- `CGEventPostToPid` worked in all three browsers with trusted events and updated the controlled input (about 60 ms per character
+  untuned, measured on Safari: 20 characters in 1.27 s). It needs Accessibility and Post Event access; whether Input Monitoring is
+  also needed was not isolated.
+- **Aiming keys at a pid does not protect against background apps.** `CGEventPostToPid` delivered to Safari, Chrome and Firefox while
+  each was in the background, and an AX set reached a background Chrome. Keys follow the target app's focused element, and in
+  Safari they went three times into the "Save Password?" sheet's plain username field while the attested field still reported
+  `AXFocused=true`. So the gate in §3.5 is required, checked before focusing, before the fill and after it (ideally per keystroke,
+  one AX call each; its cost was not measured), and the field's own `AXFocused` is not part of it.
+- *Focusing is a step with side effects.* Setting `AXFocused` de-minimised and raised a minimised Safari window and once activated
+  Safari. The executor checks the foreground before focusing and refuses rather than letting the focus call bring a background or
+  minimised window forward.
+
+If the app exposes no accessible secure field the executor can attest, there is no fill: the outcome is operator handoff
 (`credentials_request_operator`). The executor keys live in a root-owned file read by a privileged helper, which hands the AX
 process only the one opened box per fill; on the Tier B base (non-admin guest user, SIP on), the agent cannot read the helper's
-memory or files.
+memory or files. On today's base the guest user is an admin with passwordless `sudo`, so it is Tier C.
 
 **Host keystrokes: never for secrets (owner decision f).** Secrets are never typed through host-side synthetic keystrokes. Host HID
 typing goes to whatever has focus in the guest, which the executor cannot pin between attestation and the last keystroke; it would
@@ -486,11 +574,34 @@ allowed: when a field cannot be set through accessibility (`AXUIElementSetAttrib
 guest agent may type into the attested process with `CGEventPostToPid`, after focusing the field, under the workspace input lock,
 re-checking focus afterwards. If it still cannot attest and set the field, the outcome stays operator handoff.
 
-**Linux AT-SPI agent** (`guest/nucleic-a11y-agent`, class `nucleic.linux-guest-atspi`). The same three ops. Role `password text`;
-origin from the document's `DocURL` (Firefox and Chromium); app identity from the a11y bus connection's unix process ID, then
-`/proc/<pid>/exe` matched against root-owned browser paths; foreground from `StateActive` on the frame and `Showing` plus `Visible`
-on the element; fill by `SetTextContents`, with read-back through `GetText` (a password text returns bullets or nothing). The agent
-binds vsock only, like today, and keeps its key under a separate system user with a socket-activated helper.
+**Linux AT-SPI agent** (`guest/nucleic-a11y-agent`, class `nucleic.linux-guest-atspi`). The same three ops, as measured by V0 on
+Firefox ESR 140 and Chromium 149 under GNOME on Wayland.
+- *Attestation.* Role `password text`. Origin from the ancestor `document web` nodes: `DocURL` in Firefox and `URI` in Chromium,
+  nearest as the frame and outermost as the top. App identity from the a11y bus connection's unix process ID
+  (`GetConnectionUnixProcessID`, the browser's main process), then `/proc/<pid>/exe` against an allowlist of browser paths.
+  Foreground from the frame's `active` state plus the element's `focused` state, waiting for Chromium's asynchronous focus;
+  `showing` and `visible` prove nothing. Today's `ax_dump` picks the app by a substring match on the geometry helper's window
+  title, else the first app with an `active` window, else the first application, so V6 selects the active frame instead.
+- *Fill.* `SetTextContents` does not work in either browser: Firefox ESR 140 returns success and changes nothing (no value, no
+  event, not even in the chrome URL bar), and Chromium 149 exposes no `EditableText` interface on inputs (`UnknownMethod`). The
+  shipped `ax_set_value` therefore reports `{"ok":true}` with no effect on Firefox (see "Found during V0" in §9). `xdotool` cannot
+  reach the Wayland-native browsers and `wtype` needs `zwp_virtual_keyboard`, which Mutter does not offer. The one working path is
+  in-guest typing through a kernel input device (`ydotool`, uinput, root or group `input`) after an AT-SPI `GrabFocus`. It worked
+  on all six test pages in both browsers with trusted events, including the React-style controlled input and the cross-origin
+  iframe, and the typed length matched on read-back.
+- *The typing path is not process-targeted.* uinput keys go to whatever surface the compositor has focused. A `GrabFocus` into a
+  background window returns `true` but does not focus the element, and the typed string then landed in the other browser's
+  field. A minimised Chromium reports the element `focused` while its window is not `active`. So the fill needs the workspace
+  input lock and the focus check (frame `active` and element `focused`) immediately before and after, with an unavoidable small
+  race between the check and the keys, and a clear-and-refuse when the after-check fails. No browser popup taking the keys was run
+  on Linux, so the gate is not shown sufficient.
+- *Key and helper.* The agent binds vsock only, like today. The uinput typing runs in a socket-activated root helper that holds the
+  key; how the helper authenticates a same-uid caller is open (§8 item 9). The AT-SPI client itself must be on the session's
+  accessibility bus, so it stays the session user; only the key and the typing helper can move to another user (§10 Q19). Today the
+  agent runs as `agent`, the same user as the browsers, with `NOPASSWD:ALL`.
+- *Platform notes.* Unprivileged user namespaces are denied in this guest, so Chromium needs `--no-sandbox` and Firefox runs with a
+  reduced sandbox. A same-user AT-SPI keystroke listener received the unshifted typed keys (§3.6), so on a guest where the agent can
+  run code as the desktop user the typing path leaks the secret.
 
 **Optional host-side browser executor** (class `hydrangea.browser`, Tier A; §4 wave V9). Playwright driving WebKit or Chromium
 *outside* the agent container: on the host, in a dedicated VM, or in the guest under a separate user. It attests origin, frame and
@@ -582,17 +693,17 @@ each wave rides with, as in the platform plan's Track V Placement paragraph.
 
 | Wave | Size | Days | Scope | Rides with (2026-11-09) |
 |---|---|---|---|---|
-| V0 Spike (Darwin and Linux VMs) | S | 2 | Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths, and whether §8 items 7 and 9 keep their shape | Scheduled after the 1040 wave (owner, 2026-11-10): run by the supervisor from the Orchestra session with the VM tools, under a one-time exception to the no-VM rule, once 1040 is deployed and its soak fixes are committed so nothing is in flight; the crash risk is accepted |
+| V0 Spike (Darwin and Linux VMs) **DONE 2026-11-10** ([results](../../docs/spikes/VAULT_V0_RESULTS.md)) | S | 2 | **Result.** The role and subrole attestation, the per-frame origin and the Tier B keys largely hold: a real password input is `password text` (Linux) or `AXSecureTextField` (macOS) in every browser tried, origin is readable for the top document and a cross-origin iframe, and the Chrome, Safari and Firefox 159 keys blocked the paths they were tested against (two Safari keys had no recorded effect). What changed: no fill path is shared (macOS Chrome and Firefox take an AX set, Safari needs in-guest typing, Linux takes only uinput typing, because `SetTextContents` is dead in both Linux browsers), the foreground gate is stricter than planned on both platforms, Firefox on macOS replaces the field on every show-password flip, Firefox ESR 140 on Linux leaves its WebDriver BiDi port open under `DisableDeveloperTools`, and the page's own show-password control stays a read-back path at Tier B. What goes back to the owner: §8 items 7 and 9 with a proposed revised shape, ten new questions (§10 Q16 to Q25), and a proposed core estimate of 52 days (below). *Original scope:* Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths, and whether §8 items 7 and 9 keep their shape | Scheduled after the 1040 wave (owner, 2026-11-10): run by the supervisor from the Orchestra session with the VM tools, under a one-time exception to the no-VM rule, once 1040 is deployed and its soak fixes are committed so nothing is in flight; the crash risk is accepted |
 | V1 Store and model (portable) | M | 5 | `EnumerableSecretStore` on Keychain, file and both wrappers, plus the Managed Git presence cache retired (1.5). Canonical `VaultEntry`, bindings with a bundled PSL snapshot and exact-host or registrable-domain matching (1.5). Grant, limits and lease evaluator (1). `fixtures/vault-entry/v1` and tests (1) | Track S S5's presence-only Keychain follow-up, which it closes |
 | V2 Replication (portable) | M | 6 | `vault-entry/<uuid>` kinds, prefix admission in the SDK and `hydrangead`, `canHoldVaultEntries`, plaintext version and clock checks, widening classifier and held store, `autoAccept` honoured only for member-Mac authors (a `hydrangead`-authored widening held until confirmed on a Mac, confirm re-signs), withdrawn stubs, tombstones, conflict rule with `history` (3.5). Grant lease renewed by member heartbeats (never the broker's own), hard expiry, per-entry kill switch (1). Audit hash chain and the `vault.audit` cast channel with per-recipient filtering for guests (1.5) | After V1 and Track T's T2, with S1's sealed `mcp-secret-bundle` kind |
-| V3 Broker and tools (portable) | M | 6 | `HydrangeaVault` module: `credentials_list`, `credentials_fill`, `credentials_request_operator` on the tool endpoint, session-scoped handles, the decision pipeline with reason codes, nonces, token buckets, breaker (2.5). Executor registry and `vault.executors` channel (automatic class admission on member Macs only), signed attestations and receipts, the `org.hydrangea.vault.fill` live view admitting control scope or `credentials.receive` (2). Private-result marker, log redaction, TOTP, `fixtures/vault-fill/v1`, a fake executor and the conformance suite (1.5) | A3 (approvals and session control in the SDK), after V2 |
+| V3 Broker and tools (portable) | M | 6 | `HydrangeaVault` module: `credentials_list`, `credentials_fill`, `credentials_request_operator` on the tool endpoint, session-scoped handles, the decision pipeline with reason codes, nonces, token buckets, breaker (2.5). Executor registry and `vault.executors` channel (automatic class admission on member Macs only), signed attestations and receipts, the `org.hydrangea.vault.fill` live view admitting control scope or `credentials.receive` (2). Private-result marker, log redaction, TOTP, `fixtures/vault-fill/v1`, a fake executor and the conformance suite (1.5). The attestation and receipt formats, the fake executor and the conformance suite follow §8 item 7 as the owner answers it (V0 returned it); the suite gains V0's cases (Safari's save-password sheet, a background target, a minimised window, Firefox's element replacement, a CSS look-alike that reads as bullets, an event-less set, the reveal toggle, a `SetTextContents` that returns `true` and does nothing), absorbed in the 1.5 d | A3 (approvals and session control in the SDK), after V2 |
 | V4 `hydrangead` | S | 3 | Daemon wiring, control verbs and CLI with tty secret entry, `fixtures/hydrangead-control` additions, a Linux end-to-end run with the fake executor | D2, after T2's `headless` kind and grants |
-| V5 macOS guest executor | M | 6 | `vault_attest`, `vault_fill`, `vault_watch`; bundle ID, code signing and `AXURL` attestation; every §3.5 check; re-verify-then-set; read-back; the in-guest `CGEventPostToPid` path and operator handoff when no accessible secure field exists (no host keystrokes, decision f); watch and clear; privileged key helper; `ax_dump` `bundleID` and `url`; registration through the VM engine; the engine's input lock and screenshot blanking; agent protocol version bump | C5's remaining VM lease items (guest-agent feed, kernel facets): one agent protocol bump |
-| V5b Tier B base image (Darwin) | M | 4 | A separate hardened macOS base (decision g) beside today's unchanged one: a provisioning variant with a non-admin `agent` user (1); the lockdown profile turning off DevTools, Apple Events JavaScript, extension installs and `javascript:` URLs and blocking Terminal, Script Editor and `osascript` (1); the VM engine booting this base for sessions that hold standing-grant fills, with no exec tool bound, and reporting the tier (1); a base build and V0's red-team pass repeated on it (1) | The UAMDM base build under provisioning recipe 21 (a C1 owner step): one base-build round |
-| V6 Linux AT-SPI executor | S | 3 | The same ops over AT-SPI, process attestation through `/proc`, the key helper, version bump | Right after V5, reusing its executor contract (no tracker item touches the Linux desktop guest agent) |
+| V5 macOS guest executor | M | 6 → 7 (proposed, +1: the fill-mode table, the per-keystroke gate, the fresh-frontmost fix and value redaction below are not in the 6 d; an estimate, not measured) | `vault_attest`, `vault_fill`, `vault_watch`; bundle ID, designated-requirement code identity and `AXURL` attestation; every §3.5 check; re-verify-then-set; read-back (length and masking only); a fill mode chosen per attested app (AX set for Chrome and Firefox, in-guest `CGEventPostToPid` typing for Safari) and written into the attestation and receipt; the foreground gate before focusing, before the fill and after (per keystroke when the owner agrees, §10 Q23), comparing the app's `AXFocusedUIElement`; operator handoff when no accessible secure field exists (no host keystrokes, decision f); watch and clear, re-resolving by URL chain, DOM identifier and frame and tripping on an invalidated element; privileged key helper; `ax_dump` `bundleID`, `pid`, `url` per web area, `domId`, window `main`/`minimized`, a frontmost flag and a fresh frontmost source, with the value of an executor-filled element redacted by fingerprint; registration through the VM engine; the engine's input lock and screenshot blanking keyed on that fingerprint; agent protocol version bump | C5's remaining VM lease items (guest-agent feed, kernel facets): one agent protocol bump |
+| V5b Tier B base image (Darwin) | M | 4 → 5 (proposed, +1: the browsers' password managers and PPPC are untested, the Chrome keys need confirming under the real `com.google.Chrome` domain, and V0's own red-team pass was not run, so the base build carries it; an estimate) | A separate hardened macOS base (decision g) beside today's unchanged one: a provisioning variant with a non-admin `agent` user (1); the lockdown profile as a configuration profile, with the measured per-product keys (§3.6: Safari `AllowJavaScriptFromAppleEvents` and `IncludeDevelopMenu`, Chrome `DeveloperToolsAvailability=2` and `RemoteDebuggingAllowed=false` under `com.google.Chrome`, Firefox `DisableDeveloperTools`), extension installs and `javascript:` URLs turned off, Terminal, Script Editor and `osascript` blocked, and, untested and proposed, the browsers' password managers off (§10 Q21) and Automation pre-denied by PPPC (§10 Q25) (1); the VM engine booting this base for sessions that hold standing-grant fills, with no exec tool bound, and reporting the tier (1); a base build and the red-team pass (V0 did not run it) on it (1); the key effects not recorded in V0 (Safari `AutoFillPasswords`, `WebKitDeveloperExtrasEnabledPreferenceKey`) and the Chrome keys under `com.google.Chrome` verified on the built base (1) | The UAMDM base build under provisioning recipe 21 (a C1 owner step): one base-build round |
+| V6 Linux AT-SPI executor | S | 3 → 4 (proposed, +1: the fill is a uinput typing helper whose same-uid caller authentication is not designed, not a `SetTextContents` call, and the dump needs active-frame selection and redaction; an estimate) | The same ops over AT-SPI; role `password text`, `DocURL`/`URI` origin, process attestation through the bus pid and `/proc/<pid>/exe`; the fill by uinput typing through a root, socket-activated helper holding the key (not `SetTextContents`), after an AT-SPI focus, under the input lock; the frame `active` plus element `focused` gate with Chromium's asynchronous focus, before and after; app selection by active frame; value redaction in the dump; reports Tier C until a hardened Linux base exists (§10 Q17, Q19); version bump | Right after V5, reusing its executor contract (no tracker item touches the Linux desktop guest agent) |
 | V7 Nucleic Mac UI and wiring | M | 8 | Settings, Passwords (hard expiry and "Disable now" per entry); the per-use approval card; the Mesh Viewer Vault section with held, executors, audit, breaker and Revoke all; the transcript card and private diversion in the session event path; `CommandLabelRedaction`; the "no exec tool" state and Tier B base selection for fill-capable VMs; the kill switch (6). The three vault tools on the Nucleic side, through `MCPApprovalServer` and `NucleicToolEndpoint`, over the same broker (2) | The next app-surface slice: the rest of B9 W3 and S3's held-entry UI |
 | V8 Acceptance | M | 6 | Drills D1 to D7, Darwin `make test`, a cross-device run (3). A minimal relay of computer-use actions over the workspace-lease view for D1's cross-host leg, unless C5 carries computer-use frames first (3) | D2's acceptance and C5's VM lease acceptance (M4, M5) |
-| **Core total** | | **49** | | |
+| **Core total** | | **49** (approved figure); **52** proposed (V5 +1, V5b +1, V6 +1), pending the owner's answer on §8 items 7 and 9 | | |
 | V9 Host-side browser executor (optional, Tier A) | M | 6 | Playwright outside the container, the constrained action API, DOM attestation, conformance | After V8 |
 | E1-E4 Companion (approved 2026-11-10: GO after V3, E1 first) | L | 17 | §4 | E2 with platform open question 8, E3 with the S5 follow-up, E4 with C3's A5 DNS wiring; E1 after V8 |
 
@@ -603,9 +714,14 @@ Darwin). V5, V5b, V7 and the drills need the macOS VM and Darwin `make test`.
 
 **Dependencies.** The credential mesh, the SDK tool endpoint (D1), cast channels and live views are on dev. S2's held-entry
 machinery is reused for held arrivals. Cross-host computer use is needed by D1 only, and V8 builds the minimal relay itself (counted)
-unless C5 has it first. V5b needs V0's profile results; D1 needs V5b. E4's allowlist mode strengthens Tier B but does not block it.
+unless C5 has it first. V5b needs V0's profile results (now in hand, §3.6); D1 needs V5b. E4's allowlist mode strengthens Tier B but does not block it.
+V0 is done, and its effect on the order is narrow. V1 (store and model) and V2 (replication) do not touch the executor contract or the
+guest agent protocol, so they are not blocked by the returned items. V3 builds the executor registry, the attestation and receipt
+formats and the conformance suite, which are §8 item 7, so those parts wait for the owner's answer; the rest of V3 (handles, the
+decision pipeline, the tools, the breaker) does not. V5 and V6 change the guest agents (§8 item 9) and wait for it too; V4 waits on
+V3 as before. V5b needs no §8 answer, but its estimate depends on §10 Q21 and Q25.
 
-**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes (done 2026-11-10: all ten approved, all open defaults accepted); after V5b, build the Tier B base and install the
+**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes (done 2026-11-10: all ten approved, all open defaults accepted); answer §8 items 7 and 9 as returned by V0 and §10 Q16 to Q25 (open, 2026-11-10); after V5b, build the Tier B base and install the
 canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) with a test site and a throwaway account.
 
 ## 7. Tests
@@ -639,6 +755,9 @@ canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) w
 
 **Approval status (owner, 2026-11-10): all ten items APPROVED.** Items 7 (executor contract) and 9 (guest agent protocol versions)
 are built only after the V0 spike has measured the executor paths, and come back to the owner if V0 changes their shape.
+**Update (2026-11-10, V0 done): items 7 and 9 are RETURNED TO THE OWNER** because V0 changed both shapes; the other eight items keep
+their approval. Each returned item keeps its approved text and carries a proposed revised shape, which is not approved. Nothing for
+items 7 or 9 is built until the owner answers.
 
 1. **New `CredentialKind` family** `vault-entry/<uuid>`, and prefix-based admission in `managedCredentialKinds` and in
    `hydrangead`'s accept list (today both are fixed lists).
@@ -653,10 +772,47 @@ are built only after the V0 spike has measured the executor paths, and come back
 5. **`EnumerableSecretStore`** (list and presence) on the public `SecretStore` surface.
 6. **SDK-provided tools** on `HydrangeaToolServer`: today it provides exactly one tool (the permission prompt); this adds three
    vault tools the SDK owns, plus the `private` result marker on the runtime event path.
-7. **Executor contract**: the `HydrangeaVaultExecutor` protocol, the attestation and receipt formats, the AAD string
-   `hydrangea-vault-fill-v1|…`, and the conformance suite as public SDK API.
+7. **RETURNED TO THE OWNER 2026-11-10 (V0 changed the shape).** *Approved text, kept for reference:* **Executor contract**: the
+   `HydrangeaVaultExecutor` protocol, the attestation and receipt formats, the AAD string `hydrangea-vault-fill-v1|…`, and the
+   conformance suite as public SDK API.
+
+   *Proposed revised shape, NOT approved* (from the V0 critic pass; the owner decides). Relative to the approved text:
+   - **Add (both platforms):** a `fillMode` in the attestation and the receipt (`axSet`, `typePid` on macOS, `typeUinput` on Linux).
+     It is chosen at attestation from a per-app table keyed by code identity, never inferred from a return code.
+   - **Add (both):** an origin chain in the attestation, with the nearest and outermost web-area URL. macOS uses `AXURL`; Linux
+     uses `DocURL` or `URI` and records which key it used. Refuse when there is no web-area ancestor.
+   - **Change (macOS):** app identity is a designated-requirement match: Safari by Apple anchor plus identifier, Firefox by team
+     `43AQ936H96`, Google Chrome's team still to be recorded. Chrome for Testing and other builds are refused.
+   - **Change (Linux):** app identity is an allowlisted exe path, stated as weaker than macOS.
+   - **Change (both):** the foreground gate is defined per platform and evaluated before focusing, before the set or typing, and
+     after. macOS, ideally per keystroke: fresh frontmost from accessibility, window main and not minimised, the app's focused
+     element equal to the attested one, and a centre hit-test returning it. Linux: frame `active` plus element `focused`, waiting
+     for Chromium's asynchronous focus; the race is documented and the gate is not proven sufficient. Possibly add a refusal code
+     for focus lost mid-fill.
+   - **Change (both):** the same-element fingerprint becomes pid + URL chain + DOM id + frame, and an invalidated element counts as
+     a watch trip.
+   - **Change (both):** the watch runs until navigation, not only 15 s, and re-resolves the field every tick.
+   - **Change (both):** a read-back proves length and masking only. A failed after-check clears the field and refuses.
+   - **Add (Linux):** executors report Tier C until a hardened Linux base exists.
+   - **Add (conformance suite):** Safari's save sheet, a background target, a minimised window, Firefox's element replacement, a
+     CSS look-alike that reads as bullets, an event-less set, the reveal toggle, and a `SetTextContents` that returns `true` but
+     does nothing.
+   - **Remove:** "fill by SetTextContents" as the Linux path, and "fall back when a web form ignores the set" as a runtime
+     detection on macOS.
 8. **`HydrangeadControl` verbs** `vault.*` and `vault.executors.*`, with corpus additions.
-9. **Guest agent protocol** versions for `NucleicVMAgent` and `nucleic-a11y-agent` (new ops; `ax_dump` gains `bundleID` and `url`).
+9. **RETURNED TO THE OWNER 2026-11-10 (V0 changed the shape).** *Approved text, kept for reference:* **Guest agent protocol**
+   versions for `NucleicVMAgent` and `nucleic-a11y-agent` (new ops; `ax_dump` gains `bundleID` and `url`).
+
+   *Proposed revised shape, NOT approved* (from the V0 critic pass; the owner decides):
+   - **`NucleicVMAgent` (macOS):** `vault_attest`, `vault_fill` and `vault_watch` as planned; `vault_fill` posts with
+     `CGEventPostToPid`, which is new (today's `type` uses the HID tap). `ax_dump` gains `bundleID`, `pid`, `url` on every web area,
+     `domId`, window `main`/`minimized`, and a frontmost flag. The frontmost source is fixed (§9 "Found during V0"). Version bump.
+   - **`nucleic-a11y-agent` (Linux):** `vault_*` ops. `ax_dump` gains `pid`, `exe`, `DocURL`/`URI` per document, the
+     `active`/`showing` states and `text-input-type`. App selection moves to the active frame, not a title substring or the first
+     app. `ax_set_value` is fixed (§9 "Found during V0"). New: a request channel to a root, socket-activated uinput typing helper
+     that holds the key, including how that helper authenticates a same-uid caller. Version bump.
+   - **Both:** `ax_dump` redacts the value of any element the executor filled, by fingerprint, for the life of the page. During
+     the watch, `ax_action` and `ax_set_value` are refused on the filled element and its form's controls, subject to §10 Q20.
 10. **Fixtures** `vault-entry/v1`, `vault-fill/v1`, `vault-audit/v1`.
 
 Not changed: `SealedCredentialBox`, `SealedCredentialRecord`, `CredentialManifest`, `Risk`, `ApprovalRequest`, every existing
@@ -665,12 +821,21 @@ message kind.
 ## 9. Risks
 
 - **R1 Origin attestation gaps.** Some browsers may not expose `AXURL` per frame, or only with accessibility fully enabled. V0
-  measures; a browser without it is refused (`originUnattested`), never trusted on the address bar.
+  measures; a browser without it is refused (`originUnattested`), never trusted on the address bar. V0 measured it: `AXURL` is on every
+  `AXWebArea` in Safari, Chrome for Testing 156 and Firefox 159, and `DocURL` (Firefox ESR 140) or `URI` (Chromium 149) is on every
+  Linux `document web`, for the top document and a cross-origin iframe, with the probe setting Chrome's `AXManualAccessibility`
+  (whether Chrome needs it was not isolated). Other browsers and versions are not measured.
 - **R2 GUI bypass at Tier B.** An agent driving the GUI might find a path the profile misses (a browser's built-in password
   "reveal" in its settings, a crash reporter, a print-to-PDF of the form). The watch covers the field; the rest is why Tier A
-  exists and why the audit and breaker matter. V0 includes a red-team pass on the base.
+  exists and why the audit and breaker matter. V0 includes a red-team pass on the base. V0 confirmed the first of these is open on
+  both platforms: the page's own show-password control, pressed through the model's normal `ax_press` or an AT-SPI `DoAction`,
+  makes the value readable through `ax_dump` and visible in a screenshot, and no browser key covers it (§3.6). The red-team pass
+  itself (saved-password views, print to PDF, crash reporter) was not run in V0 and moves to V5b.
 - **R3 Controlled inputs.** Web frameworks that ignore an `AXValue` set leave the form blank or submit the old value; the
-  `CGEventPostToPid` path covers them at the cost of a slower fill.
+  `CGEventPostToPid` path covers them at the cost of a slower fill. V0 measured this on one emulated React-style page: Safari's set
+  fires no `input` event and the controlled input reverts, while Chrome for Testing 156 and Firefox 159 fire a trusted `input` and keep
+  the value. The executor cannot detect an ignored set (read-back shows bullets of the right length either way), so the mode is chosen
+  per browser up front (§3.7). Real React and Vue were not run.
 - **R4 Executor key theft in the guest.** Tier B depends on a non-admin guest user and SIP, which only the separate Tier B base
   provides (decision g); today's base, with its admin `agent` user, and any base that disables SIP drop the executor to Tier C
   automatically (the engine reports it). Two bases to build and keep current is the cost.
@@ -693,9 +858,32 @@ message kind.
   keeps a partitioned broker's lease alive as long as it hears from it. Renewals name the entry version, so a revocation that reaches
   the renewing device stops its renewals; the hard expiry, which nothing renews, and the per-entry kill switch bound the rest.
 
+**Found during V0, outside the vault's scope.** Two defects in today's guest agents, confirmed in source by the V0 critic pass
+(line numbers as of this commit). They are scheduled for the next wave as ordinary fixes, not as vault work, though V5 and V6 depend
+on both being fixed.
+- **macOS `ax_dump` picks a stale frontmost application.** `opAXDump` reads `NSWorkspace.shared.frontmostApplication` whenever the
+  request has no `pid` (`guest/NucleicVMAgent/Sources/NucleicVMAgent/Ops+AX.swift:37-41`). It runs on a per-connection thread
+  (`AgentListener.swift:43`) while the main thread sits in `dispatchMain()` (`main.swift:54`), which services the main queue but
+  never runs the main run loop, where AppKit refreshes this state, so the value is cached and a terminated app keeps its old pid.
+  Observed: with Firefox frontmost it dumped Safari twice, and after Safari was restarted it dumped the dead Safari pid. The host
+  never passes a `pid` (`hydrangea/Sources/HydrangeaWorkspacesDarwin/MacOSBase/VZWorkspaceEngine+ComputerAgent.swift:142`), though the
+  agent accepts one. Fix: read the frontmost app from the system-wide element (`AXUIElementCreateSystemWide` plus
+  `kAXFocusedApplicationAttribute`, then `AXUIElementGetPid`) and cross-check it against `AXFrontmost` on the app element, or replace
+  `dispatchMain()` with a real main run loop and read `NSWorkspace` on the main thread, rejecting an app whose `isTerminated` is true;
+  return the `pid` and a frontmost flag in the reply, and have the host pass `pid` when a target app is known.
+- **Linux `ax_set_value` reports success with no effect.** `op_set_value` calls `org.a11y.atspi.EditableText.SetTextContents`
+  (`guest/nucleic-a11y-agent/src/main.rs:101-104, 542-564`). It never calls `GetInterfaces`, so the "not editable text" branch
+  (`main.rs:556`) fires only if building the local proxy fails, and Chromium's missing interface surfaces as "setting the value
+  failed ... UnknownMethod" (`main.rs:562`). On success it discards the returned boolean (`Ok(_)`, `main.rs:561`) and does no
+  read-back, so Firefox ESR 140's no-op returns `{"ok":true}`. Fix: check that `EditableText` is in `GetInterfaces` and return a
+  clear "not editable, type instead" error if not; treat `false` as failure; read the Text `CharacterCount` afterwards, return it,
+  and report "set had no effect" when nothing changed. A read-back cannot prove a web framework took the value, so keep this
+  path off the vault's browser fill.
+
 ## 10. Open decisions for the owner (each with a default)
 
 All open defaults (1 to 13 and 15) ACCEPTED by the owner on 2026-11-10 (decision i); 14 was decided 2026-11-08. Each item below is marked.
+Items 16 to 25 are new, raised by the V0 results on 2026-11-10, and are all UNDECIDED; nothing in them is decided or approved.
 
 1. **Minimum tier for standing grants.** Default: B. Alternative: allow C with a per-entry warning. Decided 2026-11-10 (default).
 2. **Grant lease.** Default: 7 days, renewed by the heartbeat of any member device other than the broker (a Mac or a member
@@ -725,16 +913,44 @@ All open defaults (1 to 13 and 15) ACCEPTED by the owner on 2026-11-10 (decision
 14. **Tier B "no exec" rule.** Decided 2026-11-08 (decision g): a session holding standing-grant fills boots the hardened Tier B
     base and is computer-use only; `mac_vm_exec` and `linux_vm_exec` are not bound. Kept here so the numbering holds.
 15. **Naming.** Default: "Passwords" in the Mac UI, `vault` in code and CLI, proposed tracker label Track V. Decided 2026-11-10 (default).
+16. **macOS fill mode per browser.** UNDECIDED (V0, 2026-11-10). Recommended default: AX set for Chrome and Firefox, in-guest typing
+    for Safari. AX set fires `input` and cannot land in another element (Chrome for Testing 156 and Firefox 159, one emulated
+    React-style page), while Safari's AX set silently leaves controlled forms blank.
+17. **Linux fill path.** UNDECIDED (V0, 2026-11-10). Recommended default: uinput typing as the only browser fill path, at Tier C
+    (per-use only) on Linux until a hardened Linux base exists, because it cannot be aimed at one process and a same-user
+    listener sees the keys.
+18. **Firefox ESR on Linux Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: exclude ESR 140 from Linux Tier B while its
+    debug port cannot be closed by policy, and re-test a current Firefox before V6, because one same-user process read the filled
+    value through that port.
+19. **A separate system user for the Linux agent.** UNDECIDED (V0, 2026-11-10). Recommended default: no for the AT-SPI client (it
+    must be on the session bus), yes for the key and the typing helper, and take `agent` out of `sudo` and `input` on any
+    fill-capable Linux base, because that is where the secret is actually exposed.
+20. **Redaction and the reveal toggle.** UNDECIDED (V0, 2026-11-10). Recommended default: redact filled values from `ax_dump` and
+    refuse the show-password control during the watch, plus screenshot blanking by fingerprint and clearing the field on a flip,
+    because R2 is confirmed open on both platforms and the model's normal tools can press the toggle.
+21. **The browsers' own password managers on Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: turn them off for all
+    three, with the effect verified in V5b, because Safari's save sheet took keystrokes and showed a character in clear.
+22. **Restrict fills to browsers identified by code signature.** UNDECIDED (V0, 2026-11-10). Recommended default: yes, by
+    designated requirement on macOS and an exe allowlist on Linux, because policy keys bind to a product's domain, so an unlisted
+    Chromium build runs unlocked.
+23. **Focus check per keystroke on macOS.** UNDECIDED (V0, 2026-11-10). Recommended default: per keystroke rather than only before
+    and after, because it costs one accessibility call per key, small next to about 60 ms per character, and it caught the
+    save-sheet case.
+24. **Watch duration.** UNDECIDED (V0, 2026-11-10). Recommended default: until navigation, capped (for example 10 minutes),
+    because the reveal toggle can be pressed at any time after 15 s.
+25. **Pre-deny Automation through a PPPC profile on Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: yes, because the
+    TCC consent prompt was clicked through computer use.
 
 ## 11. Tracker summary (Track V)
 
 ```
-Track V Credential vault and fill broker | L | planned 2026-11-08, ~49 eng-days core (HYDRANGEA_CREDENTIAL_VAULT_PLAN.md).
+Track V Credential vault and fill broker | L | planned 2026-11-08, ~49 eng-days core, 52 proposed after V0 (HYDRANGEA_CREDENTIAL_VAULT_PLAN.md).
+V0 done 2026-11-10 (docs/spikes/VAULT_V0_RESULTS.md): §8 items 7 and 9 returned to the owner with a proposed revised shape; §10 Q16 to Q25 undecided; V5 +1, V5b +1, V6 +1 proposed.
 Owner decisions 2026-11-08: Hydrangea owns the vault and fill-broker contract (hydrangead serves it, no Nucleic needed); per-entry standing grants with site/app binding, per-use optional; fills only by host-trusted executors into verified secure fields, never by code in the agent container.
 Second round 2026-11-08: hydrangead defaults to PeerKind headless (runner boxes set node.kind=cloud); secrets never typed by host keystrokes, set only by the attesting guest a11y agent under the host input lock, else operator handoff; Tier B is a separate hardened macOS base (non-admin agent user, lockdown profile, no exec) for sessions with standing-grant fills.
 Entries: one CredentialKind per entry (vault-entry/<uuid>) on SecretStore, sealed per consenting device; widening changes held until confirmed, auto-applied by signed autoAccept only when authored on a member Mac; grant lease 7 d renewed by any other member's heartbeat, optional hard expiry, per-entry kill switch; replicated signed audit (vault.audit), filtered per recipient for guests.
 Broker: agents hold session handles; credentials_list / credentials_fill / credentials_request_operator (SDK tool endpoint, and on the Nucleic side through MCPApprovalServer / NucleicToolEndpoint); no read verb; executor attests app, origin and secure field over org.hydrangea.vault.fill (admits control scope or credentials.receive), re-verifies before set, watches after; tiers A/B/C, standing needs B.
 Wire: new kinds family, canHoldVaultEntries + canHostVaultExecutors bits, two cast channels, one SDK live view, EnumerableSecretStore (closes S5 presence gap); protocol-abi byte-identical.
-Waves: V0 spike 2, V1 store 5, V2 replication 6, V3 broker 6, V4 hydrangead 3, V5 macOS executor 6, V5b Tier B base image 4, V6 Linux executor 3, V7 Mac UI and Nucleic-side tools 8, V8 acceptance with the cross-host computer-use relay 6; optional V9 browser executor 6; companion E1-E4 (no plaintext creds in containers, egress policy) 17.
+Waves: V0 spike 2 (done), V1 store 5, V2 replication 6, V3 broker 6, V4 hydrangead 3, V5 macOS executor 6 (7 proposed), V5b Tier B base image 4 (5 proposed), V6 Linux executor 3 (4 proposed), V7 Mac UI and Nucleic-side tools 8, V8 acceptance with the cross-host computer-use relay 6; optional V9 browser executor 6; companion E1-E4 (no plaintext creds in containers, egress policy) 17.
 Decided 2026-11-10: all 14 owner decisions with defaults (Q14 decided by g), including external password-manager import; the §8 SDK list is approved and the companion item is a GO.
 ```

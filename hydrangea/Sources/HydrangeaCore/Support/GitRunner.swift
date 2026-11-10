@@ -1570,12 +1570,18 @@ final class GitSpawnGate: @unchecked Sendable {
     /// gives one back: host slots are interchangeable, and a holder that fell back to the
     /// in-process gate holds none, so the count can only run short of the holders, never over.
     private var hostSlots: [(cap: HydrangeaHostGitCap, slot: HydrangeaHostGitCap.Slot)] = []
+    /// Where a slow or fallen-back host-cap wait is reported (at most one line per 10 s).
+    private let hostCapNotices: GitHostCapWaitNotices
 
-    init(limit: Int, hostCap: @escaping @Sendable () -> HydrangeaHostGitCap? = { nil }) {
+    init(
+        limit: Int, hostCap: @escaping @Sendable () -> HydrangeaHostGitCap? = { nil },
+        hostCapNotices: GitHostCapWaitNotices = .shared
+    ) {
         precondition(limit > 0, "a spawn gate needs at least one slot")
         self.limit = limit
         self.available = limit
         self.hostCap = hostCap
+        self.hostCapNotices = hostCapNotices
     }
 
     /// Host slots held through this gate right now (for tests and diagnostics).
@@ -1591,12 +1597,19 @@ final class GitSpawnGate: @unchecked Sendable {
     func acquire() async throws {
         try await acquireLocal()
         guard let cap = hostCap() else { return }
+        let started = DispatchTime.now().uptimeNanoseconds
+        let slot: HydrangeaHostGitCap.Slot?
         do {
-            if let slot = try await cap.acquire() { recordHostSlot(cap, slot) }
+            slot = try await cap.acquire()
         } catch {
             releaseLocal()
             throw error
         }
+        if let slot { recordHostSlot(cap, slot) }
+        let waited = Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000)
+        hostCapNotices.note(
+            waitedMilliseconds: waited, held: cap.heldCount, limit: cap.limit,
+            fellBack: slot == nil)
     }
 
     func release() {
@@ -1687,5 +1700,77 @@ final class GitSpawnGate: @unchecked Sendable {
         try await acquire()
         defer { release() }
         return try await body()
+    }
+}
+
+/// The host git cap made observable: a wait of ``thresholdMilliseconds`` or more for a host slot,
+/// or a fallback to the in-process gate (cap full past its bound, or unusable), is reported as
+/// `git host cap: waited <n> ms (slots <held>/<limit>)` — with ` fallback=in-process` when no host
+/// slot was taken — at most once per ``interval``; the waits in between are counted into the next
+/// line as ` (+<k> more since the last line, max <m> ms)`. `held` is this process's host slots
+/// after the wait. Silent until a sink is installed (`GitRunner.setHostCapNoticeSink`).
+final class GitHostCapWaitNotices: @unchecked Sendable {
+    typealias Sink = @Sendable (String) -> Void
+
+    static let shared = GitHostCapWaitNotices()
+    static let thresholdMilliseconds = 100
+    static let interval: TimeInterval = 10
+
+    private let lock = NSLock()
+    private var sink: Sink?
+    private var lastLineAt: Date?
+    private var suppressed = 0
+    private var suppressedMax = 0
+
+    init(sink: Sink? = nil) {
+        self.sink = sink
+    }
+
+    func setSink(_ sink: Sink?) {
+        lock.lock()
+        self.sink = sink
+        lock.unlock()
+    }
+
+    /// The line to emit for one wait, or nil (fast, or inside the interval: then counted).
+    func record(
+        waitedMilliseconds: Int, held: Int, limit: Int, fellBack: Bool, now: Date = Date()
+    ) -> String? {
+        guard waitedMilliseconds >= Self.thresholdMilliseconds || fellBack else { return nil }
+        lock.lock()
+        defer { lock.unlock() }
+        if let lastLineAt, now.timeIntervalSince(lastLineAt) < Self.interval {
+            suppressed += 1
+            suppressedMax = max(suppressedMax, waitedMilliseconds)
+            return nil
+        }
+        var line = "git host cap: waited \(waitedMilliseconds) ms (slots \(held)/\(limit))"
+        if fellBack { line += " fallback=in-process" }
+        if suppressed > 0 {
+            line += " (+\(suppressed) more since the last line, max \(suppressedMax) ms)"
+        }
+        lastLineAt = now
+        suppressed = 0
+        suppressedMax = 0
+        return line
+    }
+
+    /// Records one wait and hands its line, if any, to the sink.
+    func note(waitedMilliseconds: Int, held: Int, limit: Int, fellBack: Bool) {
+        guard let line = record(
+            waitedMilliseconds: waitedMilliseconds, held: held, limit: limit, fellBack: fellBack)
+        else { return }
+        lock.lock()
+        let sink = self.sink
+        lock.unlock()
+        sink?(line)
+    }
+}
+
+extension GitRunner {
+    /// Where `git host cap: waited …` lines go (``GitHostCapWaitNotices``); nil silences them. The
+    /// app installs its `Logger` beside the cap opt-in.
+    public static func setHostCapNoticeSink(_ sink: (@Sendable (String) -> Void)?) {
+        GitHostCapWaitNotices.shared.setSink(sink)
     }
 }

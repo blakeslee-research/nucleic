@@ -20,8 +20,14 @@ is the `HydrangeadControl` module. It is a local API with its own compatibility 
 
 ## Layout
 
-- `request/<tag>.cbor.hex`: one vector per request tag (20).
-- `reply/<tag>.cbor.hex`: one vector per reply tag (21).
+- `request/<tag>.cbor.hex`: one vector per request tag (23).
+- `reply/<tag>.cbor.hex`: one vector per reply tag (24).
+- Node tenancy T1 added `clients`, `clientApprove` and `clientRevoke` (requests) and `clients`,
+  `clientApproved` and `clientRevoked` (replies), `welcome.client`, and the error codes
+  `clientNotApproved` and `busy`; `reply/welcome` was regenerated for them. Optional fields added
+  to existing bodies (`hello.clientVersion`, `sessionEvents.scope`, and the optional `{scope}`
+  body of `sessions` and `approvals`) are omitted when absent, so those vectors are unchanged; the
+  codec tests pin them.
 - Each vector has a `.json` twin: the same frame through `ProtocolJSON`, with sorted keys,
   `Data` as base64 and dates as seconds since 2001.
 

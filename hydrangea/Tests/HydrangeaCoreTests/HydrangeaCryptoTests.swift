@@ -590,3 +590,62 @@ enum HydrangeaFrozenVectors {
     static let emptyBlobHex = "c45e7d3d189d01c8ccdb8d0b0b1b158af00269400dd6594dea9d8b5f"
     static let emptyID = "ca35ccd5d12cde196d25db0bf5a4de3fae8e570a033673970340d3cb5ff55703"
 }
+
+// MARK: - blobID hex formatting (Canary 1040)
+
+extension HydrangeaCryptoTests {
+    /// The table-driven `blobID` must spell every digest exactly as the old per-byte
+    /// `String(format: "%02x")` did: known SHA-256 vectors (digests with `0x0_` bytes included,
+    /// which a dropped zero pad would shorten), the frozen sealed-blob vectors, and a sweep whose
+    /// every id round-trips through the old formatter byte for byte.
+    @Test func blobIDHexMatchesTheOldPerByteFormatting() throws {
+        #expect(
+            HydrangeaCrypto.blobID(Data())
+                == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+        // Contains 0x03 and 0x00 bytes: both nibbles of each must be written.
+        #expect(
+            HydrangeaCrypto.blobID(Data("abc".utf8))
+                == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        #expect(
+            HydrangeaCrypto.blobID(Data("The quick brown fox jumps over the lazy dog".utf8))
+                == "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592")
+        #expect(
+            HydrangeaCrypto.blobID(try Self.bytes(hex: HydrangeaFrozenVectors.vector1BlobHex))
+                == HydrangeaFrozenVectors.vector1ID)
+        #expect(
+            HydrangeaCrypto.blobID(try Self.bytes(hex: HydrangeaFrozenVectors.emptyBlobHex))
+                == HydrangeaFrozenVectors.emptyID)
+
+        let lowercaseHex = Set("0123456789abcdef")
+        for length in 0..<300 {
+            let blob = Data((0..<length).map { UInt8(truncatingIfNeeded: $0 &* 37 &+ length) })
+            let id = HydrangeaCrypto.blobID(blob)
+            #expect(id.utf8.count == 64, "length \(length)")
+            #expect(id.allSatisfy { lowercaseHex.contains($0) }, "length \(length)")
+            // The old spelling of the very digest this id names.
+            let old = try Self.bytes(hex: id).map { String(format: "%02x", $0) }.joined()
+            #expect(id == old, "length \(length)")
+        }
+    }
+
+    private struct BadHex: Error {}
+
+    private static func bytes(hex: String) throws -> Data {
+        let digits = Array(hex.utf8)
+        guard digits.count % 2 == 0 else { throw BadHex() }
+        func nibble(_ c: UInt8) throws -> UInt8 {
+            switch c {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"): return c - UInt8(ascii: "0")
+            case UInt8(ascii: "a")...UInt8(ascii: "f"): return c - UInt8(ascii: "a") + 10
+            default: throw BadHex()
+            }
+        }
+        var out = Data(capacity: digits.count / 2)
+        var index = 0
+        while index < digits.count {
+            out.append(try nibble(digits[index]) << 4 | nibble(digits[index + 1]))
+            index += 2
+        }
+        return out
+    }
+}

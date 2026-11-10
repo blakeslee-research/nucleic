@@ -36,9 +36,12 @@ public final class HydrangeadControlClient: @unchecked Sendable {
     private let state: State
 
     /// Dial `path` and complete the handshake. Throws ``ControlError`` when the daemon refuses
-    /// (`unauthorized`, `unsupportedVersion`), else ``Failure``.
+    /// (`unauthorized`, `unsupportedVersion`, and from T1 `clientNotApproved` for a revoked client
+    /// and `busy` past a cap), else ``Failure``. `client` is the declared client name (a
+    /// reverse-DNS string, ``ControlClientName``); `welcome.client` says what the daemon made of it.
     public static func connect(
-        path: String, client: String, versions: [Int] = HydrangeadControlAPI.supportedVersions
+        path: String, client: String, versions: [Int] = HydrangeadControlAPI.supportedVersions,
+        clientVersion: String? = nil
     ) async throws -> HydrangeadControlClient {
         let fd = try ControlStreamSocket.dial(path: path)
         let state = State()
@@ -46,7 +49,9 @@ public final class HydrangeadControlClient: @unchecked Sendable {
         reader.name = "hydrangead-control-client"
         reader.start()
         let hello = ControlRequestFrame(
-            id: 0, request: .hello(ControlHello(versions: versions, client: client)))
+            id: 0,
+            request: .hello(
+                ControlHello(versions: versions, client: client, clientVersion: clientVersion)))
         let reply: ControlReply
         do {
             reply = try await Self.exchange(hello, fd: fd, state: state)
@@ -193,15 +198,59 @@ public final class HydrangeadControlClient: @unchecked Sendable {
 
     /// A running session's events past `after`, waiting up to `waitSeconds` for one when there is
     /// none. Throws ``ControlError`` `unknownVerb` against a daemon that predates the verb (check
-    /// `welcome.verbs` first).
+    /// `welcome.verbs` first). `scope: .all` reads another client's session (T1; an approved client
+    /// holding `sessions.all`); a parked read past the daemon's long-poll caps throws `busy`.
     public func sessionEvents(
-        _ sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil
+        _ sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil,
+        scope: ControlListScope? = nil
     ) async throws -> ControlSessionEvents {
         try await expect(
             .sessionEvents(
                 ControlSessionEventsRequest(
-                    sessionID: sessionID, after: after, waitSeconds: waitSeconds, limit: limit))
+                    sessionID: sessionID, after: after, waitSeconds: waitSeconds, limit: limit,
+                    scope: scope))
         ) { if case .sessionEvents(let v) = $0 { return v } else { return nil } }
+    }
+
+    // MARK: Client scope and the client registry (node tenancy T1)
+
+    /// The sessions in `scope`: `.own` (what this client started or leased) or `.all` (an
+    /// approved client holding `sessions.all`, else `clientNotApproved`).
+    public func sessions(scope: ControlListScope) async throws -> [ControlSession] {
+        try await expect(.sessionsQuery(ControlListQuery(scope: scope))) {
+            if case .sessions(let v) = $0 { return v.sessions } else { return nil }
+        }
+    }
+
+    /// The outstanding approvals in `scope`, as ``sessions(scope:)``.
+    public func approvals(scope: ControlListScope) async throws -> [ApprovalRequest] {
+        try await expect(.approvalsQuery(ControlListQuery(scope: scope))) {
+            if case .approvals(let v) = $0 { return v.approvals } else { return nil }
+        }
+    }
+
+    /// Every client the daemon's registry holds. An approved `operator` client of the daemon's
+    /// own uid only; check `welcome.verbs` for `clients` first.
+    public func clients() async throws -> [ControlClientInfo] {
+        try await expect(.clients) {
+            if case .clients(let v) = $0 { return v.clients } else { return nil }
+        }
+    }
+
+    /// Approve a client by id (or unique name), with `rights` or the default set.
+    public func approveClient(
+        _ clientID: String, rights: [ControlClientRight]? = nil, teamID: String? = nil
+    ) async throws -> ControlClientInfo {
+        try await expect(
+            .clientApprove(ControlClientApprove(clientID: clientID, rights: rights, teamID: teamID))
+        ) { if case .clientApproved(let v) = $0 { return v.client } else { return nil } }
+    }
+
+    /// Revoke a client by id (or unique name): its connections close and its leases are released.
+    public func revokeClient(_ clientID: String) async throws -> ControlClientRevoked {
+        try await expect(.clientRevoke(ControlClientRevoke(clientID: clientID))) {
+            if case .clientRevoked(let v) = $0 { return v } else { return nil }
+        }
     }
 
     private func expect<T>(
@@ -220,6 +269,16 @@ public final class HydrangeadControlClient: @unchecked Sendable {
         private var pending: [UInt64: CheckedContinuation<ControlReply, any Error>] = [:]
         private var closed = false
         private var counter: UInt64 = 0
+        /// A handshake-id (0) reply that arrived before `connect` registered its waiter: the
+        /// listener writes a refusal the moment it accepts, without reading the hello, so the
+        /// reader thread can decode it first. Handed to the handshake when it registers.
+        private var earlyHandshakeReply: ControlReply?
+
+        enum Registration {
+            case registered
+            case closed
+            case answered(ControlReply)
+        }
 
         func nextID() -> UInt64 {
             lock.withLock {
@@ -228,19 +287,35 @@ public final class HydrangeadControlClient: @unchecked Sendable {
             }
         }
 
-        /// Register a waiter; false once the connection is gone.
+        /// Register a waiter; `.closed` once the connection is gone, `.answered` when the reply
+        /// already arrived (the handshake id only).
         func register(_ id: UInt64, _ continuation: CheckedContinuation<ControlReply, any Error>)
-            -> Bool
+            -> Registration
         {
             lock.withLock {
-                guard !closed else { return false }
+                if id == 0, let early = earlyHandshakeReply {
+                    earlyHandshakeReply = nil
+                    return .answered(early)
+                }
+                guard !closed else { return .closed }
                 pending[id] = continuation
-                return true
+                return .registered
             }
         }
 
         func take(_ id: UInt64) -> CheckedContinuation<ControlReply, any Error>? {
             lock.withLock { pending.removeValue(forKey: id) }
+        }
+
+        /// Deliver a decoded reply to its waiter, keeping an unclaimed handshake reply for
+        /// `register`; any other unclaimed id is dropped.
+        func deliver(_ id: UInt64, _ reply: ControlReply) {
+            let waiter = lock.withLock { () -> CheckedContinuation<ControlReply, any Error>? in
+                if let waiter = pending.removeValue(forKey: id) { return waiter }
+                if id == 0 && !closed { earlyHandshakeReply = reply }
+                return nil
+            }
+            waiter?.resume(returning: reply)
         }
 
         func closeAll() {
@@ -258,8 +333,14 @@ public final class HydrangeadControlClient: @unchecked Sendable {
     {
         let bytes = ControlCodec.framed(try ControlCodec.encode(frame))
         return try await withCheckedThrowingContinuation { continuation in
-            guard state.register(frame.id, continuation) else {
+            switch state.register(frame.id, continuation) {
+            case .registered:
+                break
+            case .closed:
                 continuation.resume(throwing: Failure.closed)
+                return
+            case .answered(let reply):
+                continuation.resume(returning: reply)
                 return
             }
             if !fd.writeAll(bytes) {
@@ -277,7 +358,7 @@ public final class HydrangeadControlClient: @unchecked Sendable {
             guard let frames = try? accumulator.push(Data(buffer[0..<count])) else { break }
             for payload in frames {
                 guard let reply = try? ControlCodec.decodeReply(payload) else { break reading }
-                state.take(reply.id)?.resume(returning: reply.reply)
+                state.deliver(reply.id, reply.reply)
             }
         }
         fd.shutdown()

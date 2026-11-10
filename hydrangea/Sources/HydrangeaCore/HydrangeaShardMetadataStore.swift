@@ -126,6 +126,19 @@ struct HydrangeaShardMetadataCounters: Equatable, Sendable {
     /// unchanged (the incremental encoder, `encodedHeads(_:projectUUID:)`).
     var headsEntriesEncoded = 0
     var headsEntriesReused = 0
+    /// Within re-encoded `heads.json` entries, retained roots encoded versus spliced from the
+    /// entry's cached list (Canary 1040: a checkpoint lengthens one head's list by one root).
+    var headsRetainedRootsEncoded = 0
+    var headsRetainedRootsReused = 0
+    /// Ledger pages per encode whose record array needed at least one record encoded, versus
+    /// pages whose records were all reused — by storage identity or the cached element bytes
+    /// (Canary 1040, `encodedLedger(_:projectUUID:)`). A stamp-only commit adds only to
+    /// `ledgerPagesReused`; a checkpoint adds one page to `ledgerPagesEncoded`.
+    var ledgerPagesEncoded = 0
+    var ledgerPagesReused = 0
+    /// The same split per record: the work a ledger write actually did.
+    var ledgerRecordsEncoded = 0
+    var ledgerRecordsReused = 0
 }
 
 /// The strict-heads memo's miss reasons, summed over every store in the process: what
@@ -145,22 +158,35 @@ public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
     public var snapshotMemoHits = 0
     /// Process-wide sum of ``HydrangeaShardMetadataCounters/ledgerWrites`` (1037 K).
     public var ledgerWrites = 0
+    /// Process-wide sums of ``HydrangeaShardMetadataCounters/ledgerPagesEncoded``,
+    /// ``HydrangeaShardMetadataCounters/ledgerPagesReused`` and
+    /// ``HydrangeaShardMetadataCounters/ledgerRecordsEncoded`` (Canary 1040): the soak reads how
+    /// much of each ledger write was actually encoded.
+    public var ledgerPagesEncoded = 0
+    public var ledgerPagesReused = 0
+    public var ledgerRecordsEncoded = 0
 
     public init(
         missBy: [String: Int] = [:], headsCommits: Int = 0, headsCoalesced: Int = 0,
-        snapshotMemoHits: Int = 0, ledgerWrites: Int = 0
+        snapshotMemoHits: Int = 0, ledgerWrites: Int = 0, ledgerPagesEncoded: Int = 0,
+        ledgerPagesReused: Int = 0, ledgerRecordsEncoded: Int = 0
     ) {
         self.missBy = missBy
         self.headsCommits = headsCommits
         self.headsCoalesced = headsCoalesced
         self.snapshotMemoHits = snapshotMemoHits
         self.ledgerWrites = ledgerWrites
+        self.ledgerPagesEncoded = ledgerPagesEncoded
+        self.ledgerPagesReused = ledgerPagesReused
+        self.ledgerRecordsEncoded = ledgerRecordsEncoded
     }
 
     /// `strictHeadsMemoMissBy=[dropped:manifestPut=3,noEntry=1]`: non-zero reasons only, sorted by
     /// name so the line is stable between samples — followed by
     /// `headsCommits=N headsCoalesced=M snapshotMemoHits=K` once any heads commit or memo-served
-    /// publication snapshot has happened. nil while there is nothing to say.
+    /// publication snapshot has happened, then — once any ledger encode has happened —
+    /// `ledgerPagesEncoded=E ledgerPagesReused=R ledgerRecordsEncoded=C` right after
+    /// `ledgerWrites=`. nil while there is nothing to say.
     public var summary: String? {
         var parts: [String] = []
         let present = missBy.filter { $0.value > 0 }.sorted { $0.key < $1.key }
@@ -168,9 +194,18 @@ public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
         if !present.isEmpty {
             parts.append("strictHeadsMemoMissBy=[\(present.joined(separator: ","))]")
         }
-        if headsCommits > 0 || headsCoalesced > 0 || snapshotMemoHits > 0 || ledgerWrites > 0 {
+        let ledgerEncoding = ledgerPagesEncoded > 0 || ledgerPagesReused > 0
+            || ledgerRecordsEncoded > 0
+        if headsCommits > 0 || headsCoalesced > 0 || snapshotMemoHits > 0 || ledgerWrites > 0
+            || ledgerEncoding
+        {
             parts.append(
                 "headsCommits=\(headsCommits) headsCoalesced=\(headsCoalesced) snapshotMemoHits=\(snapshotMemoHits) ledgerWrites=\(ledgerWrites)"
+            )
+        }
+        if ledgerEncoding {
+            parts.append(
+                "ledgerPagesEncoded=\(ledgerPagesEncoded) ledgerPagesReused=\(ledgerPagesReused) ledgerRecordsEncoded=\(ledgerRecordsEncoded)"
             )
         }
         return parts.isEmpty ? nil : parts.joined(separator: " ")
@@ -201,6 +236,16 @@ public struct HydrangeaStrictHeadsMemoStats: Sendable, Equatable {
     static func recordLedger(writes: Int) {
         guard writes != 0 else { return }
         processLock.withLock { processCounters.ledgerWrites += writes }
+    }
+
+    /// Adds one ledger encode's page and record split to the process-wide sums.
+    static func recordLedgerEncoding(pagesEncoded: Int, pagesReused: Int, recordsEncoded: Int) {
+        guard pagesEncoded != 0 || pagesReused != 0 || recordsEncoded != 0 else { return }
+        processLock.withLock {
+            processCounters.ledgerPagesEncoded += pagesEncoded
+            processCounters.ledgerPagesReused += pagesReused
+            processCounters.ledgerRecordsEncoded += recordsEncoded
+        }
     }
 }
 
@@ -283,7 +328,11 @@ struct HydrangeaShardMetadataTransaction {
             case .present, .absent:
                 // Canonical bytes are a function of content, so only a real difference is
                 // normalized — and a normalized result equal to the snapshot is still no write.
-                let normalized = working.normalized()
+                // `canonicalLedger` is `normalized()` value for value, but leaves an
+                // already-ordered page's storage (and manifest index) as it was, so the encoder
+                // recognises untouched pages by identity and the next fold keeps its index
+                // (Canary 1040).
+                let normalized = HydrangeaShardStore.canonicalLedger(working)
                 if normalized == baseLedger.ledger {
                     plan.committedLedger = baseLedger.ledger
                 } else {

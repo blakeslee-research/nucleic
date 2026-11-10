@@ -37,16 +37,24 @@ extension ControlOpenString {
 public struct ControlHello: Codable, Sendable, Equatable {
     public var api: String
     public var versions: [Int]
-    /// A free-form client name for the daemon's log.
+    /// The declared client name (node tenancy §3.2, T1): a reverse-DNS string
+    /// (`com.example.agent`, ``ControlClientName/isConforming(_:)``). The daemon keys its client
+    /// registry on it and the peer's uid. A name that does not conform (any free-form string, as
+    /// clients before T1 sent) maps to `legacy.<sanitized>` and keeps today's behaviour for the
+    /// daemon's own user. Not an authenticator: any process of the same uid can claim any name.
     public var client: String
+    /// The client's own version, recorded in the registry (T1). Absent from older clients.
+    public var clientVersion: String?
 
     public init(
         api: String = HydrangeadControlAPI.name,
-        versions: [Int] = HydrangeadControlAPI.supportedVersions, client: String
+        versions: [Int] = HydrangeadControlAPI.supportedVersions, client: String,
+        clientVersion: String? = nil
     ) {
         self.api = api
         self.versions = versions
         self.client = client
+        self.clientVersion = clientVersion
     }
 }
 
@@ -88,10 +96,13 @@ public struct ControlWelcome: Codable, Sendable, Equatable {
     public var verbs: [String]
     /// The caller, as authenticated.
     public var peer: ControlPeer
+    /// The client record the connection resolved to: its id, name, admission state and rights
+    /// (T1). Absent from a daemon that predates the client registry.
+    public var client: ControlClientInfo?
 
     public init(
         api: String = HydrangeadControlAPI.name, version: Int, daemon: String, hostID: String,
-        hostName: String, verbs: [String], peer: ControlPeer
+        hostName: String, verbs: [String], peer: ControlPeer, client: ControlClientInfo? = nil
     ) {
         self.api = api
         self.version = version
@@ -100,7 +111,204 @@ public struct ControlWelcome: Codable, Sendable, Equatable {
         self.hostName = hostName
         self.verbs = verbs
         self.peer = peer
+        self.client = client
     }
+}
+
+// MARK: - Clients (node tenancy §3.2, T1)
+
+/// The declared client name's rules: `[A-Za-z0-9.-]{1,128}`. Anything else is a legacy name.
+public enum ControlClientName {
+    public static let maxLength = 128
+    /// The prefix a non-conforming declared name is filed under.
+    public static let legacyPrefix = "legacy."
+
+    public static func isConforming(_ name: String) -> Bool {
+        guard !name.isEmpty, name.utf8.count <= maxLength else { return false }
+        return name.utf8.allSatisfy(isAllowed)
+    }
+
+    /// The name the daemon files a declared name under, and whether it is a legacy one: a
+    /// conforming name as is, anything else as `legacy.<sanitized>` (each disallowed byte becomes
+    /// `-`, cut to 128 bytes in all; an empty name is `legacy.unnamed`).
+    public static func resolve(_ declared: String) -> (name: String, legacy: Bool) {
+        if isConforming(declared) { return (declared, false) }
+        var sanitized = String(
+            decoding: declared.utf8.map { isAllowed($0) ? $0 : UInt8(ascii: "-") }, as: UTF8.self)
+        if sanitized.isEmpty { sanitized = "unnamed" }
+        let room = maxLength - legacyPrefix.utf8.count
+        if sanitized.utf8.count > room {
+            sanitized = String(decoding: Array(sanitized.utf8.prefix(room)), as: UTF8.self)
+        }
+        return (legacyPrefix + sanitized, true)
+    }
+
+    private static func isAllowed(_ byte: UInt8) -> Bool {
+        switch byte {
+        case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+            UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "."), UInt8(ascii: "-"):
+            return true
+        default: return false
+        }
+    }
+}
+
+/// Where a client stands with the daemon.
+public struct ControlClientState: ControlOpenString {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    /// Admitted with its recorded rights.
+    public static let approved: ControlClientState = "approved"
+    /// Unknown to the operator: today's v1 verbs on its own sessions and leases only; anything
+    /// beyond them answers `clientNotApproved`.
+    public static let pending: ControlClientState = "pending"
+    /// Revoked by the operator: its `hello` answers `clientNotApproved` until it is approved again.
+    public static let revoked: ControlClientState = "revoked"
+}
+
+/// A right a client may hold: a subset of what the daemon's device may do (§3.2).
+public struct ControlClientRight: ControlOpenString {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    /// Sessions, leases and approvals the client itself opened.
+    public static let sessionsOwn: ControlClientRight = "sessions.own"
+    /// Every session, lease and approval on the daemon (with `scope: all`).
+    public static let sessionsAll: ControlClientRight = "sessions.all"
+    public static let meshView: ControlClientRight = "mesh.view"
+    public static let meshDispatch: ControlClientRight = "mesh.dispatch"
+    public static let runnerAdmin: ControlClientRight = "runner.admin"
+    public static let credentialsStatus: ControlClientRight = "credentials.status"
+    /// Off unless granted by name (owner decision 5); `operator` does not imply it.
+    public static let credentialsRead: ControlClientRight = "credentials.read"
+    /// `pairingOpen`, `pairingRespond`, `pairedDeviceRevoke` and the rest of the pairing verbs.
+    public static let pairingAdmin: ControlClientRight = "pairing.admin"
+    /// Every right but `credentials.read`, and the client verbs (`clients`, `clientApprove`,
+    /// `clientRevoke`) for a client of the daemon's own uid.
+    public static let `operator`: ControlClientRight = "operator"
+
+    /// Every right this build knows, in the order lists render them.
+    public static let known: [ControlClientRight] = [
+        .sessionsOwn, .sessionsAll, .meshView, .meshDispatch, .runnerAdmin, .credentialsStatus,
+        .credentialsRead, .pairingAdmin, .operator,
+    ]
+}
+
+/// A client as the daemon's registry holds it: what `welcome.client` and `clients` carry.
+public struct ControlClientInfo: Codable, Sendable, Equatable {
+    /// Stable across connections and daemon restarts; what `clientApprove` and `clientRevoke` name.
+    public var clientID: String
+    /// The resolved declared name (`legacy.<sanitized>` for a non-conforming one).
+    public var name: String
+    public var state: ControlClientState
+    /// The rights in force: a pending client's are `sessions.own` whatever it was granted before.
+    public var rights: [ControlClientRight]
+    /// The uid the registry keys the client on, with its name.
+    public var uid: UInt32
+    /// The primary group at the last connection.
+    public var gid: UInt32
+    /// The process at the last connection, where the platform reports it.
+    public var pid: Int32?
+    /// The executable at the last connection (Linux `/proc/<pid>/exe`): telemetry, not an
+    /// authenticator.
+    public var executable: String?
+    /// The `clientVersion` the last `hello` declared.
+    public var clientVersion: String?
+    /// The Apple Team ID the client's code signature must carry (Darwin only).
+    public var teamID: String?
+    public var firstSeenAt: Date
+    public var lastSeenAt: Date
+    /// Connections open now; absent in `welcome`.
+    public var connections: Int?
+
+    public init(
+        clientID: String, name: String, state: ControlClientState, rights: [ControlClientRight],
+        uid: UInt32, gid: UInt32, pid: Int32? = nil, executable: String? = nil,
+        clientVersion: String? = nil, teamID: String? = nil, firstSeenAt: Date, lastSeenAt: Date,
+        connections: Int? = nil
+    ) {
+        self.clientID = clientID
+        self.name = name
+        self.state = state
+        self.rights = rights
+        self.uid = uid
+        self.gid = gid
+        self.pid = pid
+        self.executable = executable
+        self.clientVersion = clientVersion
+        self.teamID = teamID
+        self.firstSeenAt = firstSeenAt
+        self.lastSeenAt = lastSeenAt
+        self.connections = connections
+    }
+}
+
+/// The `clients` reply: every client the registry holds, oldest first.
+public struct ControlClients: Codable, Sendable, Equatable {
+    public var clients: [ControlClientInfo]
+    public init(clients: [ControlClientInfo]) { self.clients = clients }
+}
+
+/// Approve a pending (or revoked) client, or change an approved one's rights.
+public struct ControlClientApprove: Codable, Sendable, Equatable {
+    /// The client's id, or its name when exactly one client holds it.
+    public var clientID: String
+    /// The rights to grant; absent grants the default (`sessions.own`, `mesh.view`,
+    /// `mesh.dispatch`). `credentials.read` is granted only when listed.
+    public var rights: [ControlClientRight]?
+    /// Pin the client's Apple Team ID: a connection under its name whose code signature does not
+    /// carry it is refused (Darwin; a Linux daemon refuses the pin).
+    public var teamID: String?
+
+    public init(clientID: String, rights: [ControlClientRight]? = nil, teamID: String? = nil) {
+        self.clientID = clientID
+        self.rights = rights
+        self.teamID = teamID
+    }
+}
+
+public struct ControlClientApproved: Codable, Sendable, Equatable {
+    public var client: ControlClientInfo
+    public init(client: ControlClientInfo) { self.client = client }
+}
+
+/// Revoke a client: its connections close, its leases are released, and its `hello` answers
+/// `clientNotApproved` until it is approved again. Its sessions keep running.
+public struct ControlClientRevoke: Codable, Sendable, Equatable {
+    /// The client's id, or its name when exactly one client holds it.
+    public var clientID: String
+    public init(clientID: String) { self.clientID = clientID }
+}
+
+public struct ControlClientRevoked: Codable, Sendable, Equatable {
+    public var revoked: Bool
+    /// The connections the revocation closed.
+    public var closedConnections: Int
+    /// The tool-endpoint leases it released.
+    public var releasedLeases: Int
+
+    public init(revoked: Bool, closedConnections: Int, releasedLeases: Int) {
+        self.revoked = revoked
+        self.closedConnections = closedConnections
+        self.releasedLeases = releasedLeases
+    }
+}
+
+/// Which sessions (and approvals) a list or read covers.
+public struct ControlListScope: ControlOpenString {
+    public let rawValue: String
+    public init(rawValue: String) { self.rawValue = rawValue }
+    /// The caller's own: what it started or leased.
+    public static let own: ControlListScope = "own"
+    /// Every one on the daemon; needs an approved client holding `sessions.all` (or `operator`).
+    public static let all: ControlListScope = "all"
+}
+
+/// The optional body of `sessions` and `approvals` (T1). Absent (the v1 form) means the caller's
+/// own for a named client and every one for a legacy client; `approvals` also covers every one
+/// for a client holding `sessions.all` or `operator`, the clients approvals are routed to.
+public struct ControlListQuery: Codable, Sendable, Equatable {
+    public var scope: ControlListScope?
+    public init(scope: ControlListScope? = nil) { self.scope = scope }
 }
 
 // MARK: - Status
@@ -510,14 +718,19 @@ public struct ControlSessionEventsRequest: Codable, Sendable, Equatable {
     public var waitSeconds: Double?
     /// The most events one reply carries; absent takes the daemon's default (256).
     public var limit: Int?
+    /// `all` reads a session another client owns (an approved client holding `sessions.all`);
+    /// absent reads the caller's own (every session for a legacy client). T1.
+    public var scope: ControlListScope?
 
     public init(
-        sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil
+        sessionID: SessionID, after: UInt64? = nil, waitSeconds: Double? = nil, limit: Int? = nil,
+        scope: ControlListScope? = nil
     ) {
         self.sessionID = sessionID
         self.after = after
         self.waitSeconds = waitSeconds
         self.limit = limit
+        self.scope = scope
     }
 }
 
@@ -581,6 +794,12 @@ public struct ControlErrorCode: ControlOpenString {
     public static let nodeUnavailable: ControlErrorCode = "nodeUnavailable"
     public static let pairingFailed: ControlErrorCode = "pairingFailed"
     public static let failed: ControlErrorCode = "failed"
+    /// The client is pending (or revoked), or lacks the right the request needs: a session,
+    /// lease or approval of another client, the pairing verbs, the client verbs (T1).
+    public static let clientNotApproved: ControlErrorCode = "clientNotApproved"
+    /// A cap is reached: clients, connections per client, open long-polls per connection or in
+    /// all (T1). Retry later.
+    public static let busy: ControlErrorCode = "busy"
 }
 
 public struct ControlError: Error, Codable, Sendable, Equatable, CustomStringConvertible {

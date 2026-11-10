@@ -5,17 +5,49 @@ import HydrangeaTransfer
 import HydrangeaNode
 import os
 
-// MARK: - Read bookkeeping, the instrumented writer and the dedicated launch reader
+// MARK: - Read bookkeeping, the instrumented writer, the dedicated launch reader and the reserved lane
 
-/// Who holds the store's pool readers, and the one notice for a read that waited too long for one.
+/// Which of the store's read paths served a read: the `DatabasePool`'s readers, or the reserved
+/// lane (dedicated read-only connections outside the pool, `ReservedReadLane`).
+enum StoreReadLane: String, Sendable {
+    case pool
+    case reserved
+}
+
+/// How a read picks its lane (`InstrumentedWriter.read(label:lane:_:)`).
+enum StoreReadLanePreference: Sendable {
+    /// The pool, unless the read's task runs at user-initiated priority or higher, the pool has no
+    /// free reader (`poolReaderCount` reads already asked for and not finished) *and* some of those
+    /// were asked for below user-initiated priority: then the reserved lane. An interactive read
+    /// never queues behind a burst of utility/background reads, reads of equal priority stay
+    /// first-in-first-out, and an ordinary launch keeps the five-reader fast path.
+    case automatic
+    /// Always the reserved lane: the small launch-critical reads node start and the project-key
+    /// quarantine pass await (`allActiveTransfers()`, `hydrangeaNamespaceBindings()`, …).
+    case reserved
+    /// Always the pool.
+    case pool
+}
+
+/// Who holds the store's pool readers, and the aggregated notice for reads that waited too long.
 ///
 /// The 1037/1039 host launches showed the runner-presence seed's read starting ~17.4 s after it was
 /// requested (`acquire=17375 ms`, SQL 0 ms): something kept GRDB's reader pool from handing out a
 /// reader. Each labelled read registers here when its closure starts holding a reader and
-/// unregisters when it stops. A read that is still waiting `thresholdMilliseconds` after it was
-/// asked for has the holders captured by a one-shot timer (GCD, so a saturated cooperative pool
-/// cannot delay it), and when it finally starts it logs, once:
-/// `db read waited <n> ms for a reader (label=<label>, inFlight=<up to 5 holders' labels>)`.
+/// unregisters when it stops. A read still waiting `thresholdMilliseconds` after it was asked for
+/// has the holders captured, and when it finally starts it counts as slow.
+///
+/// Canary 1040 then logged 7,821 notices in 22 s, one per read, while a launch sweep's ~2,200 queued
+/// `loadSessions(projectID:)` reads drained: one line per read is a flood, not a notice. So per
+/// (label, lane) the first slow read of a window (10 s) logs the detailed line at once:
+/// `db read waited <n> ms for a reader (label=<label>, inFlight=<up to 5 holders>) lane=<lane>`;
+/// the rest of the window is only counted, and when it closes, if more than one read was slow, one
+/// summary line follows: `db read waited: label=<label> lane=<lane> count=<n> max=<ms> window=10s`
+/// (`count` includes the first read).
+///
+/// One GCD timer (so a saturated cooperative pool cannot delay it) captures the holders for every
+/// waiting read, armed for the oldest uncaptured waiter's threshold. 1040 armed a `DispatchWorkItem`
+/// per read, and GCD keeps even a cancelled item's timer until its deadline.
 final class StoreReadMonitor: @unchecked Sendable {
     typealias Sink = @Sendable (String) -> Void
 
@@ -23,38 +55,72 @@ final class StoreReadMonitor: @unchecked Sendable {
     final class Ticket: @unchecked Sendable {
         fileprivate let id: UInt64
         fileprivate let label: String
+        fileprivate let lane: StoreReadLane
         fileprivate let asked = ContinuousClock.now
         // Everything below is guarded by the monitor's lock.
         fileprivate var holdersAtThreshold: [String]?
-        fileprivate var timer: DispatchWorkItem?
         fileprivate var waitOver = false
         fileprivate var holdsPoolReader = false
+        /// Counted in `poolReadsOutstanding` until `finished`/`abandoned`.
+        fileprivate var countsTowardPool: Bool
+        /// Issued below user-initiated priority (counted in `lowPriorityPoolReadsOutstanding`).
+        fileprivate let lowPriority: Bool
 
-        fileprivate init(id: UInt64, label: String) {
+        fileprivate init(
+            id: UInt64, label: String, lane: StoreReadLane, countsTowardPool: Bool,
+            lowPriority: Bool
+        ) {
             self.id = id
             self.label = label
+            self.lane = lane
+            self.countsTowardPool = countsTowardPool
+            self.lowPriority = lowPriority
         }
     }
 
     /// The most holders a notice names.
     static let maxNamedHolders = 5
+    /// The threshold timer never re-arms sooner than this: a steady stream of waiters is captured
+    /// at most this late, and the timer cannot spin once per waiter.
+    static let timerGranularityMilliseconds = 50
+
+    /// One (label, lane)'s open aggregation window.
+    private struct Window {
+        let label: String
+        let lane: StoreReadLane
+        var count: Int
+        var maxWaited: Int
+    }
 
     private let lock = NSLock()
     private var nextID: UInt64 = 0
     private var holders: [(id: UInt64, label: String)] = []
+    private var waiting: [UInt64: Ticket] = [:]
+    private var timerArmed = false
+    private var poolOutstanding = 0
+    private var lowPriorityPoolOutstanding = 0
+    private var windows: [String: Window] = [:]
     private var thresholdMilliseconds: Int
+    private var windowMilliseconds: Int
     private var sink: Sink
 
-    init(thresholdMilliseconds: Int = 1_000, sink: @escaping Sink = StoreReadMonitor.logNotice) {
+    init(
+        thresholdMilliseconds: Int = 1_000, windowMilliseconds: Int = 10_000,
+        sink: @escaping Sink = StoreReadMonitor.logNotice
+    ) {
         self.thresholdMilliseconds = thresholdMilliseconds
+        self.windowMilliseconds = windowMilliseconds
         self.sink = sink
     }
 
-    /// Replaces the threshold and the notice sink (the tests capture the notice and use a short
-    /// threshold; the app keeps the 1 s / `Logger` defaults).
-    func configure(thresholdMilliseconds: Int? = nil, sink: Sink? = nil) {
+    /// Replaces the threshold, the aggregation window and the notice sink (the tests capture the
+    /// notice and use short ones; the app keeps the 1 s / 10 s / `Logger` defaults).
+    func configure(
+        thresholdMilliseconds: Int? = nil, windowMilliseconds: Int? = nil, sink: Sink? = nil
+    ) {
         locked {
             if let thresholdMilliseconds { self.thresholdMilliseconds = thresholdMilliseconds }
+            if let windowMilliseconds { self.windowMilliseconds = windowMilliseconds }
             if let sink { self.sink = sink }
         }
     }
@@ -64,69 +130,128 @@ final class StoreReadMonitor: @unchecked Sendable {
         locked { holders.map(\.label) }
     }
 
-    /// A read was asked for. Arms the one-shot timer that captures the holders if it is still
-    /// waiting at the threshold.
-    func begin(label: String) -> Ticket {
-        let threshold: Int = locked { thresholdMilliseconds }
-        let ticket: Ticket = locked {
+    /// Pool reads asked for and not yet finished: holding a reader or queued for one. At the pool's
+    /// reader count, the next pool read waits.
+    var poolReadsOutstanding: Int {
+        locked { poolOutstanding }
+    }
+
+    /// Of `poolReadsOutstanding`, those issued below user-initiated priority.
+    var lowPriorityPoolReadsOutstanding: Int {
+        locked { lowPriorityPoolOutstanding }
+    }
+
+    /// Both counts under one lock acquisition (the lane choice reads them together).
+    func poolOccupancy() -> (outstanding: Int, lowPriority: Int) {
+        locked { (poolOutstanding, lowPriorityPoolOutstanding) }
+    }
+
+    /// A read was asked for. Arms the shared threshold timer if none is armed. Callers outside
+    /// `InstrumentedWriter` (the presence seed on the dedicated connection) take the defaults.
+    func begin(
+        label: String, lane: StoreReadLane = .reserved, countsTowardPool: Bool = false,
+        lowPriority: Bool = false
+    ) -> Ticket {
+        let (ticket, armDelay): (Ticket, Int?) = locked {
             nextID += 1
-            return Ticket(id: nextID, label: label)
+            let ticket = Ticket(
+                id: nextID, label: label, lane: lane, countsTowardPool: countsTowardPool,
+                lowPriority: lowPriority)
+            waiting[ticket.id] = ticket
+            if countsTowardPool {
+                poolOutstanding += 1
+                if lowPriority { lowPriorityPoolOutstanding += 1 }
+            }
+            if timerArmed { return (ticket, nil) }
+            timerArmed = true
+            return (ticket, thresholdMilliseconds)
         }
-        let timer = DispatchWorkItem { [weak self] in self?.captureHolders(for: ticket) }
-        locked { ticket.timer = timer }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(
-            deadline: .now() + .milliseconds(threshold), execute: timer)
+        if let armDelay { armTimer(afterMilliseconds: armDelay) }
         return ticket
     }
 
-    /// The read's closure started: the wait is over. Logs the notice if it exceeded the threshold,
-    /// then (for a pool read) counts the read as holding a reader until `finished`.
+    /// The read's closure started: the wait is over. A slow wait opens its (label, lane) window
+    /// and logs the detailed line, or is counted in the open one. Then (for a pool read) the read
+    /// counts as holding a reader until `finished`.
     func entered(_ ticket: Ticket, holdsPoolReader: Bool = true) {
         let waited = Self.milliseconds(ticket.asked.duration(to: ContinuousClock.now))
-        var notice: (message: String, sink: Sink)?
+        var notice: (message: String, sink: Sink, key: String, window: Int)?
         locked {
-            ticket.timer?.cancel()
-            ticket.timer = nil
+            waiting[ticket.id] = nil
             ticket.waitOver = true
             if waited > thresholdMilliseconds {
-                notice = (
-                    Self.noticeText(
-                        waited: waited, label: ticket.label,
-                        inFlight: ticket.holdersAtThreshold ?? holders.map(\.label)),
-                    sink)
+                let key = Self.windowKey(label: ticket.label, lane: ticket.lane)
+                if var window = windows[key] {
+                    window.count += 1
+                    window.maxWaited = max(window.maxWaited, waited)
+                    windows[key] = window
+                } else {
+                    windows[key] = Window(
+                        label: ticket.label, lane: ticket.lane, count: 1, maxWaited: waited)
+                    notice = (
+                        Self.noticeText(
+                            waited: waited, label: ticket.label,
+                            inFlight: ticket.holdersAtThreshold ?? holders.map(\.label),
+                            lane: ticket.lane),
+                        sink, key, windowMilliseconds)
+                }
             }
             if holdsPoolReader {
                 ticket.holdsPoolReader = true
                 holders.append((ticket.id, ticket.label))
             }
         }
-        if let notice { notice.sink(notice.message) }
+        if let notice {
+            notice.sink(notice.message)
+            let key = notice.key
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + .milliseconds(max(1, notice.window))
+            ) { [weak self] in self?.closeWindow(key) }
+        }
     }
 
     /// The read stopped holding its reader.
     func finished(_ ticket: Ticket) {
         locked {
+            releaseOutstanding(ticket)
             guard ticket.holdsPoolReader else { return }
             ticket.holdsPoolReader = false
             holders.removeAll { $0.id == ticket.id }
         }
     }
 
-    /// The read will never start (no reader could be opened, or it failed first): drop its timer.
+    /// The read will never start (no reader could be opened, or it failed first).
     func abandoned(_ ticket: Ticket) {
         locked {
-            ticket.timer?.cancel()
-            ticket.timer = nil
+            waiting[ticket.id] = nil
             ticket.waitOver = true
+            releaseOutstanding(ticket)
         }
     }
 
-    /// The notice text; the format the soak greps for.
+    /// The detailed notice text (the 1040 format the soak greps for; no lane).
     static func noticeText(waited: Int, label: String, inFlight: [String]) -> String {
         var named = inFlight.prefix(maxNamedHolders).joined(separator: ", ")
         if named.isEmpty { named = "none" }
         if inFlight.count > maxNamedHolders { named += " (+\(inFlight.count - maxNamedHolders) more)" }
         return "db read waited \(waited) ms for a reader (label=\(label), inFlight=\(named))"
+    }
+
+    /// The detailed notice text with the lane that served the read.
+    static func noticeText(
+        waited: Int, label: String, inFlight: [String], lane: StoreReadLane
+    ) -> String {
+        noticeText(waited: waited, label: label, inFlight: inFlight) + " lane=\(lane.rawValue)"
+    }
+
+    /// The window's summary line.
+    static func summaryText(
+        label: String, lane: StoreReadLane, count: Int, maxWaited: Int, windowMilliseconds: Int
+    ) -> String {
+        let window = windowMilliseconds % 1_000 == 0
+            ? "\(windowMilliseconds / 1_000)s" : "\(windowMilliseconds)ms"
+        return "db read waited: label=\(label) lane=\(lane.rawValue) count=\(count) "
+            + "max=\(maxWaited) window=\(window)"
     }
 
     @Sendable static func logNotice(_ message: String) {
@@ -138,11 +263,59 @@ final class StoreReadMonitor: @unchecked Sendable {
         return Int(parts.seconds) * 1_000 + Int(parts.attoseconds / 1_000_000_000_000_000)
     }
 
-    private func captureHolders(for ticket: Ticket) {
-        locked {
-            guard !ticket.waitOver else { return }
-            ticket.holdersAtThreshold = holders.map(\.label)
+    private static func windowKey(label: String, lane: StoreReadLane) -> String {
+        "\(lane.rawValue)\u{1F}\(label)"
+    }
+
+    /// Lock held.
+    private func releaseOutstanding(_ ticket: Ticket) {
+        guard ticket.countsTowardPool else { return }
+        ticket.countsTowardPool = false
+        poolOutstanding = max(0, poolOutstanding - 1)
+        if ticket.lowPriority { lowPriorityPoolOutstanding = max(0, lowPriorityPoolOutstanding - 1) }
+    }
+
+    private func closeWindow(_ key: String) {
+        let summary: (message: String, sink: Sink)? = locked {
+            guard let window = windows.removeValue(forKey: key), window.count > 1 else { return nil }
+            return (
+                Self.summaryText(
+                    label: window.label, lane: window.lane, count: window.count,
+                    maxWaited: window.maxWaited, windowMilliseconds: windowMilliseconds),
+                sink)
         }
+        if let summary { summary.sink(summary.message) }
+    }
+
+    private func armTimer(afterMilliseconds delay: Int) {
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(
+            deadline: .now() + .milliseconds(max(1, delay))
+        ) { [weak self] in self?.thresholdTimerFired() }
+    }
+
+    /// Captures the holders for every waiter past the threshold, then re-arms for the oldest
+    /// uncaptured one, or disarms (the next `begin` arms again).
+    private func thresholdTimerFired() {
+        let next: Int? = locked {
+            let now = ContinuousClock.now
+            let threshold = thresholdMilliseconds
+            let current = holders.map(\.label)
+            var earliest: Int?
+            for ticket in waiting.values where ticket.holdersAtThreshold == nil && !ticket.waitOver {
+                let age = Self.milliseconds(ticket.asked.duration(to: now))
+                if age >= threshold {
+                    ticket.holdersAtThreshold = current
+                } else {
+                    earliest = min(earliest ?? (threshold - age), threshold - age)
+                }
+            }
+            guard let earliest else {
+                timerArmed = false
+                return nil
+            }
+            return max(earliest, Self.timerGranularityMilliseconds)
+        }
+        if let next { armTimer(afterMilliseconds: next) }
     }
 
     private func locked<R>(_ body: () -> R) -> R {
@@ -157,27 +330,67 @@ final class StoreReadMonitor: @unchecked Sendable {
 /// calling function's name (`#function`), so the ~50 existing call sites are labelled without an
 /// edit; anything else GRDB offers is reached through `base`.
 ///
-/// `read` is GRDB's async read re-expressed over `asyncRead`. GRDB's own async `read` takes a pool
-/// reader on a dispatch queue, hops back onto the Swift cooperative pool to run the closure's
+/// A pool `read` is GRDB's async read re-expressed over `asyncRead`. GRDB's own async `read` takes a
+/// pool reader on a dispatch queue, hops back onto the Swift cooperative pool to run the closure's
 /// `await`, and hands the reader back only when the caller resumes — also on the cooperative pool.
-/// While the pool is saturated (the launch durability pass) every reader in that state is held by a
-/// task waiting for a thread, the five-reader semaphore runs dry, and the next read cannot start
-/// until a thread frees up. `asyncRead` acquires, runs and releases the reader on GCD queues only;
-/// the result then crosses to the caller through a continuation, after the reader is already back.
+/// `asyncRead` acquires, runs and releases the reader on GCD queues only; the result then crosses to
+/// the caller through a continuation, after the reader is already back.
+///
+/// Both paths acquire the reader through the same serial `GRDB.Pool.wait` queue (GRDB's async
+/// `Pool.get()` runs on a `DispatchQueueActor` whose executor `queue.async`s each job onto it), so
+/// both are strictly first-in-first-out, whatever the caller's priority. That is how a burst of
+/// background reads held node start's one read for 17.5 s (Canary 1040), and why the lane choice
+/// (`StoreReadLanePreference`) is made here, before the read joins that queue: a launch-critical or
+/// overflowing interactive read sent to the reserved lane never joins it.
 struct InstrumentedWriter: Sendable {
     let base: any DatabaseWriter
     let monitor: StoreReadMonitor
+    /// The reserved lane; nil for an in-memory store (every read then takes the pool).
+    var reserved: ReservedReadLane? = nil
+    /// The pool's reader count, the saturation point `automatic` compares against.
+    var poolReaderLimit: Int = GRDBMetadataStore.poolReaderCount
 
     var path: String { base.path }
 
+    /// Whether the current task runs below user-initiated priority (utility, background).
+    static var currentTaskIsLowPriority: Bool {
+        Task.currentPriority.rawValue < TaskPriority.userInitiated.rawValue
+    }
+
+    /// The lane a read with `preference`, issued from a task of the given priority, takes.
+    /// `automatic` overtakes only *lower*-priority work: a user-initiated read goes to the reserved
+    /// lane when the pool has no free reader and some of what fills or queues for it was asked for
+    /// below user-initiated priority. Among reads of equal priority the pool stays first-in-first-out
+    /// (five same-priority holders do not push a sixth onto the lane).
+    func lane(
+        for preference: StoreReadLanePreference,
+        lowPriority: Bool = InstrumentedWriter.currentTaskIsLowPriority
+    ) -> StoreReadLane {
+        guard reserved != nil else { return .pool }
+        switch preference {
+        case .pool: return .pool
+        case .reserved: return .reserved
+        case .automatic:
+            guard !lowPriority else { return .pool }
+            let occupancy = monitor.poolOccupancy()
+            return occupancy.outstanding >= poolReaderLimit && occupancy.lowPriority > 0
+                ? .reserved : .pool
+        }
+    }
+
     func read<T: Sendable>(
         label: String = #function,
+        lane preference: StoreReadLanePreference = .automatic,
         _ value: @Sendable (Database) throws -> T
     ) async throws -> T {
-        let ticket = monitor.begin(label: label)
+        let lowPriority = Self.currentTaskIsLowPriority
+        let chosenLane = lane(for: preference, lowPriority: lowPriority)
+        let ticket = monitor.begin(
+            label: label, lane: chosenLane, countsTowardPool: chosenLane == .pool, lowPriority: lowPriority)
         let cancelled = ReadCancelFlag()
         let monitor = monitor
         let base = base
+        let reserved = chosenLane == .reserved ? self.reserved : nil
         return try await withoutActuallyEscaping(value) { run in
             // GRDB's callback closure outlives the continuation's resume by a moment, so it must
             // not own `run` (`withoutActuallyEscaping` traps if the escaped closure is still
@@ -185,28 +398,65 @@ struct InstrumentedWriter: Sendable {
             let slot = ReadBodySlot<T>(run)
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<T, Error>) in
-                    base.asyncRead { dbResult in
-                        switch dbResult {
+                    guard let reserved else {
+                        Self.poolRead(
+                            base: base, monitor: monitor, ticket: ticket, slot: slot,
+                            cancelled: cancelled, continuation: continuation)
+                        return
+                    }
+                    reserved.read({ db -> Result<T, Error> in
+                        monitor.entered(ticket, holdsPoolReader: false)
+                        if cancelled.isCancelled {
+                            slot.discard()
+                            return .failure(CancellationError())
+                        }
+                        return slot.runAndDiscard(db)
+                    }, completion: { result in
+                        switch result {
+                        case .success(let outcome):
+                            monitor.finished(ticket)
+                            continuation.resume(with: outcome)
+                        case .failure(let error) where error is LaunchReader.Unavailable:
+                            // No dedicated connection could be opened: the pool serves it.
+                            Self.poolRead(
+                                base: base, monitor: monitor, ticket: ticket, slot: slot,
+                                cancelled: cancelled, continuation: continuation)
                         case .failure(let error):
                             slot.discard()
                             monitor.abandoned(ticket)
                             continuation.resume(throwing: error)
-                        case .success(let db):
-                            monitor.entered(ticket)
-                            let outcome: Result<T, Error>
-                            if cancelled.isCancelled {
-                                slot.discard()
-                                outcome = .failure(CancellationError())
-                            } else {
-                                outcome = slot.runAndDiscard(db)
-                            }
-                            monitor.finished(ticket)
-                            continuation.resume(with: outcome)
                         }
-                    }
+                    })
                 }
             } onCancel: {
                 cancelled.cancel()
+            }
+        }
+    }
+
+    /// The pool path: a reader through GRDB's `asyncRead`, released on GCD before the resume.
+    private static func poolRead<T: Sendable>(
+        base: any DatabaseWriter, monitor: StoreReadMonitor, ticket: StoreReadMonitor.Ticket,
+        slot: ReadBodySlot<T>, cancelled: ReadCancelFlag,
+        continuation: CheckedContinuation<T, Error>
+    ) {
+        base.asyncRead { dbResult in
+            switch dbResult {
+            case .failure(let error):
+                slot.discard()
+                monitor.abandoned(ticket)
+                continuation.resume(throwing: error)
+            case .success(let db):
+                monitor.entered(ticket)
+                let outcome: Result<T, Error>
+                if cancelled.isCancelled {
+                    slot.discard()
+                    outcome = .failure(CancellationError())
+                } else {
+                    outcome = slot.runAndDiscard(db)
+                }
+                monitor.finished(ticket)
+                continuation.resume(with: outcome)
             }
         }
     }
@@ -325,6 +575,59 @@ final class LaunchReader: @unchecked Sendable {
     }
 }
 
+/// The reserved read lane: a few dedicated read-only connections (`LaunchReader`s) outside the
+/// `DatabasePool`, for the reads that must not queue behind the pool's first-in-first-out reader
+/// wait — the launch-critical ones (`StoreReadLanePreference.reserved`) and interactive ones that
+/// find the pool saturated (`.automatic`). Each read goes to the connection with the fewest reads
+/// in flight; ties go to the first, so the presence seed's connection (listed last) is used only
+/// when the others are busy.
+///
+/// Two connections, not one and not five: the explicit reads are tiny (a handful of rows), so one
+/// connection would do for them, but an interactive overflow read can be a whole-table decode
+/// (`loadAllSessions`, ~2,900 rows on the soak host) and must not serialise node start's
+/// `allActiveTransfers()` behind it; a second connection covers that. More would only shadow the
+/// pool, which stays the main path.
+final class ReservedReadLane: @unchecked Sendable {
+    /// Dedicated connections the store opens for the lane, the presence seed's included.
+    static let connectionCount = 2
+
+    private let connections: [LaunchReader]
+    private let lock = NSLock()
+    private var inFlight: [Int]
+
+    init(connections: [LaunchReader]) {
+        precondition(!connections.isEmpty, "a reserved lane needs at least one connection")
+        self.connections = connections
+        self.inFlight = Array(repeating: 0, count: connections.count)
+    }
+
+    /// Runs `work` in a read transaction on the least busy connection; `completion` as
+    /// `LaunchReader.read` (`Unavailable` when no connection could be opened).
+    func read<T: Sendable>(
+        _ work: @escaping @Sendable (Database) throws -> T,
+        completion: @escaping @Sendable (Result<T, Error>) -> Void
+    ) {
+        lock.lock()
+        var leastBusy = 0
+        for candidate in inFlight.indices where inFlight[candidate] < inFlight[leastBusy] {
+            leastBusy = candidate
+        }
+        inFlight[leastBusy] += 1
+        lock.unlock()
+        let index = leastBusy
+        connections[index].read(work) { [self] result in
+            lock.lock()
+            inFlight[index] -= 1
+            lock.unlock()
+            completion(result)
+        }
+    }
+
+    func close() {
+        for connection in connections { connection.close() }
+    }
+}
+
 /// GRDB-backed `SessionMetadataStore` (RUNTIME §4). WAL-mode SQLite on disk;
 /// an in-memory queue for tests. Named to avoid clashing with GRDB's own
 /// `Database` type used inside the read/write closures.
@@ -338,6 +641,14 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     let readMonitor: StoreReadMonitor
     /// The dedicated read-only connection for launch-critical small reads (the presence seed).
     let launchReader: LaunchReader
+    /// The reserved read lane (`launchReader` plus one more dedicated connection); nil for an
+    /// in-memory store.
+    let reservedLane: ReservedReadLane?
+
+    /// The pool's reader count: GRDB's default, now stated, because the lane choice compares
+    /// against it. The Canary 1040 stall was one burst of ~2,200 queued reads; a bigger pool would
+    /// only have drained it a little sooner, while the reserved lane takes node start out of it.
+    static let poolReaderCount = 5
 
     /// Opens (and migrates) the store. `path == nil` → an in-memory queue (tests);
     /// a path → a WAL-mode `DatabasePool` under `Application Support/Nucleic`.
@@ -352,6 +663,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
             }
             var config = Configuration()
             config.readonly = readOnly
+            config.maximumReaderCount = Self.poolReaderCount
             config.prepareDatabase { try $0.execute(sql: "PRAGMA foreign_keys = ON") }
             base = try DatabasePool(path: path, configuration: config)
         } else {
@@ -359,12 +671,25 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         }
         let monitor = StoreReadMonitor()
         readMonitor = monitor
-        writer = InstrumentedWriter(base: base, monitor: monitor)
         launchReader = LaunchReader(path: path)
+        var lane: ReservedReadLane?
+        if path != nil {
+            var connections = (1..<ReservedReadLane.connectionCount).map { _ in
+                LaunchReader(path: path)
+            }
+            connections.append(launchReader)
+            lane = ReservedReadLane(connections: connections)
+        }
+        reservedLane = lane
+        writer = InstrumentedWriter(
+            base: base, monitor: monitor, reserved: lane, poolReaderLimit: Self.poolReaderCount)
         if !readOnly { try Self.migrator.migrate(base) }
     }
 
-    deinit { launchReader.close() }
+    deinit {
+        launchReader.close()
+        reservedLane?.close()
+    }
 
     // MARK: - Schema (RUNTIME §4; device table deferred to M4)
 
@@ -1121,20 +1446,41 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
         }
     }
 
+    /// The reader holds only the row copy; the `Codable` decode — the whole cost of the read in the
+    /// Canary 1040 sample — runs after the reader is back in the pool.
     public func loadSessions(projectID: ProjectID) async throws -> [Session] {
-        try await writer.read { db in
-            try SessionRow
-                .filter(Column("project_id") == projectID.rawValue)
-                .order(Column("updated_at").desc)
-                .fetchAll(db).compactMap { $0.toSession() }
+        let columns = try await writer.read { db in
+            try Row.fetchAll(
+                db,
+                SessionRow
+                    .filter(Column("project_id") == projectID.rawValue)
+                    .order(Column("updated_at").desc)
+            ).map(Self.detachedColumns)
         }
+        return try columns.compactMap { try SessionRow(row: Self.row(from: $0)).toSession() }
     }
 
+    /// As `loadSessions(projectID:)`: rows inside the read, decode outside it.
     public func loadAllSessions() async throws -> [Session] {
-        try await writer.read { db in
-            try SessionRow.order(Column("updated_at").desc).fetchAll(db)
-                .compactMap { $0.toSession() }
+        let columns = try await writer.read { db in
+            try Row.fetchAll(db, SessionRow.order(Column("updated_at").desc))
+                .map(Self.detachedColumns)
         }
+        return try columns.compactMap { try SessionRow(row: Self.row(from: $0)).toSession() }
+    }
+
+    /// A fetched row's column values as plain data: `Row` is not `Sendable` (GRDB ties it to the
+    /// reader), `DatabaseValue` is, so this is what crosses out of the read.
+    private static func detachedColumns(_ row: Row) -> [String: DatabaseValue] {
+        var columns: [String: DatabaseValue] = [:]
+        for (name, value) in row { columns[name] = value }
+        return columns
+    }
+
+    /// The row `detachedColumns` was taken from, rebuilt outside the read for the `Codable` decode.
+    private static func row(from columns: [String: DatabaseValue]) -> Row {
+        let values: [String: (any DatabaseValueConvertible)?] = columns.mapValues { $0 }
+        return Row(values)
     }
 
     /// A stored session naming a backend id this build does not know (written by a newer build, or
@@ -1418,7 +1764,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     }
 
     public func allActiveTransfers() async throws -> [SessionTransferLock] {
-        try await writer.read { db in
+        try await writer.read(lane: .reserved) { db in
             try TransferRow.fetchAll(db).map { try $0.toLock() }.filter { $0.state.isActive }
         }
     }
@@ -1766,7 +2112,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     }
 
     public func projectKeyMaterialCleanupPending() async throws -> Bool {
-        try await writer.read { db in
+        try await writer.read(lane: .reserved) { db in
             try Self.readProjectKeyMaterialCleanupPending(db)
         }
     }
@@ -1835,7 +2181,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func pendingProjectKeyCredentialTombstone() async throws
         -> CredentialTombstone?
     {
-        try await writer.read { db in
+        try await writer.read(lane: .reserved) { db in
             try Self.readPendingProjectKeyCredentialTombstone(db)
         }
     }
@@ -2427,7 +2773,7 @@ public final class GRDBMetadataStore: SessionMetadataStore, HydrangeaTransferPer
     public func hydrangeaNamespaceBindings() async throws
         -> [HydrangeaMaterializedNamespaceBinding]
     {
-        try await writer.read { db in
+        try await writer.read(lane: .reserved) { db in
             try Row.fetchAll(
                 db,
                 sql: """
