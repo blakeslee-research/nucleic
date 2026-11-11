@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 import HydrangeaNode
 import HydrangeaProtocol
 import HydrangeaRuntime
@@ -299,12 +300,17 @@ public final class HydrangeadControlEndpoint: @unchecked Sendable {
             }
             let node = try daemon.requireNode()
             let settled = await daemon.pairing.remove(id)
+            // The daemon never issues a guest grant (it holds no member identity that signs one,
+            // node tenancy T2): an approval pins the device as a member, a refusal declines it.
+            // The control request shows the device's kind and any grants it asked for, so an
+            // operator knows what a member pin gives it beyond them.
             await node.respondToInboundPairing(
                 HydrangeaInboundPairingResponse(requestID: id, approved: respond.approve))
             return .pairingResponded(ControlPairingResponded(settled: settled))
         case .pairingJoin(let join):
             try Self.require(.pairingAdmin, client, for: "pairingJoin")
-            let peer = try await daemon.requireNode().joinMeshForControl(code: join.code)
+            let peer = try await daemon.requireNode().joinMeshForControl(
+                code: join.code, requestedGrants: join.requestedGrants)
             return .pairingJoined(ControlPairingJoined(peer: peer))
         case .pairedDevices:
             try Self.require(.pairingAdmin, client, for: "pairedDevices")
@@ -505,17 +511,85 @@ extension HydrangeaNode {
         }
     }
 
-    func joinMeshForControl(code: String) async throws -> ControlMeshPeer {
+    /// The refusal text for a host whose `Welcome` lacks `canHoldGuests` (node tenancy T2).
+    static let hostCannotHoldGuestsMessage =
+        "host does not support guests (update it to a build with canHoldGuests)"
+
+    /// Join with the grants to ask for (node tenancy T2). Grants make the join a guest pairing:
+    /// a host that does not advertise `canHoldGuests` is refused, and nothing is stored here.
+    func joinMeshForControl(
+        code: String, requestedGrants: [DeviceGrant]? = nil
+    ) async throws -> ControlMeshPeer {
+        let plan = HydrangeadJoinPlan(requestedGrants: requestedGrants)
         do {
-            let peer = try await joinMesh(with: code)
+            let peer = try await joinMesh(
+                with: code, requestedGrants: plan.requestedGrants,
+                requireGuestHolder: plan.requireGuestHolder)
             return ControlMeshPeer(
                 deviceID: peer.deviceID, label: peer.label, kind: peer.kind,
-                connected: peer.connected, grantedScope: peer.grantedScope)
-        } catch HydrangeaRemoteRequestError.meshOffline {
-            throw ControlError(code: .nodeUnavailable, message: "the node's mesh client is offline")
+                connected: peer.connected, grantedScope: peer.grantedScope,
+                trust: plan.requireGuestHolder ? .guest : nil)
         } catch {
-            throw ControlError(code: .pairingFailed, message: String(describing: error))
+            throw HydrangeadJoinPlan.controlError(for: error)
         }
+    }
+}
+
+/// How a control `pairingJoin` maps onto the node's join (node tenancy T2): grants make it a
+/// guest pairing, which also requires the host to advertise `canHoldGuests`.
+struct HydrangeadJoinPlan: Equatable {
+    /// The grants handed to the node; nil when the join asks for none (the ordinary join).
+    let requestedGrants: [DeviceGrant]?
+    /// Whether the node must refuse a host that cannot hold guests (`!grants.isEmpty`).
+    let requireGuestHolder: Bool
+
+    init(requestedGrants: [DeviceGrant]?) {
+        let grants = requestedGrants ?? []
+        self.requestedGrants = grants.isEmpty ? nil : grants
+        self.requireGuestHolder = !grants.isEmpty
+    }
+
+    /// The control error a failed join answers with: the existing `pairingFailed` code, and for
+    /// a host that cannot hold guests the message the operator can act on.
+    static func controlError(for error: any Error) -> ControlError {
+        if let control = error as? ControlError { return control }
+        if case HydrangeaRemoteRequestError.meshOffline = error {
+            return ControlError(code: .nodeUnavailable, message: "the node's mesh client is offline")
+        }
+        if let pair = error as? PeerPairError, pair == .hostCannotHoldGuests {
+            return ControlError(
+                code: .pairingFailed, message: HydrangeaNode.hostCannotHoldGuestsMessage)
+        }
+        return ControlError(code: .pairingFailed, message: String(describing: error))
+    }
+}
+
+/// The `--request` list of `hydrangead pair`: comma-separated grant names, each one of
+/// `DeviceGrant.known`. Anything else is refused with the names that are accepted, so a typo
+/// never silently asks for nothing.
+public enum HydrangeadGrantList {
+    public struct Invalid: Error, Equatable, CustomStringConvertible {
+        public let message: String
+        public var description: String { message }
+    }
+
+    public static var knownNames: [String] { DeviceGrant.known.map(\.rawValue) }
+
+    public static func parse(_ text: String) -> Result<[DeviceGrant], Invalid> {
+        var grants: [DeviceGrant] = []
+        for part in text.split(separator: ",", omittingEmptySubsequences: false) {
+            let name = part.trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty else {
+                return .failure(Invalid(message: "--request has an empty grant name in \"\(text)\""))
+            }
+            guard DeviceGrant.known.contains(where: { $0.rawValue == name }) else {
+                return .failure(Invalid(
+                    message: "unknown grant \"\(name)\" (known: \(knownNames.joined(separator: ", ")))"))
+            }
+            let grant = DeviceGrant(rawValue: name)
+            if !grants.contains(grant) { grants.append(grant) }
+        }
+        return .success(grants)
     }
 }
 
@@ -525,7 +599,9 @@ extension ControlPairingRequest {
             requestID: request.requestID.uuidString, deviceID: request.deviceID,
             label: request.label,
             staticPublicKey: request.staticPublicKey.map { $0.map { String(format: "%02x", $0) }.joined() },
-            requestedAt: request.requestedAt, deadline: request.deadline)
+            requestedAt: request.requestedAt, deadline: request.deadline,
+            kind: request.kind,
+            requestedGrants: request.requestedGrants.isEmpty ? nil : request.requestedGrants)
     }
 }
 
@@ -533,6 +609,8 @@ extension ControlPairedDevice {
     init(_ device: HydrangeaPairedDevice) {
         self.init(
             deviceID: device.deviceID, label: device.label, kind: device.kind, scope: device.scope,
-            pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt)
+            pairedAt: device.pairedAt, lastSeenAt: device.lastSeenAt,
+            trust: device.isGuest ? (device.trust ?? .guest) : nil,
+            grants: device.isGuest ? device.grant?.grants : nil)
     }
 }

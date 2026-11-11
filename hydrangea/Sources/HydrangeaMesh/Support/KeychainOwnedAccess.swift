@@ -99,7 +99,7 @@ enum KeychainOwnedAccess {
             if let data = FileStore.read(identity) {
                 var add = dataProtection(identity)
                 add[kSecValueData as String] = data
-                add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                add[kSecAttrAccessible as String] = accessibility(identity)
                 if SecItemAdd(add as CFDictionary, nil) == errSecSuccess,
                     !isMachineAnchored(identity)
                 {
@@ -112,7 +112,7 @@ enum KeychainOwnedAccess {
             else { return nil }
             var add = dataProtection(identity)
             add[kSecValueData as String] = legacy
-            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            add[kSecAttrAccessible as String] = accessibility(identity)
             if SecItemAdd(add as CFDictionary, nil) == errSecSuccess {
                 FileStore.markLegacyHandled(identity)
             }
@@ -267,12 +267,17 @@ enum KeychainOwnedAccess {
         let status: OSStatus
         if dataProtectionAvailable {
             let query = dataProtection(identity)
-            let update = SecItemUpdate(
-                query as CFDictionary,
-                [kSecValueData as String: data] as CFDictionary)
+            var updateAttributes: [String: Any] = [kSecValueData as String: data]
+            // An update otherwise keeps the access class the item was created with, so a vault item
+            // that predates the this-device-only rule would keep its old class. Non-vault items
+            // pass only the data, exactly as before.
+            if isVaultService(identity) {
+                updateAttributes[kSecAttrAccessible as String] = accessibility(identity)
+            }
+            let update = SecItemUpdate(query as CFDictionary, updateAttributes as CFDictionary)
             if update == errSecItemNotFound {
                 var add = dataProtection(base)
-                add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+                add[kSecAttrAccessible as String] = accessibility(base)
                 status = SecItemAdd(add as CFDictionary, nil)
             } else {
                 status = update
@@ -304,6 +309,123 @@ enum KeychainOwnedAccess {
             return errSecIO
         }
         return errSecSuccess
+    }
+
+    /// Services that hold credential-vault entries start with this. Vault items are the one family
+    /// stored this-device-only (HYDRANGEA_CREDENTIAL_VAULT_PLAN §3.2).
+    private static let vaultServicePrefix = "hydrangea.vault"
+
+    private static func isVaultService(_ identity: [String: Any]) -> Bool {
+        guard let service = identity[kSecAttrService as String] as? String else { return false }
+        return service.hasPrefix(vaultServicePrefix)
+    }
+
+    /// The access class a new or updated item is stored with.
+    ///
+    /// RULE: an item whose service starts with `hydrangea.vault` is
+    /// `AfterFirstUnlockThisDeviceOnly` (never restored to another Mac from a backup). EVERY other
+    /// item keeps `AfterFirstUnlock`, exactly what this file has always used, so no existing Claude,
+    /// Git or host-identity item changes class. The service is the only input: a wrong test here
+    /// would either weaken vault items or strand existing items after a migration.
+    private static func accessibility(_ identity: [String: Any]) -> CFString {
+        isVaultService(identity)
+            ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            : kSecAttrAccessibleAfterFirstUnlock
+    }
+
+    // MARK: Listing and presence (attributes only — never returns data, never raises UI)
+
+    /// The data-protection query behind `listAccounts`: attributes only, every match, and the
+    /// authentication-UI-fail flag so an item that would need UI errors instead of prompting.
+    /// NEVER sets `kSecReturnData`. Internal so the tests can assert exactly what is asked for.
+    static func listQuery(service: String?) -> [String: Any] {
+        var q = dataProtection([kSecClass as String: kSecClassGenericPassword])
+        if let service { q[kSecAttrService as String] = service }
+        q[kSecMatchLimit as String] = kSecMatchLimitAll
+        q[kSecReturnAttributes as String] = true
+        q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        return q
+    }
+
+    /// The same shape for one item: attributes only, match limit ONE. `identity` carries the class,
+    /// the account and (when present) the service; the caller adds the data-protection keys.
+    static func presenceQuery(_ identity: [String: Any]) -> [String: Any] {
+        var q = identity
+        q.removeValue(forKey: kSecValueData as String)
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        q[kSecReturnAttributes as String] = true
+        q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUIFail
+        return q
+    }
+
+    /// Account names of the owned generic-password items under `service` that start with `prefix`.
+    /// `service == nil` leaves the service out of the Keychain query (any service) and matches only
+    /// fallback files with an empty service field. A failure is never an empty list. The legacy
+    /// login Keychain is deliberately not listed.
+    static func listAccounts(
+        service: String?, prefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        var accounts = Set<String>()
+        if dataProtectionAvailable {
+            var item: CFTypeRef?
+            let status = SecItemCopyMatching(listQuery(service: service) as CFDictionary, &item)
+            if status == errSecSuccess {
+                guard let rows = item as? [[String: Any]] else {
+                    return .failure(listFailure(errSecDecode))
+                }
+                for row in rows {
+                    if let account = row[kSecAttrAccount as String] as? String,
+                        account.hasPrefix(prefix)
+                    {
+                        accounts.insert(account)
+                    }
+                }
+            } else if status != errSecItemNotFound {
+                return .failure(listFailure(status))
+            }
+        }
+        // A file from an earlier ad-hoc build may not have been adopted yet; a read would adopt
+        // it, so the list must already count it.
+        switch FileStore.listAccounts(service: service) {
+        case .success(let names):
+            for name in names where name.hasPrefix(prefix) { accounts.insert(name) }
+        case .failure(let failure):
+            return .failure(failure)
+        }
+        return .success(accounts.sorted())
+    }
+
+    /// Whether the owned item exists, agreeing with what `copyDataStatus` would find (Keychain,
+    /// then the ad-hoc fallback file, then a not-yet-migrated legacy item) but asking for
+    /// attributes only. A failure is never `.absent`.
+    static func presence(_ identity: [String: Any]) -> SecretStorePresence {
+        if dataProtectionAvailable {
+            switch attributesPresence(presenceQuery(dataProtection(identity))) {
+            case .present: return .present
+            case .failure(let failure): return .failure(failure)
+            case .absent: break
+            }
+        }
+        switch FileStore.presence(identity) {
+        case .present: return .present
+        case .failure(let failure): return .failure(failure)
+        case .absent: break
+        }
+        guard !FileStore.legacyHandled(identity) else { return .absent }
+        // Attributes only, so even the legacy login Keychain neither decrypts nor prompts.
+        return withoutLegacyKeychainUI { attributesPresence(presenceQuery(identity)) }
+    }
+
+    private static func attributesPresence(_ query: [String: Any]) -> SecretStorePresence {
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        if status == errSecSuccess { return .present }
+        if status == errSecItemNotFound { return .absent }
+        return .failure(SecretStoreFailure(
+            operation: .read, code: Int(status), message: "Keychain presence failed"))
+    }
+
+    private static func listFailure(_ status: OSStatus) -> SecretStoreFailure {
+        SecretStoreFailure(operation: .list, code: Int(status), message: "Keychain list failed")
     }
 
     private static func dataProtection(_ query: [String: Any]) -> [String: Any] {
@@ -388,6 +510,73 @@ enum KeychainOwnedAccess {
                     operation: .read, code: nsError.code,
                     message: "Keychain fallback-file read failed"))
             }
+        }
+
+        /// Whether the fallback file exists, without opening it. `stat` rather than
+        /// `FileManager.fileExists`, which hides `EACCES`; it follows a symlink as a read would.
+        static func presence(_ identity: [String: Any]) -> SecretStorePresence {
+            var info = stat()
+            if stat(url(identity).path, &info) == 0 {
+                guard (info.st_mode & S_IFMT) == S_IFREG else {
+                    return .failure(SecretStoreFailure(
+                        operation: .read, code: Int(EINVAL),
+                        message: "Keychain fallback-file presence failed"))
+                }
+                return .present
+            }
+            let code = errno
+            if code == ENOENT { return .absent }
+            return .failure(SecretStoreFailure(
+                operation: .read, code: Int(code),
+                message: "Keychain fallback-file presence failed"))
+        }
+
+        /// The account names of the fallback files for `service` (nil is the empty service field).
+        /// A file name is the base64url of `class\0service\0account` (`name(_:)`); names that do not
+        /// decode to a generic-password triple, dotfiles (this includes the `.legacy-*` markers and
+        /// temporary files) and directories are skipped. Never opens a file. A missing directory is
+        /// an empty success; any other error is a failure.
+        static func listAccounts(service: String?) -> Result<[String], SecretStoreFailure> {
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            } catch {
+                let nsError = error as NSError
+                if nsError.domain == NSCocoaErrorDomain,
+                    nsError.code == CocoaError.fileReadNoSuchFile.rawValue
+                        || nsError.code == CocoaError.fileNoSuchFile.rawValue
+                {
+                    return .success([])
+                }
+                return .failure(SecretStoreFailure(
+                    operation: .list, code: nsError.code,
+                    message: "Keychain fallback-file list failed"))
+            }
+            let wantedClass = String(describing: kSecClassGenericPassword)
+            var accounts: [String] = []
+            for fileName in names where !fileName.hasPrefix(".") {
+                var isDirectory: ObjCBool = false
+                let path = directory.appendingPathComponent(fileName).path
+                guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+                    !isDirectory.boolValue,
+                    let fields = decode(fileName), fields.count == 3,
+                    fields[0] == wantedClass, fields[1] == (service ?? "")
+                else { continue }
+                accounts.append(fields[2])
+            }
+            return .success(accounts)
+        }
+
+        /// Inverse of `name(_:)`: the `class`, `service` and `account` fields, or nil.
+        private static func decode(_ fileName: String) -> [String]? {
+            var base64 = fileName
+                .replacingOccurrences(of: "-", with: "+")
+                .replacingOccurrences(of: "_", with: "/")
+            while base64.count % 4 != 0 { base64.append("=") }
+            guard let data = Data(base64Encoded: base64),
+                let text = String(data: data, encoding: .utf8)
+            else { return nil }
+            return text.components(separatedBy: "\u{0}")
         }
 
         static func write(_ identity: [String: Any], data: Data) -> Bool {

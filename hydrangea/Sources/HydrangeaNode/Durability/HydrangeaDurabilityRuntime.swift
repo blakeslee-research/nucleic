@@ -446,6 +446,9 @@ public struct HydrangeaDurabilityRuntimeFactory: Sendable {
             // its owner-stamping paths (`HydrangeaService.requireOwnerDeviceID()`).
             ownerDeviceID: { ownerDeviceID.value() },
             startLatched: escrow.startLatched)
+        // The live store never walks a project inline to measure it (1041: four strict walks inside
+        // the install took it from 3.8 s to 30 s). Set before anything can read usage; synchronous.
+        service.store.setUsageMeasurementDeferred(true)
         // Bound after construction rather than threaded through `init`: the generation-aware pair
         // is only reachable where the Keychain is, and every other construction site of the
         // service keeps its present arity.
@@ -519,6 +522,9 @@ public actor HydrangeaDurabilityRuntimeBox {
             // The trace root restores and re-measures its own accounts; the budget is evaluated
             // again when they land (or are dropped) there too, and the termination flush covers it.
             if let trace = traceReplication.current {
+                // The trace root defers its measures too, before its first read (the service's
+                // `setAuxiliaryUsage` provider above is what first asks it).
+                trace.store.shards.setUsageMeasurementDeferred(true)
                 await service.bindAuxiliaryUsageVerification(of: trace.store.shards)
             }
         }

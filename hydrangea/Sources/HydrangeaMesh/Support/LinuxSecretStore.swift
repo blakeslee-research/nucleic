@@ -1,6 +1,14 @@
 import Foundation
 import HydrangeaCore
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 #if !canImport(Security)
 /// Where the Keychain-backed stores keep their secrets on Linux: 0600 files under a 0700 dir,
 /// one per account string — the CLOUD_RUNTIME §3.1 "0600-file secret store" seam. Inside a
@@ -87,6 +95,95 @@ struct LinuxSecretStore: Sendable {
             return .failure(SecretStoreFailure(
                 operation: .remove, code: nsError.code, message: "Secret file removal failed"))
         }
+    }
+
+    /// Accounts whose file name starts with `prefix`, sorted. Never opens a file: names come
+    /// from the directory listing and the type of each from `lstat`. A missing directory is an
+    /// empty success; every other error is a `.list` failure, never `[]`. Dotfiles (this
+    /// includes `SecretFile`'s temporary files), directories and symlinks are skipped.
+    func listAccounts(prefix: String) -> Result<[String], SecretStoreFailure> {
+        guard !prefix.contains("/") else {
+            return .failure(SecretStoreFailure(
+                operation: .list, message: "prefix contains a path separator"))
+        }
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: baseDirectory.path)
+        } catch {
+            let nsError = error as NSError
+            if Self.isMissing(nsError) { return .success([]) }
+            return .failure(SecretStoreFailure(
+                operation: .list, code: Self.errorCode(nsError),
+                message: "Secret directory listing failed"))
+        }
+        var accounts: Set<String> = []
+        for name in names where !name.hasPrefix(".") && name.hasPrefix(prefix) {
+            switch Self.lstatIsRegularFile(baseDirectory.appendingPathComponent(name).path) {
+            case .success(let isRegular):
+                if isRegular { accounts.insert(name) }
+            case .failure(let failure):
+                // Removed between the listing and the check: not an entry any more.
+                if failure.code == Int(ENOENT) { continue }
+                return .failure(SecretStoreFailure(
+                    operation: .list, code: failure.code,
+                    message: "Secret directory listing failed"))
+            }
+        }
+        return .success(accounts.sorted())
+    }
+
+    /// Whether the account's file exists, by `lstat` alone (no open, no read). `ENOENT` is
+    /// absent; `EACCES`, a non-regular file or any other error is a `.read` failure.
+    func presence(account: String) -> SecretStorePresence {
+        guard !account.contains("/") else {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "account contains a path separator"))
+        }
+        switch Self.lstatIsRegularFile(url(for: account).path) {
+        case .success(true):
+            return .present
+        case .success(false):
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "Secret file is not a regular file"))
+        case .failure(let failure):
+            if failure.code == Int(ENOENT) { return .absent }
+            return .failure(SecretStoreFailure(
+                operation: .read, code: failure.code, message: "Secret file presence check failed"))
+        }
+    }
+
+    private struct LstatFailure: Error { let code: Int }
+
+    /// `lstat` (never follows a symlink): true for a regular file, false for anything else.
+    private static func lstatIsRegularFile(_ path: String) -> Result<Bool, LstatFailure> {
+        #if os(Windows)
+        return .failure(LstatFailure(code: -1))
+        #else
+        var status = stat()
+        guard lstat(path, &status) == 0 else { return .failure(LstatFailure(code: Int(errno))) }
+        return .success(status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG))
+        #endif
+    }
+
+    /// The POSIX code when Foundation carries one, otherwise Foundation's own code.
+    private static func errorCode(_ error: NSError) -> Int {
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+            underlying.domain == NSPOSIXErrorDomain
+        {
+            return underlying.code
+        }
+        return error.code
+    }
+
+    private static func isMissing(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain,
+            error.code == CocoaError.fileReadNoSuchFile.rawValue
+                || error.code == CocoaError.fileNoSuchFile.rawValue
+        {
+            return true
+        }
+        return errorCode(error) == Int(ENOENT)
+            && (error.domain == NSPOSIXErrorDomain || error.userInfo[NSUnderlyingErrorKey] != nil)
     }
 }
 #endif

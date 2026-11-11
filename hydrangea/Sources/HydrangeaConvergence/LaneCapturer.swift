@@ -339,9 +339,7 @@ public struct LaneCapturer: Sendable {
     /// The paths `walkListing` finds, failure or not.
     static func walk(
         _ root: String, scope: Set<String>?,
-        fileType: (String) -> FileAttributeType? = { path in
-            (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
-        }
+        fileType: (String) -> FileAttributeType? = LaneCapturer.lstatFileType
     ) -> Set<String> {
         var paths = Set<String>()
         _ = enumerate(root, scope: scope, fileType: fileType, into: &paths)
@@ -358,9 +356,7 @@ public struct LaneCapturer: Sendable {
     /// that cannot be opened fails the walk rather than leave its files out.
     static func walkListing(
         _ root: String, scope: Set<String>?,
-        fileType: (String) -> FileAttributeType? = { path in
-            (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
-        },
+        fileType: (String) -> FileAttributeType? = LaneCapturer.lstatFileType,
         openDirectory: (String) -> Int32? = LaneCapturer.openDirectory
     ) -> Result<Set<String>, LaneListFailure> {
         var paths = Set<String>()
@@ -377,6 +373,25 @@ public struct LaneCapturer: Sendable {
         guard let directory = opendir(path) else { return errno }
         closedir(directory)
         return nil
+    }
+
+    /// The type of the entry at `path` as one `lstat(2)` says it, nil when the call fails. The walk
+    /// needs only the type: `FileManager.attributesOfItem` also lists and reads every extended
+    /// attribute (`listxattr`, `getxattr`) of the entry, which on a busy machine cost more than the
+    /// walk itself. Never follows a symlink. Maps `st_mode` as Foundation does (a FIFO or any other
+    /// kind is `.typeUnknown`); an alias file is a regular file here, as it is there.
+    static func lstatFileType(_ path: String) -> FileAttributeType? {
+        var info = stat()
+        guard Foundation.lstat(path, &info) == 0 else { return nil }
+        switch UInt32(info.st_mode) & UInt32(S_IFMT) {
+        case UInt32(S_IFREG): return .typeRegular
+        case UInt32(S_IFDIR): return .typeDirectory
+        case UInt32(S_IFLNK): return .typeSymbolicLink
+        case UInt32(S_IFCHR): return .typeCharacterSpecial
+        case UInt32(S_IFBLK): return .typeBlockSpecial
+        case UInt32(S_IFSOCK): return .typeSocket
+        default: return .typeUnknown
+        }
     }
 
     private static func enumerate(
@@ -406,14 +421,14 @@ public struct LaneCapturer: Sendable {
             // On Darwin, `skipDescendants()` after a regular file ends the rest of that directory's
             // enumeration, so it is only called for a directory.
             if isGitInternal(next) || isExcludedDirectoryName(lastComponent(of: next)) {
-                if enumerator.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                if lstatFileType(root + "/" + next) == .typeDirectory {
                     enumerator.skipDescendants()
                 }
                 continue
             }
             if let matcher, !matcher.contains(next) {
                 if !matcher.isAncestor(next) {
-                    if enumerator.fileAttributes?[.type] as? FileAttributeType == .typeDirectory {
+                    if lstatFileType(root + "/" + next) == .typeDirectory {
                         enumerator.skipDescendants()
                     }
                 } else if let failure = check(next) {

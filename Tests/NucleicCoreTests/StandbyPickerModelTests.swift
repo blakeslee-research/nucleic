@@ -272,7 +272,7 @@ struct OperatorSurfaceStoreTests {
         let withoutStandby = SessionID(rawValue: "no-standby")
         var peer = PeerClient.PeerPresence(
             deviceID: "owner-mac", label: "Owner", kind: .mac, connected: true,
-            canAcknowledgeDispatch: true)
+            canAcknowledgeDispatch: true, sessionListReceived: true)
         peer.sessions = [
             Self.summary(withStandby, standby: "standby-mac"),
             Self.summary(withoutStandby, standby: nil),

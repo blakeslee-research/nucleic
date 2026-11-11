@@ -918,8 +918,9 @@ struct HydrangeaShardStoreUsageWalkTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = await restoringStore(root: root)
         _ = await store.usage(project: project)
-        // Restoring spent the file; a restored account moved by deltas does not bring it back.
-        #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+        // Restoring leaves the file (1041); the first mutation removes it, and a restored
+        // account moved by deltas does not bring it back.
+        #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
         let data = Data("a shard written after the restore".utf8)
         try await store.putShard(
             ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
@@ -927,17 +928,20 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
     }
 
-    /// A restored account is trusted by one launch only. A session that ends before its strict
-    /// measure lands (a crash loop, a quick quit) leaves nothing for the next launch to trust:
-    /// the deltas of that session would otherwise be missing from a file nothing rewrote.
-    @Test func aRestoredAccountIsTrustedByOneLaunchOnly() async throws {
+    /// A restored account is trusted by the next launch only while nothing has changed. A session
+    /// that changes the project before its strict measure lands (a crash loop, a quick quit)
+    /// leaves nothing for the next launch to trust — the first mutation removed the file — since
+    /// the deltas of that session would otherwise be missing from a file nothing rewrote. (Since
+    /// 1041 the restore itself no longer consumes the file: see
+    /// ``aRestoreThatChangesNothingLeavesTheFileForTheNextLaunch``.)
+    @Test func aRestoredAccountIsNotTrustedAfterTheSessionChangedTheProject() async throws {
         let (root, projectDir) = try await persistedProject()
         defer { try? FileManager.default.removeItem(at: root) }
         do {
             let session = await restoringStore(root: root)
             _ = await session.usage(project: project)
             #expect(await session.usageRestoreCount == 1)
-            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
             // A delta of this session, then the store goes away before verifying.
             let data = Data("written by the session that never verified".utf8)
             try await session.putShard(
@@ -1712,5 +1716,372 @@ struct HydrangeaShardStoreUsageWalkTests {
         #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
         let line = try #require(await store.usageWalkCompletedLines[project])
         #expect(lineValue(line, "files") == expected.files, "\(line)")
+    }
+
+    // MARK: - The kept account file and the deferred measure (canary 1041)
+    //
+    // 1041 on atlas: a launch restored five accounts and quit 90 s later with one verified; the
+    // restore had deleted `usage-account.json` and the unverified accounts may not be written, so
+    // the next launch found none and walked a 546k-file project (27.8 s) inside install. The file
+    // now survives a restore and goes at the first change; a store in deferred mode never walks
+    // inline — it schedules the chunked walk and answers "not measured yet".
+
+    private let secondProject = UUID(uuidString: "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D")!
+
+    /// A store as production runs it: it never measures inline. The scheduled pass is held off for
+    /// an hour so a test drives the walk by hand.
+    private func deferredStore(root: URL) async -> HydrangeaShardStore {
+        let store = makeStore(root: root)
+        store.setUsageMeasurementDeferred(true)
+        await store.setUsageVerificationDelay(.seconds(3600))
+        return store
+    }
+
+    private func fileBytes(_ url: URL) -> Data? { try? Data(contentsOf: url) }
+
+    @Test func restoreNoChangeRelaunchRestoresAgain() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = try #require(fileBytes(accountFile(projectDir)))
+
+        // A process that restores, reads, flushes and exits without changing anything...
+        do {
+            let session = await restoringStore(root: root)
+            _ = try await session.strictTotalUsage()
+            #expect(await session.usageRestoreCount == 1)
+            await session.flushUsageAccounts()
+        }
+        // ...leaves the file exactly as it found it,
+        #expect(fileBytes(accountFile(projectDir)) == original)
+        // so the next launch restores again, and the one after it.
+        for _ in 0..<2 {
+            let next = await restoringStore(root: root)
+            _ = try await next.strictTotalUsage()
+            #expect(await next.usageRestoreCount == 1)
+            #expect(await next.usageMeasurementCount == 0)
+            let line = try #require(await next.usageRestoreOutcomes[project])
+            #expect(line.hasPrefix("usage account: project=6F2A91C4 restored files="), "\(line)")
+            #expect(fileBytes(accountFile(projectDir)) == original)
+        }
+    }
+
+    /// The crash-safety rule: the file goes *before* the first mutation it no longer describes.
+    /// The removal seam of a collector pass runs inside the mutation's accounting, ahead of the
+    /// removal itself, so stopping there is stopping between invalidation and mutation.
+    @Test func firstMutationAfterRestoreInvalidatesThePersistedAccountBeforeTheMutationIsVisible()
+        async throws
+    {
+        struct Stopped: Error {}
+        final class Probe: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: [Bool] = []
+            func note(_ present: Bool) { lock.withLock { seen.append(present) } }
+            var observations: [Bool] { lock.withLock { seen } }
+        }
+
+        // (1) Stop between the invalidation and the mutation: the file is already gone when the
+        // first removal is attempted, and nothing was removed, so the next launch has nothing
+        // stale to restore — it measures what is really there.
+        do {
+            let root = try tempRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let removable = try await populateGCProject(root: root)
+            #expect(removable > 0)
+            let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+            _ = await makeKeyedStore(root: root).usage(project: project)
+            let account = accountFile(projectDir)
+            #expect(FileManager.default.fileExists(atPath: account.path))
+
+            let probe = Probe()
+            let held = gcKey
+            let store = HydrangeaShardStore(
+                root: root, keyProvider: { _ in held },
+                removeItem: { _ in
+                    probe.note(FileManager.default.fileExists(atPath: account.path))
+                    throw Stopped()
+                })
+            await store.setUsageVerificationDelay(.seconds(3600))
+            _ = await store.usage(project: project)
+            #expect(await store.usageRestoreCount == 1)
+            #expect(FileManager.default.fileExists(atPath: account.path), "restoring keeps it")
+
+            _ = await store.collectGarbage(
+                project: project,
+                policy: HydrangeaRetention(sweepMinAge: 3600, quarantineMinAge: 3600),
+                mode: .orphanOnly, now: Date())
+            let seen = probe.observations
+            #expect(!seen.isEmpty, "the pass reached its first removal")
+            #expect(seen.allSatisfy { !$0 }, "the file was gone before the first removal ran")
+            #expect(!FileManager.default.fileExists(atPath: account.path))
+
+            let next = await restoringStore(root: root)
+            let expected = try referenceTotals(projectDir)
+            #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+            #expect(await next.usageRestoreCount == 0)
+            #expect(await next.usageRestoreOutcomes[project]?.contains("reason=missing") == true)
+        }
+
+        // (2) Stop between the mutation and the next persist: the mutation is on disk, the
+        // restored account was never written back, and the file is gone, so a later launch cannot
+        // restore the account the mutation made stale.
+        do {
+            let (root, projectDir) = try await persistedProject()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let session = await restoringStore(root: root)
+            _ = await session.usage(project: project)
+            #expect(FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            let data = Data("written, then the process dies before any persist".utf8)
+            try await session.putShard(
+                ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
+            #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+            // (no flush: the process is killed here)
+            let expected = try referenceTotals(projectDir)
+            let next = await restoringStore(root: root)
+            #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+            #expect(await next.usageRestoreCount == 0)
+        }
+    }
+
+    @Test func aFileTheRestoreRefusedIsRemovedNotLeftForTheNextLaunch() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("{ not json".utf8).write(to: accountFile(projectDir))
+        let store = await deferredStore(root: root)
+        do {
+            _ = try await store.strictTotalUsage()
+            Issue.record("an unmeasured project was reported as measured")
+        } catch is HydrangeaUsageNotYetMeasured {}
+        #expect(!FileManager.default.fileExists(atPath: accountFile(projectDir).path))
+        #expect(await store.usageRestoreOutcomes[project]
+            == "usage account: project=6F2A91C4 not restored reason=corrupt; walk deferred")
+    }
+
+    @Test func missingAccountDoesNotWalkInsideInstall() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        let secondDir = root.appendingPathComponent(secondProject.uuidString, isDirectory: true)
+        try populateSyntheticStore(projectDir)
+        try populateSyntheticStore(secondDir)
+        let expected = try referenceTotals(projectDir)
+
+        let store = await deferredStore(root: root)
+        let landed = Counter()
+        await store.setUsageVerificationHandler { landed.bump() }
+        // What the install asks: the strict total. It answers at once — unknown — and walks nothing.
+        do {
+            _ = try await store.strictTotalUsage()
+            Issue.record("the install was answered with a measure nobody had made")
+        } catch let error as HydrangeaUsageNotYetMeasured {
+            #expect("\(error)".hasPrefix("usage not yet measured: project="))
+        }
+        // The seam that counts walks: none inline, none at all; the chunked pass is what is
+        // scheduled, for both projects (the second was asked too, not left for a later query).
+        #expect(await store.usageInlineMeasureCount == 0)
+        #expect(await store.usageMeasurementCount == 0)
+        #expect(await store.usageDeferredMeasureCount == 2)
+        #expect(await store.usageVerificationScheduled)
+        #expect(await store.projectsAwaitingStrictUsage().sorted { $0.uuidString < $1.uuidString }
+            == [secondProject, project].sorted { $0.uuidString < $1.uuidString })
+        #expect(await store.usageRestoreOutcomes[project]
+            == "usage account: project=6F2A91C4 not restored reason=missing; walk deferred")
+        #expect(HydrangeaShardStore.usageAccountNotRestoredLine(
+            project: project, reason: "missing", walkDeferred: true)
+            == "usage account: project=6F2A91C4 not restored reason=missing; walk deferred")
+        // The display read (`usage(project:)`) shows the placeholder as empty and walks nothing;
+        // it is never what a decision reads.
+        #expect(await store.usage(project: project).isEmpty)
+        #expect(await store.usageMeasurementCount == 0)
+        // Asking again changes nothing: the project stays unknown until the walk lands.
+        do { _ = try await store.strictTotalUsage() } catch is HydrangeaUsageNotYetMeasured {}
+        #expect(await store.usageDeferredMeasureCount == 2)
+
+        // The chunked pass lands it, with `chunks=` meaningful, the account written, the handler told.
+        await store.setUsageWalkChunkEntries(3)
+        #expect(await store.verifyRestoredUsage().count == 2)
+        let line = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(line, "chunks")) >= 1, "\(line)")
+        #expect(lineValue(line, "files") == expected.files, "\(line)")
+        #expect(await store.usageInlineMeasureCount == 0)
+        await store.notifyUsageVerification()
+        #expect(landed.count == 1)
+        let total = try await store.strictTotalUsage()
+        #expect(total.bytesByProject[project] == expected.bytes)
+        #expect(total.bytesByProject[secondProject] == expected.bytes)
+        #expect(try readPersisted(projectDir).totalBytes == expected.bytes)
+        let next = await restoringStore(root: root)
+        _ = try await next.strictTotalUsage()
+        #expect(await next.usageRestoreCount == 2)
+    }
+
+    /// A mutation made while the project is unmeasured — before its walk starts, or in the middle
+    /// of it — is neither lost nor counted twice, though the placeholder holds no figures to move.
+    @Test func mutationsWhileAProjectIsUnmeasuredAreNotLostOrCountedTwice() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try populateSyntheticStore(projectDir)
+        let store = await deferredStore(root: root)
+        do { _ = try await store.strictTotalUsage() } catch is HydrangeaUsageNotYetMeasured {}
+
+        let before = Data("written while unmeasured, before the walk".utf8)
+        try await store.putShard(
+            ciphertext: before, expectedID: HydrangeaCrypto.blobID(before), projectUUID: project)
+        let during = Data("written in the middle of the walk".utf8)
+        let wrote = Counter()
+        await store.setUsageWalkChunkEntries(2)
+        await store.setUsageWalkStepHook { [store, project] _, _ in
+            guard wrote.count == 0 else { return }
+            wrote.bump()
+            try? await store.putShard(
+                ciphertext: during, expectedID: HydrangeaCrypto.blobID(during), projectUUID: project)
+        }
+        #expect(await store.verifyRestoredUsage() == [project])
+        #expect(wrote.count == 1)
+        let expected = try referenceTotals(projectDir)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await store.projectsAwaitingStrictUsage().isEmpty)
+    }
+
+    /// Every reader of the store's usage, and what it does while the project is unmeasured: none
+    /// reads unknown as zero where a decision hangs on it.
+    @Test func consumersTreatAnUnmeasuredProjectAsUnknownNotZero() async throws {
+        // The strict total (budget, trace admission, replication): throws.
+        let plain = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: plain) }
+        try populateSyntheticStore(
+            plain.appendingPathComponent(project.uuidString, isDirectory: true))
+        let totals = await deferredStore(root: plain)
+        await #expect(throws: HydrangeaUsageNotYetMeasured.self) {
+            _ = try await totals.strictTotalUsage()
+        }
+
+        // Eviction preparation: refused as unreadable, with nothing retracted or journaled.
+        let gcRoot = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: gcRoot) }
+        _ = try await populateGCProject(root: gcRoot)
+        let evicting = makeKeyedStore(root: gcRoot)
+        evicting.setUsageMeasurementDeferred(true)
+        await evicting.setUsageVerificationDelay(.seconds(3600))
+        let digest = try await evicting.headsDigest(project: project)
+        let headsBefore = await evicting.heads(projectUUID: project).count
+        switch await evicting.prepareEviction(project: project, expectedHeadsDigest: digest) {
+        case .unreadable(let message):
+            #expect(message.contains("usage not yet measured"), "\(message)")
+        default:
+            Issue.record("an eviction was prepared against an unmeasured project")
+        }
+        #expect(await evicting.heads(projectUUID: project).count == headsBefore)
+        #expect(!FileManager.default.fileExists(
+            atPath: gcRoot.appendingPathComponent("eviction-history.json").path))
+
+        // The service budget: unknown usage advertises nothing, accepts nothing, and flags no
+        // pressure — then, when the walk lands and the handler runs, evaluates from the figures.
+        let serviceRoot = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: serviceRoot) }
+        try populateSyntheticStore(
+            serviceRoot.appendingPathComponent(project.uuidString, isDirectory: true))
+        let service = await MainActor.run {
+            HydrangeaService.unsafeUnlatchedForTesting(
+                root: serviceRoot, ownerDeviceID: { "host-A" },
+                volumeFreeProvider: { 1 << 40 })
+        }
+        let store = await service.store
+        store.setUsageMeasurementDeferred(true)
+        await store.setUsageVerificationDelay(.seconds(3600))
+        await service.updatePolicy(HydrangeaServiceStoragePolicy(
+            role: .optimize, capBytes: 1 << 30, snapshotSeconds: 60, revision: 1))
+        let unknown = try #require(await service.currentStorageAdvertisement())
+        #expect(!unknown.acceptsNewPlacements)
+        #expect(unknown.advertisedRemainingBytes == 0)
+        #expect(await store.usageInlineMeasureCount == 0)
+        #expect(await store.verifyRestoredUsage() == [project])
+        await store.notifyUsageVerification()
+        let known = try #require(await service.currentStorageAdvertisement())
+        #expect(known.acceptsNewPlacements)
+        #expect(known.advertisedRemainingBytes > 0)
+
+        // The display read answers empty without walking; only diagnostics read it.
+        #expect(await totals.usage(project: project).isEmpty)
+        #expect(await totals.usageInlineMeasureCount == 0)
+    }
+
+    @Test func sixHourlyReconcileUsesTheChunkedWalk() async throws {
+        let (root, projectDir) = try await persistedProject()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = await deferredStore(root: root)
+        _ = try await store.strictTotalUsage()
+        #expect(await store.usageRestoreCount == 1)
+        #expect(await store.verifyRestoredUsage() == [project])
+        let measured = try await store.strictTotalUsage().bytesTotal
+        let walksBefore = await store.usageMeasurementCount
+
+        // Six hours and a minute later, with a file added behind the store's back: the account
+        // that was there keeps serving — it is not walked, and not read as zero — while the same
+        // chunked walk reconciles it.
+        try write(555, to: "objects/00/added-behind-the-back", in: projectDir)
+        let later = Date().addingTimeInterval(HydrangeaShardStore.usageReconcileInterval + 60)
+        #expect(try await store.strictTotalUsage(now: later).bytesTotal == measured)
+        #expect(await store.usageInlineMeasureCount == 0)
+        #expect(await store.usageMeasurementCount == walksBefore)
+        #expect(await store.usageVerificationScheduled)
+        #expect(await store.projectsAwaitingStrictUsage() == [project])
+        let line = try #require(await store.usageRestoreOutcomes[project])
+        #expect(line.hasPrefix("usage account: project=6F2A91C4 reconcile due reason=age"), "\(line)")
+        #expect(line.hasSuffix("; walk deferred"), "\(line)")
+
+        await store.setUsageWalkChunkEntries(4)
+        #expect(await store.verifyRestoredUsage() == [project])
+        let expected = try referenceTotals(projectDir)
+        #expect(expected.bytes == measured + 555)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        let walk = try #require(await store.usageWalkCompletedLines[project])
+        #expect(try #require(lineValue(walk, "chunks")) >= 1, "\(walk)")
+        #expect(await store.usageInlineMeasureCount == 0)
+        #expect(try readPersisted(projectDir).totalBytes == expected.bytes)
+    }
+
+    /// The default mode — tools, benchmarks, and the existing tests — measures inline, as before.
+    @Test func aStoreInTheDefaultModeStillMeasuresInline() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try populateSyntheticStore(projectDir)
+        let store = makeStore(root: root)
+        #expect(!store.usageMeasurementDeferred)
+        let expected = try referenceTotals(projectDir)
+        #expect(try await store.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await store.usageInlineMeasureCount == 1)
+        #expect(await store.usageDeferredMeasureCount == 0)
+    }
+
+    /// A verified account still persists after a mutation and is restored, unchanged, by the next
+    /// launch — in deferred mode too.
+    @Test func aVerifiedAccountStillPersistsAndRestoresAsBefore() async throws {
+        let root = try tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let projectDir = root.appendingPathComponent(project.uuidString, isDirectory: true)
+        try populateSyntheticStore(projectDir)
+        let store = await deferredStore(root: root)
+        do { _ = try await store.strictTotalUsage() } catch is HydrangeaUsageNotYetMeasured {}
+        #expect(await store.verifyRestoredUsage() == [project])
+        let measured = try referenceTotals(projectDir)
+        #expect(try readPersisted(projectDir).totalBytes == measured.bytes)
+
+        await store.setUsagePersistenceIntervals(debounce: .seconds(3600), maxDelay: .seconds(3600))
+        let data = Data("a shard after the account was verified".utf8)
+        try await store.putShard(
+            ciphertext: data, expectedID: HydrangeaCrypto.blobID(data), projectUUID: project)
+        // The verified account follows the delta and is written at the flush, as always: the
+        // file is not removed by a mutation once the account is no longer only restored.
+        #expect(try readPersisted(projectDir).totalBytes == measured.bytes)
+        await store.flushUsageAccounts()
+        let expected = try referenceTotals(projectDir)
+        #expect(try readPersisted(projectDir).totalBytes == expected.bytes)
+
+        let next = await restoringStore(root: root)
+        #expect(try await next.strictTotalUsage().bytesTotal == expected.bytes)
+        #expect(await next.usageRestoreCount == 1)
+        #expect(await next.usageMeasurementCount == 0)
     }
 }

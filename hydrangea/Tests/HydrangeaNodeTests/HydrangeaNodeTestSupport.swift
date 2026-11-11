@@ -1554,6 +1554,7 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
     private let identity = DeviceIdentity()
     private let secretStore = NodeTestVerifiedSecretStore()
     private weak var node: HydrangeaNode?
+    private var recordedPeerClientConfigs: [PeerClient.Config] = []
     private var hosts: [HostRecord] = []
     private var listeners: [NodeTestListener] = []
     private var committedGenerationIDs: [UInt64] = []
@@ -1630,7 +1631,21 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
         self.dispatchDelegate = dispatchDelegate
     }
 
-    func makeNode(enabled: Set<ListenerTransport>) -> HydrangeaNode {
+    /// Every `PeerClient.Config` the node built for a client generation, in order.
+    func peerClientConfigs() -> [PeerClient.Config] {
+        lock.nodeTestWithLock { recordedPeerClientConfigs }
+    }
+
+    private func recordPeerClientConfig(_ config: PeerClient.Config) {
+        lock.nodeTestWithLock { recordedPeerClientConfigs.append(config) }
+    }
+
+    /// `configure` adjusts the harness configuration (the self kind, the always-on hint) before
+    /// the node is built.
+    func makeNode(
+        enabled: Set<ListenerTransport>,
+        configure: ((inout HydrangeaNode.Configuration) -> Void)? = nil
+    ) -> HydrangeaNode {
         var dependencies = HydrangeaNodeServerDependencies(
             identityLoader: HydrangeaNodeIdentityLoader(
                 load: { [self, identity] in
@@ -1692,8 +1707,9 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             migrationHook: self,
             supplementalListeners: [],
             clientDependencies: HydrangeaNodeClientDependencies(
-                peerRuntimeFactory: HydrangeaPeerRuntimeFactory { [self] generationID, _, store, _, _ in
-                    try await makePeerRuntime(generationID: generationID, store: store)
+                peerRuntimeFactory: HydrangeaPeerRuntimeFactory { [self] generationID, _, store, _, config in
+                    recordPeerClientConfig(config)
+                    return try await makePeerRuntime(generationID: generationID, store: store)
                 },
                 discoveryFactory: HydrangeaLANDiscoveryFactory { [self] generationID in
                     makeDiscovery(generationID: generationID)
@@ -1719,8 +1735,10 @@ final class NodeTestRuntime: HydrangeaNodeMigrationHook, @unchecked Sendable {
             durability: durabilityDataSource,
             dispatch: dispatchDelegate)
         delegates.hostConditions = hostConditions
+        var configuration = Self.configuration(enabled: enabled)
+        configure?(&configuration)
         let node = HydrangeaNode(
-            uncheckedForTesting: Self.configuration(enabled: enabled),
+            uncheckedForTesting: configuration,
             delegates: delegates,
             serverDependencies: dependencies)
         lock.nodeTestWithLock { self.node = node }

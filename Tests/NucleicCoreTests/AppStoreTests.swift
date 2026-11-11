@@ -4807,7 +4807,7 @@ struct AppStoreTests {
         let id = SessionID(rawValue: "peer-session")
         var peer = PeerClient.PeerPresence(
             deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
-            canAcknowledgeDispatch: true)
+            canAcknowledgeDispatch: true, sessionListReceived: true)
         peer.sessions = [WireSessionSummary(
             sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
             status: .awaitingInput, title: "theirs", branch: "nucleic/theirs", lastSeq: 4,
@@ -4828,6 +4828,45 @@ struct AppStoreTests {
         let relaunched = makeStore(try GRDBMetadataStore(path: dbPath))
         await relaunched.reconcileResuscitationCandidates(in: [])
         #expect(relaunched.resuscitationCandidates?[id]?.summary.lastSeq == 4)
+    }
+
+    /// A freshly connected peer's session list arrives after its welcome (Canary 1041): until it
+    /// does, its empty rows must not wipe the standby ledger; a received list that omits the
+    /// session does remove it.
+    @Test func resuscitationCandidateSurvivesAnUnreceivedSessionListAndGoesWithAReceivedOne()
+        async throws
+    {
+        let repo = try await GitTestRepo()
+        defer { repo.cleanup() }
+        let store = AppStore(
+            database: try GRDBMetadataStore(path: nil),
+            worktrees: GitWorktreeManager(now: { Date(timeIntervalSince1970: 1_700_000_000) }),
+            transcriptsDir: URL(fileURLWithPath: (repo.container as NSString)
+                .appendingPathComponent("transcripts")),
+            now: { Date(timeIntervalSince1970: 1_700_000_000) },
+            backendFactory: { _ in ScriptedBackend { _, _ in } })
+        let id = SessionID(rawValue: "peer-session")
+        var peer = PeerClient.PeerPresence(
+            deviceID: "dev-B", label: "dev-B", kind: .mac, connected: true,
+            canAcknowledgeDispatch: true, sessionListReceived: true)
+        peer.sessions = [WireSessionSummary(
+            sessionID: id, projectID: "p1", projectName: "demo", backend: .claudeCode,
+            status: .awaitingInput, title: "theirs", branch: "nucleic/theirs", lastSeq: 4,
+            diffStat: nil, updatedAt: Date(timeIntervalSince1970: 1_700_000_050),
+            ownership: SessionOwnership(ownerDeviceID: "dev-B", generation: 1))]
+        await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id] != nil)
+
+        // dev-B reconnects: connected again, but its list has not arrived (empty rows).
+        peer.sessions = []
+        peer.sessionListReceived = false
+        await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id] != nil)
+
+        // Its list arrives and omits the session: the candidate goes.
+        peer.sessionListReceived = true
+        await store.reconcileResuscitationCandidates(in: [peer])
+        #expect(store.resuscitationCandidates?[id] == nil)
     }
 
     /// The owner-gone gate (AGENT_RESUSCITATION §6.1): a peer connected here is alive whatever

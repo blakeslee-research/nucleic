@@ -263,6 +263,23 @@ public enum GitHubCredentialStore {
     public static func saveManagedPrivateKey(_ value: String) { write(managedKeyAccount, value) }
     public static func deleteManagedPrivateKey() { delete(managedKeyAccount) }
 
+    /// Whether the managed private half is stored, asked of the secret store without reading the
+    /// key (an attribute-only query, so a status poll never decrypts it). `nil` means the check
+    /// itself failed (for example a locked Keychain): unknown, never "missing". An item that
+    /// exists but is empty counts as present.
+    public static func managedPrivateKeyPresence() -> Bool? {
+        managedPrivateKeyPresence(
+            SecretStores.default.secretPresence(service: nil, account: managedKeyAccount))
+    }
+
+    static func managedPrivateKeyPresence(_ presence: SecretStorePresence) -> Bool? {
+        switch presence {
+        case .present: return true
+        case .absent: return false
+        case .failure: return nil
+        }
+    }
+
     // MARK: Secret-store primitives (Keychain on macOS, 0600 files on Linux — `SecretStores`)
 
     private static func readString(_ account: String) -> String? {
@@ -563,12 +580,14 @@ extension GitHubCredentialSettings {
         public var updatedAt: Date?
         /// `SHA256:<base64>` of the managed public key, as `ssh-keygen -lf` prints it.
         public var managedKeyFingerprint: String?
-        public var managedPrivateKeyPresent: Bool
+        /// Whether the private half is stored; `nil` when the presence check itself failed (for
+        /// example a locked Keychain), which is unknown rather than missing.
+        public var managedPrivateKeyPresent: Bool?
         public var keepOff: Bool
 
         public init(
             mode: GitHubAuthMode, updatedAt: Date?, managedKeyFingerprint: String?,
-            managedPrivateKeyPresent: Bool, keepOff: Bool
+            managedPrivateKeyPresent: Bool?, keepOff: Bool
         ) {
             self.mode = mode
             self.updatedAt = updatedAt
@@ -578,39 +597,21 @@ extension GitHubCredentialSettings {
         }
     }
 
+    /// Asked of the store on every call: presence is an attribute-only query (no data read, no
+    /// decryption), so the viewer's few-second poll needs no cache.
     public static func managedGitStatus() -> ManagedGitStatus {
+        managedGitStatus(managedPrivateKeyPresent: GitHubCredentialStore.managedPrivateKeyPresence())
+    }
+
+    /// The same snapshot with the private-half presence supplied, so a test can drive every
+    /// outcome without touching the real managed key.
+    static func managedGitStatus(managedPrivateKeyPresent: Bool?) -> ManagedGitStatus {
         ManagedGitStatus(
             mode: authMode,
             updatedAt: managedGitUpdatedAt,
             managedKeyFingerprint: managedPublicKey.flatMap(sshKeyFingerprint(ofPublicKey:)),
-            managedPrivateKeyPresent: managedPrivateKeyPresentCached(),
+            managedPrivateKeyPresent: managedPrivateKeyPresent,
             keepOff: keepManagedGitOff)
-    }
-
-    /// The secret store has no presence-only query, and the viewer polls this every few seconds, so
-    /// the private half is only re-read from the Keychain once a minute (the key changes rarely).
-    private static let presenceCache = PresenceCache()
-    private static let presenceTTL: TimeInterval = 60
-
-    private final class PresenceCache: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value = false
-        private var checkedAt: Date?
-
-        func get(now: Date, ttl: TimeInterval, load: () -> Bool) -> Bool {
-            lock.withLock {
-                if let checkedAt, now >= checkedAt, now.timeIntervalSince(checkedAt) < ttl { return value }
-                value = load()
-                checkedAt = now
-                return value
-            }
-        }
-    }
-
-    private static func managedPrivateKeyPresentCached() -> Bool {
-        presenceCache.get(now: Date(), ttl: presenceTTL) {
-            !(GitHubCredentialStore.loadManagedPrivateKey() ?? "").isEmpty
-        }
     }
 
     /// The `SHA256:<base64>` fingerprint of an OpenSSH public key line (`ssh-ed25519 AAAA… comment`),

@@ -117,8 +117,12 @@ final class MainThreadHangReporter: @unchecked Sendable {
         let file = dir.appendingPathComponent("hang-\(stamp).txt")
         log.error(
             "Main thread unresponsive for \(silentFor, format: .fixed(precision: 1))s — sampling to \(file.path, privacy: .public)")
+        let detectedAt = Date()
+        let contextBox = HangContextBox()
         let sample = Process()
-        sample.qualityOfService = .utility
+        // `.userInitiated`, not `.utility`: on a saturated machine a utility-QoS sampler started 3–9 s
+        // after detection and captured only the aftermath of the hang.
+        sample.qualityOfService = .userInitiated
         sample.executableURL = URL(fileURLWithPath: "/usr/bin/sample")
         sample.arguments = [
             String(ProcessInfo.processInfo.processIdentifier),
@@ -130,7 +134,8 @@ final class MainThreadHangReporter: @unchecked Sendable {
             guard let self else { return }
             self.queue.async {
                 if process.terminationStatus == 0 {
-                    let signatures = HangSignature.annotate(reportAt: file)
+                    let signatures = HangSignature.annotate(
+                        reportAt: file, contextHeader: contextBox.text)
                     let suffix = signatures.isEmpty
                         ? "" : " — signatures: " + signatures.map(\.rawValue).joined(separator: ", ")
                     self.log.error(
@@ -143,9 +148,62 @@ final class MainThreadHangReporter: @unchecked Sendable {
         }
         do {
             try sample.run()
+            // Written before the termination handler can run: that handler hops onto `queue`, which
+            // is still executing this method.
+            contextBox.text = Self.contextHeader(
+                silentFor: silentFor, samplerStartLag: Date().timeIntervalSince(detectedAt))
         } catch {
             log.error("Could not launch /usr/bin/sample: \(String(describing: error), privacy: .public)")
         }
+    }
+
+    /// Carries the report header from `captureHang` to the sampler's termination handler.
+    private final class HangContextBox: @unchecked Sendable {
+        var text = ""
+    }
+
+    /// 1-minute load average per core above which a hang is blamed on the machine, not the app.
+    static let saturatedLoadPerCore = 1.5
+
+    /// Header lines recorded above the `sample` output: detection-to-sampler lag, load averages,
+    /// memory, and a saturation verdict. In-process only (`getloadavg`, `host_statistics64`).
+    static func contextHeader(silentFor: TimeInterval, samplerStartLag: TimeInterval) -> String {
+        var lines = ["Nucleic hang context:"]
+        lines.append(String(format: "  main thread silent for %.1fs at detection", silentFor))
+        lines.append(String(format: "  sampler started %.2fs after detection", samplerStartLag))
+        let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        var loads = [Double](repeating: 0, count: 3)
+        if getloadavg(&loads, 3) == 3 {
+            lines.append(String(
+                format: "  load average (1/5/15 min): %.2f / %.2f / %.2f on %d cores",
+                loads[0], loads[1], loads[2], cores))
+            if loads[0] / Double(cores) > saturatedLoadPerCore {
+                lines.append(String(
+                    format: "Nucleic machine saturated: load %.2f on %d cores (over %.1f per core) — look for CPU contention, not an app lock",
+                    loads[0], cores, saturatedLoadPerCore))
+            }
+        }
+        if let memory = freeMemorySummary() { lines.append("  memory: " + memory) }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Free and compressed memory from one `host_statistics64` call, or nil if it fails.
+    private static func freeMemorySummary() -> String? {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride)
+        let status = withUnsafeMutablePointer(to: &stats) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard status == KERN_SUCCESS else { return nil }
+        let page = Double(getpagesize())
+        let megabyte = 1024.0 * 1024.0
+        return String(
+            format: "free %.0f MB, compressed %.0f MB",
+            Double(stats.free_count) * page / megabyte,
+            Double(stats.compressor_page_count) * page / megabyte)
     }
 
     /// `Application Support/Nucleic/hang-reports`, created on demand.
@@ -213,6 +271,14 @@ enum HangSignature: String, CaseIterable, Sendable {
     case equalityInSetter = "synthesized-equality-in-setter"
     /// The 2026-07-28 lock reconcile hang: quadratic path overlap under `reconcileLocks`.
     case lockReconcile = "reconcile-locks"
+    /// `CacheDeleteCopyAvailableSpaceForVolume` on the main thread, reached through
+    /// `HydrangeaService.defaultVolumeFreeBytes`: a synchronous XPC wait on the CacheDelete daemon.
+    case cacheDeleteOnMainThread = "cachedelete-on-main-thread"
+    /// Sparkle waiting for administrator authorization (`AuthorizationCopyRights` under a Sparkle
+    /// frame) on the main queue, because the app bundle or its folder is not user-writable.
+    case sparkleAuthorizationOnMain = "sparkle-authorization-on-main"
+    /// No blocking signature qualifies and the report header says the machine was saturated.
+    case machineSaturated = "machine-saturated"
 
     /// Which signatures a `sample` report exhibits. Pure text matching on symbol names, so it is
     /// cheap, deterministic and testable without a live process.
@@ -222,21 +288,63 @@ enum HangSignature: String, CaseIterable, Sendable {
     /// for `keychainOnMainThread` is a keychain read on a background queue, and that read still
     /// appears in the report. Scanning the whole file would keep naming a signature after it was
     /// fixed, and would blame a hang on work that never touched the main thread.
+    ///
+    /// Share rule: a signature's weight is the largest sample count on any frame line naming it
+    /// (a frame's count is the samples that passed through it), against the main thread's own
+    /// sample total (its header line's count). It qualifies at ≥ 5% of the total, or ≥ 3 samples
+    /// when the total is under 60. The qualifying signature with the largest weight is returned
+    /// alone; ties go to the earlier case. With none qualifying, `machineSaturated` is returned
+    /// only if the report carries the saturation line `contextHeader` writes. Lines whose count
+    /// cannot be read are ignored, so a truncated report degrades to "no signature".
     static func classify(sampleReport text: String) -> [HangSignature] {
+        let saturated = text.contains("Nucleic machine saturated:")
         guard let main = mainThreadBlock(ofSampleReport: text) else { return [] }
-        var found: [HangSignature] = []
-        if main.contains("SecItemCopyMatching") || main.contains("SecItemAdd")
-            || main.contains("SecItemUpdate")
-        {
-            found.append(.keychainOnMainThread)
+        let lines = main.split(separator: "\n", omittingEmptySubsequences: false)
+        var total = lines.first.flatMap { sampleCount($0) } ?? 0
+        if total == 0 { total = lines.compactMap { sampleCount($0) }.max() ?? 0 }
+        guard total > 0 else { return saturated ? [.machineSaturated] : [] }
+
+        func peak(_ needles: [String]) -> Int {
+            lines.compactMap { line in
+                needles.contains(where: { line.contains($0) }) ? sampleCount(line) : nil
+            }.max() ?? 0
+        }
+        // Authorization counts only with a Sparkle frame on an earlier (ancestor) line.
+        var sparklePeak = 0
+        var sawSparkle = false
+        for line in lines {
+            if sawSparkle, line.contains("AuthorizationCopyRights"),
+                let count = sampleCount(line)
+            {
+                sparklePeak = max(sparklePeak, count)
+            }
+            if line.contains("Sparkle") { sawSparkle = true }
         }
         // Two frames, not one: the setter is an ancestor of the comparison it invokes, so they are
         // separate lines of the same stack. Both being in this thread's block is the claim.
-        if main.contains("__derived_struct_equals"), main.contains(".setter") {
-            found.append(.equalityInSetter)
+        let equalityPeak = main.contains(".setter") ? peak(["__derived_struct_equals"]) : 0
+
+        let candidates: [(HangSignature, Int)] = [
+            (.keychainOnMainThread, peak(["SecItemCopyMatching", "SecItemAdd", "SecItemUpdate"])),
+            (.equalityInSetter, equalityPeak),
+            (.lockReconcile, peak(["reconcileLocks"])),
+            (.cacheDeleteOnMainThread, peak(["CacheDeleteCopyAvailableSpaceForVolume"])),
+            (.sparkleAuthorizationOnMain, sparklePeak),
+        ]
+        let needed = total < 60 ? 3 : Int((Double(total) * 0.05).rounded(.up))
+        var winner: (HangSignature, Int)?
+        for candidate in candidates where candidate.1 > 0 && candidate.1 >= needed {
+            if winner == nil || candidate.1 > winner!.1 { winner = candidate }
         }
-        if main.contains("reconcileLocks") { found.append(.lockReconcile) }
-        return found
+        if let winner { return [winner.0] }
+        return saturated ? [.machineSaturated] : []
+    }
+
+    /// The sample count at the start of a call-graph line: `    784 Thread_…` or `    +   784 frame`.
+    /// Nil when the line has no leading number (a truncated or foreign line).
+    private static func sampleCount(_ line: Substring) -> Int? {
+        let rest = line.drop { $0 == " " || $0 == "\t" || $0 == "+" || $0 == "!" || $0 == ":" || $0 == "|" }
+        return Int(rest.prefix { $0 >= "0" && $0 <= "9" })
     }
 
     /// The main thread's own block of a `sample` call graph, its header line included.
@@ -281,12 +389,17 @@ enum HangSignature: String, CaseIterable, Sendable {
     /// Reads a written report, classifies it, and rewrites it with a one-line verdict on top so
     /// the signature is the first thing anyone opening the file sees. Returns what it found.
     @discardableResult
-    static func annotate(reportAt file: URL) -> [HangSignature] {
+    static func annotate(reportAt file: URL, contextHeader: String = "") -> [HangSignature] {
         guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
-        let signatures = classify(sampleReport: text)
-        guard !signatures.isEmpty else { return [] }
-        let header = "Nucleic signatures: "
-            + signatures.map(\.rawValue).joined(separator: ", ") + "\n\n"
+        // The context header (which carries the saturation line) is classified together with the
+        // report, then written between the verdict line and the sample output.
+        let signatures = classify(sampleReport: contextHeader + text)
+        guard !signatures.isEmpty || !contextHeader.isEmpty else { return [] }
+        var header = ""
+        if !signatures.isEmpty {
+            header += "Nucleic signatures: " + signatures.map(\.rawValue).joined(separator: ", ") + "\n"
+        }
+        header += contextHeader + "\n"
         try? (header + text).write(to: file, atomically: true, encoding: .utf8)
         return signatures
     }

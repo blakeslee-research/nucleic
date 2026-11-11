@@ -36,7 +36,8 @@ owner decisions with defaults.
 >
 > e. **`hydrangead`'s default `PeerKind` becomes `headless`.** Existing runner boxes keep `cloud` only by setting
 >    `node.kind = cloud` explicitly. Migration: a one-line config change on each of the owner's runner boxes, made before they
->    run a T2 build; exact-`.cloud` project-key delivery depends on it (§3.4).
+>    run a T2 build; exact-`.cloud` project-key delivery depends on it (§3.4). **Relaxed 2026-11-10 by decision l:** an install that
+>    already has an identity and no `node.kind` keeps `cloud`; the explicit setting is still the way to choose a kind.
 > f. **Secrets are never typed through host-side synthetic keystrokes.** A fill is set only through the guest accessibility agent
 >    after it attests the field, with the host blocking other input meanwhile; an app with no accessible secure field falls back to
 >    operator handoff. Recorded here for completeness; the vault plan carries it.
@@ -60,6 +61,22 @@ owner decisions with defaults.
 > k. **Refresh-token rotation (platform open question 8).** The owner's own member `hydrangead` hosts and runner boxes may take
 >    the refresh lease and send rotations back sealed, so unattended meshes keep working. Guests stay access-only, with the
 >    granting Mac re-sealing before expiry (§11 decision 4).
+
+> **Owner decisions (2026-11-10, second round, afternoon; wave T2).** All three were answered with the recommended option.
+>
+> l. **Sticky kind for existing `hydrangead` installs.** An install that already has an identity and no `node.kind` in its config
+>    keeps `cloud` and logs a warning to set it explicitly; fresh installs default to `headless`. This relaxes decision e, which
+>    made `cloud` come only from setting `node.kind` explicitly. Decision e's text above is kept as the earlier decision.
+> m. **Two SDK additions outside the text approved earlier that day (§6 items 5 and 13), both APPROVED.** (1) `canHoldGuests` is
+>    also on the dialing side's `Hello` (`WireClientCapabilities.canHoldGuests`), because a host otherwise never learns that a
+>    peer which dialed it can hold guest entries. (2) Additive, defaulted Swift API for pairing as a guest and editing grants:
+>    `joinMesh(with:requestedGrants:requireGuestHolder:)`, `updateGuestGrant(deviceID:terms:)`, `receivedGrants()`, extra pairing
+>    request and response fields, and `SyncHostBridge.decideInboundPairing` with a default implementation.
+> n. **Gap defaults for T2, ACCEPTED.** A `headless` device with no verified grant is pinned as a guest at view scope and its
+>    connection is refused until a Mac confirms it. `hydrangead pair` refuses a host without `canHoldGuests` only when grants are
+>    requested. A received grant is kept in a local file, `received-grants.json` under the node's persistence root, and never goes
+>    on the wire. `hydrangead` never issues grants: as an accepting host it approves an inbound `headless` device as a member or
+>    declines. (The vault V1 defaults accepted in the same round are in `HYDRANGEA_CREDENTIAL_VAULT_PLAN.md` §10.)
 
 **History.** SDK plan decision 2026-08-12 (KG `HydrangeaSDKPlan` obs 358): "Nucleic is to become a GUI client of the Hydrangea
 system". 2026-08-14 (obs 690): `hydrangead` as a reverse-RPC companion executor, superseded on 2026-10-08 by plugins in the SDK
@@ -264,6 +281,9 @@ member Mac (decision 6).
   project-key delivery depends on. It is an open
   string, so an old build decodes it, labels it "Headless" through `displayName`'s default branch and
   treats it as not owning sessions: fail-closed (no transfer, no Git bundle, no credential).
+  *Correction 2026-11-10 (decision l, second round): 'from T2 the default is `headless`' holds for fresh installs only. An install
+  that already has an identity and no `node.kind` keeps `cloud` and logs a warning (sticky kind, recorded in
+  `<stateDirectory>/node-kind`), so the owner's runner boxes need no config change; boxes running `nucleicd` are unaffected.*
 - **Trust is a separate axis:** `trust: member | guest` on `PairedDevice` and `MeshMember` (absent means member). The owner's own
   headless box may be paired as a member at control scope, exactly as a `hydrangead` is today; a third-party product is paired as a
   guest. The pairing sheet asks member or guest for **every** new device, whatever kind it declares, and defaults to guest for
@@ -304,6 +324,8 @@ another product) would union into the user's mesh. Guest entries block that:
    and `hydrangead pair` refuses a Mac whose `Welcome` lacks `canHoldGuests`. A pre-T2 Mac paired *directly* to a guest (a program
    that skips that refusal, and a user who accepts the old alert) still pins it at the requested scope; new builds pin a `headless`
    member introduced by a sender without `canHoldGuests` as a guest with no grants until it is confirmed on a T2 Mac (§10).
+   *Correction 2026-11-10 (decision n, second round): `hydrangead pair` refuses a host whose `Welcome` lacks `canHoldGuests` only
+   when grants are requested (`--request`); a pairing that asks for none proceeds.*
 8. **Cast channels and live views are filtered per recipient.** `vault.audit` admits a guest holding `credentials.receive` and sends
    it only the audit events for fills it requested or executed; members receive all. The vault's `org.hydrangea.vault.fill` live view
    admits a holder of `credentials.receive` without control scope (vault plan §3.3, §3.4).
@@ -444,7 +466,7 @@ set of mesh connections, so mode A is preferred on a machine with several produc
 
 ## 4. Pairing a guest
 
-1. The product (or `hydrangead pair --join <code> --request mesh.view,mesh.dispatch`) sends `Hello` with `deviceKind:
+1. The product (or `hydrangead pair --code <code> --request mesh.view,mesh.dispatch`; corrected 2026-11-10: the flag is `--code`, the plan said `--join`) sends `Hello` with `deviceKind:
    "headless"` and the new optional `requestedGrants`.
 2. The accepting Mac shows a pairing sheet (`PairingQRSheet`'s alert grows into a sheet): the fingerprint, the declared kind shown
    as a claim, and a **member or guest** choice asked for every new device regardless of declared kind, defaulting to guest for
@@ -452,6 +474,7 @@ set of mesh connections, so mode A is preferred on a machine with several produc
    fewer), a project picker, and the credential kinds and vault entries. Decisions follow PAIRING's request-ID rules; a declined
    right is simply unchecked. Only T2 or later builds offer guest; `hydrangead pair` refuses a Mac without `canHoldGuests` (§3.5,
    item 7).
+   *Correction 2026-11-10 (decision n, second round): the refusal applies only when grants are requested.*
 3. The Mac pins the guest with `trust: guest`, signs the `GuestGrant`, and returns it in `Welcome` (new optional field) so the guest
    knows its rights. It gossips the guest only to `canHoldGuests` members (§3.5, item 7). From then on guest status overrides the
    declared kind at every recipient site (§3.4).
@@ -549,7 +572,7 @@ and waits with it. T1 starts in the next wave.
 | 2 | `PairedDevice`, `MeshMember` (roster wire) | optional `trust` (`member`, `guest`) and `grant` (`GuestGrant`) | round-trip tests for a guest member (the corpus pins optional keys at their defaults and takes new vectors only for new discriminators, `protocol-abi/README.md`); existing vectors unchanged |
 | 3 | `GuestGrant` | new signed record; `DeviceGrant` open string set `mesh.view`, `mesh.dispatch`, `mesh.runner`, `credentials.receive`; `projects`, `kinds`, `revision` | new corpus `hydrangea/fixtures/guest-grant/v1` (canonical bytes, signature, tamper cases) |
 | 4 | `Hello`, `Welcome` | optional `requestedGrants` in `Hello`; optional `grant` in `Welcome` | vectors for both |
-| 5 | `WireCapabilities` | `canHoldGuests` (encoded only when true) | capability test |
+| 5 | `WireCapabilities` | `canHoldGuests` (encoded only when true); since 2026-11-10 (decision m) the bit is on both capability structs: `WireCapabilities` (the `Welcome` side) and `WireClientCapabilities` (the dialing side's `Hello`) | capability test |
 | 6 | `WireSessionSummary` | optional `startedByDeviceID` | vector |
 | 7 | `RunnerPresence` | optional `isolation` (`host`, `container`, `vm`) | vector |
 | 8 | Swift SDK API | `HydrangeaDispatchDelegate` split into source and runner protocols; `.headless` profile may carry either; `HydrangeaLockClient` seam (Stage 2) | none (API) |
@@ -557,6 +580,7 @@ and waits with it. T1 starts in the next wave.
 | 10 | Control JSON lines | `json.sock`, the `.json` form framed by newlines | `hydrangead-control/v1/jsonl/` line-framing vectors; `control.cddl` |
 | 11 | `hydrangead-control/v2` (Stage 2) | daemon-to-client requests (delegate bridge), `transcriptAppend`, lock verbs, `meshSnapshot` and `meshDelta`, `drain` | new corpus `hydrangead-control/v2` |
 | 12 | Product facet | guest grant editing and "Started by" are app UI; any new app-to-app command rides `com.nucleic.commands` | none |
+| 13 | Swift SDK API (pairing), APPROVED 2026-11-10 (decision m) | additive, defaulted API for pairing as a guest and editing grants: `joinMesh(with:requestedGrants:requireGuestHolder:)`, `updateGuestGrant(deviceID:terms:)`, `receivedGrants()`, extra pairing request and response fields, `SyncHostBridge.decideInboundPairing` with a default implementation | none (API) |
 
 Deferred, not requested: binding the recipient device and grant revision into the credential seal's additional data for guests
 (today the AAD is the kind; a guest-specific AAD needs a capability and a second open path).
@@ -572,7 +596,7 @@ follows it.
 |---|---|---|---|---|
 | T0 Same-Mac groundwork | S | 3 | Store-root claim in both node hosts, with the `host-id` check (1). `hydrangead install --user` LaunchAgent, short runtime path and `sun_path` check, strict port default, Bonjour instance name, first Darwin run of both plists (1.5). `GitSpawnGate` knob (0.25). `--check` mode and coexistence lines (0.25) | Now, beside the B9 W4 two-Mac drill and the 1036 soak; the first Darwin launchd run is D2's launchd item, counted once |
 | T1 Multi-client control socket | M | 5 | Declared client names, `clientVersion`, Darwin audit-token Team-ID check, Linux exe telemetry (1). Client registry, pending state, operator verbs and CLI (1.5). Per-client ownership of sessions and leases, approval routing, long-poll caps and fair wake-up (1.5). Corpus and caps tests (1) | D1's open items, beside moving the runner control plane to the v1 verbs |
-| T2 Grants and guest trust (wire) | M | 7 | `headless`, `trust`, `GuestGrant` with signing and verification, `DeviceGrant` (1.5). Roster merge guest rules, per-recipient roster filtering, `canHoldGuests` floor, the extended forged-identity check (2). `requestedGrants` and `Welcome.grant` in the node pairing path, revocation and revision rules (1.5). `protocol-abi` round-trip tests, `guest-grant/v1` corpus, fake-mesh tests (2) | Before D2's runner image switch, which sets `node.kind = cloud` on the runner boxes |
+| T2 Grants and guest trust (wire) | M | 7 | `headless`, `trust`, `GuestGrant` with signing and verification, `DeviceGrant` (1.5). Roster merge guest rules, per-recipient roster filtering, `canHoldGuests` floor, the extended forged-identity check (2). `requestedGrants` and `Welcome.grant` in the node pairing path, revocation and revision rules (1.5). `protocol-abi` round-trip tests, `guest-grant/v1` corpus, fake-mesh tests (2) | Before D2's runner image switch, which sets `node.kind = cloud` on the runner boxes. **Status 2026-11-10: T2 landed in code 2026-11-10 (`d44d1ff004`).** |
 | T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) | Lands before D2 closes (Stage 2 reuses T1-T3); guest rules follow the S1, S2 and S3 app waves |
 | T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors | Track S S2 and S3 follow-ups (the values map and project settings it serves) |
 | T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) | D2, as T7's prerequisite |
@@ -662,6 +686,15 @@ fallback, lock latency, and drills A to F.
   `headless` member introduced by a pre-T2 sender as a grantless guest until confirmed; drill C checks it. Not mitigated: a pre-T2
   Mac paired directly to a guest (a client that ignores the refusal, and a user who accepts the old alert) pins it at the requested
   scope, control included, and serves it as a member until that Mac is updated.
+  *Correction 2026-11-10 (decision n, second round): the `hydrangead pair` refusal named in this bullet applies only when grants are
+  requested.*
+- **`canHoldGuests` is advertised by every T2 node (engineering note, 2026-11-10).** Holding the bit back until T3 would make T2
+  Macs treat every gossiped `headless` member as a grantless guest, so every node advertises it from the T2 build.
+- **Pin before `Welcome` (engineering note, 2026-11-10).** `hydrangead pair` refusing a host without `canHoldGuests` cannot stop a
+  build-1041 Mac from pinning the joiner first, because that pin happens before the `Welcome`. Closing it would need a pairing
+  payload field, which is not approved and not planned. This is the same residual case as the pre-T2 Mac paired directly, above.
+- **Default-kind change reach (engineering note, 2026-11-10).** Today's runner boxes run `nucleicd`, which hard-codes `cloud`, so
+  the default-kind change (decisions e and l) affects only machines already running `hydrangead`.
 - **Declared device kind is not authentication.** `Hello.deviceKind` is self-declared, so a program can claim `cloud` or `mac`. The
   pairing sheet asks member or guest for every device, and guest status overrides kind at every recipient site (§3.4); a member pin
   given to a program that lied about its kind is the user's choice on the sheet.

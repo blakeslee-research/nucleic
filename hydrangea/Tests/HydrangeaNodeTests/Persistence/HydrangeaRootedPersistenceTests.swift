@@ -187,3 +187,106 @@ struct HydrangeaRootedPersistenceTests {
             dispatch: nil)
     }
 }
+
+@Suite("Rooted secret store list and presence")
+struct HydrangeaRootedSecretListingTests {
+    private static let prefix = "hydrangea.vault.entry."
+
+    @Test("rooted store lists by prefix and refuses under a held root")
+    func listsByPrefixAndRefusesUnderHeldRoot() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-rooted-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = HydrangeaRootedPersistenceLayout(root: root).secretsDirectory
+        let store = HydrangeaRootedFileSecretStore(directory: directory)
+
+        // Nothing written yet: the directory is missing, which lists empty and is absent.
+        #expect(store.listAccounts(service: nil, accountPrefix: Self.prefix) == .success([]))
+        #expect(store.secretPresence(service: nil, account: Self.prefix + "a") == .absent)
+
+        for name in ["b", "a"] {
+            #expect(store.writeSecret(
+                service: nil, account: Self.prefix + name, data: Data(name.utf8)) == .success)
+        }
+        #expect(store.writeSecret(service: nil, account: "other", data: Data([1])) == .success)
+        // Dotfiles (temporary files), directories and symlinks are not accounts.
+        try Data([2]).write(to: directory.appendingPathComponent(".\(Self.prefix)c.tmp"))
+        try FileManager.default.createDirectory(
+            at: directory.appendingPathComponent(Self.prefix + "dir", isDirectory: true),
+            withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(
+            at: directory.appendingPathComponent(Self.prefix + "link"),
+            withDestinationURL: directory.appendingPathComponent(Self.prefix + "a"))
+
+        #expect(store.listAccounts(service: nil, accountPrefix: Self.prefix)
+            == .success([Self.prefix + "a", Self.prefix + "b"]))
+        #expect(store.listAccounts(service: "ignored", accountPrefix: "")
+            == .success([Self.prefix + "a", Self.prefix + "b", "other"]))
+        #expect(store.secretPresence(service: nil, account: Self.prefix + "a") == .present)
+        #expect(store.secretPresence(service: nil, account: Self.prefix + "zzz") == .absent)
+        guard case .failure = store.listAccounts(service: nil, accountPrefix: "a/b"),
+            case .failure = store.secretPresence(service: nil, account: "a/b")
+        else {
+            Issue.record("a path separator was accepted")
+            return
+        }
+
+        // A held store root refuses both calls before the disk is touched: the same directory
+        // answers, and a directory that does not exist is a refusal rather than an empty list.
+        let held = HydrangeaRootedFileSecretStore(directory: directory, refusal: "root held")
+        guard case .failure(let listFailure) = held.listAccounts(
+            service: nil, accountPrefix: Self.prefix)
+        else {
+            Issue.record("a held root listed accounts")
+            return
+        }
+        #expect(listFailure.operation == .list)
+        #expect(listFailure.message == "root held")
+        guard case .failure(let presenceFailure) = held.secretPresence(
+            service: nil, account: Self.prefix + "a")
+        else {
+            Issue.record("a held root reported presence")
+            return
+        }
+        #expect(presenceFailure.operation == .read)
+        #expect(presenceFailure.message == "root held")
+        let heldMissing = HydrangeaRootedFileSecretStore(
+            directory: directory.appendingPathComponent("missing", isDirectory: true),
+            refusal: "root held")
+        guard case .failure = heldMissing.listAccounts(service: nil, accountPrefix: ""),
+            case .failure = heldMissing.secretPresence(service: nil, account: "x")
+        else {
+            Issue.record("a held root answered empty or absent")
+            return
+        }
+    }
+
+    @Test("rooted store reports an unreadable directory as a failure, never empty",
+        .enabled(if: geteuid() != 0, "chmod 000 does not deny access to root"))
+    func unreadableDirectoryFails() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-rooted-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let store = HydrangeaRootedFileSecretStore(directory: directory)
+        #expect(store.writeSecret(
+            service: nil, account: Self.prefix + "a", data: Data([1])) == .success)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: directory.path)
+
+        guard case .failure(let failure) = store.listAccounts(
+            service: nil, accountPrefix: Self.prefix)
+        else {
+            Issue.record("an unreadable directory listed as empty")
+            return
+        }
+        #expect(failure.operation == .list)
+        guard case .failure = store.secretPresence(service: nil, account: Self.prefix + "a") else {
+            Issue.record("a denied presence check was reported as absent")
+            return
+        }
+    }
+}

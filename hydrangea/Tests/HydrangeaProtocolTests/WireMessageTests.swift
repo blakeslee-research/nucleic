@@ -1574,3 +1574,200 @@ import Testing
         }
     }
 }
+
+// MARK: - Node tenancy T2: headless kind, guest trust and grants, canHoldGuests
+
+extension WireMessageTests {
+    /// The top-level map keys of an encoded value, in wire order.
+    private static func tenancyMapKeys(_ data: Data) throws -> [String] {
+        guard case .map(let pairs) = try CBORValue.parse(Array(data)) else { return [] }
+        return pairs.compactMap { pair in
+            if case .text(let key) = pair.0 { return key }
+            return nil
+        }
+    }
+
+    /// `data` with one top-level key removed, re-serialized.
+    private static func tenancyRemovingKey(_ key: String, from data: Data) throws -> Data {
+        guard case .map(let pairs) = try CBORValue.parse(Array(data)) else { return data }
+        return Data(CBORValue.map(pairs.filter { $0.0 != .text(key) }).serialized())
+    }
+
+    private static func tenancyGrant(by identity: DeviceIdentity) throws -> GuestGrant {
+        try GuestGrant.issue(
+            to: "guest-1",
+            terms: GuestGrantTerms(
+                grants: [.meshView, .meshDispatch], projects: ["example.org/acme/widgets"]),
+            revision: 1, grantedAtMilliseconds: 1_793_664_000_000, by: identity)
+    }
+
+    /// What a decoder from before `PeerKind.headless` sees: only the open raw string.
+    private struct PreHeadlessMember: Decodable {
+        let deviceID: String
+        let kind: String
+    }
+
+    @Test func peerKindHeadlessRoundTripsAndOldDecoderKeepsRaw() throws {
+        #expect(PeerKind.headless.rawValue == "headless")
+        #expect(PeerKind.headless.displayName == "Headless")
+        #expect(!PeerKind.headless.canOwnSessions)
+
+        let box = MeshMember(
+            deviceID: "box-1", label: "Agent box", kind: .headless,
+            staticPublicKey: Data(repeating: 0x0C, count: 32),
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_000))
+        #expect(try roundTrip(box) == box)
+        #expect(try roundTrip(box).kind == .headless)
+        let hello = Hello(
+            deviceID: "box-1", deviceLabel: "Agent box", scopeClaim: .control,
+            deviceKind: PeerKind.headless.rawValue)
+        #expect(try roundTrip(hello).kind == .headless)
+        let welcome = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: "box-1", hostName: "Agent box"),
+            capabilities: WireCapabilities(canModifyToolInput: false, allowAlwaysScopes: []),
+            hostKind: PeerKind.headless.rawValue)
+        #expect(try roundTrip(welcome).kind == .headless)
+        let summary = PeerSummary(deviceID: "box-1", label: "Agent box", kind: .headless)
+        #expect(try roundTrip(summary).kind == .headless)
+
+        // An older decoder keeps the raw string and, through `displayName`'s default branch,
+        // shows the same label.
+        let old = try CBORDecoder().decode(PreHeadlessMember.self, from: CBOREncoder().encode(box))
+        #expect(old.kind == "headless")
+        #expect(PeerKind(rawValue: old.kind) == .headless)
+        #expect(old.kind.capitalized == "Headless")
+    }
+
+    @Test func helloRequestedGrantsAbsentIsByteIdentical() throws {
+        let caps = WireClientCapabilities(mesh: 1, canHost: true, canSyncRoster: true)
+        for dialect in HydrangeaWireDialect.allCases {
+            let encoder = CBOREncoder(wireDialect: dialect)
+            let plain = Hello(
+                deviceID: "box-1", deviceLabel: "Agent box", scopeClaim: .control,
+                deviceKind: PeerKind.headless.rawValue, clientCaps: caps)
+            let explicitNil = Hello(
+                deviceID: "box-1", deviceLabel: "Agent box", scopeClaim: .control,
+                deviceKind: PeerKind.headless.rawValue, clientCaps: caps, requestedGrants: nil)
+            let plainBytes = try encoder.encode(plain)
+            #expect(try encoder.encode(explicitNil) == plainBytes)
+            #expect(try !Self.tenancyMapKeys(plainBytes).contains("requestedGrants"))
+            #expect(try roundTrip(plain).requestedGrants == nil)
+
+            let requesting = Hello(
+                deviceID: "box-1", deviceLabel: "Agent box", scopeClaim: .control,
+                deviceKind: PeerKind.headless.rawValue, clientCaps: caps,
+                requestedGrants: [.meshView, .meshDispatch, DeviceGrant(rawValue: "mesh.future")])
+            let requestingBytes = try encoder.encode(requesting)
+            #expect(try Self.tenancyMapKeys(requestingBytes).contains("requestedGrants"))
+            // The new key is the only difference.
+            #expect(try Self.tenancyRemovingKey("requestedGrants", from: requestingBytes) == plainBytes)
+            let decoded = try CBORDecoder().decode(Hello.self, from: requestingBytes)
+            #expect(decoded == requesting)
+            #expect(decoded.requestedGrants
+                == [.meshView, .meshDispatch, DeviceGrant(rawValue: "mesh.future")])
+        }
+    }
+
+    @Test func welcomeGrantRoundTrip() throws {
+        let identity = DeviceIdentity()
+        let grant = try Self.tenancyGrant(by: identity)
+        let welcome = Welcome(
+            grantedScope: grant.scopeFloor,
+            host: HostInfo(
+                hostID: identity.hostID, hostName: "Studio",
+                signingPublicKey: identity.signingPublicKey),
+            capabilities: WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true,
+                canHoldGuests: true),
+            hostKind: PeerKind.mac.rawValue, grant: grant)
+        for dialect in HydrangeaWireDialect.allCases {
+            for options: CBOREncoder.Options in [[], .dataAsByteString] {
+                let bytes = try CBOREncoder(wireDialect: dialect, options: options).encode(welcome)
+                let decoded = try CBORDecoder().decode(Welcome.self, from: bytes)
+                #expect(decoded == welcome)
+                #expect(decoded.grantedScope == .control)
+                #expect(decoded.capabilities.canHoldGuests)
+                #expect(decoded.grant == grant)
+                #expect(decoded.grant?.verify(signingPublicKey: identity.signingPublicKey) == true)
+            }
+        }
+
+        // A member's welcome carries no grant key, so it is byte-identical to before.
+        let member = Welcome(
+            grantedScope: .control, host: HostInfo(hostID: identity.hostID, hostName: "Studio"),
+            capabilities: WireCapabilities(canModifyToolInput: true, allowAlwaysScopes: []),
+            hostKind: PeerKind.mac.rawValue)
+        let memberBytes = try CBOREncoder().encode(member)
+        #expect(try !Self.tenancyMapKeys(memberBytes).contains("grant"))
+        #expect(try roundTrip(member).grant == nil)
+    }
+
+    @Test func canHoldGuestsEncodedOnlyWhenTrue() throws {
+        for dialect in HydrangeaWireDialect.allCases {
+            let encoder = CBOREncoder(wireDialect: dialect)
+
+            // `WireCapabilities`, on `Welcome`.
+            let hostOff = WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true)
+            let hostOn = WireCapabilities(
+                canModifyToolInput: true, allowAlwaysScopes: [], canSyncRoster: true,
+                canHoldGuests: true)
+            let hostOffBytes = try encoder.encode(hostOff)
+            let hostOnBytes = try encoder.encode(hostOn)
+            #expect(try !Self.tenancyMapKeys(hostOffBytes).contains("canHoldGuests"))
+            #expect(try Self.tenancyMapKeys(hostOnBytes).contains("canHoldGuests"))
+            #expect(try Self.tenancyRemovingKey("canHoldGuests", from: hostOnBytes) == hostOffBytes)
+            #expect(try CBORDecoder().decode(WireCapabilities.self, from: hostOnBytes).canHoldGuests)
+            #expect(try !CBORDecoder().decode(WireCapabilities.self, from: hostOffBytes).canHoldGuests)
+
+            // `WireClientCapabilities`, on `Hello`.
+            let clientOff = WireClientCapabilities(mesh: 1, canHost: true, canSyncRoster: true)
+            let clientOn = WireClientCapabilities(
+                mesh: 1, canHost: true, canSyncRoster: true, canHoldGuests: true)
+            let clientOffBytes = try encoder.encode(clientOff)
+            let clientOnBytes = try encoder.encode(clientOn)
+            #expect(try !Self.tenancyMapKeys(clientOffBytes).contains("canHoldGuests"))
+            #expect(try Self.tenancyMapKeys(clientOnBytes).contains("canHoldGuests"))
+            #expect(try Self.tenancyRemovingKey("canHoldGuests", from: clientOnBytes) == clientOffBytes)
+            #expect(try CBORDecoder().decode(
+                WireClientCapabilities.self, from: clientOnBytes).canHoldGuests)
+            #expect(try !CBORDecoder().decode(
+                WireClientCapabilities.self, from: clientOffBytes).canHoldGuests)
+        }
+    }
+
+    @Test func meshMemberGuestRoundTrip() throws {
+        let identity = DeviceIdentity()
+        let grant = try Self.tenancyGrant(by: identity)
+        let guest = MeshMember(
+            deviceID: "guest-1", label: "Agent box", kind: .headless,
+            capabilities: PeerCapabilities(canHost: true),
+            staticPublicKey: Data(repeating: 0x0D, count: 32),
+            signingPublicKey: Data(repeating: 0x0E, count: 32),
+            addresses: PeerAddresses(tailnet: "100.64.0.9"),
+            pairedAt: Date(timeIntervalSince1970: 1_700_000_200),
+            trust: .guest, grant: grant)
+        let decoded = try roundTrip(guest)
+        #expect(decoded == guest)
+        #expect(decoded.trust == .guest)
+        #expect(decoded.grant?.verify(signingPublicKey: identity.signingPublicKey) == true)
+
+        let push = MeshRosterPush(members: [member, guest])
+        #expect(try roundTrip(ClientMsg.meshRoster(push)) == .meshRoster(push))
+        #expect(try roundTrip(HostMsg.meshRoster(push)) == .meshRoster(push))
+
+        // A member carries neither key, so a roster without guests is byte-identical to before.
+        let memberKeys = try Self.tenancyMapKeys(CBOREncoder().encode(member))
+        #expect(!memberKeys.contains("trust"))
+        #expect(!memberKeys.contains("grant"))
+        #expect(try roundTrip(member).trust == nil)
+        #expect(try roundTrip(member).grant == nil)
+        let guestKeys = try Self.tenancyMapKeys(CBOREncoder().encode(guest))
+        #expect(guestKeys.contains("trust"))
+        #expect(guestKeys.contains("grant"))
+
+        // An older decoder ignores both keys.
+        let old = try CBORDecoder().decode(PreHeadlessMember.self, from: CBOREncoder().encode(guest))
+        #expect(old.deviceID == "guest-1")
+    }
+}

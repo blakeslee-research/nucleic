@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeaProtocol
 import HydrangeaContinuity
+import HydrangeaMesh
 
 /// A peer's session this Mac could rebuild if the peer died (docs/AGENT_RESUSCITATION.md §10
 /// item 2): the owner's last stamped summary, kept after the peer disconnects because the live
@@ -27,12 +28,28 @@ public struct HydrangeaResuscitationCandidate: Codable, Sendable, Equatable {
 public struct HydrangeaResuscitationPeerView: Sendable, Equatable {
     public let deviceID: String
     public let connected: Bool
+    /// Whether `sessions` is a list the peer actually sent on this connection. A peer is
+    /// connected from its welcome, but its `.sessionList` arrives later (seconds later for a big
+    /// list), and until then `sessions` is empty or held over. Only a received list may remove
+    /// candidates (Canary 1041: an unreceived empty list wiped the standby ledger). Deliberately
+    /// without a default: a caller must say where it learned this.
+    public let listed: Bool
     public let sessions: [WireSessionSummary]
 
-    public init(deviceID: String, connected: Bool, sessions: [WireSessionSummary]) {
+    public init(
+        deviceID: String, connected: Bool, listed: Bool, sessions: [WireSessionSummary]
+    ) {
         self.deviceID = deviceID
         self.connected = connected
+        self.listed = listed
         self.sessions = sessions
+    }
+
+    /// The view of a mesh peer's presence: `listed` is its `sessionListReceived`.
+    public init(presence: PeerClient.PeerPresence) {
+        self.init(
+            deviceID: presence.deviceID, connected: presence.connected,
+            listed: presence.sessionListReceived, sessions: presence.sessions)
     }
 }
 
@@ -64,17 +81,19 @@ public enum HydrangeaResuscitationLedger {
     }
 
     /// Folds peer views into `known` (the stored candidates, by session). Only a connected peer's
-    /// list is authoritative: a session it no longer lists, tombstones, archives or publishes
-    /// without a stamp stops being a candidate. A disconnected peer changes nothing, because
-    /// keeping its sessions is the ledger's whole purpose. A peer may only nominate sessions it
-    /// owns itself. An unchanged summary is not rewritten.
+    /// received list is authoritative: a session it no longer lists, tombstones, archives or
+    /// publishes without a stamp stops being a candidate. A disconnected peer changes nothing,
+    /// because keeping its sessions is the ledger's whole purpose, and neither does a connected
+    /// peer whose list has not arrived yet (`listed == false`): its empty or held-over rows say
+    /// nothing about what it dropped. A peer may only nominate sessions it owns itself. An
+    /// unchanged summary is not rewritten.
     public static func reconcile(
         peers: [HydrangeaResuscitationPeerView],
         known: [SessionID: HydrangeaResuscitationCandidate],
         now: Date
     ) -> Changes {
         var changes = Changes()
-        for peer in peers where peer.connected {
+        for peer in peers where peer.connected && peer.listed {
             var listed: Set<SessionID> = []
             for summary in peer.sessions {
                 listed.insert(summary.sessionID)

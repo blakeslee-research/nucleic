@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 import Testing
 
 @testable import NucleicCore
@@ -573,5 +574,32 @@ struct GitHubCredentialsTests {
             GitHubCredentialConfig(mode: .none), unsignedFallback: .ambient)
         defer { c3() }
         #expect(noneAmbient.isEmpty)
+    }
+
+    // MARK: - managed git status presence
+
+    @Test("managed git status reports presence without a cache and unknown on failure")
+    func managedGitStatusReportsPresenceWithoutCacheAndUnknownOnFailure() {
+        // The store's answer maps one to one: a failed check is unknown, never "missing".
+        let failure = SecretStoreFailure(
+            operation: .read, code: -25308, message: "Keychain presence failed")
+        #expect(GitHubCredentialStore.managedPrivateKeyPresence(.present) == true)
+        #expect(GitHubCredentialStore.managedPrivateKeyPresence(.absent) == false)
+        #expect(GitHubCredentialStore.managedPrivateKeyPresence(.failure(failure)) == nil)
+
+        // No cache: each snapshot reflects the answer it was given, immediately, in any order. (The
+        // old 60-second cache would have kept returning the first value.) Driven through the
+        // injectable overload so the real managed key account is never touched.
+        let answers: [Bool?] = [true, false, nil, true, nil, false]
+        let reported = answers.map {
+            GitHubCredentialSettings.managedGitStatus(managedPrivateKeyPresent: $0)
+                .managedPrivateKeyPresent
+        }
+        #expect(reported == answers)
+
+        // An unknown presence is a distinct state from a missing one.
+        let unknown = GitHubCredentialSettings.managedGitStatus(managedPrivateKeyPresent: nil)
+        let missing = GitHubCredentialSettings.managedGitStatus(managedPrivateKeyPresent: false)
+        #expect(unknown != missing)
     }
 }

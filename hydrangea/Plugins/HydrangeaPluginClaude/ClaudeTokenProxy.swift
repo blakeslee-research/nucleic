@@ -192,9 +192,23 @@ public actor ClaudeTokenProxy {
     private let lifecycleTag = String(UUID().uuidString.prefix(8))
     private static let bufferedInputBudget = ProxyBufferedInputBudget()
 
+    /// Names this proxy's listener in local-limit refusal bodies, log lines and the local-rejection
+    /// reader (`ControlSocketLocalRejections`).
+    public static let listenerLabel = "model-proxy"
+
     /// Proxy-specific Phase-1 limits. `maximumRequestBytes` includes the HTTP head in the shared
     /// transport, so it carries one extra maximum-head allowance; the handler independently caps
     /// body bytes at exactly `maximumRequestBodyBytes`.
+    ///
+    /// The per-token caps (`tokenConnections`, `tokenHandlers`) are 64, not the approval listener's
+    /// 8 and 16. The transport keys them on the inbound `Authorization: Bearer`, which is the
+    /// per-session secret on the approval listener but is the same staged access token for every
+    /// containerized agent on this one proxy listener (the proxy does not authenticate inbound
+    /// requests and overwrites the header upstream). Here a per-token cap is therefore an app-wide
+    /// cap, and at 8 it refused the ninth concurrent model request of the whole app with a 429 the
+    /// agent CLI reported as an API rate limit. The service cap (128 connections), the global handler
+    /// cap (256) and the buffered-input budget still bound descriptors, tasks and memory, and the
+    /// listener is reachable only by local processes that can open its socket.
     struct LimitPolicy: Sendable {
         var transport: ControlSocketLimitPolicy
         var maximumRequestBodyBytes: Int
@@ -208,12 +222,15 @@ public actor ClaudeTokenProxy {
         /// large-session request into a self-generated 502 retry loop.
         var upstreamHeaderDeadline: Duration
         var streamIdleLease: Duration
+        /// The listener's label in refusal bodies, log lines and the local-rejection reader. Only
+        /// tests name another, so a refusal they provoke does not mark the process-wide proxy label.
+        var listenerLabel: String = ClaudeTokenProxy.listenerLabel
 
         static let phase1 = LimitPolicy(
             transport: ControlSocketLimitPolicy(
                 serviceConnections: 128,
-                tokenConnections: 8,
-                tokenHandlers: 16,
+                tokenConnections: 64,
+                tokenHandlers: 64,
                 globalHandlers: 256,
                 pipelinedRequests: 1,
                 maximumHeaderBytes: 64 * 1024,
@@ -774,7 +791,8 @@ public actor ClaudeTokenProxy {
             onPressure: {
                 log.notice(
                     "health_event=claude_token_proxy_transport_pressure result=rejected status=503")
-            }
+            },
+            label: limitPolicy.listenerLabel
         ) { [weak self] request, writer in
             guard let self else {
                 // The listener outlived its proxy, which its owner must never allow (it holds the

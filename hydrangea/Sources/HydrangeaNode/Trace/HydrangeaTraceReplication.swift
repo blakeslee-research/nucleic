@@ -167,8 +167,19 @@ public actor HydrangeaNodeTraceReplication {
             holdDecision: policy.holdDecision,
             capacityAdmission: { plan in
                 guard let cap = await policy.capBytes() else { return .admitted(nil) }
-                let traceBytes = (try? await store.shards.strictTotalUsage().bytesTotal) ?? 0
-                let counted = (await policy.mainUsageBytes()).addingReportingOverflow(traceBytes)
+                // The trace root's own usage unknown (not yet measured while its paced walk runs,
+                // or a failed strict read) is never zero: admission defers, as the service's own
+                // closure does. A root that does not exist yet holds nothing: a known zero.
+                let traceBytes: UInt64
+                if Self.storeRootIsAbsent(store.root) {
+                    traceBytes = 0
+                } else if let traceUsage = try? await store.shards.strictTotalUsage() {
+                    traceBytes = traceUsage.bytesTotal
+                } else {
+                    return .deferredDiskCap(requiredBytes: plan.additionalBytes, availableBytes: 0)
+                }
+                let counted = (await policy.mainUsageBytes())
+                    .addingReportingOverflow(traceBytes)
                 switch await store.shards.reserve(
                     bytes: plan.additionalBytes, capBytes: cap,
                     countedBytes: counted.overflow ? .max : counted.partialValue)
@@ -179,6 +190,13 @@ public actor HydrangeaNodeTraceReplication {
                     return .deferredDiskCap(requiredBytes: required, availableBytes: available)
                 }
             })
+    }
+
+    /// Whether a store root does not exist at all (`lstat` says ENOENT). Only that is a known
+    /// zero; a root that exists but cannot be read, or any other `lstat` failure, is not.
+    static func storeRootIsAbsent(_ root: URL) -> Bool {
+        var info = stat()
+        return lstat(root.path, &info) != 0 && errno == ENOENT
     }
 
     public func deactivate() {

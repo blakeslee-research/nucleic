@@ -288,6 +288,36 @@ public enum StatusFeedFetcher {
     /// endpoint is Statuspage JSON; accepting its legacy Atom envelope here as well keeps captured
     /// regressions useful and makes a provider-side rollback harmless.
     static func parse(_ data: Data, provider: StatusProvider) throws -> StatusFeed {
+        // The 30 s poll re-fetches feeds that are almost always byte-identical to the last poll;
+        // `parse` is a pure function of (bytes, provider), so reuse the previous result.
+        if let cached = parseCache.result(for: provider, data: data) { return cached }
+        let feed = try parseUncached(data, provider: provider)
+        parseCache.store(feed, for: provider, data: data)
+        return feed
+    }
+
+    /// Last successfully parsed body and result per provider (failures are never cached).
+    private static let parseCache = ParseCache()
+
+    private final class ParseCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [StatusProvider: (data: Data, feed: StatusFeed)] = [:]
+
+        func result(for provider: StatusProvider, data: Data) -> StatusFeed? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[provider], entry.data == data else { return nil }
+            return entry.feed
+        }
+
+        func store(_ feed: StatusFeed, for provider: StatusProvider, data: Data) {
+            lock.lock()
+            defer { lock.unlock() }
+            entries[provider] = (data, feed)
+        }
+    }
+
+    private static func parseUncached(_ data: Data, provider: StatusProvider) throws -> StatusFeed {
         if provider == .claude,
            data.first(where: { !$0.isASCIIWhitespace }) == 0x7B {
             return try parseClaudeStatuspage(data)
@@ -330,12 +360,7 @@ public enum StatusFeedFetcher {
     private static func makeFeed(
         provider: StatusProvider, entries: [ParsedIncident]
     ) -> StatusFeed {
-        // Build one boundary-anchored, case-insensitive matcher per watched component.
-        let matchers: [(name: String, regex: NSRegularExpression)] = provider.watched.compactMap { comp in
-            guard let re = try? NSRegularExpression(
-                pattern: "\\b(?:\(comp.pattern))\\b", options: [.caseInsensitive]) else { return nil }
-            return (comp.name, re)
-        }
+        let matchers = matchersByProvider[provider] ?? []
 
         var incidents: [StatusIncident] = []
         for entry in entries {
@@ -373,6 +398,51 @@ public enum StatusFeedFetcher {
 
     // MARK: - Helpers
 
+    // Compiled regexes, built once (CPU samples showed `NSRegularExpression.init` per parse).
+    // `NSRegularExpression` is immutable and safe to match from multiple threads;
+    // `nonisolated(unsafe)` only silences the conservative Sendable check, as for the date
+    // formatters below.
+
+    /// One boundary-anchored, case-insensitive matcher per watched component, per provider.
+    private nonisolated(unsafe) static let matchersByProvider:
+        [StatusProvider: [(name: String, regex: NSRegularExpression)]] = {
+        var table: [StatusProvider: [(name: String, regex: NSRegularExpression)]] = [:]
+        for provider in StatusProvider.allCases {
+            table[provider] = provider.watched.compactMap { comp in
+                guard let re = try? NSRegularExpression(
+                    pattern: "\\b(?:\(comp.pattern))\\b", options: [.caseInsensitive])
+                else { return nil }
+                return (comp.name, re)
+            }
+        }
+        return table
+    }()
+    private nonisolated(unsafe) static let statusLabeledRegex = try? NSRegularExpression(
+        pattern: "Status:\\s*([A-Za-z][A-Za-z ]*?)\\s*(?:<|$)",
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private nonisolated(unsafe) static let strongPrefixedRegex = try? NSRegularExpression(
+        pattern: "<strong>\\s*([^<]+?)\\s*</strong>",
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private nonisolated(unsafe) static let affectedItemRegex = try? NSRegularExpression(
+        pattern: "<li>\\s*([^<]+?)\\s*</li>", options: [.caseInsensitive])
+    private nonisolated(unsafe) static let htmlTagRegex = try? NSRegularExpression(
+        pattern: "<[^>]+>", options: [])
+    private nonisolated(unsafe) static let whitespaceRunRegex = try? NSRegularExpression(
+        pattern: "\\s+", options: [])
+    private nonisolated(unsafe) static let trailingParenRegex = try? NSRegularExpression(
+        pattern: "\\s*\\([^()]+\\)\\s*$", options: [])
+
+    /// `replacingOccurrences(of:with:options: .regularExpression)` using a precompiled regex;
+    /// `template` is a plain string with no `$` or backslash references.
+    private static func replacing(
+        _ regex: NSRegularExpression?, in text: String, with template: String
+    ) -> String {
+        guard let regex else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(
+            in: text, options: [], range: range, withTemplate: template)
+    }
+
     private static func matches(_ regex: NSRegularExpression, _ text: String) -> Bool {
         let range = NSRange(text.startIndex..., in: text)
         return regex.firstMatch(in: text, options: [], range: range) != nil
@@ -386,9 +456,9 @@ public enum StatusFeedFetcher {
     private static func currentState(of contentHTML: String, dialect: FeedDialect) -> String? {
         switch dialect {
         case .statusLabeled:
-            return firstCapture(in: contentHTML, pattern: "Status:\\s*([A-Za-z][A-Za-z ]*?)\\s*(?:<|$)")
+            return firstCapture(in: contentHTML, regex: statusLabeledRegex)
         case .strongPrefixed:
-            return firstCapture(in: contentHTML, pattern: "<strong>\\s*([^<]+?)\\s*</strong>")
+            return firstCapture(in: contentHTML, regex: strongPrefixedRegex)
         }
     }
 
@@ -401,9 +471,8 @@ public enum StatusFeedFetcher {
     }
 
     /// First capture group of `pattern` in `text`, trimmed, or nil.
-    private static func firstCapture(in text: String, pattern: String) -> String? {
-        guard let re = try? NSRegularExpression(
-            pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]) else { return nil }
+    private static func firstCapture(in text: String, regex: NSRegularExpression?) -> String? {
+        guard let re = regex else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let m = re.firstMatch(in: text, options: [], range: range), m.numberOfRanges > 1,
               let r = Range(m.range(at: 1), in: text) else { return nil }
@@ -413,13 +482,13 @@ public enum StatusFeedFetcher {
     /// Strip HTML tags and decode the handful of entities these feeds use, collapsing
     /// whitespace — enough to match component names against the body prose.
     private static func htmlToText(_ html: String) -> String {
-        var s = html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+        var s = replacing(htmlTagRegex, in: html, with: " ")
         let entities = [
             "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"",
             "&#39;": "'", "&apos;": "'", "&nbsp;": " ",
         ]
         for (entity, char) in entities { s = s.replacingOccurrences(of: entity, with: char) }
-        s = s.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        s = replacing(whitespaceRunRegex, in: s, with: " ")
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -433,15 +502,11 @@ public enum StatusFeedFetcher {
                 of: "</ul>", options: [.caseInsensitive], range: heading.upperBound..<html.endIndex)
         else { return [] }
         let section = String(html[heading.upperBound..<listEnd.upperBound])
-        guard let regex = try? NSRegularExpression(
-            pattern: "<li>\\s*([^<]+?)\\s*</li>", options: [.caseInsensitive])
-        else { return [] }
+        guard let regex = affectedItemRegex else { return [] }
         let range = NSRange(section.startIndex..., in: section)
         return regex.matches(in: section, range: range).compactMap { match in
             guard let capture = Range(match.range(at: 1), in: section) else { return nil }
-            return String(section[capture])
-                .replacingOccurrences(
-                    of: "\\s*\\([^()]+\\)\\s*$", with: "", options: .regularExpression)
+            return replacing(trailingParenRegex, in: String(section[capture]), with: "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }

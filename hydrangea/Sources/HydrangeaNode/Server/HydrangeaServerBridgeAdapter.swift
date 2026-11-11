@@ -77,13 +77,17 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
             // are served exactly when the node has a convergence delegate (`projectSettingsEnvironment()` is nil without one), which is
             // the app. `hydrangead` and the iOS host supply none, so they do not advertise it.
             let shareStateServed = node?.delegates.convergence != nil
+            // Tenancy plan §3.5: every node of this build applies the guest roster rules, so it
+            // says so; the node's flag is a test seam and is true everywhere else.
+            let holdsGuests = await node?.advertisesCanHoldGuests ?? true
             guard let enabled = await node?.directPathEnabled(generationID: generationID) else {
                 return base.replacingTransferEnabled(
                     transferPayloadsAvailable,
                     hydrangeaStorage: .replaced(storageAdvertisement),
                     liveViewsServed: liveViewsServed, lanesServed: lanesServed,
                     leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed,
-                    shareStateServed: shareStateServed)
+                    shareStateServed: shareStateServed,
+                    canHoldGuests: holdsGuests)
             }
             return base.replacingNodeCapabilities(
                 directPathEnabled: enabled,
@@ -91,7 +95,8 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
                 hydrangeaStorage: .replaced(storageAdvertisement),
                 liveViewsServed: liveViewsServed, lanesServed: lanesServed,
                 leasesServed: leasesServed, laneMirrorsServed: laneMirrorsServed,
-                shareStateServed: shareStateServed)
+                shareStateServed: shareStateServed,
+                canHoldGuests: holdsGuests)
         }
     }
     var hostKind: PeerKind { get async { await hostBridge.hostKind } }
@@ -378,11 +383,23 @@ final class HydrangeaServerBridgeAdapter: SyncHostBridge, @unchecked Sendable {
         label: String,
         staticPublicKey: Data
     ) async -> MacPairingApprovalOutcome {
-        await node?.requestInboundPairing(
+        await node?.requestInboundMacApproval(
             generationID: generationID,
             deviceID: deviceID,
             label: label,
             staticPublicKey: staticPublicKey) ?? .declined
+    }
+    /// The first-pairing decision for a Mac or a `headless` device: member, guest (with a grant
+    /// signed here, by a member Mac only) or declined. Asks the node's inbound pairing path, so
+    /// the same one-at-a-time ceremony, 120-second deadline and host-app prompt apply.
+    func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision {
+        await node?.requestInboundPairing(
+            generationID: generationID,
+            deviceID: ask.deviceID,
+            label: ask.label,
+            staticPublicKey: ask.staticPublicKey,
+            kind: ask.kind,
+            requestedGrants: ask.requestedGrants) ?? .declined
     }
     func meshPeersChanged() async {
         guard await node?.serverGenerationIsCurrent(generationID) == true else { return }
@@ -666,7 +683,8 @@ extension WireCapabilities {
         lanesServed: Bool = false,
         leasesServed: Bool = false,
         laneMirrorsServed: Bool = false,
-        shareStateServed: Bool = false
+        shareStateServed: Bool = false,
+        canHoldGuests: Bool = true
     ) -> WireCapabilities {
         replacingNodeCapabilities(
             directPathEnabled: canDirectConnect,
@@ -676,7 +694,8 @@ extension WireCapabilities {
             lanesServed: lanesServed,
             leasesServed: leasesServed,
             laneMirrorsServed: laneMirrorsServed,
-            shareStateServed: shareStateServed)
+            shareStateServed: shareStateServed,
+            canHoldGuests: canHoldGuests)
     }
 
     func replacingNodeCapabilities(
@@ -687,7 +706,8 @@ extension WireCapabilities {
         lanesServed: Bool = false,
         leasesServed: Bool = false,
         laneMirrorsServed: Bool = false,
-        shareStateServed: Bool = false
+        shareStateServed: Bool = false,
+        canHoldGuests: Bool = true
     ) -> WireCapabilities {
         let hydrangeaStorage = hydrangeaStorage.applied(to: self.hydrangeaStorage)
         return WireCapabilities(
@@ -783,7 +803,12 @@ extension WireCapabilities {
             canShareState: shareStateServed,
             // Forced from the node, like `canServeLaneMirrors`: the in-place role switch (B9 W4)
             // is the node's lane server, and only a host serving mirrors has one to switch.
-            canSwitchLaneRoles: lanesServed && laneMirrorsServed)
+            canSwitchLaneRoles: lanesServed && laneMirrorsServed,
+            // Forced from the node, like `canOpenSealedV2`: the guest roster rules (filtered
+            // pushes, guest pins at the grant's floor) are node and mesh code, not something an
+            // embedder's bridge can promise. Defaults true; only a test passes false, to stand in
+            // for a build that predates guests.
+            canHoldGuests: canHoldGuests)
     }
 }
 

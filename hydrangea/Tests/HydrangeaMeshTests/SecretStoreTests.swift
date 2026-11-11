@@ -171,12 +171,34 @@ struct SecretStoreTests {
     }
 }
 
-private final class SecretTestStore: VerifiedSecretStore, @unchecked Sendable {
+private final class SecretTestStore: EnumerableSecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     var failReads = false
     var failWrites = false
+    var failLists = false
+    var failPresence = false
     private(set) var writeCount = 0
+
+    func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        lock.lock()
+        defer { lock.unlock() }
+        if failLists {
+            return .failure(SecretStoreFailure(operation: .list, message: "injected denial"))
+        }
+        return .success(values.keys.filter { $0.hasPrefix(accountPrefix) }.sorted())
+    }
+
+    func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        lock.lock()
+        defer { lock.unlock() }
+        if failPresence {
+            return .failure(SecretStoreFailure(operation: .read, message: "injected denial"))
+        }
+        return values[account] == nil ? .absent : .present
+    }
 
     func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
         lock.lock()
@@ -240,5 +262,353 @@ private final class SecretFailureProbe: @unchecked Sendable {
         lock.lock()
         failures.append(failure)
         lock.unlock()
+    }
+}
+
+/// A verified store that can read, write and remove but cannot enumerate: it forwards to a
+/// `SecretTestStore` and deliberately does not conform to `EnumerableSecretStore`.
+private struct NonEnumerableSecretTestStore: VerifiedSecretStore {
+    let backing = SecretTestStore()
+
+    func readSecret(service: String?, account: String) -> SecretStoreReadStatus {
+        backing.readSecret(service: service, account: account)
+    }
+
+    func writeSecret(
+        service: String?, account: String, data: Data
+    ) -> SecretStoreMutationStatus {
+        backing.writeSecret(service: service, account: account, data: data)
+    }
+
+    func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
+        backing.removeSecret(service: service, account: account)
+    }
+
+    func get(service: String?, account: String) -> Data? {
+        backing.get(service: service, account: account)
+    }
+
+    @discardableResult
+    func set(service: String?, account: String, data: Data) -> Bool {
+        backing.set(service: service, account: account, data: data)
+    }
+
+    func remove(service: String?, account: String) {
+        backing.remove(service: service, account: account)
+    }
+}
+
+@Suite("Enumerable secret store")
+struct EnumerableSecretStoreTests {
+    private static let prefix = "hydrangea.vault.entry."
+
+    @Test("startup gate refuses list and presence before serving")
+    func gateRefusesBeforeServing() {
+        let backing = SecretTestStore()
+        _ = backing.writeSecret(service: nil, account: Self.prefix + "a", data: Data([1]))
+        let gated = StartupGatedVerifiedSecretStore(store: backing)
+
+        guard case .failure(let listFailure) = gated.listAccounts(
+            service: nil, accountPrefix: Self.prefix)
+        else {
+            Issue.record("closed serving fence listed accounts")
+            return
+        }
+        #expect(listFailure.operation == .list)
+        guard case .failure(let presenceFailure) = gated.secretPresence(
+            service: nil, account: Self.prefix + "a")
+        else {
+            Issue.record("closed serving fence reported presence")
+            return
+        }
+        #expect(presenceFailure.operation == .read)
+
+        gated.enableServing()
+        #expect(gated.listAccounts(service: nil, accountPrefix: Self.prefix)
+            == .success([Self.prefix + "a"]))
+        #expect(gated.secretPresence(service: nil, account: Self.prefix + "a") == .present)
+        #expect(gated.secretPresence(service: nil, account: Self.prefix + "b") == .absent)
+        gated.disableServing()
+        guard case .failure = gated.listAccounts(service: nil, accountPrefix: Self.prefix) else {
+            Issue.record("disabled serving fence kept listing")
+            return
+        }
+    }
+
+    @Test("list and presence failures do not close the serving fence")
+    func listFailuresKeepTheFenceOpen() {
+        let backing = SecretTestStore()
+        _ = backing.writeSecret(service: nil, account: "relay", data: Data([1]))
+        let gated = StartupGatedVerifiedSecretStore(store: backing)
+        let failures = SecretFailureProbe()
+        gated.setFailureHandler { failure in failures.record(failure) }
+        gated.enableServing()
+        backing.failLists = true
+        backing.failPresence = true
+
+        guard case .failure(let listFailure) = gated.listAccounts(
+            service: nil, accountPrefix: "")
+        else {
+            Issue.record("list failure was reported as success")
+            return
+        }
+        #expect(listFailure.operation == .list)
+        guard case .failure(let presenceFailure) = gated.secretPresence(
+            service: nil, account: "relay")
+        else {
+            Issue.record("presence failure was reported as present or absent")
+            return
+        }
+        #expect(presenceFailure.operation == .read)
+        #expect(gated.isServingEnabled())
+        #expect(failures.count == 0)
+        #expect(gated.readSecret(service: nil, account: "relay") == .present(Data([1])))
+    }
+
+    @Test("dual-write lists and reports presence from the node store")
+    func dualWriteAnswersFromNode() {
+        let legacy = SecretTestStore()
+        let node = SecretTestStore()
+        let dual = DualWriteVerifiedSecretStore(legacy: legacy, node: node)
+        _ = legacy.writeSecret(service: nil, account: Self.prefix + "legacy-only", data: Data([1]))
+        _ = node.writeSecret(service: nil, account: Self.prefix + "b", data: Data([2]))
+        _ = node.writeSecret(service: nil, account: Self.prefix + "a", data: Data([3]))
+        _ = node.writeSecret(service: nil, account: "other", data: Data([4]))
+
+        #expect(dual.listAccounts(service: nil, accountPrefix: Self.prefix)
+            == .success([Self.prefix + "a", Self.prefix + "b"]))
+        #expect(dual.secretPresence(service: nil, account: Self.prefix + "a") == .present)
+        #expect(dual.secretPresence(service: nil, account: Self.prefix + "legacy-only") == .absent)
+
+        node.failLists = true
+        node.failPresence = true
+        guard case .failure = dual.listAccounts(service: nil, accountPrefix: Self.prefix),
+            case .failure = dual.secretPresence(service: nil, account: Self.prefix + "a")
+        else {
+            Issue.record("node-side failure was masked by the legacy store")
+            return
+        }
+    }
+
+    @Test("non-enumerable inner store yields a failure, never an empty list")
+    func nonEnumerableBackendFails() {
+        let inner = NonEnumerableSecretTestStore()
+        _ = inner.writeSecret(service: nil, account: Self.prefix + "a", data: Data([1]))
+
+        let gated = StartupGatedVerifiedSecretStore(store: inner)
+        gated.enableServing()
+        let dual = DualWriteVerifiedSecretStore(legacy: SecretTestStore(), node: inner)
+
+        let stores: [any EnumerableSecretStore] = [gated, dual]
+        for store in stores {
+            guard case .failure(let listFailure) = store.listAccounts(
+                service: nil, accountPrefix: Self.prefix)
+            else {
+                Issue.record("a store that cannot enumerate answered a listing")
+                return
+            }
+            #expect(listFailure.operation == .list)
+            #expect(listFailure.message == "backend does not enumerate")
+            guard case .failure(let presenceFailure) = store.secretPresence(
+                service: nil, account: Self.prefix + "a")
+            else {
+                Issue.record("a store that cannot enumerate answered presence")
+                return
+            }
+            #expect(presenceFailure.operation == .read)
+        }
+    }
+
+    #if !canImport(Security)
+    @Test("file store lists accounts by prefix without opening files")
+    func listsByPrefixWithoutOpeningFiles() throws {
+        let root = Self.temporaryRoot()
+        defer {
+            Self.restoreAccess(at: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = FileSecretStore(baseDirectory: root)
+        for name in ["b", "a", "c"] {
+            #expect(store.writeSecret(
+                service: nil, account: Self.prefix + name, data: Data(name.utf8)) == .success)
+        }
+        #expect(store.writeSecret(
+            service: nil, account: "hydrangea.other", data: Data([9])) == .success)
+        // A file nobody can read: listing and presence must not need to open it.
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000],
+            ofItemAtPath: root.appendingPathComponent(Self.prefix + "a").path)
+
+        #expect(store.listAccounts(service: nil, accountPrefix: Self.prefix)
+            == .success([Self.prefix + "a", Self.prefix + "b", Self.prefix + "c"]))
+        // `service` is ignored, as for reads.
+        #expect(store.listAccounts(service: "ignored", accountPrefix: Self.prefix + "b")
+            == .success([Self.prefix + "b"]))
+        #expect(store.listAccounts(service: nil, accountPrefix: "")
+            == .success(["hydrangea.other", Self.prefix + "a", Self.prefix + "b", Self.prefix + "c"]))
+        #expect(store.listAccounts(service: nil, accountPrefix: "nothing.here.")
+            == .success([]))
+        #expect(store.secretPresence(service: nil, account: Self.prefix + "a") == .present)
+    }
+
+    @Test("listing skips dotfiles, temp files, directories and symlinks")
+    func listingSkipsNonSecrets() throws {
+        let root = Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FileSecretStore(baseDirectory: root)
+        #expect(store.writeSecret(
+            service: nil, account: Self.prefix + "real", data: Data([1])) == .success)
+        let manager = FileManager.default
+        try Data([2]).write(
+            to: root.appendingPathComponent(".\(Self.prefix)temp.\(UUID().uuidString).tmp"))
+        try Data([3]).write(to: root.appendingPathComponent(".hidden"))
+        try manager.createDirectory(
+            at: root.appendingPathComponent(Self.prefix + "directory", isDirectory: true),
+            withIntermediateDirectories: false)
+        try manager.createSymbolicLink(
+            at: root.appendingPathComponent(Self.prefix + "link"),
+            withDestinationURL: root.appendingPathComponent(Self.prefix + "real"))
+
+        #expect(store.listAccounts(service: nil, accountPrefix: Self.prefix)
+            == .success([Self.prefix + "real"]))
+        #expect(store.listAccounts(service: nil, accountPrefix: "")
+            == .success([Self.prefix + "real"]))
+        // A directory or symlink under the name is not a secret: a failure, not present or absent.
+        for name in ["directory", "link"] {
+            guard case .failure(let failure) = store.secretPresence(
+                service: nil, account: Self.prefix + name)
+            else {
+                Issue.record("a non-regular entry was reported present or absent")
+                return
+            }
+            #expect(failure.operation == .read)
+        }
+    }
+
+    @Test("missing secrets directory lists empty")
+    func missingDirectoryListsEmpty() {
+        let root = Self.temporaryRoot()
+        let store = FileSecretStore(baseDirectory: root)
+        #expect(store.listAccounts(service: nil, accountPrefix: Self.prefix) == .success([]))
+        #expect(store.secretPresence(service: nil, account: Self.prefix + "a") == .absent)
+    }
+
+    @Test("unreadable secrets directory is a list failure, never empty",
+        .enabled(if: geteuid() != 0, "chmod 000 does not deny access to root"))
+    func unreadableDirectoryFails() throws {
+        let root = Self.temporaryRoot()
+        defer {
+            Self.restoreAccess(at: root)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let store = FileSecretStore(baseDirectory: root)
+        #expect(store.writeSecret(
+            service: nil, account: Self.prefix + "a", data: Data([1])) == .success)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o000], ofItemAtPath: root.path)
+
+        guard case .failure(let failure) = store.listAccounts(
+            service: nil, accountPrefix: Self.prefix)
+        else {
+            Issue.record("an unreadable directory listed as empty")
+            return
+        }
+        #expect(failure.operation == .list)
+        #expect(failure.code != nil)
+        #expect(!failure.message.contains(Self.prefix))
+        guard case .failure(let presenceFailure) = store.secretPresence(
+            service: nil, account: Self.prefix + "a")
+        else {
+            Issue.record("a denied presence check was reported as absent")
+            return
+        }
+        #expect(presenceFailure.operation == .read)
+        #expect(presenceFailure.code == Int(EACCES))
+    }
+
+    @Test("a secrets path that is not a directory is a list failure, never empty")
+    func notADirectoryFails() throws {
+        let root = Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("not a directory".utf8).write(to: root)
+        let store = FileSecretStore(baseDirectory: root)
+
+        guard case .failure(let failure) = store.listAccounts(
+            service: nil, accountPrefix: Self.prefix)
+        else {
+            Issue.record("a non-directory listed as empty")
+            return
+        }
+        #expect(failure.operation == .list)
+        guard case .failure = store.secretPresence(service: nil, account: Self.prefix + "a") else {
+            Issue.record("presence under a non-directory was reported as absent")
+            return
+        }
+    }
+
+    @Test("presence distinguishes absent, present and failure")
+    func presenceStatuses() throws {
+        let root = Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FileSecretStore(baseDirectory: root)
+        let account = Self.prefix + "one"
+
+        #expect(store.secretPresence(service: nil, account: account) == .absent)
+        #expect(store.writeSecret(service: nil, account: account, data: Data()) == .success)
+        // An empty item is present: presence never reads the data.
+        #expect(store.secretPresence(service: nil, account: account) == .present)
+        #expect(store.removeSecret(service: nil, account: account) == .success)
+        #expect(store.secretPresence(service: nil, account: account) == .absent)
+        try FileManager.default.createDirectory(
+            at: root.appendingPathComponent(account, isDirectory: true),
+            withIntermediateDirectories: false)
+        guard case .failure(let failure) = store.secretPresence(service: nil, account: account)
+        else {
+            Issue.record("a directory under the account name was reported present or absent")
+            return
+        }
+        #expect(failure.operation == .read)
+    }
+
+    @Test("prefix with a path separator is refused")
+    func pathSeparatorRefused() {
+        let root = Self.temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = FileSecretStore(baseDirectory: root)
+        #expect(store.writeSecret(
+            service: nil, account: "a_b", data: Data([1])) == .success)
+
+        guard case .failure(let failure) = store.listAccounts(
+            service: nil, accountPrefix: "a/b")
+        else {
+            Issue.record("a prefix with a separator was accepted")
+            return
+        }
+        #expect(failure.operation == .list)
+        #expect(!failure.message.contains("a/b"))
+        guard case .failure(let presenceFailure) = store.secretPresence(
+            service: nil, account: "a/b")
+        else {
+            Issue.record("an account with a separator was reported present or absent")
+            return
+        }
+        #expect(presenceFailure.operation == .read)
+        #expect(!presenceFailure.message.contains("a/b"))
+    }
+
+    private static func restoreAccess(at root: URL) {
+        let manager = FileManager.default
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        for name in (try? manager.contentsOfDirectory(atPath: root.path)) ?? [] {
+            try? manager.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: root.appendingPathComponent(name).path)
+        }
+    }
+    #endif
+
+    private static func temporaryRoot() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-secrets-\(UUID().uuidString)", isDirectory: true)
     }
 }

@@ -70,6 +70,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     private var control: HydrangeadControlEndpoint?
     private var legacyControl: HydrangeadControlServer?
     private var hostID: String?
+    /// The kind resolved at start (nil before): what the node advertises and `--check` reports.
+    private var kindResolution: HydrangeadNodeKindResolution?
     private var gateEvents: Task<Void, Never>?
     private let gateEventCounter = HydrangeadEventCounter()
 
@@ -195,7 +197,13 @@ public final class HydrangeadDaemon: @unchecked Sendable {
     public func check() async -> HydrangeadCheckReport {
         await HydrangeadCheckReport.probe(
             configuration: configuration, path: configurationPath, plugins: plugins,
-            hostInUse: await sessions.activeCount)
+            hostInUse: await sessions.activeCount, nodeKind: resolvedNodeKind)
+    }
+
+    /// The kind this daemon advertises and why: what ``start()`` resolved, or, before start, what
+    /// it would resolve now (nothing is written).
+    public var resolvedNodeKind: HydrangeadNodeKindResolution {
+        lock.withLock { kindResolution } ?? HydrangeadNodeKindResolution.resolve(configuration)
     }
 
     /// The node, once started.
@@ -228,6 +236,16 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         let storeClaim = try HydrangeaStoreRootLock.claimForProcess(
             storeRoot: configuration.nodeStoreRoot,
             holder: .current(program: "hydrangead", version: Self.version))
+        // The advertised kind (node tenancy T2): resolved under the claim and BEFORE the node is
+        // built, because the node's persistence creates the identity and an identity that
+        // already exists is what keeps `cloud` for an install with no `node.kind`. A brand-new
+        // state directory has none yet, so it resolves to the default.
+        let kindResolution = HydrangeadNodeKindResolution.resolve(configuration)
+        for line in kindResolution.startLogLines {
+            FileHandle.standardError.write(Data((line + "\n").utf8))
+        }
+        try kindResolution.record(stateDirectory: configuration.stateDirectory)
+        lock.withLock { self.kindResolution = kindResolution }
         // The host id is resolved under the claim (two openers can no longer both create one),
         // and a root last claimed under another host id is another node's store (§3.11).
         let hostID = try resolveHostID()
@@ -266,7 +284,8 @@ public final class HydrangeadDaemon: @unchecked Sendable {
         try await leaseLending?.install(host: backendHostFactory, settings: configuration.plugins)
 
         let node = try HydrangeadNodeFactory.make(
-            configuration, hostID: hostID, control: nodeControl, sessions: sessionController,
+            configuration.applying(kindResolution), hostID: hostID, control: nodeControl,
+            sessions: sessionController,
             credentials: HydrangeadCredentialDelegate(
                 store: configuration.credentialStore, oauth: oauth, deviceID: hostID),
             workspaceLeases: leaseLending?.server, leaseServing: leaseLending?.classes ?? [])
@@ -370,7 +389,7 @@ public final class HydrangeadDaemon: @unchecked Sendable {
                 }
             },
             node: ControlNodeStatus(
-                running: node != nil, profile: "headless", kind: configuration.node.kind,
+                running: node != nil, profile: "headless", kind: resolvedNodeKind.kind,
                 transports: configuration.node.transports.map(\.rawValue).sorted(),
                 server: server?.state.rawValue ?? "off", client: client?.state.rawValue ?? "off",
                 pairingWindowOpen: server?.pairingWindow != nil,
@@ -503,10 +522,14 @@ final class HydrangeadEventCounter: @unchecked Sendable {
 /// store-root claim's own refusal is `HydrangeaStoreRootLockError`.
 public enum HydrangeadStartError: Error, Sendable, Equatable, CustomStringConvertible {
     case socketPathTooLong(String)
+    /// `<stateDirectory>/node-kind` could not be written (path, reason).
+    case nodeKindNotRecorded(String, String)
 
     public var description: String {
         switch self {
         case .socketPathTooLong(let problem): return problem
+        case .nodeKindNotRecorded(let path, let reason):
+            return "cannot record the node kind in \(path): \(reason)"
         }
     }
 }

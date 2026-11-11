@@ -80,6 +80,10 @@ public struct Hello: Sendable, Codable, Equatable {
     /// that also hosts. The host persists these so a session transfer can dial back later.
     /// Optional; a phone (or a pre-mesh client) omits it.
     public let addresses: PeerAddresses?
+    /// The rights a device pairing as a guest asks for (tenancy plan §4). Only a request: the
+    /// accepting user may grant fewer, and the answer is `Welcome.grant`. Optional; absent from the
+    /// encoding when nil, so every existing `Hello` stays byte-identical. An older host ignores it.
+    public let requestedGrants: [DeviceGrant]?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
@@ -89,7 +93,8 @@ public struct Hello: Sendable, Codable, Equatable {
         pushTopic: String? = nil,
         channel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
-        addresses: PeerAddresses? = nil
+        addresses: PeerAddresses? = nil,
+        requestedGrants: [DeviceGrant]? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.deviceID = deviceID
@@ -102,12 +107,14 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceKind = deviceKind
         self.clientCaps = clientCaps
         self.addresses = addresses
+        self.requestedGrants = requestedGrants
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, deviceID, deviceLabel, signingPublicKey
         case scopeClaim, pushToken, pushTopic, channel
         case deviceKind, clientCaps, addresses
+        case requestedGrants
     }
 
     public init(from decoder: Decoder) throws {
@@ -125,6 +132,8 @@ public struct Hello: Sendable, Codable, Equatable {
         self.deviceKind = try c.decodeIfPresent(String.self, forKey: .deviceKind)
         self.clientCaps = try c.decodeIfPresent(WireClientCapabilities.self, forKey: .clientCaps)
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
+        self.requestedGrants =
+            try c.decodeIfPresent([DeviceGrant].self, forKey: .requestedGrants)
     }
 
     /// The device kind, defaulting to iPhone for pre-mesh clients.
@@ -408,6 +417,12 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
     /// and reopens its lane toward any other (an older host throws on the unknown tag). Implies
     /// `canServeLaneMirrors` on the same build. Omitted ⇒ `false`.
     public let canSwitchLaneRoles: Bool
+    /// Whether this host implements the guest rules (tenancy plan §3.5): it pins a gossiped guest
+    /// at its grant's floor, ignores members introduced by a guest, and filters its roster pushes
+    /// per recipient. It **gates traffic**: a device never pushes a guest roster entry to a host
+    /// that did not set it, and `hydrangead pair` with requested grants refuses a host without it.
+    /// The same bit rides `Hello` as `WireClientCapabilities.canHoldGuests`. Omitted ⇒ `false`.
+    public let canHoldGuests: Bool
 
     public init(
         canModifyToolInput: Bool, allowAlwaysScopes: [AlwaysScope],
@@ -448,7 +463,8 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         canServeWorkspaceLeases: Bool = false,
         canServeLaneMirrors: Bool = false,
         canShareState: Bool = false,
-        canSwitchLaneRoles: Bool = false
+        canSwitchLaneRoles: Bool = false,
+        canHoldGuests: Bool = false
     ) {
         self.canModifyToolInput = canModifyToolInput
         self.allowAlwaysScopes = allowAlwaysScopes
@@ -497,6 +513,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canServeLaneMirrors = canServeLaneMirrors
         self.canShareState = canShareState
         self.canSwitchLaneRoles = canSwitchLaneRoles
+        self.canHoldGuests = canHoldGuests
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -532,6 +549,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         case canServeLaneMirrors
         case canShareState
         case canSwitchLaneRoles
+        case canHoldGuests
     }
 
     public init(from decoder: Decoder) throws {
@@ -622,6 +640,7 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         self.canShareState = try c.decodeIfPresent(Bool.self, forKey: .canShareState) ?? false
         self.canSwitchLaneRoles =
             try c.decodeIfPresent(Bool.self, forKey: .canSwitchLaneRoles) ?? false
+        self.canHoldGuests = try c.decodeIfPresent(Bool.self, forKey: .canHoldGuests) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -693,6 +712,9 @@ public struct WireCapabilities: Sendable, Codable, Equatable {
         if canSwitchLaneRoles {
             try c.encode(true, forKey: .canSwitchLaneRoles)
         }
+        if canHoldGuests {
+            try c.encode(true, forKey: .canHoldGuests)
+        }
     }
 }
 
@@ -748,6 +770,10 @@ public struct Welcome: Sendable, Codable, Equatable {
     /// (or one that doesn't advertise `canSyncSettings`) omits it and the device keeps
     /// `SyncedSettings.default`.
     public let settings: SyncedSettings?
+    /// The signed grant this host issued to a device it pinned as a guest (tenancy plan §4), so
+    /// the guest knows its rights. Nil for a member, and absent from the encoding when nil, so
+    /// every existing `Welcome` stays byte-identical.
+    public let grant: GuestGrant?
 
     public init(
         protocolVersion: Int = SyncProtocol.version,
@@ -755,7 +781,8 @@ public struct Welcome: Sendable, Codable, Equatable {
         modelCatalog: WireModelCatalog = .empty,
         intelligence: WireIntelligenceCatalog = .empty, channel: ReleaseChannel? = nil,
         addresses: PeerAddresses? = nil, hostKind: String? = nil,
-        settings: SyncedSettings? = nil
+        settings: SyncedSettings? = nil,
+        grant: GuestGrant? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.grantedScope = grantedScope
@@ -767,11 +794,13 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.addresses = addresses
         self.hostKind = hostKind
         self.settings = settings
+        self.grant = grant
     }
 
     private enum CodingKeys: String, CodingKey {
         case protocolVersion, grantedScope, host, capabilities, modelCatalog, channel, addresses
         case hostKind, settings, intelligence
+        case grant
     }
 
     public init(from decoder: Decoder) throws {
@@ -787,6 +816,7 @@ public struct Welcome: Sendable, Codable, Equatable {
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
         self.hostKind = try c.decodeIfPresent(String.self, forKey: .hostKind)
         self.settings = try c.decodeIfPresent(SyncedSettings.self, forKey: .settings)
+        self.grant = try c.decodeIfPresent(GuestGrant.self, forKey: .grant)
     }
 
     /// The host's kind, defaulting to `.mac` for a host that predates the field.

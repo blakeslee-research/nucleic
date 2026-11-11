@@ -1185,3 +1185,453 @@ import HydrangeaProtocol
         #expect(await mesh.standby.coverageDiagnosis(SessionID(rawValue: "nope")) == nil)
     }
 }
+
+/// Canary 1041 (atlas): a freshly connected owner's session list had not arrived, the ledger read
+/// its empty rows as every session gone, and the next follow pass stopped and discarded all seven
+/// standby lanes, so each re-attached at `reset:first-attach`. Every candidate of one owner
+/// vanishing in one pass, with at least two offered and two cursor-bearing standby lanes here, is
+/// now held for `endedRetry`; one lane alone, or one session of several, goes at once as before.
+@Suite(.serialized) struct HydrangeaNodeLanesVanishedCandidatesHoldTests {
+    private typealias Mesh = HydrangeaSharedWorktreeLaneTests.Mesh
+    private typealias Member = HydrangeaSharedWorktreeLaneTests.Member
+
+    private static func lane(_ raw: String) -> LaneSubject {
+        .session(sessionID: SessionID(rawValue: raw))
+    }
+
+    /// Two sessions in two worktrees, each its own standby lane, both elected and complete.
+    private static func twoLanes() async throws -> (Mesh, [Member]) {
+        let mesh = try await Mesh.make(worktrees: ["one", "two"])
+        let members = [
+            Member("alpha", mesh.path("one"), created: 0),
+            Member("beta", mesh.path("two"), created: 1),
+        ]
+        mesh.publish(members, elected: LaneTestMesh.standbyID)
+        for _ in 0..<4 { await mesh.advance(1) }
+        return (mesh, members)
+    }
+
+    @Test func twoCursorLanesSurviveTheirOwnersCandidatesVanishingForOnePass() async throws {
+        let (mesh, members) = try await Self.twoLanes()
+        defer { mesh.cleanup() }
+        let alpha = try #require(await mesh.standby.replica(Self.lane("alpha")))
+        let beta = try #require(await mesh.standby.replica(Self.lane("beta")))
+        #expect(alpha.cursor != nil && beta.cursor != nil)
+        let firstAttaches = await mesh.link.follows.filter { !$0.stop && $0.cursor == nil }.count
+        #expect(firstAttaches == 2)
+
+        // The ledger empties for a pass (an unreceived session list read as empty).
+        mesh.standbyDelegate.setCandidates([])
+        await mesh.advance(1)
+        #expect(mesh.standbyLog.starting("lanes: holding ") == [
+            "lanes: holding 2 standby lane(s) of \(LaneTestMesh.ownerID.prefix(8)): all "
+                + "candidates vanished in one pass",
+        ])
+        #expect(mesh.standbyLog.starting("lanes: stop ").isEmpty)
+        #expect(mesh.standbyLog.starting("lanes: stopped following").isEmpty)
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        #expect(await mesh.standby.replica(Self.lane("alpha")) === alpha)
+        #expect(await mesh.standby.replica(Self.lane("beta")) === beta)
+        #expect(FileManager.default.fileExists(atPath: alpha.stateRoot.path))
+        #expect(FileManager.default.fileExists(atPath: beta.stateRoot.path))
+
+        // The list arrives: the same lanes carry on from their cursors, and no attach after the
+        // first ones goes without a cursor (no `first-attach`).
+        mesh.publish(members, elected: LaneTestMesh.standbyID)
+        for _ in 0..<3 { await mesh.advance(2) }
+        #expect(await mesh.standby.replica(Self.lane("alpha")) === alpha)
+        #expect(await mesh.standby.replica(Self.lane("beta")) === beta)
+        #expect(await mesh.link.follows.filter(\.stop).isEmpty)
+        #expect(await mesh.link.follows.filter { !$0.stop && $0.cursor == nil }.count == firstAttaches)
+        #expect(mesh.standbyLog.starting("lanes: holding ").count == 1)
+    }
+
+    @Test func candidatesGoneLongerThanTheHoldAreDiscardedAsBefore() async throws {
+        let (mesh, _) = try await Self.twoLanes()
+        defer { mesh.cleanup() }
+        let alpha = try #require(await mesh.standby.replica(Self.lane("alpha")))
+        mesh.standbyDelegate.setCandidates([])
+        await mesh.advance(1)
+        #expect(await mesh.standby.replica(Self.lane("alpha")) != nil)
+        for _ in 0..<(Int(HydrangeaNodeLanes.endedRetry) / 10 + 1) { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Self.lane("alpha")) == nil)
+        #expect(await mesh.standby.replica(Self.lane("beta")) == nil)
+        #expect(await mesh.link.follows.filter(\.stop).count == 2)
+        #expect(!FileManager.default.fileExists(atPath: alpha.stateRoot.path))
+        #expect(mesh.standbyLog.starting(
+            "lanes: stop session alpha unwanted: the session left the ledger").count == 1)
+    }
+
+    @Test func aSingleLaneWhoseOnlyCandidateGoesIsStoppedAtOnce() async throws {
+        let mesh = try await Mesh.make(worktrees: ["one"])
+        defer { mesh.cleanup() }
+        mesh.publish([Member("alpha", mesh.path("one"), created: 0)], elected: LaneTestMesh.standbyID)
+        for _ in 0..<4 { await mesh.advance(1) }
+        let alpha = try #require(await mesh.standby.replica(Self.lane("alpha")))
+        #expect(alpha.cursor != nil)
+        mesh.standbyDelegate.setCandidates([])
+        await mesh.advance(1)
+        #expect(await mesh.standby.replica(Self.lane("alpha")) == nil)
+        #expect(await mesh.link.follows.contains { $0.stop })
+        #expect(mesh.standbyLog.starting("lanes: holding ").isEmpty)
+    }
+
+    @Test func oneOfTwoCandidatesGoingIsStoppedAtOnceWhileTheOtherStays() async throws {
+        let (mesh, members) = try await Self.twoLanes()
+        defer { mesh.cleanup() }
+        let beta = try #require(await mesh.standby.replica(Self.lane("beta")))
+        mesh.standbyDelegate.setCandidates([members[1].candidate(elected: LaneTestMesh.standbyID)])
+        await mesh.advance(1)
+        #expect(await mesh.standby.replica(Self.lane("alpha")) == nil)
+        #expect(await mesh.standby.replica(Self.lane("beta")) === beta)
+        #expect(await mesh.link.follows.filter(\.stop).count == 1)
+        #expect(mesh.standbyLog.starting("lanes: holding ").isEmpty)
+    }
+}
+
+/// Canary 1041 (octopus): the relaunched owner refused all seven standby attaches
+/// `notDesignated` 2 s after its mesh started, 22 s before its first election named atlas. A
+/// standby attach for a session naming nobody, before this process's election has run for it, is
+/// now held (`standbyAttachStartupHold`) and answered once a standby is named or the hold ends.
+@Suite(.serialized) struct HydrangeaNodeLanesStartupStandbyAttachTests {
+    typealias Outer = HydrangeaNodeLanesStartupStandbyAttachTests
+    static let session = SessionID(rawValue: "startup-chat")
+    static let subject = LaneSubject.session(sessionID: session)
+    static let asker = LaneTestMesh.standbyID
+
+    final class State: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ranValue = false
+        private var pinValue: String?
+        private var connectedValue: Set<String> = [Outer.asker]
+        var ran: Bool {
+            get { lock.withLock { ranValue } }
+            set { lock.withLock { ranValue = newValue } }
+        }
+        var pin: String? {
+            get { lock.withLock { pinValue } }
+            set { lock.withLock { pinValue = newValue } }
+        }
+        var connected: Set<String> {
+            get { lock.withLock { connectedValue } }
+            set { lock.withLock { connectedValue = newValue } }
+        }
+    }
+
+    actor Sink {
+        var frames: [LaneFrame] = []
+        func take(_ frame: LaneFrame) -> Bool {
+            frames.append(frame)
+            return true
+        }
+        var ends: [LaneEndReason] { frames.compactMap { $0.end?.reason } }
+        var served: Bool { frames.contains { $0.reset != nil } }
+    }
+
+    struct Owner {
+        let lanes: HydrangeaNodeLanes
+        let delegate: LaneTestDelegate
+        let clock: HydrangeaDrillVirtualClock
+        let state: State
+        let worktree: String
+        let container: String
+
+        /// The owner's summary names `standby` for the session (nil: nobody).
+        func name(_ standby: String?) {
+            delegate.setWorktree(
+                HydrangeaSessionWorktree(
+                    sessionID: Outer.session, path: worktree, branch: "nucleic/startup-chat",
+                    projectUUID: LaneTestMesh.projectUUID, ownerGeneration: 1,
+                    standbyDeviceID: standby),
+                for: Outer.session)
+        }
+
+        func ask(from peer: String = Outer.asker) async -> Sink {
+            let sink = Sink()
+            await lanes.serve(
+                LaneFollowRequest(subject: Outer.subject, role: .standby, ownerGeneration: 1),
+                from: SyncLanePeer(deviceID: peer, grantedScope: .control),
+                sink: { await sink.take($0) })
+            try? await Task.sleep(for: .milliseconds(30))
+            return sink
+        }
+
+        func tick(after seconds: Int) async {
+            clock.advance(by: .seconds(Int64(seconds)))
+            await lanes.tick()
+            try? await Task.sleep(for: .milliseconds(30))
+        }
+
+        func cleanup() { try? FileManager.default.removeItem(atPath: container) }
+    }
+
+    private func makeOwner(pin: String? = nil) async throws -> Owner {
+        let container = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("startup-lanes-\(UUID().uuidString)")
+        let worktree = (container as NSString).appendingPathComponent("worktree")
+        try FileManager.default.createDirectory(atPath: worktree, withIntermediateDirectories: true)
+        try await GitRunner().checked(["init", "-q", "-b", "nucleic/startup-chat"], in: worktree)
+        try Data("# startup\n".utf8).write(
+            to: URL(fileURLWithPath: worktree).appendingPathComponent("README.md"))
+        let delegate = LaneTestDelegate()
+        let state = State()
+        state.pin = pin
+        let clock = HydrangeaDrillVirtualClock(start: Date(timeIntervalSince1970: 1_800_000_000))
+        var environment = HydrangeaNodeLanesEnvironment(
+            clock: clock.nodeClock, delegate: delegate,
+            localDeviceID: { LaneTestMesh.ownerID },
+            standbyDeviceID: { state.pin },
+            laneKey: { _, _ in LaneTestMesh.key },
+            root: URL(fileURLWithPath: (container as NSString).appendingPathComponent("convergence")),
+            connectedPeerIDs: { state.connected },
+            sendFollow: { _, _ in true },
+            sendAck: { _, _ in true },
+            installFrameHandler: { $0 ?? 1 },
+            log: { _ in })
+        environment.standbyElectionRan = { _ in state.ran }
+        let owner = Owner(
+            lanes: HydrangeaNodeLanes(environment: environment), delegate: delegate, clock: clock,
+            state: state, worktree: worktree, container: container)
+        owner.name(nil)
+        return owner
+    }
+
+    @Test func anAttachBeforeTheFirstElectionIsServedOnceItNamesTheAsker() async throws {
+        let owner = try await makeOwner()
+        defer { owner.cleanup() }
+        let sink = await owner.ask()
+        #expect(await sink.frames.isEmpty)
+        #expect(await owner.lanes.deferredStandbyAttachCount == 1)
+        // Still nobody named on the next pass: held, not answered.
+        await owner.tick(after: 2)
+        #expect(await sink.frames.isEmpty)
+        // The first election names the asker.
+        owner.state.ran = true
+        owner.name(Self.asker)
+        await owner.tick(after: 2)
+        #expect(await sink.served)
+        #expect(await sink.ends.isEmpty)
+        #expect(await owner.lanes.deferredStandbyAttachCount == 0)
+        await owner.lanes.stop()
+    }
+
+    @Test func anAttachBeforeTheFirstElectionIsRefusedWhenItNamesAnother() async throws {
+        let owner = try await makeOwner()
+        defer { owner.cleanup() }
+        let sink = await owner.ask()
+        #expect(await sink.frames.isEmpty)
+        owner.state.ran = true
+        owner.name("other-mac")
+        await owner.tick(after: 2)
+        #expect(await sink.ends == [.notDesignated])
+        #expect(!(await sink.served))
+        #expect(await owner.lanes.deferredStandbyAttachCount == 0)
+        await owner.lanes.stop()
+    }
+
+    @Test func aHeldAttachIsRefusedAsBeforeOnceTheStartupBoundPasses() async throws {
+        let owner = try await makeOwner()
+        defer { owner.cleanup() }
+        let sink = await owner.ask()
+        #expect(await sink.frames.isEmpty)
+        await owner.tick(after: Int(HydrangeaNodeLanes.standbyAttachStartupHold) + 1)
+        #expect(await sink.ends == [.notDesignated])
+        #expect(await owner.lanes.deferredStandbyAttachCount == 0)
+        // Past the bound a new ask is refused at once, as before.
+        #expect(await owner.ask().ends == [.notDesignated])
+        await owner.lanes.stop()
+    }
+
+    @Test func aHeldAttachWhosePeerDisconnectedLeavesNothingQueued() async throws {
+        let owner = try await makeOwner()
+        defer { owner.cleanup() }
+        let sink = await owner.ask()
+        #expect(await owner.lanes.deferredStandbyAttachCount == 1)
+        owner.state.connected = []
+        await owner.tick(after: 2)
+        #expect(await owner.lanes.deferredStandbyAttachCount == 0)
+        owner.state.connected = [Self.asker]
+        owner.state.ran = true
+        owner.name(Self.asker)
+        await owner.tick(after: 2)
+        #expect(await sink.frames.isEmpty)
+        await owner.lanes.stop()
+    }
+
+    @Test func anElectionThatRanAndNamedNobodyOrAPinIsAnsweredAtOnce() async throws {
+        // The election ran and named nobody: refused at once, as before.
+        let ran = try await makeOwner()
+        defer { ran.cleanup() }
+        ran.state.ran = true
+        #expect(await ran.ask().ends == [.notDesignated])
+        #expect(await ran.lanes.deferredStandbyAttachCount == 0)
+        await ran.lanes.stop()
+
+        // Before any election, a "Standby Mac" naming the asker serves it at once...
+        let pinned = try await makeOwner(pin: Self.asker)
+        defer { pinned.cleanup() }
+        #expect(await pinned.ask().served)
+        await pinned.lanes.stop()
+
+        // ...and one naming another host refuses it at once.
+        let elsewhere = try await makeOwner(pin: "other-mac")
+        defer { elsewhere.cleanup() }
+        #expect(await elsewhere.ask().ends == [.notDesignated])
+        #expect(await elsewhere.lanes.deferredStandbyAttachCount == 0)
+        await elsewhere.lanes.stop()
+    }
+
+    /// Canary 1041: `end=refused:notDesignated:standby` stayed on the footprint line of lanes that
+    /// had long since attached. A served attach clears it; the counts keep the history.
+    @Test func aServedAttachClearsTheLastEndLabel() async throws {
+        let owner = try await makeOwner(pin: Self.asker)
+        defer { owner.cleanup() }
+        owner.name("other-mac")
+        #expect(await owner.ask().ends == [.notDesignated])
+        var line = try #require(await owner.lanes.laneResetDiagnostics().first { $0.serving })
+        #expect(line.lastEnd == "refused:notDesignated:standby")
+        owner.name(Self.asker)
+        #expect(await owner.ask().served)
+        line = try #require(await owner.lanes.laneResetDiagnostics().first { $0.serving })
+        #expect(line.refused == 1)
+        #expect(line.lastEnd == nil)
+        #expect(line.lastAttach == "reset:first-attach")
+        #expect(line.summary.contains("refused=1 end=none attach=reset:first-attach"), "\(line.summary)")
+        await owner.lanes.stop()
+    }
+}
+
+/// Canary 1041 (atlas): a `notDesignated` from an owner that had just relaunched entered the
+/// group's refusals for 600 s, and the plan moved the group to a sharer the owner never names,
+/// so two lanes had no standby for 14 minutes.
+@Suite(.serialized) struct HydrangeaNodeLanesEarlyRefusalTests {
+    private typealias Mesh = HydrangeaSharedWorktreeLaneTests.Mesh
+    private typealias Member = HydrangeaSharedWorktreeLaneTests.Member
+
+    private static func lane(_ raw: String) -> LaneSubject {
+        .session(sessionID: SessionID(rawValue: raw))
+    }
+
+    /// A three-member worktree group: the owner names `ownerNames` on its side; the standby's
+    /// ledger names this host for the lead only (its workers' summaries name none).
+    private static func group(_ mesh: Mesh) -> [Member] {
+        let worktree = mesh.path("group")
+        return [
+            Member("lead", worktree, created: 0),
+            Member("w-1", worktree, parent: "lead", created: 1),
+            Member("w-2", worktree, parent: "lead", created: 2),
+        ]
+    }
+
+    private static func offer(_ mesh: Mesh, _ members: [Member], lead: String?) {
+        mesh.standbyDelegate.setCandidates(members.map {
+            $0.candidate(elected: $0.id.rawValue == "lead" ? lead : nil)
+        })
+    }
+
+    /// Every non-stop follow the standby sent was for the lead's lane.
+    private static func onlyTheLeadWasAsked(_ mesh: Mesh) async -> Bool {
+        await mesh.link.follows.filter { !$0.stop }.allSatisfy { $0.subject == lane("lead") }
+    }
+
+    @Test func anEarlyNotDesignatedDoesNotHoldTheGroup() async throws {
+        let mesh = try await Mesh.make(worktrees: ["group"])
+        defer { mesh.cleanup() }
+        let members = Self.group(mesh)
+        // The owner's election has not named this host yet; the ledger still does.
+        mesh.publish(members, elected: "other-mac")
+        Self.offer(mesh, members, lead: LaneTestMesh.standbyID)
+        await mesh.advance(1)
+        await mesh.advance(1)
+        #expect(mesh.standbyLog.starting("lanes: session lead refused notDesignated by ").count == 1)
+        // Not held: the group stays on the lead, and no sharer is asked.
+        for _ in 0..<5 { await mesh.advance(2) }
+        #expect(await mesh.standby.replica(Self.lane("w-1")) == nil)
+        #expect(await mesh.standby.replica(Self.lane("w-2")) == nil)
+        #expect(await Self.onlyTheLeadWasAsked(mesh))
+
+        // The election names this host: the lead is served within the ended-retry pace, far
+        // inside the 600 s refusal hold.
+        mesh.publish(members, elected: LaneTestMesh.standbyID)
+        Self.offer(mesh, members, lead: LaneTestMesh.standbyID)
+        for _ in 0..<4 { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Self.lane("lead"))?.cursor != nil)
+        #expect(await Self.onlyTheLeadWasAsked(mesh))
+    }
+
+    @Test func aRefusedLaneOwnerNamedAgainIsPlannedUnderItNeverUnderASharer() async throws {
+        let mesh = try await Mesh.make(worktrees: ["group"])
+        defer { mesh.cleanup() }
+        let members = Self.group(mesh)
+        // Long connected first: the ledger names another host, so nothing is followed.
+        mesh.publish(members, elected: "other-mac")
+        Self.offer(mesh, members, lead: "other-mac")
+        for _ in 0..<4 { await mesh.advance(10) }
+        #expect(await mesh.link.follows.isEmpty)
+
+        // The ledger names this host for the lead while the owner still refuses it: a refusal
+        // well past the connection's first 30 s.
+        Self.offer(mesh, members, lead: LaneTestMesh.standbyID)
+        await mesh.advance(1)
+        await mesh.advance(1)
+        #expect(await mesh.link.follows.contains { !$0.stop && $0.subject == Self.lane("lead") })
+        #expect(mesh.standbyLog.starting("lanes: session lead refused notDesignated by ").isEmpty)
+        // The lead is the member the owner names here: the group waits on it rather than
+        // following a sharer whose summary names nobody.
+        for _ in 0..<5 { await mesh.advance(2) }
+        #expect(await mesh.standby.replica(Self.lane("w-1")) == nil)
+        #expect(await mesh.standby.replica(Self.lane("w-2")) == nil)
+        #expect(await Self.onlyTheLeadWasAsked(mesh))
+
+        // Named by the owner too: planned and served under the lead.
+        mesh.publish(members, elected: LaneTestMesh.standbyID)
+        Self.offer(mesh, members, lead: LaneTestMesh.standbyID)
+        for _ in 0..<4 { await mesh.advance(10) }
+        #expect(await mesh.standby.replica(Self.lane("lead"))?.cursor != nil)
+        #expect(await Self.onlyTheLeadWasAsked(mesh))
+    }
+}
+
+/// Canary 1041: the `lanes: resets for` window left out every `missing chunks` send (5.98 MB in
+/// one window), and a 19 MB burst was never summarised because the process quit with its window
+/// open.
+@Suite(.serialized) struct HydrangeaNodeLanesResetSummaryWindowTests {
+    private typealias Storm = HydrangeaLaneResetStormTests
+
+    private static func summaries(_ owner: Storm.Owner) -> [String] {
+        owner.log.lines.filter { $0.hasPrefix("lanes: resets for \(Storm.peerID)") }
+    }
+
+    @Test func theOpenWindowIsFlushedWhenTheLanesStop() async throws {
+        let owner = try await Storm.Owner.make(lanes: 1)
+        defer { owner.cleanup() }
+        let follower = Storm.Follower(subject: owner.subjects[0], owner: owner)
+        await follower.attach()
+        await Storm.settle()
+        #expect(Self.summaries(owner).isEmpty)
+        await owner.lanes.stop()
+        let lines = Self.summaries(owner)
+        #expect(lines.count == 1)
+        #expect(lines.first?.contains("resets=1 lanes=1") == true, "\(lines)")
+        #expect(lines.first?.contains(" deferred=0 promoted=0 missingBytes=") == true, "\(lines)")
+    }
+
+    @Test func missingBytesCountsEveryMissingChunkSend() async throws {
+        let owner = try await Storm.Owner.make(lanes: 1)
+        defer { owner.cleanup() }
+        let follower = Storm.Follower(subject: owner.subjects[0], owner: owner)
+        await follower.attach()
+        await Storm.settle()
+        _ = await Storm.runToConvergence(owner, [follower])
+        await owner.lanes.stop()
+        let logged = owner.log.lines.filter { $0.contains(" missing chunks=") }.compactMap {
+            Int($0.components(separatedBy: " bytes=").last ?? "")
+        }.reduce(0, +)
+        #expect(logged > 0)
+        let counted = Self.summaries(owner).compactMap {
+            Int($0.components(separatedBy: " missingBytes=").last ?? "")
+        }.reduce(0, +)
+        // Every send counts, the ones the capped per-lane line left out too.
+        #expect(counted >= logged, "\(Self.summaries(owner))")
+    }
+}

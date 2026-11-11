@@ -15,6 +15,10 @@ public enum MeshPairing {
     /// joining side matches on it to tell a real decline apart from a pre-session transport
     /// close (which can't be sealed and looks like a generic "handshake closed").
     public static let declinedMessage = "pairing declined on the host"
+    /// The `WireError.message` (code `unauthorized`) a host seals for a hello from a device it
+    /// holds as a guest without a grant: one introduced by a member that predates guests, which
+    /// waits until a Mac confirms it (tenancy plan §3.5.7).
+    public static let guestAwaitingConfirmationMessage = "guest awaiting confirmation"
     /// How long the dialing side waits for a peer to answer the handshake + hello before giving
     /// up on an endpoint, so a silent host (a stale port now owned by another service) can't
     /// wedge the manage loop forever — the only stage `SyncClient` has no deadline for.
@@ -53,6 +57,10 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
     case meshOffline
     /// Authenticated handshake metadata disagreed with the signing-key pin in the pairing code.
     case signingKeyMismatch
+    /// Pairing asked for guest grants, and the host's `Welcome` did not advertise
+    /// `canHoldGuests`: a build that predates guests would hold this device as a member. Nothing
+    /// was stored on this side.
+    case hostCannotHoldGuests
 
     public var errorDescription: String? {
         switch self {
@@ -76,6 +84,8 @@ public enum PeerPairError: Error, LocalizedError, Equatable {
             "Turn on remote access first."
         case .signingKeyMismatch:
             "The other Mac's rendezvous signing key changed during pairing. Create a new pairing code."
+        case .hostCannotHoldGuests:
+            "The other device's build does not support guests. Update it, then pair again."
         }
     }
 }
@@ -155,6 +165,10 @@ public actor PeerClient {
         public var outboundProtocolVersion: Int
         /// Owner-scoped Relay revocation; nil when this host has no Relay access.
         public var revokeRelayMembership: (@Sendable (String) async -> Void)?
+        /// Whether a dial advertises `WireClientCapabilities.canHoldGuests`. Always true in
+        /// production; a stored property rather than an init parameter so a test can stand in for
+        /// a build that predates guests.
+        public var advertisesCanHoldGuests: Bool = true
 
         public init(
             deviceID: String, deviceLabel: String, releaseChannel: ReleaseChannel? = nil,
@@ -244,7 +258,11 @@ public actor PeerClient {
                 canDigestHydrangeaHeads: true,
                 // This build's `CBORDecoder` reads a byte string into any `Data`, so a host may
                 // send our lane ops and shard blobs at one byte per byte instead of ~1.9.
-                canReceiveByteStrings: true)
+                canReceiveByteStrings: true,
+                // Tenancy plan §3.5: this build applies the guest roster rules (pins a gossiped
+                // guest at its grant's floor, ignores a guest's roster, filters its own pushes per
+                // recipient), so a host may push guest members to it.
+                canHoldGuests: advertisesCanHoldGuests)
         }
     }
 
@@ -327,6 +345,12 @@ public actor PeerClient {
         /// Why the last redial failed, while this peer is unreachable (nil while connected, and for a
         /// peer whose first dial has not failed yet). Cleared when a session is established.
         public var dialFailure: PeerDialFailure?
+        /// Whether the peer's `.sessionList` has arrived on the current connection. False when a
+        /// connection comes up (its welcome lands before the list, so `sessions` is still empty or
+        /// held over from the last connection) and on every disconnect; true once the list is
+        /// applied, including an empty one. Only a received list says which sessions the peer
+        /// dropped. Local only: presence is never persisted or sent.
+        public var sessionListReceived: Bool
 
         public init(
             deviceID: String, label: String, kind: PeerKind = .mac,
@@ -351,7 +375,8 @@ public actor PeerClient {
             canRouteIntelligence: Bool = false,
             hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
             lastError: String? = nil,
-            dialFailure: PeerDialFailure? = nil
+            dialFailure: PeerDialFailure? = nil,
+            sessionListReceived: Bool = false
         ) {
             self.deviceID = deviceID
             self.label = label
@@ -381,6 +406,7 @@ public actor PeerClient {
             self.hydrangeaStorage = hydrangeaStorage
             self.lastError = lastError
             self.dialFailure = dialFailure
+            self.sessionListReceived = sessionListReceived
         }
     }
 
@@ -511,6 +537,11 @@ public actor PeerClient {
     /// single merge path (`AppStore.mergeMeshRoster`), which mutates the shared store, reconciles,
     /// and re-gossips. Nil in tests/minimal hosts → a received roster is dropped.
     private var mergeRoster: (@Sendable (MeshRosterPush, String) async -> Void)?
+    /// Where a grant a host returned in `Welcome.grant` lands, with the host's device ID (tenancy
+    /// plan §4: the guest learns its rights). Told on a pairing welcome, after the host is pinned,
+    /// and on every reconnect welcome that carries one, so a newer revision reaches it too. Nil ⇒
+    /// the grant is not kept (tests, minimal hosts, and every build before the store exists).
+    private var receivedGrantHandler: (@Sendable (GuestGrant, String) async -> Void)?
     /// Where a runner-pool credential a peer shares lands (HYDRANGEA_RUNNER item 4). Set by the
     /// app to route into `AppStore.mergeRunnerPoolCredential` (newest `updatedAt` wins). Nil in
     /// tests/minimal hosts → dropped.
@@ -713,6 +744,27 @@ public actor PeerClient {
         mergeRoster = handler
     }
 
+    /// Route grants hosts return in `Welcome.grant` (this device paired as a guest) to a store.
+    /// Parameters: the grant, the host's device ID. Nil clears it.
+    public func setReceivedGrantHandler(
+        _ handler: (@Sendable (GuestGrant, String) async -> Void)?
+    ) {
+        receivedGrantHandler = handler
+    }
+
+    /// Hand `grant` to the received-grant handler when it is ours: it names this device, was
+    /// issued by the host that sent it, and verifies against that host's pinned signing key.
+    /// Anything else is dropped.
+    private func deliverReceivedGrant(
+        _ grant: GuestGrant?, from deviceID: String, signingKey: Data?
+    ) async {
+        guard let grant, let handler = receivedGrantHandler,
+              grant.deviceID == config.deviceID, grant.grantedBy == deviceID,
+              let signingKey, grant.verify(signingPublicKey: signingKey)
+        else { return }
+        await handler(grant, deviceID)
+    }
+
     /// Route runner-pool credentials shared by peer Macs into the app's merge path
     /// (HYDRANGEA_RUNNER item 4).
     public func setRunnerPoolCredentialHandler(
@@ -825,16 +877,27 @@ public actor PeerClient {
     public func pushRoster(_ push: MeshRosterPush) async {
         for (deviceID, client) in liveClients
         where peerCapabilities[deviceID]?.canSyncRoster == true {
-            await client.send(.meshRoster(push))
+            await client.send(.meshRoster(await roster(push, for: deviceID)))
         }
     }
 
     /// This Mac's current group view (live members + tombstones) built from the shared store, for
-    /// gossiping to a peer on connect.
-    private func localMeshRoster() async -> MeshRosterPush {
-        MeshRosterPush(
-            members: await store.all().map(MeshMember.init(pinned:)),
-            tombstones: await store.tombstones())
+    /// gossiping to `deviceID` on connect, filtered for that peer.
+    private func localMeshRoster(for deviceID: String) async -> MeshRosterPush {
+        await roster(
+            MeshRosterPush(
+                members: await store.all().map(MeshMember.init(pinned:)),
+                tombstones: await store.tombstones()),
+            for: deviceID)
+    }
+
+    /// `push` as peer `deviceID` may receive it (tenancy plan §3.5, rules 4 and 7): keyed on its
+    /// pin and the `canHoldGuests` bit its welcome advertised. Unchanged when the push holds no
+    /// guest and the peer is not one.
+    private func roster(_ push: MeshRosterPush, for deviceID: String) async -> MeshRosterPush {
+        MeshRosterFilter.outbound(
+            push, to: deviceID, recipient: await store.device(deviceID),
+            recipientHoldsGuests: peerCapabilities[deviceID]?.canHoldGuests == true)
     }
 
     /// This Mac's own dialable addresses — sent in every hello, and pushed to connected peers
@@ -1691,8 +1754,16 @@ public actor PeerClient {
     /// Pair this Mac to a sibling by its pasted `nucleic://pair?d=…` code (the same payload
     /// the QR encodes). Dials the code's hints, runs the XXpsk0 handshake, waits for the
     /// accepting Mac's user to confirm, pins the peer, and starts managing the connection.
+    ///
+    /// `requestedGrants` rides the pairing `Hello` for a device pairing as a guest (tenancy plan
+    /// §4); nil sends no key. With `requireGuestHolder`, a host whose `Welcome` lacks
+    /// `canHoldGuests` is refused with `PeerPairError.hostCannotHoldGuests` before anything is
+    /// stored here.
     @discardableResult
-    public func pair(with pastedCode: String) async throws -> PeerPresence {
+    public func pair(
+        with pastedCode: String, requestedGrants: [DeviceGrant]? = nil,
+        requireGuestHolder: Bool = false
+    ) async throws -> PeerPresence {
         let trimmed = pastedCode.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let payload = try? PairingPayload(qrString: trimmed) else {
             throw PeerPairError.invalidCode
@@ -1735,7 +1806,9 @@ public actor PeerClient {
                 group.addTask {
                     try await self.pairAcrossCandidates(
                         payload: payload, endpoints: endpoints,
-                        temporaryClient: temporaryClient)
+                        temporaryClient: temporaryClient,
+                        requestedGrants: requestedGrants,
+                        requireGuestHolder: requireGuestHolder)
                 }
                 group.addTask {
                     try await Task.sleep(for: ceremonyTimeout)
@@ -1756,7 +1829,9 @@ public actor PeerClient {
     private func pairAcrossCandidates(
         payload: PairingPayload,
         endpoints: [PeerEndpoint],
-        temporaryClient: PeerPairingClientBox
+        temporaryClient: PeerPairingClientBox,
+        requestedGrants: [DeviceGrant]? = nil,
+        requireGuestHolder: Bool = false
     ) async throws -> PeerPresence {
         // Only an authenticated host decline or a channel mismatch is ceremony-terminal.
         // Connect failures, bare closes, authentication failures, and an authenticated busy
@@ -1793,7 +1868,8 @@ public actor PeerClient {
                     clientCaps: config.clientCaps(
                         hydrangeaStorage: await storageAdvertisement()),
                     addresses: localAddresses,
-                    protocolVersion: attemptVersion)
+                    protocolVersion: attemptVersion,
+                    requestedGrants: requestedGrants)
                 temporaryClient.install(client)
                 if Task.isCancelled {
                     await client.disconnect()
@@ -1815,8 +1891,18 @@ public actor PeerClient {
                     try Task.checkCancellation()
                     switch event {
                     case .ready(let welcome):
+                        // A guest pairing must not land on a host that would hold it as a
+                        // member: refuse before `pin` stores anything (tenancy plan §3.5.7).
+                        if requireGuestHolder, !welcome.capabilities.canHoldGuests {
+                            await client.disconnect()
+                            throw PeerPairError.hostCannotHoldGuests
+                        }
                         let record = try await pin(
                             welcome: welcome, client: client, payload: payload)
+                        // The host held us as a guest: keep the grant so we know our rights.
+                        await deliverReceivedGrant(
+                            welcome.grant, from: record.deviceID,
+                            signingKey: record.signingPublicKey)
                         // Once `pin` returns persistence won the cancellation race. Finish the
                         // old generation's pairing wholly, then let its owner drain us before
                         // opening another store actor over the same durable path.
@@ -2183,6 +2269,7 @@ public actor PeerClient {
                 $0.connected = false
                 $0.transport = nil
                 $0.dialFailure = failure
+                $0.sessionListReceived = false
                 if !holding {
                     $0.sessions = []
                     $0.dashboard = nil
@@ -2226,6 +2313,7 @@ public actor PeerClient {
                         guard !$0.connected else { return }
                         $0.sessions = []
                         $0.dashboard = nil
+                        $0.sessionListReceived = false
                     }
                     heldSince = nil
                     await redialBackoff(deviceID, delay - remaining, epoch: seenResetEpoch)
@@ -2323,6 +2411,11 @@ public actor PeerClient {
                 peerCapabilities[deviceID] = welcome.capabilities
                 peerWireDialects[deviceID] = HydrangeaWireDialect(
                     protocolVersion: welcome.protocolVersion)
+                // A host that holds this device as a guest restates its grant on every welcome,
+                // so a newer revision issued while we were away arrives here.
+                await deliverReceivedGrant(
+                    welcome.grant, from: deviceID,
+                    signingKey: await store.device(deviceID)?.signingPublicKey)
                 if welcome.capabilities.canFollowLanes {
                     await client.setLaneFrameSink { [weak self, weak client] frame in
                         guard let client else { return }
@@ -2332,6 +2425,7 @@ public actor PeerClient {
                 setPresence(deviceID) {
                     $0.label = welcome.host.hostName
                     $0.connected = true
+                    $0.sessionListReceived = false
                     $0.transport = transport
                     $0.grantedScope = welcome.grantedScope
                     $0.appFacets = welcome.host.appFacets
@@ -2383,7 +2477,7 @@ public actor PeerClient {
                 // Mesh "join": push our roster so the peer (and, transitively, everyone) learns the
                 // members we know. The peer merges it and pushes its own back (handled below).
                 if welcome.capabilities.canSyncRoster {
-                    await client.send(.meshRoster(await localMeshRoster()))
+                    await client.send(.meshRoster(await localMeshRoster(for: deviceID)))
                 }
                 // Mesh session sync: pull the peer's session list + dashboard. Their `.sessionUpdated`
                 // / `.dashboard` broadcasts then keep both live (the host fans them out to every
@@ -2554,8 +2648,11 @@ public actor PeerClient {
                 // single merge path, which pins new mac members, applies revocations, reconciles
                 // (so we start dialing newcomers), and re-gossips onward.
                 var relayRevocationCandidates: [String] = []
+                // A guest's tombstones are ignored by the merge (roster rule 1), so they must not
+                // drive relay revocations either.
+                let senderIsGuest = await store.device(deviceID)?.isGuest ?? false
                 for tombstone in push.tombstones
-                    where tombstone.deviceID != config.deviceID
+                    where tombstone.deviceID != config.deviceID && !senderIsGuest
                 {
                     if let live = await store.device(tombstone.deviceID),
                        live.pairedAt > tombstone.revokedAt { continue }
@@ -2568,7 +2665,10 @@ public actor PeerClient {
                     await config.revokeRelayMembership?(revokedDeviceID)
                 }
             case .sessionList(let list):
-                setPresence(deviceID) { $0.sessions = list }
+                setPresence(deviceID) {
+                    $0.sessions = list
+                    $0.sessionListReceived = true
+                }
             case .sessionUpdated(let summary):
                 setPresence(deviceID) { p in
                     if let i = p.sessions.firstIndex(where: { $0.sessionID == summary.sessionID }) {
@@ -2789,7 +2889,9 @@ public actor PeerClient {
             negotiatedWireDialect: welcome.protocolVersion,
             channel: welcome.channel,
             hydrangeaStorage: welcome.capabilities.hydrangeaStorage,
-            observedAt: now)
+            observedAt: now,
+            // Live, not sticky: `MeshRosterMerge` reads it as the sender's bit (rule 7).
+            lastAdvertisedCanHoldGuests: welcome.capabilities.canHoldGuests)
     }
 
     private func recordStorageObservation(

@@ -12,6 +12,44 @@ public enum MacPairingApprovalOutcome: Sendable, Equatable {
     case busy
 }
 
+/// A first pairing that needs the accepting user's decision (tenancy plan §4): a device whose
+/// kind can own sessions, or a `headless` device. Built by `ConnectionHandler` from the
+/// authenticated handshake and the pairing `Hello`.
+public struct InboundPairingAsk: Sendable, Equatable {
+    public let deviceID: String
+    public let label: String
+    /// The Noise static key the handshake just authenticated.
+    public let staticPublicKey: Data
+    /// The kind the device declares: a claim, shown as one, never a right.
+    public let kind: PeerKind
+    /// The rights the device asked for (`Hello.requestedGrants`); empty when it asked for none.
+    public let requestedGrants: [DeviceGrant]
+
+    public init(
+        deviceID: String, label: String, staticPublicKey: Data, kind: PeerKind,
+        requestedGrants: [DeviceGrant] = []
+    ) {
+        self.deviceID = deviceID
+        self.label = label
+        self.staticPublicKey = staticPublicKey
+        self.kind = kind
+        self.requestedGrants = requestedGrants
+    }
+}
+
+/// The accepting side's answer to an `InboundPairingAsk`.
+public enum InboundPairingDecision: Sendable, Equatable {
+    /// Pin the device as one of the owner's own, exactly as a confirmed Mac is pinned today.
+    case member
+    /// Pin the device as a guest holding this grant, which the accepting device signed. The
+    /// grant must name the asking device; it is returned in `Welcome.grant`.
+    case guest(GuestGrant)
+    /// The user declined.
+    case declined
+    /// Another pairing decision is still open.
+    case busy
+}
+
 public struct SyncAppMessage: Sendable, Equatable {
     public let namespace: String
     public let body: JSONValue
@@ -267,6 +305,12 @@ public protocol SyncHostBridge: Sendable {
         label: String,
         staticPublicKey: Data
     ) async -> MacPairingApprovalOutcome
+
+    /// Decide a first pairing that needs the accepting user (tenancy plan §4): a session-owning
+    /// kind or a `headless` device. The default maps `approveMacPairing` to `.member`,
+    /// `.declined` or `.busy`, so a bridge that predates guests never issues one; a bridge that
+    /// can sign grants overrides it to offer member or guest.
+    func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision
 
     /// The mesh peer table or presence just changed (a device paired, connected, disconnected,
     /// or refreshed its addresses). A hook for the host app to refresh its published peer
@@ -626,6 +670,15 @@ extension SyncHostBridge {
         label: String,
         staticPublicKey: Data
     ) async -> MacPairingApprovalOutcome { .approved }
+    public func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision {
+        switch await approveMacPairing(
+            deviceID: ask.deviceID, label: ask.label, staticPublicKey: ask.staticPublicKey)
+        {
+        case .approved: return .member
+        case .declined: return .declined
+        case .busy: return .busy
+        }
+    }
     public func meshPeersChanged() async {}
     public func meshRoster() async -> MeshRosterPush { MeshRosterPush() }
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {}

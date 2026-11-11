@@ -145,6 +145,11 @@ struct HydrangeaNodeLanesEnvironment: Sendable {
     /// then: at launch the owner is already sending every cold lane's first reset on the same
     /// connection. Tests that pace one-shots pin it.
     var launchWindowQuiet: @Sendable () -> Bool = { HydrangeaActiveTasks.shared.isLaunchWindowQuiet }
+    /// Canary 1041, owner side: whether this process's standby election has run for a session
+    /// (named a standby, or found none qualified). False holds a `.standby` attach naming nobody
+    /// for `HydrangeaNodeLanes.standbyAttachStartupHold` instead of refusing it. The default,
+    /// true, never holds one, as before.
+    var standbyElectionRan: @Sendable (SessionID) -> Bool = { _ in true }
 }
 
 /// A session lane this host turned into the session's worktree (B5 §3.6), waiting for the
@@ -572,6 +577,7 @@ actor HydrangeaNodeLanes {
 
     init(environment: HydrangeaNodeLanesEnvironment) {
         self.environment = environment
+        serviceStartedAt = environment.clock.now()
         leaseParked = HydrangeaLeaseParkedEdits(
             root: environment.root.appendingPathComponent("lease-parked", isDirectory: true))
     }
@@ -609,6 +615,11 @@ actor HydrangeaNodeLanes {
         tapTask = nil
         environment.transcriptTap?.setWatched([])
         environment.transcriptTap?.finish()
+        // Canary 1041: held standby attaches go unanswered; their followers re-attach.
+        deferredAttaches.removeAll()
+        // Canary 1041: the open reset windows are logged, and the lines land before stop returns.
+        flushOpenResetSummaries()
+        await laneLogTail?.value
         for (_, stream) in served {
             stream.watch?.cancel()
             stream.flush?.cancel()
@@ -640,6 +651,7 @@ actor HydrangeaNodeLanes {
     func tick() async {
         installedGeneration = await environment.installFrameHandler(installedGeneration)
         await resolveSource()
+        await retryDeferredStandbyAttaches()
         await serveTick()
         await followTick()
         await reportLeaseProgress()
@@ -660,7 +672,50 @@ actor HydrangeaNodeLanes {
     private enum Resolution {
         case refused(LaneEndReason)
         case serve(path: String, ownerGeneration: UInt64?, key: HydrangeaLaneKey)
+        /// Canary 1041: a standby attach while this process names nobody yet (see
+        /// `standbyAttachStartupHold`); answered when a standby is named or the hold runs out.
+        case deferred
     }
+
+    /// Canary 1041: how long after this service started a `.standby` attach for a session that
+    /// names no standby at all (no "Standby Mac", and the election has not run for it,
+    /// `standbyElectionRan`) is held unanswered rather than refused `notDesignated`. A relaunched owner's first elections name nobody until the
+    /// peers' presence cards arrive (octopus named atlas 24 s after its mesh started, and its
+    /// early refusals cost two lanes their standby for 14 minutes). Two passes of the 2 s
+    /// election past that, with margin; well inside the election's own 120 s coverage grace.
+    static let standbyAttachStartupHold: TimeInterval = 60
+    /// When this service was made: the start of `standbyAttachStartupHold`.
+    private var serviceStartedAt: Date?
+
+    /// Canary 1041: standby attaches held by `standbyAttachStartupHold`, by lane and peer, each
+    /// re-resolved every tick (`retryDeferredStandbyAttaches`). A newer attach or a stop from the
+    /// same peer replaces it.
+    private struct DeferredAttach {
+        var request: LaneFollowRequest
+        var peer: SyncLanePeer
+        var sink: @Sendable (LaneFrame) async -> Bool
+    }
+    private var deferredAttaches: [OutboxKey: DeferredAttach] = [:]
+
+    /// Canary 1041: re-serves every held standby attach; each is answered once a standby is named
+    /// (served if it is the peer, refused `notDesignated` if another) or the hold has run out
+    /// (refused as before), and held again otherwise.
+    private func retryDeferredStandbyAttaches() async {
+        guard !deferredAttaches.isEmpty else { return }
+        let held = deferredAttaches
+        deferredAttaches.removeAll()
+        // A peer whose connection dropped abandoned its attach: nothing of it stays queued.
+        let connected = await environment.connectedPeerIDs()
+        for key in held.keys.sorted(by: { ($0.peer, Self.describe($0.subject)) < ($1.peer, Self.describe($1.subject)) }) {
+            // A newer attach or a stop from the peer arrived while this pass awaited.
+            guard deferredAttaches[key] == nil, let attach = held[key], connected.contains(key.peer)
+            else { continue }
+            await serve(attach.request, from: attach.peer, sink: attach.sink)
+        }
+    }
+
+    /// Canary 1041: the standby attaches held for the start-up hold now. Read by tests.
+    var deferredStandbyAttachCount: Int { deferredAttaches.count }
 
     /// B9 W0: why each owned session was last found not served, so each reason logs once and
     /// again only when it changes. The host's reason (`noteSessionNotServed`) owns the slot; a
@@ -690,6 +745,8 @@ actor HydrangeaNodeLanes {
     ) async {
         guard !peer.isRelay, !stopped else { return }
         let subject = request.subject
+        // Canary 1041: this attach or stop supersedes one held for the start-up hold.
+        deferredAttaches[OutboxKey(subject: subject, peer: peer.deviceID)] = nil
         if request.stop {
             if served[subject]?.publisher.followers[peer.deviceID] != nil {
                 noteServedEnd(subject, peer: peer.deviceID, cause: "stop-by-follower")
@@ -715,6 +772,16 @@ actor HydrangeaNodeLanes {
                 subject, peer: peer.deviceID, cause: "refused:\(reason.rawValue):\(request.role.effective.rawValue)",
                 refused: true)
             _ = await sink(LaneFrame(subject: subject, epoch: 0, frameSeq: 0, end: LaneEnd(reason: reason)))
+            return
+        case .deferred:
+            let key = OutboxKey(subject: subject, peer: peer.deviceID)
+            if allowLaneLog("defer|\(Self.describe(subject))|\(peer.deviceID)", now: environment.clock.now()) {
+                logLaneLine(
+                    "lanes: \(Self.describe(subject)) attach from \(Self.peerLabel(peer.deviceID)) "
+                        + "role=standby held: no standby named yet, answered once one is or "
+                        + "\(Int(Self.standbyAttachStartupHold)) s after start")
+            }
+            deferredAttaches[key] = DeferredAttach(request: request, peer: peer, sink: sink)
             return
         case .serve(let resolvedPath, let generation, let resolvedKey):
             path = resolvedPath
@@ -881,6 +948,15 @@ actor HydrangeaNodeLanes {
                     designated = named
                 } else {
                     designated = await environment.standbyDeviceID()
+                }
+                // Canary 1041: nobody named yet, so soon after start that the election has not
+                // had the peers' cards to name one: held, not refused (`standbyAttachStartupHold`).
+                // Named, it is answered as before, a peer the election did not name refused.
+                if designated == nil, !environment.standbyElectionRan(sessionID),
+                    let started = serviceStartedAt,
+                    environment.clock.now().timeIntervalSince(started) < Self.standbyAttachStartupHold
+                {
+                    return .deferred
                 }
                 authorized = designated == peer.deviceID
             } else if role == .lease {
@@ -1904,7 +1980,7 @@ actor HydrangeaNodeLanes {
         for (subject, stream) in served {
             guard let due = dueAt(stream), now >= due else { continue }
             let scope = takePending(subject)
-            served[subject]?.flush = Task<Void, Never> { [weak self] in
+            served[subject]?.flush = Task<Void, Never>(priority: .utility) { [weak self] in
                 await self?.capture(subject, scope: scope)
             }
         }
@@ -2446,9 +2522,23 @@ actor HydrangeaNodeLanes {
         var seeded = 0
         var refs = 0
         var refBytes = 0
+        /// Canary 1041: the bytes of the chunks acks named missing and the lane sent again, every
+        /// one, not only those the per-lane line had room to log.
+        var missingBytes = 0
     }
 
     private var resetSummaries: [String: ResetSummary] = [:]
+
+    /// Canary 1041: logs every open summary window now, so a burst just before the lanes stop
+    /// (a quit, a node stop) is still summarised (a 19 MB burst was not).
+    private func flushOpenResetSummaries() {
+        let now = environment.clock.now()
+        for peer in resetSummaries.keys.sorted() {
+            guard let summary = resetSummaries[peer] else { continue }
+            emitResetSummary(peer: peer, summary, now: now)
+        }
+        resetSummaries.removeAll()
+    }
 
     /// Applies `change` to `peer`'s summary of the window open at `now`, logging and starting
     /// over a window that has elapsed.
@@ -2538,7 +2628,8 @@ actor HydrangeaNodeLanes {
         logLaneLine(
             "lanes: resets for \(Self.peerLabel(peer)) in \(seconds)s: resets=\(summary.resets) "
                 + "lanes=\(summary.lanes.count) bytes=\(summary.bytes) \(reasons) " + seeding
-                + "deferred=\(summary.deferred) promoted=\(summary.promoted)")
+                + "deferred=\(summary.deferred) promoted=\(summary.promoted) "
+                + "missingBytes=\(summary.missingBytes)")
     }
 
     /// Ends summary windows that elapsed, and forgets limiter entries older than they need be.
@@ -2556,8 +2647,10 @@ actor HydrangeaNodeLanes {
     /// An ack named chunks missing: one line per lane and peer per `resetLogInterval`.
     private func logMissingChunks(_ subject: LaneSubject, peer: String, ids: [String]) {
         let now = environment.clock.now()
-        guard allowLaneLog("missing|\(Self.describe(subject))|\(peer)", now: now) else { return }
+        // Canary 1041: every missing-chunk send counts in the peer's window, logged or not.
         let bytes = served[subject]?.publisher.missingChunkBytes(ids) ?? 0
+        updateResetSummary(peer, now: now) { $0.missingBytes += bytes }
+        guard allowLaneLog("missing|\(Self.describe(subject))|\(peer)", now: now) else { return }
         logLaneLine(
             "lanes: \(Self.describe(subject)) for \(Self.peerLabel(peer)) "
                 + "missing chunks=\(ids.count) bytes=\(bytes)")
@@ -3028,6 +3121,9 @@ actor HydrangeaNodeLanes {
         }
         var counters = servedEnds[key] ?? LaneEndCounters()
         counters.lastAttach = outcome
+        // Canary 1041: an end or refusal before this attach is no longer the lane's latest
+        // event; `end=` reads `none` until the next one (the counts keep the history).
+        counters.lastEnd = nil
         servedEnds[key] = counters
         let now = environment.clock.now()
         guard allowLaneLog("attach|\(Self.describe(subject))|\(peer)|\(outcome)", now: now) else { return }
@@ -3526,6 +3622,12 @@ actor HydrangeaNodeLanes {
     private func followTick() async {
         let now = environment.clock.now()
         let desired = await desiredFollows()
+        // Canary 1041: every candidate of one owner gone in a single pass is held for a retry.
+        noteVanishedStandbyOwners(now: now)
+        // Canary 1041: since when each peer has been connected, for `noteLaneRefused`.
+        let up = await environment.connectedPeerIDs()
+        ownerConnectedSince = ownerConnectedSince.filter { up.contains($0.key) }
+        for peer in up where ownerConnectedSince[peer] == nil { ownerConnectedSince[peer] = now }
         // One lane per worktree: a lane whose session shares another member's lane now moves to
         // that member, tree and cursor and all; the lanes an earlier run kept for such sessions go.
         let (moving, moveTargets) = await rekeySharedLanes(desired)
@@ -3572,6 +3674,9 @@ actor HydrangeaNodeLanes {
             guard wanted?.owner != follow.owner
                 || wanted?.ownerGeneration != follow.ownerGeneration || demoted || switching
             else { continue }
+            // Canary 1041: its owner's candidates all vanished in one pass (an unreceived session
+            // list read as empty): neither stopped, discarded nor set down while the hold lasts.
+            if wanted == nil, heldForVanishedOwner(follow) { continue }
             if follow.promoted {
                 // Adopted and activated here: the lane is the session's worktree now.
                 if case .session(let id) = subject, let promoted = promotedSession(onLane: id) {
@@ -3826,6 +3931,70 @@ actor HydrangeaNodeLanes {
     /// Canary 1037: the standbys held unwanted for their complete replica (`keepsUnwantedMidReset`
     /// with `complete`), so the hold's stop line reads `(kept N s)`.
     private var unwantedCompleteHeld: Set<LaneSubject> = []
+
+    /// Canary 1041: since when each peer has been connected, as the follow passes saw it; a peer
+    /// not seen connected yet counts as just connected.
+    private var ownerConnectedSince: [String: Date] = [:]
+
+    /// Canary 1041: each owner the ledger offered sessions of on the last follow pass, by session.
+    private var standbyOwnersLastPass: [SessionID: String] = [:]
+    /// Canary 1041: owners all of whose standby candidates vanished in one pass while this host
+    /// held cursor-bearing standby lanes of theirs, since when, and the sessions they had offered.
+    private var vanishedStandbyOwners: [String: (since: Date, sessions: Set<SessionID>)] = [:]
+
+    /// Canary 1041: a freshly connected owner's unreceived (empty) session list wiped the ledger,
+    /// and the next pass stopped and discarded all seven standby lanes, cursors and all, so every
+    /// one re-attached at `reset:first-attach`. When every candidate of one owner disappears in a
+    /// single pass and this host holds cursor-bearing standby lanes for it, those lanes, and the
+    /// set-down staged and retained earlier lanes of the sessions it offered, are kept for one
+    /// `endedRetry` interval: logged once, `lanes: holding <n> standby lane(s) of <owner>: all
+    /// candidates vanished in one pass`, and re-evaluated each pass. Candidates back end the hold
+    /// at once; still gone past it, the lanes go as before (the unwanted hold's first guard fails,
+    /// the session being out of the ledger). One session leaving while others of its owner stay
+    /// never starts it, nor does an owner with fewer than two offered sessions or fewer than two
+    /// cursor-bearing standby lanes here (see the guard below).
+    ///
+    /// Checked before `keepsUnwantedMidReset`, so a lane under this hold starts no unwanted-hold
+    /// clock and logs no `keep` line; one already on that clock keeps it. `collectSetDownStaged`
+    /// and `resolveRetainedEarlierLanes` skip the held owner's earlier sessions meanwhile.
+    private func noteVanishedStandbyOwners(now: Date) {
+        guard let offered = standbyCandidateSessions else { return }
+        let owners = Set(standbyCandidateOwners.values)
+        vanishedStandbyOwners = vanishedStandbyOwners.filter {
+            !owners.contains($0.key) && now.timeIntervalSince($0.value.since) < Self.endedRetry
+        }
+        let earlier = standbyOwnersLastPass
+        standbyOwnersLastPass = standbyCandidateOwners.filter { offered.contains($0.key) }
+        for owner in Set(earlier.values).subtracting(owners).sorted()
+        where vanishedStandbyOwners[owner] == nil {
+            // Only a wipe of several: the owner offered at least two sessions on the last pass and
+            // this host holds at least two cursor-bearing standby lanes of its. An owner with a
+            // single followed lane has no backstop (its one session leaving reads like an
+            // archive); the cause, an unreceived list read as empty, is removed by the ledger's
+            // received-list check (`HydrangeaResuscitationPeerView.listed`).
+            guard earlier.values.filter({ $0 == owner }).count >= 2 else { continue }
+            let lanes = followed.values.filter {
+                $0.role == .standby && $0.owner == owner && !$0.promoted && $0.replica.cursor != nil
+            }
+            guard lanes.count >= 2 else { continue }
+            vanishedStandbyOwners[owner] = (
+                now, Set(earlier.filter { $0.value == owner }.keys))
+            logLaneLine(
+                "lanes: holding \(lanes.count) standby lane(s) of \(owner.prefix(8)): all "
+                    + "candidates vanished in one pass")
+        }
+    }
+
+    /// Canary 1041: whether `follow` is kept this pass by its owner's vanish hold.
+    private func heldForVanishedOwner(_ follow: Followed) -> Bool {
+        follow.role == .standby && !follow.promoted && follow.replica.cursor != nil
+            && vanishedStandbyOwners[follow.owner] != nil
+    }
+
+    /// Canary 1041: whether `session` was offered by an owner under a vanish hold.
+    private func heldForVanishedOwner(_ session: SessionID) -> Bool {
+        vanishedStandbyOwners.values.contains { $0.sessions.contains(session) }
+    }
 
     /// Why a followed lane is no longer wanted here, as far as this host can tell.
     private func unwantedReason(_ subject: LaneSubject, _ follow: Followed) -> String {
@@ -5354,8 +5523,14 @@ actor HydrangeaNodeLanes {
         _ candidates: [HydrangeaStandbyCandidate], local: String?, pin: String?
     ) async -> [(candidate: HydrangeaStandbyCandidate, group: SessionLaneGroup?)] {
         let now = environment.clock.now()
+        // Canary 1041: a `notDesignated` refusal also ends once the owner's summary names this
+        // host the member's standby (its election has run since): the owner's word wins.
+        let namedHere = Set(candidates.filter { local != nil && $0.standbyDeviceID == local }.map(\.sessionID))
         laneRefusals = laneRefusals.compactMapValues { refused in
-            let holding = refused.filter { now.timeIntervalSince($0.value.at) < Self.laneRefusalHold }
+            let holding = refused.filter {
+                now.timeIntervalSince($0.value.at) < Self.laneRefusalHold
+                    && !($0.value.reason == .notDesignated && namedHere.contains($0.key))
+            }
             return holding.isEmpty ? nil : holding
         }
         lanelessGroups = lanelessGroups.filter { now < $0.value.until }
@@ -5407,6 +5582,16 @@ actor HydrangeaNodeLanes {
             }
             let refused = laneRefusals[group] ?? [:]
             var owner = ordered.first { refused[$0.sessionID] == nil } ?? ordered[0]
+            // Canary 1041: never under a member the owner does not name here merely because the
+            // one it names was turned away `notDesignated`: the group waits on the named one (its
+            // lane asks again at the `endedRetry` pace) rather than following a sharer.
+            if owner.standbyDeviceID != local,
+                let named = ordered.first(where: {
+                    namedHere.contains($0.sessionID) && refused[$0.sessionID]?.reason == .notDesignated
+                })
+            {
+                owner = named
+            }
             // A lane moved because the owner turned it away moves again only after `endedRetry`:
             // the two views of a worktree may take that long to agree, and each move is a round
             // trip. Until then it stays with the member it follows now.
@@ -5553,6 +5738,22 @@ actor HydrangeaNodeLanes {
             let members = laneGroupMembers[group]
         else { return }
         let now = environment.clock.now()
+        // Canary 1041: a relaunched owner refuses `notDesignated` until its first election has
+        // the peers' cards; such a refusal right after its connection came up says nothing about
+        // the group. Not held: the lane asks again at the `endedRetry` pace (its `endedAt`). Only
+        // for a lane the owner's summary names this host for (`elected`): one followed for this
+        // host's own "Standby Mac" walks its group as before.
+        if reason == .notDesignated, follow.elected,
+            now.timeIntervalSince(ownerConnectedSince[peer] ?? now) < Self.endedRetry
+        {
+            if allowLaneLog("early-refusal|\(id.rawValue)|\(peer)", now: now) {
+                logLaneLine(
+                    "lanes: session \(id.rawValue) refused notDesignated by \(Self.peerLabel(peer)) "
+                        + "\(Int(now.timeIntervalSince(ownerConnectedSince[peer] ?? now))) s after it "
+                        + "connected: not held, asked again in \(Int(Self.endedRetry)) s")
+            }
+            return
+        }
         var refused = laneRefusals[group] ?? [:]
         if reason == .notDesignated, let index = members.firstIndex(of: id) {
             for earlier in members[..<index] where refused[earlier]?.reason == .sessionGone {
@@ -5869,6 +6070,8 @@ actor HydrangeaNodeLanes {
                 lane.ownerSeenAt = now
                 retainedEarlierLanes[id] = lane
             }
+            // Canary 1041: its owner's candidates all vanished at once: kept through the hold.
+            if heldForVanishedOwner(id) { continue }
             guard let reason = retainedEarlierLaneEnd(id, lane, desired, now: now) else { continue }
             retainedEarlierLanes[id] = nil
             let project = lane.project
@@ -8925,6 +9128,8 @@ actor HydrangeaNodeLanes {
     private func collectSetDownStaged() async {
         guard let offered = standbyCandidateSessions else { return }
         for (session, lane) in setDownStaged where followed[.session(sessionID: session)] == nil {
+            // Canary 1041: its owner's candidates all vanished at once: kept through the hold.
+            if heldForVanishedOwner(session) { continue }
             let laneless = sharedLanes[session] != nil || lanelessSessions[session] != nil
             guard !offered.contains(session) || laneless else { continue }
             setDownStaged[session] = nil

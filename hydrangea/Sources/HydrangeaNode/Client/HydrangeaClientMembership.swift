@@ -3,7 +3,14 @@ import HydrangeaProtocol
 import HydrangeaMesh
 
 extension HydrangeaNode {
-    func joinNodeMesh(with code: String) async throws -> MeshPeer {
+    /// `requestedGrants` asks the accepting Mac for guest rights (tenancy plan §4); with
+    /// `requireGuestHolder` a host whose `Welcome` lacks `canHoldGuests` is refused with
+    /// `PeerPairError.hostCannotHoldGuests` before this node stores anything.
+    func joinNodeMesh(
+        with code: String,
+        requestedGrants: [DeviceGrant]? = nil,
+        requireGuestHolder: Bool = false
+    ) async throws -> MeshPeer {
         guard let committed = currentCommittedClient() else {
             throw HydrangeaRemoteRequestError.meshOffline
         }
@@ -14,7 +21,15 @@ extension HydrangeaNode {
 
         let operationID = UUID()
         let pairingTask = Task<MeshPeer, Error> {
-            let presence = try await committed.runtime.pair(with: code)
+            let presence: PeerClient.PeerPresence
+            if requestedGrants == nil, !requireGuestHolder {
+                presence = try await committed.runtime.pair(with: code)
+            } else {
+                presence = try await committed.runtime.pair(
+                    with: code,
+                    requestedGrants: requestedGrants,
+                    requireGuestHolder: requireGuestHolder)
+            }
             return MeshPeer(presence)
         }
         outboundPairingTasks[operationID] = pairingTask
@@ -78,6 +93,97 @@ extension HydrangeaNode {
         return true
     }
 
+    /// Replaces a pinned guest's grant with `terms` at the next revision, signed by this node, and
+    /// gossips the roster (tenancy plan §4, item 4). Only a member Mac signs: the node refuses when
+    /// its own kind is not `mac`, and when the device is not a pinned guest. A grantless guest
+    /// (pinned awaiting confirmation) gets revision 1.
+    func updateNodeGuestGrant(
+        deviceID: String,
+        terms: GuestGrantTerms
+    ) async throws -> GuestGrant {
+        guard let server = currentCommittedServer() else {
+            throw HydrangeaGuestGrantError.serverUnavailable
+        }
+        guard server.configuration.selfKind == .mac else {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: grant edit for \(deviceID.prefix(8)) refused: "
+                    + "this node is not a member mac",
+                at: serverDependencies.clock.now())
+            throw HydrangeaGuestGrantError.notAMemberMac
+        }
+        guard let device = await server.store.device(deviceID), device.isGuest else {
+            throw HydrangeaGuestGrantError.notAPairedGuest
+        }
+        guard currentCommittedServer(expectedGenerationID: server.generationID) != nil else {
+            throw HydrangeaGuestGrantError.serverUnavailable
+        }
+        let revision = (device.grant?.revision ?? 0) &+ 1
+        let grant: GuestGrant
+        do {
+            grant = try GuestGrant.issue(
+                to: deviceID,
+                terms: terms,
+                revision: revision,
+                grantedAtMilliseconds: Self.milliseconds(serverDependencies.clock.now()),
+                by: server.identity)
+        } catch {
+            throw HydrangeaGuestGrantError.signingFailed(String(describing: error))
+        }
+        var updated = device
+        updated.trust = .guest
+        updated.grant = grant
+        // The floor follows the grant in both directions, so narrowing a grant narrows the pin.
+        updated.scope = grant.scopeFloor
+        await server.store.upsert(updated)
+        diagnosticsLog.append(
+            subsystem: .server,
+            message: "pairing: grant for \(deviceID.prefix(8)) revised to r\(revision) "
+                + "(\(grant.grants.map(\.rawValue).joined(separator: ",")))",
+            at: serverDependencies.clock.now())
+        await refreshPairedDevices(expectedGenerationID: server.generationID)
+        if let client = currentCommittedClient(expectedGenerationID: server.generationID) {
+            await client.runtime.reconcile()
+            if currentCommittedClient(expectedGenerationID: server.generationID) != nil {
+                await gossipRosterIfChanged(generationID: server.generationID)
+            }
+        }
+        return grant
+    }
+
+    static func milliseconds(_ date: Date) -> UInt64 {
+        let value = date.timeIntervalSince1970 * 1000
+        return value.isFinite && value > 0 ? UInt64(value) : 0
+    }
+
+    /// Routes a grant a host returned in `Welcome` (this node paired as a guest) to the local
+    /// store. `PeerClient` has already checked that it names this node, was issued by that host
+    /// and verifies against the host's pinned signing key; the same path serves a grant on a
+    /// reconnect Welcome, so a host's revised grant lands here too.
+    func installReceivedGrantHandler(
+        _ runtime: any HydrangeaPeerClientRuntime,
+        generationID: UInt64
+    ) async {
+        await runtime.setReceivedGrantHandler { [weak self] grant, hostID in
+            await self?.recordReceivedGrant(grant, from: hostID, generationID: generationID)
+        }
+    }
+
+    func recordReceivedGrant(
+        _ grant: GuestGrant,
+        from hostID: String,
+        generationID: UInt64
+    ) async {
+        guard currentCommittedClient(expectedGenerationID: generationID) != nil else { return }
+        if await receivedGrantStore.record(grant, from: hostID) {
+            diagnosticsLog.append(
+                subsystem: .client,
+                message: "pairing: received guest grant r\(grant.revision) from "
+                    + "\(hostID.prefix(8)) (\(grant.grants.map(\.rawValue).joined(separator: ",")))",
+                at: serverDependencies.clock.now())
+        }
+    }
+
     func leaveNodeMesh() async -> [String] {
         guard let server = currentCommittedServer() else { return [] }
         let devices = await server.store.all()
@@ -127,14 +233,16 @@ extension HydrangeaNode {
         from deviceID: String,
         generationID: UInt64
     ) async {
-        _ = deviceID
         guard let client = currentCommittedClient(expectedGenerationID: generationID),
               let server = currentCommittedServer(expectedGenerationID: generationID)
         else { return }
+        // The sender is threaded through so a roster from a guest introduces nothing
+        // (tenancy plan §3.5, rule 1).
         let changed = await MeshRosterMerge.apply(
             push,
             into: server.store,
-            selfDeviceID: server.identity.hostID)
+            selfDeviceID: server.identity.hostID,
+            sender: deviceID)
         guard changed,
               currentCommittedClient(expectedGenerationID: generationID) != nil
         else { return }
@@ -198,7 +306,11 @@ private extension MeshRosterPush {
                             updatedAt: nil)
                     },
                     pairedAt: member.pairedAt,
-                    lastSeenAt: nil)
+                    lastSeenAt: nil,
+                    // A revised grant (higher revision, new signature) must count as a change or
+                    // it never re-gossips; trust likewise.
+                    trust: member.trust,
+                    grant: member.grant)
             },
             tombstones: tombstones)
     }

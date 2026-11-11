@@ -18,8 +18,8 @@ import Foundation
 /// one must keep passing `nil`. The Linux/file backend keys by account alone (as it always
 /// has); callers there guarantee account uniqueness by convention.
 ///
-/// Deliberately no `list` yet: no caller enumerates secrets today, and the Keychain backend
-/// would need a separate query shape for it — add it with its first consumer.
+/// Enumeration and presence live on ``EnumerableSecretStore``, not here: `SecretStore` stays the
+/// minimal get/set/remove seam, and a backend opts in to listing.
 public protocol SecretStore: Sendable {
     /// The stored value, or `nil` when absent (or unreadable without user interaction —
     /// no backend is ever allowed to raise authorization UI).
@@ -39,6 +39,8 @@ public enum SecretStoreOperation: String, Sendable, Equatable {
     case read
     case write
     case remove
+    /// An account listing. A presence failure uses `.read`.
+    case list
 }
 
 /// A backend failure that remains distinct from an absent secret. `code` is an `OSStatus` on
@@ -72,6 +74,28 @@ public protocol VerifiedSecretStore: SecretStore {
     func readSecret(service: String?, account: String) -> SecretStoreReadStatus
     func writeSecret(service: String?, account: String, data: Data) -> SecretStoreMutationStatus
     func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus
+}
+
+/// The outcome of a presence check that never reads the item's data.
+public enum SecretStorePresence: Sendable, Equatable {
+    case present
+    case absent
+    case failure(SecretStoreFailure)
+}
+
+/// A verified store that can list accounts and report presence without reading secret bytes.
+///
+/// The rule every implementation keeps: a failure is never reported as absent or as an empty
+/// list. A caller that sees `.absent` or `[]` may create an entry; reporting a locked or
+/// unreadable medium that way would let it overwrite an entry it merely could not see.
+/// `service: nil` means no service constraint, as for reads; file-backed stores ignore `service`.
+public protocol EnumerableSecretStore: VerifiedSecretStore {
+    /// Accounts under `service` starting with `accountPrefix`; never returns secret bytes.
+    /// Sorted and de-duplicated. An empty or missing medium is `.success([])`;
+    /// any I/O, lock or entitlement error is `.failure` and never `[]`.
+    func listAccounts(service: String?, accountPrefix: String) -> Result<[String], SecretStoreFailure>
+    /// Whether the item exists, without reading its data.
+    func secretPresence(service: String?, account: String) -> SecretStorePresence
 }
 
 /// A synchronous serving fence around a verified secret medium. Persistence import owns the
@@ -169,6 +193,40 @@ public final class StartupGatedVerifiedSecretStore: VerifiedSecretStore, @unchec
     }
 }
 
+/// List and presence behind the serving fence. The inner store is resolved at run time
+/// (`store as? any EnumerableSecretStore`), so `init(store:)` keeps taking any verified store.
+///
+/// Before serving is enabled both calls fail with the not-prepared failure (`.list` / `.read`).
+/// An inner store that cannot enumerate yields a failure ("backend does not enumerate"), never an
+/// empty list or `.absent`.
+///
+/// Unlike a read, write or removal failure, a list or presence failure does **not** close the
+/// serving fence (`failClosed`) and does not call the failure handler. That fence protects
+/// persistence import from acting on a medium it cannot trust; a listing is a query, and a
+/// locked Keychain during one must not shut off identity and relay serving. The caller sees the
+/// failure and decides.
+extension StartupGatedVerifiedSecretStore: EnumerableSecretStore {
+    public func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        guard isServingEnabled() else { return .failure(notPrepared(.list)) }
+        guard let enumerable = store as? any EnumerableSecretStore else {
+            return .failure(SecretStoreFailure(
+                operation: .list, message: "backend does not enumerate"))
+        }
+        return enumerable.listAccounts(service: service, accountPrefix: accountPrefix)
+    }
+
+    public func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        guard isServingEnabled() else { return .failure(notPrepared(.read)) }
+        guard let enumerable = store as? any EnumerableSecretStore else {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "backend does not enumerate"))
+        }
+        return enumerable.secretPresence(service: service, account: account)
+    }
+}
+
 /// Rollback-window secret mutations are legacy-first and acknowledged only after status-bearing
 /// read-back from both logical stores. The stores may alias the same Keychain item in production.
 public struct DualWriteVerifiedSecretStore: VerifiedSecretStore {
@@ -231,9 +289,32 @@ public struct DualWriteVerifiedSecretStore: VerifiedSecretStore {
     }
 }
 
+/// List and presence are answered from the `node` store (the medium readers use), resolved at
+/// run time. A `node` store that cannot enumerate yields a failure, never an empty list or
+/// `.absent`.
+extension DualWriteVerifiedSecretStore: EnumerableSecretStore {
+    public func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        guard let enumerable = node as? any EnumerableSecretStore else {
+            return .failure(SecretStoreFailure(
+                operation: .list, message: "backend does not enumerate"))
+        }
+        return enumerable.listAccounts(service: service, accountPrefix: accountPrefix)
+    }
+
+    public func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        guard let enumerable = node as? any EnumerableSecretStore else {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "backend does not enumerate"))
+        }
+        return enumerable.secretPresence(service: service, account: account)
+    }
+}
+
 /// The process-wide store for the current platform.
 public enum SecretStores {
-    public static let `default`: any VerifiedSecretStore = {
+    public static let `default`: any EnumerableSecretStore = {
         #if canImport(Security)
         return KeychainSecretStore()
         #else
@@ -299,6 +380,22 @@ struct KeychainSecretStore: VerifiedSecretStore {
         return .success
     }
 }
+
+extension KeychainSecretStore: EnumerableSecretStore {
+    /// Attributes only: no secret byte is read and no authorization UI can be raised. `service`
+    /// nil leaves the service out of the Keychain query (as `identity` does for reads); a prefix
+    /// with a `/` is not refused here, unlike the file stores, because a Keychain account may
+    /// contain one.
+    func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        KeychainOwnedAccess.listAccounts(service: service, prefix: accountPrefix)
+    }
+
+    func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        KeychainOwnedAccess.presence(identity(service, account))
+    }
+}
 #else
 /// Non-Darwin backend: the 0600-file `LinuxSecretStore`, keyed by account alone (`service` is
 /// ignored — the reverse-DNS account strings are unique by convention, and existing installs'
@@ -336,6 +433,19 @@ struct FileSecretStore: VerifiedSecretStore {
 
     func removeSecret(service: String?, account: String) -> SecretStoreMutationStatus {
         backend.removeStatus(account: account)
+    }
+}
+
+extension FileSecretStore: EnumerableSecretStore {
+    /// `service` is ignored, as for every other call on this store.
+    func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        backend.listAccounts(prefix: accountPrefix)
+    }
+
+    func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        backend.presence(account: account)
     }
 }
 #endif

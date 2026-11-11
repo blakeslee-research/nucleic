@@ -39,11 +39,11 @@ they ride on changes already being made (Track E).
 | Third-party headless agent products (owner, 2026-11-08) | A third-party headless agent product may hold all four rights as pairing-time grants: view sessions and data, dispatch work to Macs, act as a runner, and receive user credentials. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | — |
 | Credential vault and fill broker (owner, 2026-11-08) | Hydrangea owns the credential vault and the fill-broker contract, and no Nucleic install is required. Nucleic ships one executor (the VM guest accessibility agent) and the Mac UI; agent products ship their own executor and UI against the same contract. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | — |
 | Fill consent (owner, 2026-11-08) | Fill consent is a per-entry standing grant bound to a site or app, with an executor-verified secure field. Per-use approval remains a stricter per-entry option. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | — |
-| `hydrangead` default kind (owner, 2026-11-08) | `hydrangead`'s default `PeerKind` becomes `headless`. Existing runner boxes keep `cloud` only by setting `node.kind = cloud` explicitly, a one-line config change on each of the owner's runner boxes, which exact-`.cloud` project-key delivery depends on. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | `hydrangead`'s `cloud` default |
+| `hydrangead` default kind (owner, 2026-11-08) | `hydrangead`'s default `PeerKind` becomes `headless`. Existing runner boxes keep `cloud` only by setting `node.kind = cloud` explicitly, a one-line config change on each of the owner's runner boxes, which exact-`.cloud` project-key delivery depends on. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08). *Superseded 2026-11-10 by the second-round row 'Track T wave T2: sticky kind for existing `hydrangead` installs': an existing install keeps `cloud` without that config change.* | `hydrangead`'s `cloud` default |
 | No host keystrokes for secrets (owner, 2026-11-08) | Secrets are never typed through host-side synthetic keystrokes. A fill is set only through the guest accessibility agent after it attests the field, with the host blocking other input meanwhile; if an app exposes no accessible secure field, the fallback is operator handoff. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | "host keystrokes" in the vault plan's decision 1 |
 | Tier B base image (owner, 2026-11-08) | Tier B is a separate hardened macOS base image: a non-admin `agent` user and a lockdown profile (no exec tool for the session, DevTools and scripting disabled). Sessions that hold standing-grant fills boot from it; today's base is unchanged. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | — |
 | Track T SDK changes approved (owner, 2026-11-10) | The Track T wire and SDK changes are approved: items 1 to 10 and 12 of the design doc §6 (`PeerKind` `headless`; optional `trust` and `grant` on `PairedDevice` and roster entries; the signed `GuestGrant` record and `guest-grant/v1` corpus; `Hello.requestedGrants` and `Welcome.grant`; `canHoldGuests`; `WireSessionSummary.startedByDeviceID`; `RunnerPresence.isolation`; the dispatch delegate split; the new `hydrangead-control/v1` verbs, `hello.clientVersion`, `welcome.client` and error codes; the JSON-lines socket with its CDDL schema; the app UI item). Item 11, `hydrangead-control/v2` for Stage 2, is **not yet approved** and returns when Stage 2 is designed in detail; the `HydrangeaLockClient` seam waits with it. T1 starts in the next wave. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | — |
-| Track V SDK changes and companion item (owner, 2026-11-10) | All ten §8 SDK changes of the vault plan are approved. Items 7 (executor contract) and 9 (guest agent protocol versions) are built only after the V0 spike has measured the executor paths, and return to the owner if V0 changes their shape. Companion E1 to E4 (no plaintext credentials in the container): **GO** after V3, all four, E1 first, each riding with the related work the plan names. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The "recommended, pending owner" status of the companion item |
+| Track V SDK changes and companion item (owner, 2026-11-10) | All ten §8 SDK changes of the vault plan are approved. Items 7 (executor contract) and 9 (guest agent protocol versions) are built only after the V0 spike has measured the executor paths, and return to the owner if V0 changes their shape. Companion E1 to E4 (no plaintext credentials in the container): **GO** after V3, all four, E1 first, each riding with the related work the plan names. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08). *Superseded 2026-11-10 by the second-round row 'Vault SDK items 7 and 9 approved as revised, Q16 to Q25 decided, core 52 eng-days': items 7 and 9 no longer return to the owner.* | The "recommended, pending owner" status of the companion item |
 | In-guest typing allowed (owner, 2026-11-10) | Clarifies the "No host keystrokes for secrets" row: only host-side synthetic keystrokes are banned. When a field cannot be set through accessibility, the guest agent may type into the attested process with `CGEventPostToPid`, after focusing the field, under the workspace input lock, re-checking focus afterwards. See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | Nothing; a clarification of decision f |
 | V0 spike runs once from an Orchestra session (owner, 2026-11-10) | The owner lifted the no-VM rule one time: the supervisor runs the V0 measurement spike from the Orchestra session with the VM tools, accepting the crash risk, after the 1040 wave (once 1040 is deployed and its soak fixes are committed, so nothing is in flight) | The no-VM rule for Orchestra sessions, for this one run |
 | Refresh-token rotation (owner, 2026-11-10) | The owner's own member `hydrangead` hosts and runner boxes may take the refresh lease and send rotations back sealed, so unattended meshes keep working. Guests stay access-only, with the granting Mac re-sealing before expiry (Track T design §11 decision 4). Open question 8 | The "refreshing stays with the Mac" alternative, for member hosts |
@@ -56,6 +56,11 @@ they ride on changes already being made (Track E).
 | S3 gate restore (owner, 2026-11-10) | The S3 `canShareState` gate is restored in the wave after 1040 (marked due since 1034) | The "build after next" restore timing |
 | Licensing (owner, 2026-11-10) | Proprietary, closed-source. In the owner's words: "Only make available code that must be due to upstream license, logically break those out into separate codebases/repos so we do not expose proprietary code." An audit of upstream licence obligations across the app and the hydrangea packages, then the break-out of any such code into separate repositories, is planned as F6 (open question 4) | The open licensing question that gated child-repo visibility |
 | Atlas diagnostics sign in as `services` (owner, 2026-11-10) | Captures and hang-report pulls sign in to atlas as user `services`, because the app there runs as `services`, instead of `blakeslee` | Host-login captures, which could not read atlas's hang reports |
+| Track T wave T2: sticky kind for existing `hydrangead` installs (owner, 2026-11-10, second round) | An install that already has an identity and no `node.kind` in its config keeps `cloud` and logs a warning to set it explicitly; fresh installs default to `headless`. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | Relaxes the "`hydrangead` default kind" row above (2026-11-08): `cloud` no longer comes only from setting `node.kind` explicitly |
+| Track T wave T2: two SDK additions (owner, 2026-11-10, second round) | Both approved: (1) `canHoldGuests` also on the dialing side's `Hello` (`WireClientCapabilities.canHoldGuests`), because a host otherwise never learns that a peer which dialed it can hold guest entries; (2) additive, defaulted Swift API for pairing as a guest and editing grants: `joinMesh(with:requestedGrants:requireGuestHolder:)`, `updateGuestGrant(deviceID:terms:)`, `receivedGrants()`, extra pairing request and response fields, `SyncHostBridge.decideInboundPairing` with a default implementation. See [Track T](#track-t-node-tenancy-owner-decisions-2026-11-08) | Adds to the "Track T SDK changes approved" row above, whose text did not cover them |
+| Gap defaults accepted for T2 and V1 (owner, 2026-11-10, second round) | **T2:** a `headless` device with no verified grant is pinned as a guest at view scope and its connection is refused until a Mac confirms it; `hydrangead pair` refuses a host without `canHoldGuests` only when grants are requested; a received grant is kept in `received-grants.json` under the node's persistence root, never on the wire; `hydrangead` never issues grants (as an accepting host it approves an inbound `headless` device as a member or declines). **V1:** an entry's secret is one JSON key (`password`, `token` or `value`); UUIDs are lowercase; unknown top-level fields are preserved; hosts are stored as ASCII (punycode) labels; a binding `path` matches as a segment prefix; a hard expiry (`limits.notAfter`) refuses with `grantHardExpired` and offers no per-use approval; V1 includes a minimal `VaultEntryStore` with no production caller; vault Keychain items are this-device-only; Managed Git shows "unknown" when the Keychain presence check fails (vault plan §10 Q26 to Q34) | — |
+| Vault SDK items 7 and 9 approved as revised, Q16 to Q25 decided, core 52 eng-days (owner, 2026-11-10, second round) | Vault plan §8 items 7 (executor contract) and 9 (guest agent protocol), returned after the V0 measurements, are approved as revised. Questions Q16 to Q25 are decided at their recommended defaults. The core estimate becomes 52 eng-days (V5 7, V5b 5, V6 4). See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The "Track V SDK changes and companion item" row above, for items 7 and 9 ("return to the owner if V0 changes their shape"), and the approved 49 eng-day core |
+| Atlas `services` account made an admin (owner, 2026-11-10) | The `services` account on atlas is an admin. That answers both parts of open question 11: the account can read the unified log, and `/Applications` (`root:admin`, group-writable) is writable for it, so Sparkle should no longer need an authorization prompt there. To be confirmed at the next update: no new hang report on atlas | The open request for admin-group log access and a different Canary install location |
 
 ## Starting point (verified 2026-10-08)
 
@@ -2100,11 +2105,13 @@ Owner decisions (2026-11-08):
   runner (`mesh.runner`), and receive user credentials (`credentials.receive`).
 - **Default kind `headless`** (second round). `hydrangead` defaults to `PeerKind` `headless`; the owner's
   runner boxes keep `cloud` by setting `node.kind = cloud` explicitly before they run a T2 build, since
-  exact-`.cloud` project-key delivery depends on it.
+  exact-`.cloud` project-key delivery depends on it. Correction 2026-11-10: since owner decision l of 2026-11-10, an existing
+  `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind) and logs a warning, fresh installs
+  default to `headless`, and machines running `nucleicd` are unaffected.
 
 | Item | Size | Status |
 |---|---|---|
-| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac); SDK changes approved 2026-11-10 (design §6 items 1 to 10 and 12), T1 starts in the next wave; wave T1 landed in code 2026-11-10 (`82f1dedb4`); next is T2 (grants and guest trust, the first mesh wire changes; runner boxes need `node.kind=cloud` first) |
+| Stage 1 (T0-T9): same-Mac groundwork, multi-client control socket, grants and guest trust, Mac enforcement and UI, view API, dispatch, credentials, runner (T7, shared with D2), non-Swift clients, acceptance | 52 eng-days | planned (2026-11-08); wave T0: landed in code 2026-11-09 (`76d28513e`), owner step pending (agent install and `--check` on a Mac); SDK changes approved 2026-11-10 (design §6 items 1 to 10 and 12), T1 starts in the next wave; wave T1 landed in code 2026-11-10 (`82f1dedb4`); wave T2 (grants and guest trust, the first mesh wire changes) landed in code 2026-11-10 (`d44d1ff004`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'). Correction 2026-11-10 (owner decision l, second round): runner boxes no longer need `node.kind=cloud` set first. An existing `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind, `<stateDirectory>/node-kind`) and logs a warning; fresh installs default to `headless`; boxes running `nucleicd` are unaffected; next is T3 |
 | Stage 2 (T10-T15): control v2 and delegate bridge, node host switch, lock table in the daemon, mirror store, durability, custody and lanes, identity and lifecycle, acceptance and soak | 44 eng-days | planned (2026-11-08); starts after D2 and T1-T3; control v2 (design §6 item 11) and the `HydrangeaLockClient` seam are not yet approved and return when Stage 2 is designed in detail |
 
 Design: `hydrangea/docs/HYDRANGEA_NODE_TENANCY_PLAN.md` (§12 holds the tracker summary).
@@ -2132,7 +2139,9 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
   launchd run is D2's launchd item, counted once (0.5).
 - T1 (5): with D1's open items, beside moving the runner control plane to the v1 verbs.
 - T2 (7): after T1 and before D2's runner image switch, so the runner boxes get `node.kind = cloud` when D2
-  rebuilds them, before any T2 build reaches them.
+  rebuilds them, before any T2 build reaches them. Correction 2026-11-10: since owner decision l of 2026-11-10, an existing
+  `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind) and logs a warning, fresh installs
+  default to `headless`, and machines running `nucleicd` are unaffected.
 - T3 (6): after T2, landing before D2 closes because Stage 2 reuses T1-T3; its S1, S2 and S3 guest rules
   follow those items' app waves.
 - T4 (4): with the Track S S2 and S3 follow-ups, since `meshValues` and `meshProjectSettings` serve S2's
@@ -2179,7 +2188,7 @@ Owner decisions (2026-11-08):
 
 | Item | Size | Status |
 |---|---|---|
-| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 6, Tier B base image 4, Linux AT-SPI executor 3, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 49 eng-days | planned (2026-11-08); wave V0 DONE 2026-11-10 (run from the Orchestra session under the owner's one-time exception to the no-VM rule; results in `docs/spikes/VAULT_V0_RESULTS.md`); SDK changes (design §8) approved 2026-11-10 except items 7 (executor contract) and 9 (guest agent protocol versions), which V0 changed in shape and returned to the owner 2026-11-10 with a proposed revised shape, not approved. V1 and V2 do not depend on either item, so they are not blocked; V3's executor registry, attestation and receipt formats and conformance suite wait for item 7, and V5 and V6 wait for item 9. The 49 eng-day core stands as the approved figure; the design doc proposes 52 (V5 6 to 7, V5b 4 to 5, V6 3 to 4), pending the owner's answer. Ten new undecided questions: design §10 Q16 to Q25 |
+| Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 7, Tier B base image 5, Linux AT-SPI executor 4, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 52 eng-days | planned (2026-11-08); wave V0 DONE 2026-11-10 (run from the Orchestra session under the owner's one-time exception to the no-VM rule; results in `docs/spikes/VAULT_V0_RESULTS.md`); SDK changes (design §8) approved 2026-11-10, including items 7 (executor contract) and 9 (guest agent protocol versions), which V0 changed in shape and which the owner approved as revised on 2026-11-10 (second round). Nothing in V3, V5 or V6 is blocked on the owner any more. The core estimate is 52 eng-days, approved 2026-11-10 (second round; it was 49, and V5 6 to 7, V5b 4 to 5 and V6 3 to 4 account for the 3). The ten questions V0 raised, design §10 Q16 to Q25, are decided at their recommended defaults; wave V1 (entry model and local store) landed in code 2026-11-10 (`a02a4ab0a1`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'), next is V2 |
 | V9 Browser executor (optional) | 6 eng-days | planned (2026-11-08); not in the core total |
 | Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total |
 
@@ -4327,6 +4336,10 @@ documents why, and the host cap is soft after `maxWait`.
    `Tests/HydrangeaConvergenceTests/ProjectConvergenceFollowerTests.swift` for deferred roots; and
    `Tests/HydrangeaCoreTests/GitSpawnGateTests.swift` for the optional gate.
 
+Update 2026-11-10: the steady drip is established as a defect and fixed, and the cause is proven (a dirty root checkout with a live
+root lane never counted the follow as complete); see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1', 3d. The
+83-way burst remains not established, and the `index-pack` gate (item 5) is still open.
+
 Log line for the next soak, from `followHoldingLease`, throttled to one per 10 s per project like `GitHostCapWaitNotices`:
 `convergence: apply project=<name> writer=<id8> history=<manifest8> root=<manifest8> segments=<n> packs=<spawned> skipped=<k>
 reason=<applied|memo|probe-failed|deferred-retry> ms=<elapsed> pass=<n> (+<m> more in 10s, packs=<p>, maxPacks=<q>)`. Add live
@@ -4340,6 +4353,266 @@ Open after this capture:
   `collectEarlierLanes`; the optional `AppUpdater` writability check; the per-session `index-pack` callers if a thread dump shows
   them as the 83-way source; and what caused the host's later lane re-attach bursts, which were not atlas relaunches.
 - Engineering, next wave: a bounded flush of the GC graph cache at quit (open again: the atlas hang is explained and unrelated to the quit path; a proposal, not a decision).
+
+**2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1 (`a02a4ab0a1`, `d44d1ff004`, `77e5e0a050`, `b25cb6d603`, `3af79a31d4`, `22aebbdc26`, `f57ccf8aea`).**
+What Canary 0.10.22 (1041) showed on both Macs, the defects the soak and the hang reports exposed and the fixes for them, and the
+two planned slices built in the same wave, Track T T2 and Track V V1. The commits are on `nucleic/tidy-coral-lynx-jkxd`: vault V1,
+Track T T2, storage, convergence, token proxy, lanes and app, in that order; each section below names its commit.
+
+How it was captured. Both Macs moved to Canary 0.10.22 (1041) on 2026-11-10 (both keep PST): octopus pid 66041 at 15:03:39; atlas
+pid 5026 at 15:02:37, after a machine reboot at about 14:51 and a 90-second login-item launch of build 1040 (pid 2406, 15:01:09 to
+15:02:37) that the updater replaced. Atlas was captured as `services` with the dedicated key; the owner made that account an admin the
+same day, so its unified log is readable. The first capture ran 15:06 to 15:17 (14 minutes in; its files were lost when the
+supervising session restarted). The second ran 16:23 to 16:30 (80 minutes in, no relaunch on either Mac). Atlas's log store reaches
+back only to about 05:36 on 2026-11-10, so no Nucleic line survives for the 2026-11-09 20:30 to 20:45 window.
+
+The 1041 watch list, one item at a time. Verdicts are PASS, FAIL or NOT YET OBSERVABLE.
+
+- Launch on octopus, PASS: `startSyncServer phases: prepare=81 ms install=796 ms quarantine=53 ms recompute=496 ms nodeStart=2145 ms
+  ... sinceLaunch=9861 ms` (1040: `quarantine` 1,743 ms, `sinceLaunch` 29,026 ms); `reconcile.transferEngine=11 ms`. Atlas:
+  `nodeStart=1839 ms` and `reconcile.transferEngine=0 ms`, but `install=30004 ms` and `sinceLaunch=33765 ms` are a FAIL (cause in
+  3b).
+- `db read waited`: 0 lines on both Macs. `git host cap: waited`: 0 lines. The retire catch-up drain logs nothing, so the absence of
+  read floods could not be told apart from the drain not running; a log line is added this wave (3f).
+- Publication, PASS: on octopus `ledgerWrites` went 3 to 34 with `ledgerRecordsEncoded` 106,595 to 106,626 between 15:04:41 and
+  15:16:41 (one record, one page encoded and one reused per write), and was 106,801 at 16:22. Publication frames were about 0% of busy
+  samples 3.5 to 5 minutes after launch (1040: about 30% of a core).
+- GC and the graph cache, PASS with one reworded item. Every project logged `gc graph cache: ... ignored (missing)` then `saved`
+  (octopus 39E59D6F: 293,545 nodes, 30,250,046 B in 56 ms; atlas: 277,152 nodes, 28,558,816 B), about 103 B per node on disk against
+  about 336 B per node in memory. First passes peaked at 204 MB (octopus) and 202 MB (atlas) for 39E59D6F, against 2,515,682,792 B
+  on 1040. Second-round passes an hour later were `skippedUnchanged` (3 to 70 ms) or cheap, except 39E59D6F, which decoded 1,992
+  manifests yet took 64.3 s on octopus (24.5 s warm, 39.8 s tail) and 52.3 s on atlas (30 s tail). The tail is 30 to 40 s, not about
+  10 s. Most completed passes report `peakPhase=tail` with a small peak, so the watch item is restated as 'peak below 300 MB'. No
+  `abortedAt=tail`. Atlas 39E59D6F did not complete with `tailWaitMs>0`: it met the activity lease at entry instead (`skippedBusy
+  busy=activityLease`, twice) and completed within 2.5 minutes. `loaded` and `cacheSeeded` are NOT YET OBSERVABLE (no second 1041
+  launch).
+- Memory, no growth trend in 80 minutes. Octopus reached 1.65 GB at launch before any GC ran (`hydration chats=17`, then
+  `durability-pass`), sat at 1.4 to 1.7 GB from 15:30 to 16:12, and its run high was 2.26 GB during a `durability-pass` at 16:20 with no
+  GC running. The graphs the GC keeps between passes total about 151 MB. 0.3 to 0.7 GB of the footprint is compressed memory. Open
+  descriptors rose to a peak of 353 at 15:34 and settled at 254 to 286. Atlas is level at 690 to 780 MB; its 1040 run was flat at
+  0.63 to 0.77 GB for the hours observed.
+- Usage walk on octopus 39E59D6F: 48.3 s active (1040: 56.2 s), PASS.
+- Compaction, explained. `noCustodyKey` means the project key lookup threw (`custodyKeyEnsured`); it is the same projects the GC
+  reports as `skippedKeyMissing` (E265F9C4, E4EF3E1D, F73E7191). `noOwnedHead` means this Mac holds no history head for that archived
+  session under its own device id and the current owner generation. Both appear when a newly archived session of such a kind enters
+  the 16-candidate window (each burst follows a `backoff reset to 1 min (new candidate: archived N -> M)` line) and are gone on the
+  next sweep. Harmless. The 1040 shift after 22:09 on 2026-11-09 is consistent with the window then being made of such sessions
+  (inference).
+- Standby coverage. Atlas: 0 `standby: set aside` on 1041 and in 12.5 hours of 1040, and `coverage card capped at 256, dropped <n>
+  sharers` with n from 67 to 72, PASS. Octopus FAIL: two set-asides at 15:06:13 for sessions 0DF65D06 and CAAF084B (`after 120 s
+  without coverage ... held out 600 s`), cause in 3a.
+- `project settings: peer ... does not advertise canShareState`: 0 lines on both, PASS. Track T T1's control socket: NOT OBSERVABLE
+  (no `hydrangead` runs on octopus).
+- Relaunch behaviour. The 1040 process (pid 2406) retained and resumed all seven standby lanes by cursor (`lanes: retained session
+  ...`, `resumed session ... (cursor ...)`; octopus: `resets=10 first-attach=0 stale-cursor=10`). The 1041 process then lost all
+  seven (3a). The question the previous entry left open, why CAAF084B took `first-attach` on 2026-11-09, stays undecided because no
+  Nucleic line survives for that window. Candidate (b), the sweep, is now less likely, because the same 1040 code retained and
+  resumed that lane on a cold relaunch.
+- Hang reports: none on 1041. Eleven earlier reports were analysed (3c).
+
+Defects found and fixed in this wave (each section names its commit). Paths are under `hydrangea/Sources` unless they start with
+`Sources/Nucleic`.
+
+3a. Standby lanes lost at a relaunch (`22aebbdc26`).
+
+- Evidence. On atlas the 1041 process opened all seven lanes with cursors at 15:03:13 (`standby: covering session ... gen=1`), then
+  at 15:03:14.149 logged `lanes: session lanes for d16b...: 0 lanes, 0 sessions` and `stop session <id> unwanted: the session left the
+  ledger (archived, removed or tombstoned)` for all seven. Octopus's 2.8 MB `sessionList` arrived at 15:03:19.8. Every lane then
+  attached with no cursor: seven `outcome=reset:first-attach`, 3.09 MB of reset bases plus 15.9 MB of missing chunks, and 85
+  `reset:first-attach` lines by 16:23.
+- Cause. `HydrangeaResuscitationLedger.reconcile` removed every candidate of a peer that was `connected` but whose session list had not
+  arrived (`PeerClient.PeerPresence.sessions` is empty until `.sessionList` is applied), and `followTick` then discarded the lanes.
+- Fix. `PeerPresence.sessionListReceived`, `HydrangeaResuscitationPeerView.listed`, and reconcile only `where peer.connected &&
+  peer.listed`. A node backstop holds the lanes for 30 s when an owner that offered at least two candidates offers none in one pass
+  while this host holds at least two cursor-bearing standby lanes for it: `lanes: holding <n> standby lane(s) of <owner8>: all
+  candidates vanished in one pass`.
+- Second defect in the same event. The relaunched owner refused standby attaches as `notDesignated` at 15:03:50, before its first
+  election (it named atlas at 15:04:12). The follower held each refusal for `laneRefusalHold` (600 s) and planned a shared group under
+  a sharer the owner never names, so 0DF65D06 and CAAF084B had no standby until about 15:16:45 (the two set-asides). Fix: the owner
+  defers a standby attach while nobody is named, its election has not run for that session and the service started less than 60 s ago
+  (`... role=standby held: no standby named yet ...`), ending in a normal serve or the normal refusal. The follower does not hold a
+  `notDesignated` that arrives within 30 s of the owner's connection coming up, clears a refusal once a summary names this host, and
+  never plans a group under an unnamed sharer.
+- Also. The footprint line's stale `end=refused:notDesignated:standby` is cleared when an attach is served. `lanes: resets for ...`
+  gains `missingBytes=<n>` and the open window is flushed at stop; the summary had undercounted (one window logged 6,617,382 B against
+  6,308,041 B of resets plus 2,259,423 B of missing chunks it did not count).
+
+3b. Atlas launch stalled 30 s in the durability install (`77e5e0a050`).
+
+- Cause. `HydrangeaShardStore.restoreUsageAccount` deleted `usage-account.json` on restore, and a restored-but-unverified account is
+  never written back. The 90-second process therefore consumed the files, and the next launch ran strict usage walks inside install
+  (`usage walk: project=39E59D6F files=545930 ... elapsedMs=27830 ... chunks=0`). The six-hourly reconcile ran the same strict walk in
+  one actor turn.
+- Fix. A restore keeps the file and removes it before the first mutation of that project (unlink and directory fsync before the
+  mutation can reach disk). Production stores run in a deferred measurement mode (`usage: measurement deferred (no inline strict walk)
+  root=<dir>`) in which an unmeasured project is unknown, never zero: budget accepts nothing new for it, admission defers, eviction
+  is refused, and the chunked paced walk measures it. An absent store root counts as zero.
+- This reverses the earlier single-use-restore decision (`aef2247c8`) on purpose. Residual, as the author listed it: the trace
+  store's auxiliary `strictUsage()` still returns nil while unmeasured, so the combined total undercounts for that period, and
+  `Policy.mainUsageBytes` returns `UInt64.max` as an unknown sentinel because its signature is public (an SDK question for the owner).
+
+3c. Main-thread hangs. Eleven reports from 2026-11-09 and 2026-11-10 fall into four causes.
+
+- (A) Machine saturation during long builds, seven reports on octopus. The app's own share was lane capture reading every extended
+  attribute of every entry through `FileManager.attributesOfItem` in `LaneCapturer.walkListing` (919 `getxattr` samples in one
+  report). Fixed by classifying with one `lstat`; the background flush's capture task now runs at `.utility` (`22aebbdc26`).
+- (B) A synchronous CacheDelete round trip on the main actor, two reports on octopus: 784 of 784 main-thread samples under
+  `HydrangeaService.reevaluateBudget()` -> `defaultVolumeFreeBytes(at:)` -> `CacheDeleteCopyAvailableSpaceForVolume`, at least 1.8 s on
+  a quiet machine, every 10 s tick. Fixed by `HydrangeaVolumeFreeCache` (value at most 60 s old, refreshed off the main actor), which
+  logs `budget: volume free query took <ms> ms (off the main actor)` when a refresh exceeds 1 s (`77e5e0a050`).
+- (C) The Sparkle authorization wait on atlas, one more report at the 1039 to 1040 update. Addressed by the owner's admin grant and by
+  a guard in `AppUpdater` that does not start an unattended install when the app folder is not writable: `update: install needs an
+  administrator (app folder not writable); not installing automatically` (`f57ccf8aea`).
+- (D) A Keychain read on the main actor, one report on atlas (1.5 s): `AppStore.localRunnerPresence()` ->
+  `HydrangeaKeyCustody.lookupKey` -> escrow recovery for a slot whose key this host lacks, on every presence publish. Fixed by a 60 s
+  negative cache for recovery misses in `HydrangeaKeyCustody`. The cache is consulted only on the presence path
+  (`AppStore.localRunnerPresence()`, through an explicit tolerant lookup); every other lookup still attempts recovery, delivery paths
+  clear the cache, and a key write invalidates it. The first version cached every lookup and made a freshly delivered key invisible
+  to a headless runner for up to 60 s; the Darwin test `headlessRunnerReloadsVaultAfterRestartAndMaterializes` caught it
+  (`22aebbdc26`).
+- The reporter (`Sources/NucleicApp/MainThreadHangReporter.swift`) now samples at `.userInitiated`, records the delay to the
+  sampler's start and the load averages, labels a report by the signature with the largest share of main-thread samples (at least
+  5%), and knows `cachedelete-on-main-thread`, `sparkle-authorization-on-main` and `machine-saturated`. A report had been tagged
+  `reconcile-locks` for 1 sample in 212 (`f57ccf8aea`).
+
+3d. The follower re-applied a pinned project history every 2 s (`b25cb6d603`).
+
+- Proven. With a dirty root checkout (`deferredDirtyRoot`) and a live root lane (so no root replay), `followHoldingLease` in
+  `HydrangeaNodeConvergence.swift` never counted the follow as complete, `applied[key]` was never set, and every pass re-ran
+  `applyFollowedPinObjects`: one `git index-pack` per history segment, 16 to 25 s per pass holding the integration writer lease,
+  about 80 spawns a minute on atlas under 1040, with `converge-marker` writers waiting behind `holder=converge-follow`.
+- Fix. Objects applied are remembered separately from completeness. A pending pin retries only its refs (every 30 s, at once when
+  the lane state changes or a head arrives). A failed follow backs off from 2 s to 60 s. The check is repeated after the writer lease
+  is taken.
+- Lines: `convergence: apply project=<name> writer=<id8> history=<m8> root=<m8> laneLive=<bool> outcome=<complete|refsPending|failed>
+  ms=<n>`, `convergence: apply skipped ... reason=<refsPending|backoff> skipped=<n> nextRetryIn=<n>s`, and `deferredDirtyRoot
+  laneLive=<bool>`.
+- Not established: the one-off burst of about 83 simultaneous streaming git children at 13:20 under 1040. Most likely it was
+  per-session materialization. An `index-pack` gate is left for the next wave.
+
+3e. A local limit reported as an API rate limit (`3af79a31d4`).
+
+- The model token proxy admitted 8 concurrent requests per inbound bearer (`ClaudeTokenProxy.LimitPolicy.phase1`), and every
+  containerized agent sends the same bearer, so the cap was 8 in-flight model requests for the whole app. The ninth got an empty `429`
+  with `Retry-After: 1`, which the agent CLI reports as `Anthropic API rate_limit (429)` and retries ten times. Log: `control socket
+  request refused with 429: 9 connections open, service limit 128, token limit 8`, 37 to 48 a minute during fan-outs. More than
+  fifteen worker agents lost turns in this wave.
+- Fix. 64 per token on the model proxy only (service 128 and global 256 unchanged, `.approval` unchanged), a JSON body and a log line
+  that name the local limit and the listener (`... refused with 429 by model-proxy (token-connection-limit, limit 64) ...`), and a
+  transcript message that gains ` (local token-proxy limit)` when a local refusal was recorded in the last 60 s.
+- Residual. Nothing separates one runaway container from the others on that listener (the right key is the per-container relayed
+  socket); other listeners still log the default label.
+
+3f. Smaller.
+
+- The status feed parser (`Sources/NucleicCore/StatusFeed.swift`) compiled its regular expressions on every parse and re-parsed
+  unchanged bodies every 30 s (6 to 8% of busy samples on atlas). They are built once and unchanged bodies are skipped (`f57ccf8aea`).
+- `retire catch-up: drained <n> chats (skipped <k> unarchived) in <ms> ms` is logged at the end of the archive catch-up drain (`22aebbdc26`).
+
+Planned slices built in this wave: Track T T2 and Track V V1. Both are verified on Linux and Darwin (see Verification).
+
+- Track T T2 (grants and guest trust, the first mesh wire changes; `d44d1ff004`), following owner decisions l, m and n of
+  2026-11-10 in `HYDRANGEA_NODE_TENANCY_PLAN.md`. Built:
+  - Protocol (`HydrangeaProtocol/Sync`): `PeerKind.headless`; `DeviceTrust` (`member`, `guest`; an absent value reads as `member`);
+    `DeviceGrant` (`mesh.view`, `mesh.dispatch`, `mesh.runner`, `credentials.receive`); the signed `GuestGrant` record in
+    `GuestGrant.swift` (canonical CBOR, signing domain `hydrangea-guest-grant-v1`, limits of 16 grants, 128 projects and 64 kinds, 256
+    bytes an entry); optional `trust` and `grant` on `PairedDevice` and roster entries; `Hello.requestedGrants`; `Welcome.grant`;
+    `canHoldGuests` on both capability structs (`WireClientCapabilities.canHoldGuests` is the dialing side's, owner decision m), advertised
+    by every T2 node.
+  - Corpus: `fixtures/guest-grant/v1`, 17 generated files (the grant as JSON, CBOR, canonical CBOR, signature and signer key, and
+    six tamper cases each with a `.verdict` file) beside a README, checked by `GuestGrantFixtureTests`. No existing wire vector
+    changed: protocol-abi 545/545 and the control corpus are byte-identical.
+  - Mesh: the seven roster rules in `MeshRosterMerge` and the new `MeshRosterFilter`, with the log lines in the 1042 watch list below
+    (`mesh: roster from <8> ignored: sender is a guest`, `mesh: roster to <8> withheld ... guest member(s)`, `mesh: dropped guest`,
+    `mesh: pinned ... as grantless guest`, `mesh: rejected forged member`); approval required for an inbound headless pairing.
+  - Node: `HydrangeaNode.joinMesh(with:requestedGrants:requireGuestHolder:)` (refuses with `PeerPairError.hostCannotHoldGuests` only
+    when asked to require a guest holder), `updateGuestGrant`, and `HydrangeaReceivedGrantStore`
+    (`Sources/HydrangeaNode/Persistence/HydrangeaReceivedGrantStore.swift`), a received grant kept in `received-grants.json` under the
+    node's persistence root.
+  - `hydrangead`: the sticky node kind, recorded in `<stateDirectory>/node-kind`, with the startup line `hydrangead: node kind <kind>
+    (<default|configured|kept from existing identity>)`; `hydrangead pair --code <code> [--request <grants>]`.
+  - Does not include: T3's enforcement on the Mac (the serving-side checks that make a guest's grant limit what it is served) and the
+    pairing sheet that offers member or guest. `PeerClient.reconcile` still dials a guest that declares mac (T3).
+- Track V V1 (vault entry model and local store; `a02a4ab0a1`), following the vault plan §3.2 and §8 item 10 (fixtures) as approved. Built:
+  - `EnumerableSecretStore` (list and presence) in `HydrangeaMesh/Support/SecretStore.swift` on every store: the Keychain store, the file
+    store (over the new `LinuxSecretStore.listAccounts` and `presence`), the startup-gated and dual-write wrappers, and
+    `HydrangeaRootedFileSecretStore`.
+  - The new `HydrangeaVault` module: the entry model (`VaultEntry`, `VaultBinding`), the canonical codec (`VaultEntryCodec`, with
+    `decodeMetadata`), `VaultEntryStore`, `VaultGrantEvaluator`, and origin matching with a public suffix list reader.
+  - The public suffix list snapshot is kept in its own target, `HydrangeaPublicSuffixData`, with its MPL-2.0 licence and a README, so it
+    can be published separately under the owner's licensing rule; `scripts/generate-psl-snapshot.py` regenerates it.
+  - Corpus: `fixtures/vault-entry/v1`, seven vectors (`web-login`, `app-login-macos`, `app-login-linux`, `totp`, `unknown-kind`,
+    `unknown-field`, `minimal`) and a README, checked by `VaultEntryFixtureTests`.
+  - Vault Keychain items are this-device-only (service `hydrangea.vault` only), and the Managed Git presence cache is retired.
+    Nothing crosses the mesh.
+  - Does not include: V2's credential kind and replication.
+
+Verification. Linux, in a scratch container with `-j 2` and output off the worktree: `swift build --build-tests` succeeds. Every test
+module passes except tests on the documented load-sensitive list, each of which passed alone three times (Protocol 723, Vault 99,
+hydrangead Control 19, hydrangead Core 192, Mesh 461, Core 1120 with 7 `GitRunnerTimeout` issues, Convergence 243, PluginClaude 133,
+Node 1296 with 14 issues on the list, WorkspacesLinux 91). `SyncHostBudgetSoak` fails about one run in four alone on this tree and two
+in eight on the pre-wave tree, so it predates the wave. One GC test (`theStreamedTailSweepsExactlyWhatTheListingTailSwept`) failed once
+under load and passed alone. Unresolved and not reproduced: one stalled `silentConnectionIsReaped` run, one Node run that sat idle
+with every thread parked (a continuation that never resumed is suspected), and one crash inside FoundationNetworking's
+`URLSessionTask.cancel()`. Gates: `make check-convergence` 553 pass, 0 drift; protocol-abi 545/545; purity 180 hits, 8 unclassified
+(the baseline). Compile fixes made by the build step: `HydrangeaVolumeFreeCache` lock use in an async context;
+`HydrangeaNode.receivedGrantStore` as a computed property; `HydrangeadConfiguration` (the kind is encoded only when explicit, the
+identity account taken from `HostIdentityStore.account`, and the warning text); two new tests corrected (a shared bearer between
+concurrency tests; grant order is sorted).
+
+Darwin (octopus, host toolchain). The root package builds in 420 s with no compile fixes: every Darwin-only change compiled as
+written. Root tests: 4,595 of 4,595 pass in 430 suites on the full re-run (1 known issue, 11 skipped) and XCTest 136 of 136. The first
+run had two failures: `TraceVMEndpointSecurityWiringTests.aLeasedVMsEnvironmentGoesToTheTapNotTheLocalTrace`, which is on the
+load-sensitive list and passes alone, and
+`HydrangeaMaterializationMacVerticalSliceTests/headlessRunnerReloadsVaultAfterRestartAndMaterializes`, a real regression in the first
+version of this wave's key-custody change (3c, cause D): the recovery-miss cache applied to every lookup, so a headless runner did not
+see a key its vault had just received. It was corrected before commit: the cache is read only through
+`keyForPresence(for:generation:onFailure:)`, and landing a delivered key calls `forgetRecoveryMisses(for:)` before presence is
+published. The hydrangea package builds on the Mac in 126 s and its tests pass: 5,373 tests in 570 suites with one load-sensitive
+failure (`HydrangeaLeaseP4MeshTests/grantorRestart`, passes alone three times) and XCTest 43 of 43. The new Keychain integration tests
+pass on the Mac. Two new warnings are left: the deprecated `kSecUseAuthenticationUIFail` in `KeychainOwnedAccess.swift` (the file
+already used that form) and an unnecessary `nonisolated(unsafe)` on the status feed's regex statics. Linux re-check after the last
+hydrangea changes: HydrangeaCoreTests 1,120, HydrangeaConvergenceTests 243 and HydrangeaNodeTests 1,296 ran with only documented
+load-sensitive failures (2 and 9), each passing alone; all eight `HydrangeaNodeConvergenceFollowCostTests` and the four recovery-miss
+tests pass; `make check-convergence` 553 pass, 0 drift; purity 180 hits, 8 unclassified.
+
+Open after this wave.
+
+- Owner: whether a VM run may be used to verify fixes for the two guest agent defects found during V0; `hydrangead install --user` on
+  octopus if Track T's daemon is to be soaked; the two-Mac mirror drill; `make move-stray-knowledge-stores`.
+- Engineering, next wave:
+  - An `index-pack` gate and an applied-objects probe in the core apply path; a content-removal signal for the follow memo.
+  - A `tailFanouts` breakdown for the 39E59D6F GC tail, and `gcRetainedGraphBytes` and publication cache sizes on the footprint detail
+    line. The quit flush of the GC graph cache is low value (a completed pass already saves unless one was saved in the last 600 s) and
+    stays unwired.
+  - The projection fold is the largest CPU cost on both Macs (40 to 45% of busy samples on octopus four minutes after launch, 127 to
+    165 folds a minute at 52 to 57 ms). Any change is bound by the owner's 2026-10-08 constraint on fold cadence.
+  - `NewChatComposer.selectedSummary` recomputes `sidebarProjects` on the main thread; the launch peak has no task attribution.
+  - The trace store's auxiliary usage and the `mainUsageBytes` sentinel (3b); a per-container admission key for the model proxy and
+    labels for the other listeners (3e); `PeerClient.reconcile` still dials a guest that declares mac (T3); the Linux test container's
+    unreaped children.
+
+The 1042 watch list, as exact lines to look for or to find absent:
+
+- [ ] No `outcome=reset:first-attach` after a relaunch of either Mac. Judge by the owner's `outcome=` and the follower's `standby:
+  covering` lines; a lane opened directly logs no `resumed` line.
+- [ ] No `stop session ... the session left the ledger` just after a welcome.
+- [ ] `lanes: holding <n> standby lane(s)` should not appear. If it does, the backstop fired and the cause is not fully removed.
+- [ ] After an owner relaunch, `role=standby held: no standby named yet` followed by a served attach, and no `standby: set aside` on
+  octopus.
+- [ ] `end=` cleared after a served attach; `missingBytes=` on `lanes: resets for`.
+- [ ] `usage: measurement deferred (no inline strict walk)` on both Macs at launch; no `usage walk:` line with `chunks=0` for a large
+  project; `usage account: ... restored` again after a restore-only launch; a small `install` lap on a quick relaunch.
+- [ ] No hang report tagged `cachedelete-on-main-thread` or `keychain-on-main-thread`; hang report headers carry load averages.
+- [ ] At most one `convergence: apply ... outcome=` per pin identity change, and no `index-pack` drip on atlas while its root lane is
+  live with a dirty root.
+- [ ] No `[reject-429] ... by model-proxy` during an ordinary fan-out.
+- [ ] `retire catch-up: drained ...` after launch.
+- [ ] On the second 1042 launch: `gc graph cache: ... loaded`, `cacheSeeded` close to `graphNodes`, peak below 300 MB.
+- [ ] Track T T2: zero occurrences of `mesh: roster from <8> ignored: sender is a guest`, `mesh: roster to <8> withheld ... guest
+  member(s)`, `mesh: dropped guest`, `mesh: pinned ... as grantless guest` and `mesh: rejected forged member`; each Mac's
+  paired-device row for the other shows `canHoldGuests`; no change in roster send rate.
+- [ ] No new hang report on atlas at the 1042 update (Sparkle).
 
 ---
 
@@ -4356,7 +4629,7 @@ F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3 [+V3], A4→A5 ──┬─ 
                             D2 + T1-T3 → T10 … T14 in the conversion's owner-step tail → T15 after the conversion
                                     E-a with B1, E-b with B8;  E1–E4 last
 S:  S5 presence follow-up [+V1] → S1 mcp-secret-bundle [+V2 after T2, T6];  S2/S3 follow-ups [+T4];  S3 held UI [+V7]
-[+X]: Track T or V wave X rides with that item (T 96 + V 49, 3 counted once with D2; see each track's Placement).
+[+X]: Track T or V wave X rides with that item (T 96 + V 52, 3 counted once with D2; V was 49 before 2026-11-10; see each track's Placement).
 Optional, not in the total: vault E2 with Open question 8, vault E3 with the S5 follow-up, vault E4 with C3's A5
 DNS wiring;  V9 (6) and vault E1 after V8.
 ```
@@ -4392,26 +4665,32 @@ needs for Darwin acceptance.
 owner asked on 2026-11-09 that Tracks T and V be inserted where they align with existing work instead of
 waiting for everything else. Each wave now rides with an existing item (the diagram above, and the
 Placement paragraphs of Tracks T and V), so there is one estimate. Track T (96 eng-days) and Track V's core
-(49) add 145, less 3 counted once with D2: T7 (10) closes the dispatch runner gap of D2's runner switch,
+(52; 49 until the owner approved the V0-driven 52 on 2026-11-10, see the dated note below) add 148, less 3 counted once with D2: T7 (10) closes the dispatch runner gap of D2's runner switch,
 which the baseline holds as half of D2's M (2.5 of 5), and T0's first Darwin launchd run is D2's launchd
 item (0.5). D2 keeps the other 2 for the store migration, the apt publish and `amd64`, the real systemd run
 and the removal of `control.legacyV0`. No other wave overlaps a sized item: V1 also closes Track S S5's
 presence-only follow-up, which the baseline never sized, and V8's computer-use relay (3) stays counted
-because C5's computer-use phase is not scheduled before V8. The remaining total is 161 + 145 - 3 =
-**303 eng-days excluding M6** (333 with M6).
-- Before the conversion: Stage 1 (52) and Track V's core (49) ride items on the way to M4 and M5, adding
-  52 + 49 - 3 = 98 eng-days. Engineering before the conversion is 161 + 98 = 259 eng-days, done about
-  2026-12-12 (259 / 6 = 43.2 days from 2026-10-30), and the conversion moves by 98 / 6 = 16.3 days:
-  **2026-12-05 + 16.3 days = about 2026-12-21** (best 2026-11-27 + 16.3 days = about 2026-12-13).
+because C5's computer-use phase is not scheduled before V8. The remaining total is 161 + 148 - 3 =
+**306 eng-days excluding M6** (336 with M6).
+- Before the conversion: Stage 1 (52) and Track V's core (52) ride items on the way to M4 and M5, adding
+  52 + 52 - 3 = 101 eng-days. Engineering before the conversion is 161 + 101 = 262 eng-days, done about
+  2026-12-13 (262 / 6 = 43.7 days from 2026-10-30), and the conversion moves by 101 / 6 = 16.8 days:
+  **2026-12-05 + 16.8 days = about 2026-12-22** (best 2026-11-27 + 16.8 days = about 2026-12-14).
 - Stage 2 (44) overlaps the conversion's tail: it starts once D2 and T1-T3 are on dev, and T10-T14 (39)
-  run in the nine owner-step days between 2026-12-12 and 2026-12-21 (39 / 6 = 6.5 days), with
+  run in the nine owner-step days between 2026-12-13 and 2026-12-22 (39 / 6 = 6.5 days), with
   `nucleic.hydrangea.nodeHost` left at `inProcess` so the conversion's drills run on the in-process node.
   T15 (5) follows the conversion, since its canary soak with `daemon` on both Macs is judged against the
   converted build.
-- **Completion (excluding M6): about 2026-12-22** (2026-12-21 + 5 / 6 = 0.8 days) plus T15's one canary
-  soak. Best case: with the owner steps done by about 2026-12-13 there is no tail to fill, and Stage 2
-  follows engineering from 2026-12-12 to about 2026-12-20 (44 / 6 = 7.3 days). Appending both tracks
-  before the conversion would have put it at about 2026-12-29.
+- **Completion (excluding M6): about 2026-12-23** (2026-12-22 + 5 / 6 = 0.8 days) plus T15's one canary
+  soak. Best case: with the owner steps done by about 2026-12-14 there is no tail to fill, and Stage 2
+  follows engineering from 2026-12-13 to about 2026-12-21 (44 / 6 = 7.3 days). Appending both tracks
+  before the conversion would have put it at about 2026-12-30.
+
+*Note, 2026-11-10 (second round):* the owner approved the vault core at 52 eng-days (V5 7, V5b 5, V6 4; it was 49). The sums
+above are redone with 52: the added total 96 + 52 = 148 (was 145), the remaining total 306 (was 303; 336 with M6, was 333), the
+before-conversion add 52 + 52 - 3 = 101 (was 98), engineering before the conversion 262 (was 259), and every date moves by about
+half a day (3 / 6): the conversion about 2026-12-22 (was 2026-12-21), completion about 2026-12-23 (was 2026-12-22). Not re-sampled
+against throughput.
 Track V's optional V9 (6) and vault E1-E4 (17) would add 23, or 3.8 days, if taken; M6's 30 follow as
 before. Not re-sampled against throughput.
 
@@ -4489,13 +4768,17 @@ before. Not re-sampled against throughput.
 9. **`HydrangeadDaemonTests.hostLaunch` — pre-existing macOS failure (2026-10-24):** a shell in a
    `/var/folders` cwd prints `/private/var` while the test's `realWorkdir` keeps `/var`. The test is
    wrong, not the daemon; it fails independently of the 2026-10-24 wave and is not fixed yet.
-10. **Track V after the V0 spike (OWNER-GATED 2026-11-10):** vault design §8 items 7 (executor contract) and 9 (guest agent
-    protocol versions) were returned to the owner because V0 changed their shape, and the design's §10 carries ten new undecided
+10. **Track V after the V0 spike (ANSWERED 2026-11-10, second round; was OWNER-GATED 2026-11-10):** vault design §8 items 7 (executor contract) and 9 (guest agent
+    protocol versions) were returned to the owner because V0 changed their shape; both are approved as revised. The design's §10 carried ten new undecided
     questions, Q16 to Q25, each with a recommended default (fill mode per browser, Linux typing and its tier, Firefox ESR on Linux,
     the Linux agent's user, redaction and the reveal toggle, browser password managers, code-identity restriction, the per-keystroke
-    focus check, watch duration, PPPC Automation pre-deny). The proposed core estimate is 52 eng-days against the approved 49. See
+    focus check, watch duration, PPPC Automation pre-deny); all ten are decided at those defaults. The core estimate is 52 eng-days (approved; it was 49). See
     [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) and the entry in Hardening and incidents.
-11. **Atlas access for diagnostics (OWNER-GATED 2026-11-10):** two owner items from the 2026-11-10 atlas capture. (a) Log access:
+11. **Atlas access for diagnostics (ANSWERED 2026-11-10 by the admin grant; confirmation still to observe; was OWNER-GATED 2026-11-10):** the owner made the
+    `services` account on atlas an admin on 2026-11-10. Part (a) is answered because that account can now read the unified log, and part (b)
+    because `/Applications` (`root:admin`, group-writable) is writable for it, so Sparkle no longer needs an authorization prompt there. To
+    confirm at the next update: no new hang report on atlas, and a `log show` that works for `services`. The original two items follow, as
+    asked: two owner items from the 2026-11-10 atlas capture. (a) Log access:
     `services` is not in `admin`, so `/usr/bin/log show` fails on atlas (`Could not open local log store: Operation not
     permitted`) and no atlas log line exists for the 1040 run. Either put the capture login in the `admin` group on atlas or have an
     admin run `sudo log collect --last 24h --output <dir>/atlas.logarchive` and make it readable to `services`. (b) Install

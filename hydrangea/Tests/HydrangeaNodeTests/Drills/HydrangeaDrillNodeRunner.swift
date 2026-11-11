@@ -482,7 +482,8 @@ final class HydrangeaDrillNodeRunner {
                 let linked = isLinked(host, peer)
                 let sessions = linked ? published[peer.deviceID] ?? [] : []
                 views.append(HydrangeaResuscitationPeerView(
-                    deviceID: peer.deviceID, connected: linked, sessions: sessions))
+                    deviceID: peer.deviceID, connected: linked, listed: linked,
+                    sessions: sessions))
                 for summary in sessions {
                     guard let stamp = summary.ownership else { continue }
                     let verdict = try await host.fence.observe(

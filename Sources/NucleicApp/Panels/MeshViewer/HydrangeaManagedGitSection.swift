@@ -65,7 +65,13 @@ private struct ManagedGitLocalRows: View {
     private var detail: String {
         var parts: [String] = []
         if let fingerprint = status.managedKeyFingerprint {
-            parts.append("key \(fingerprint)" + (status.managedPrivateKeyPresent ? "" : " (private half missing)"))
+            let privateHalf: String
+            switch status.managedPrivateKeyPresent {
+            case true?: privateHalf = ""
+            case false?: privateHalf = " (private half missing)"
+            case nil: privateHalf = " (private half unknown)"
+            }
+            parts.append("key \(fingerprint)" + privateHalf)
         } else {
             parts.append("no managed key")
         }

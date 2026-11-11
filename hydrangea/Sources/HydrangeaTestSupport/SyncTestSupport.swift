@@ -235,6 +235,27 @@ public actor FakeSyncBridge: SyncHostBridge {
         continuation?.resume(returning: outcome)
     }
 
+    // Guest pairing (tenancy plan §4) instrumentation. Without a decider the answer is the
+    // protocol default's: `approveMacPairing` mapped to member, declined or busy.
+    private var inboundPairingDecider: (@Sendable (InboundPairingAsk) -> InboundPairingDecision)?
+    public private(set) var inboundPairingAsks: [InboundPairingAsk] = []
+    public func setInboundPairingDecider(
+        _ decider: (@Sendable (InboundPairingAsk) -> InboundPairingDecision)?
+    ) {
+        inboundPairingDecider = decider
+    }
+    public func decideInboundPairing(_ ask: InboundPairingAsk) async -> InboundPairingDecision {
+        inboundPairingAsks.append(ask)
+        if let inboundPairingDecider { return inboundPairingDecider(ask) }
+        switch await approveMacPairing(
+            deviceID: ask.deviceID, label: ask.label, staticPublicKey: ask.staticPublicKey)
+        {
+        case .approved: return .member
+        case .declined: return .declined
+        case .busy: return .busy
+        }
+    }
+
     public func meshPeersChanged() async { meshPeersChangedCount += 1 }
 
     // Mesh "join" roster-gossip instrumentation.

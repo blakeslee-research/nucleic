@@ -1988,4 +1988,171 @@ struct HydrangeaKeyCustodyTests {
         #expect(persistenceDiagnostics.values.map(\.reason) == [.persistenceFailed])
         #expect(!FileManager.default.fileExists(atPath: keyFile(persistenceRoot, projectA).path))
     }
+
+    // MARK: - Negative cache for escrow recovery
+
+    private final class ManualClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func read() -> Date {
+            lock.lock()
+            defer { lock.unlock() }
+            return current
+        }
+
+        func advance(_ seconds: TimeInterval) {
+            lock.lock()
+            current = current.addingTimeInterval(seconds)
+            lock.unlock()
+        }
+    }
+
+    /// A custody whose escrow recovery counts its calls and holds nothing.
+    private func countingMissCustody(
+        root: URL, clock: ManualClock, calls: LockedCounter
+    ) -> HydrangeaKeyCustody {
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
+            root: root, clock: { clock.read() })
+        custody.bindGenerationAware(
+            escrow: nil, recover: { _, _ in
+                calls.increment()
+                return nil
+            })
+        return custody
+    }
+
+    @Test("A plain lookup always recovers; a presence poll skips recovery within the miss lifetime")
+    func recoveryMissIsRememberedForItsLifetime() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let custody = countingMissCustody(root: root, clock: clock, calls: calls)
+
+        // The default entry point attempts recovery on every miss.
+        #expect(custody.key(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 1)
+        #expect(custody.key(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 2)
+        // The tolerant entry point lets the recorded miss stand.
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 2)
+        clock.advance(HydrangeaKeyCustody.recoveryMissLifetime - 1)
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 2)
+        // Another generation of the same project is its own slot.
+        #expect(custody.keyForPresence(for: projectA, generation: 2) == nil)
+        #expect(calls.count == 3)
+
+        clock.advance(2)
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 4)
+    }
+
+    @Test("Writing or importing the key ends the remembered miss at once")
+    func writingTheKeyEndsTheRecoveryMiss() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let custody = countingMissCustody(root: root, clock: clock, calls: calls)
+
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 1)
+        let minted = try custody.ensureKey(for: projectA)
+        #expect(custody.keyForPresence(for: projectA, generation: 1)?.bytes == minted.bytes)
+
+        #expect(custody.keyForPresence(for: projectB, generation: 1) == nil)
+        let calls2 = calls.count
+        let delivered = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xE7, count: 32))
+        try custody.installDeliveredKey(delivered, projectUUID: projectB, generation: 1)
+        #expect(custody.keyForPresence(for: projectB, generation: 1)?.bytes == delivered.bytes)
+        #expect(calls.count == calls2)
+
+        // A rotation to a new generation is a new slot written through the same path.
+        #expect(custody.keyForPresence(for: projectB, generation: 2) == nil)
+        let rotated = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xE8, count: 32))
+        try custody.installDeliveredKey(rotated, projectUUID: projectB, generation: 2)
+        #expect(custody.keyForPresence(for: projectB, generation: 2)?.bytes == rotated.bytes)
+    }
+
+    @Test("A recovery failure is retried on the next lookup")
+    func recoveryFailureIsNotRemembered() throws {
+        enum Injected: Error { case recovery }
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let clock = ManualClock()
+        let calls = LockedCounter()
+        let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
+            root: root, clock: { clock.read() })
+        custody.bindGenerationAware(
+            escrow: nil, recover: { _, _ in
+                calls.increment()
+                throw Injected.recovery
+            })
+
+        // Through the tolerant entry point, which is the only one that consults recorded misses.
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+        #expect(calls.count == 2)
+    }
+
+    private final class EscrowBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var held: HydrangeaCrypto.ProjectKey?
+
+        func put(_ key: HydrangeaCrypto.ProjectKey) {
+            lock.lock()
+            held = key
+            lock.unlock()
+        }
+
+        func get() -> HydrangeaCrypto.ProjectKey? {
+            lock.lock()
+            defer { lock.unlock() }
+            return held
+        }
+    }
+
+    private enum StaleMissExit: CaseIterable {
+        case ensureKey, requireExistingKey, plainKey, forgetRecoveryMisses
+    }
+
+    @Test("Only a presence poll sees a remembered miss; every other lookup and a forget look past it")
+    func missCacheIsBypassedWhereAStaleMissIsHarmful() throws {
+        let escrowed = try HydrangeaCrypto.ProjectKey(bytes: Data(repeating: 0xE9, count: 32))
+        for exit in StaleMissExit.allCases {
+            let escrow = EscrowBox()
+            let root = try temporaryRoot()
+            defer { try? FileManager.default.removeItem(at: root) }
+            let clock = ManualClock()
+            let custody = HydrangeaKeyCustody.unsafeUnlatchedForTesting(
+                root: root, clock: { clock.read() })
+            custody.bindGenerationAware(escrow: nil, recover: { _, _ in escrow.get() })
+            // Nothing escrowed yet: the miss is remembered.
+            #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+            // The escrow gains the key behind custody's back inside the lifetime. A presence
+            // poll still answers the remembered miss; every other entry point recovers, and
+            // ensureKey adopts the escrowed key rather than minting a second one. A forget makes
+            // the next poll recover at once.
+            escrow.put(escrowed)
+            #expect(custody.keyForPresence(for: projectA, generation: 1) == nil)
+            let found: HydrangeaCrypto.ProjectKey?
+            switch exit {
+            case .ensureKey:
+                found = try custody.ensureKey(for: projectA)
+            case .requireExistingKey:
+                found = try custody.requireExistingKey(for: projectA, generation: 1)
+            case .plainKey:
+                found = custody.key(for: projectA)
+            case .forgetRecoveryMisses:
+                custody.forgetRecoveryMisses(for: projectA)
+                found = custody.keyForPresence(for: projectA, generation: 1)
+            }
+            #expect(found?.bytes == escrowed.bytes)
+            // The hit voids the miss the tolerant entry point saw.
+            #expect(custody.keyForPresence(for: projectA, generation: 1)?.bytes == escrowed.bytes)
+        }
+    }
 }

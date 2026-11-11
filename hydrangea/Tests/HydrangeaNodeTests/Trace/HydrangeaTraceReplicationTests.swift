@@ -185,6 +185,89 @@ struct HydrangeaTraceReplicationTests {
         #expect(await roomy.replication.usageBytes() > 0)
     }
 
+    /// 1041: a root whose usage is not measured yet (its paced walk has not landed) is unknown,
+    /// not zero. Admission under a cap defers; it never reserves against an undercount — whether the
+    /// unknown side is the trace root's own usage or the main root's (the producer's policy reports
+    /// an unreadable main total as `UInt64.max`).
+    @Test func traceAdmissionDefersWhileUsageIsUnmeasured() async throws {
+        let owner = try Host()
+        try await owner.produce(segments: 1)
+
+        // The trace root holds something, has no account, and measures by the paced walk only.
+        let unmeasured = try Host()
+        let seed = Data("a shard already on disk".utf8)
+        try await unmeasured.store.shards.putShard(
+            ciphertext: seed, expectedID: HydrangeaCrypto.blobID(seed), projectUUID: Self.project)
+        unmeasured.store.shards.setUsageMeasurementDeferred(true)
+        await unmeasured.replication.activate(
+            transport: owner.served, policy: Self.policy(cap: 1_000_000, mainUsage: 0))
+        await unmeasured.replication.reconcile(peers: ["owner"])
+        #expect(
+            await unmeasured.store.head(projectUUID: Self.project, sessionID: Self.session) == nil,
+            "an unmeasured trace root is not read as empty")
+
+        // The main side: an unreadable total saturates, and the admission defers.
+        let unknownMain = try Host()
+        await unknownMain.replication.activate(
+            transport: owner.served,
+            policy: Self.policy(cap: 1_000_000, mainUsage: UInt64.max))
+        await unknownMain.replication.reconcile(peers: ["owner"])
+        #expect(
+            await unknownMain.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
+    }
+
+    /// A trace root that does not exist yet is a known zero, not an unknown: a fresh node admits
+    /// under a cap. A root that exists but cannot be read as a store (here a regular file where
+    /// the directory belongs, which holds even when the tests run as root) still defers.
+    @Test func anAbsentTraceRootIsZeroButAnUnreadableOneDefers() async throws {
+        let owner = try Host()
+        try await owner.produce(segments: 1)
+
+        let fresh = try Host()
+        #expect(HydrangeaNodeTraceReplication.storeRootIsAbsent(fresh.store.root))
+        await fresh.replication.activate(
+            transport: owner.served, policy: Self.policy(cap: 1_000_000, mainUsage: 0))
+        await fresh.replication.reconcile(peers: ["owner"])
+        #expect(await fresh.store.head(projectUUID: Self.project, sessionID: Self.session) != nil)
+
+        let unreadable = try Host()
+        try FileManager.default.createDirectory(
+            at: unreadable.store.root.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(FileManager.default.createFile(
+            atPath: unreadable.store.root.path, contents: Data("not a store".utf8)))
+        #expect(!HydrangeaNodeTraceReplication.storeRootIsAbsent(unreadable.store.root))
+        await unreadable.replication.activate(
+            transport: owner.served, policy: Self.policy(cap: 1_000_000, mainUsage: 0))
+        await unreadable.replication.reconcile(peers: ["owner"])
+        #expect(
+            await unreadable.store.head(projectUUID: Self.project, sessionID: Self.session) == nil)
+    }
+
+    /// The production seams — the `.live` factory and `installIfNeeded` beside the trace root's
+    /// binding — are what switch both stores to the deferred measure; the default stays inline.
+    @MainActor
+    @Test func theLiveInstallLeavesBothStoresInDeferredMode() async throws {
+        let host = try Host()
+        let bare = HydrangeaShardStore(
+            root: host.rig.shardRoot, keyProvider: { _ in HydrangeaNodeTraceRig.key })
+        #expect(!bare.usageMeasurementDeferred, "a bare store keeps the inline measure")
+        #expect(!host.store.shards.usageMeasurementDeferred)
+
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("hydrangea-live-install-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let provider = HydrangeaOwnerDeviceIDProvider()
+        provider.install("host-A")
+        let box = HydrangeaDurabilityRuntimeBox()
+        box.traceReplication.install(host.replication)
+        try await box.installIfNeeded(
+            factory: .live, root: root, escrow: .none, ownerDeviceID: provider)
+
+        let service = try #require(await box.withRuntime { $0 } as? HydrangeaService)
+        #expect(service.store.usageMeasurementDeferred)
+        #expect(host.store.shards.usageMeasurementDeferred)
+    }
+
     @Test func evictingAProjectRemovesItsTraceDirectory() async throws {
         let owner = try Host()
         try await owner.produce(segments: 1)

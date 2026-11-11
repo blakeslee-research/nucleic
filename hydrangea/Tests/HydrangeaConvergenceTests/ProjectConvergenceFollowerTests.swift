@@ -233,4 +233,36 @@ struct ProjectConvergenceFollowerTests {
         #expect(await follower.writersAhead(
             of: "refs/heads/main", pins: [ahead], repoPath: holder.root).isEmpty)
     }
+
+    @Test("a fast-forward a dirty root refuses is deferred, and lands once the root is clean")
+    func dirtyRootDefersFastForwardUntilClean() async throws {
+        let origin = try await GitTestRepo()
+        defer { origin.cleanup() }
+        let holder = try await holder(of: origin)
+        defer { holder.cleanup() }
+        let holderTip = try await holder.revParse("main")
+
+        try origin.write("README.md", "# landed on origin\n")
+        try await origin.run(["add", "-A"])
+        try await origin.run(["commit", "-m", "origin edits README"])
+        // The holder's own uncommitted edit to the same file: git will not fast-forward over it.
+        try holder.write("README.md", "# holder's uncommitted edit\n")
+
+        // A live root lane follows the root (no replay): only the branch is followed.
+        let (pin, objects) = try await snapshot(of: origin, into: holder)
+        let deferred = try await ProjectConvergenceFollower().follow(
+            pin, objects: objects, repoPath: holder.root, followRoot: false)
+        #expect(deferred.refs["refs/heads/main"] == .deferredDirtyRoot)
+        #expect(deferred.root == .notFollowed)
+        #expect(try await holder.revParse("main") == holderTip)
+        #expect(holder.read("README.md") == "# holder's uncommitted edit\n")
+
+        // The root is clean again: the same pin, from the same objects, fast-forwards.
+        try await holder.run(["checkout", "--", "README.md"])
+        let landed = try await ProjectConvergenceFollower().follow(
+            pin, objects: objects, repoPath: holder.root, followRoot: false)
+        #expect(landed.refs["refs/heads/main"] == .fastForwarded)
+        #expect(try await holder.revParse("main") == objects.branchTipSHA)
+        #expect(holder.read("README.md") == "# landed on origin\n")
+    }
 }

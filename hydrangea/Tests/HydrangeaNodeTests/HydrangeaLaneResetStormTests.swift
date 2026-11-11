@@ -654,7 +654,7 @@ import HydrangeaProtocol
         // 3 deferred and not yet given a slot.
         #expect(summaries.first?.contains("resets=5 lanes=3") == true)
         #expect(summaries.first?.contains("first-attach=5") == true)
-        #expect(summaries.first?.hasSuffix(" deferred=1 promoted=0") == true)
+        #expect(summaries.first?.hasSuffix(" deferred=1 promoted=0 missingBytes=0") == true)
     }
 
     @Test func missingChunksAreLoggedPerAckAtACappedRate() async throws {

@@ -10,6 +10,10 @@ public struct PeerKind: RawRepresentable, Sendable, Codable, Equatable, Hashable
     public static let mac = PeerKind(rawValue: "mac")
     public static let iphone = PeerKind(rawValue: "iphone")
     public static let cloud = PeerKind(rawValue: "cloud")
+    /// A non-app node that is not the owner's cloud runner (tenancy plan §3.4). Its device ID is a
+    /// static-key hash like a Mac's, but it does not own sessions by kind: `canOwnSessions` stays
+    /// `false`, so a build that predates the kind treats it fail-closed.
+    public static let headless = PeerKind(rawValue: "headless")
 
     /// Whether this kind can own sessions / accept transfers (Mac and cloud, not a phone).
     public var canOwnSessions: Bool { self == .mac || self == .cloud }
@@ -20,6 +24,7 @@ public struct PeerKind: RawRepresentable, Sendable, Codable, Equatable, Hashable
         case "mac": return "Mac"
         case "iphone": return "iPhone"
         case "cloud": return "Cloud"
+        case "headless": return "Headless"
         default: return rawValue.isEmpty ? "Device" : rawValue.capitalized
         }
     }
@@ -118,6 +123,11 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
     public var hydrangeaStorage: WireHydrangeaStoragePresence?
     /// When this record was last written.
     public var observedAt: Date?
+    /// Whether the peer's most recent handshake advertised `canHoldGuests` (on `Welcome` or
+    /// `Hello`). Live state, like `hydrangeaStorage`, not a sticky fact: a peer that rolls back
+    /// must stop receiving guest roster entries. `nil` ⇒ not observed (a handshake from before the
+    /// field was recorded), which callers read as `false`.
+    public var lastAdvertisedCanHoldGuests: Bool?
 
     public init(
         canOpenSealedV2At: Date? = nil,
@@ -128,7 +138,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         negotiatedWireDialect: Int? = nil,
         channel: ReleaseChannel? = nil,
         hydrangeaStorage: WireHydrangeaStoragePresence? = nil,
-        observedAt: Date? = nil
+        observedAt: Date? = nil,
+        lastAdvertisedCanHoldGuests: Bool? = nil
     ) {
         self.canOpenSealedV2At = canOpenSealedV2At
         self.lastAdvertisedCanOpenSealedV2 = lastAdvertisedCanOpenSealedV2
@@ -140,6 +151,7 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.channel = channel
         self.hydrangeaStorage = hydrangeaStorage
         self.observedAt = observedAt
+        self.lastAdvertisedCanHoldGuests = lastAdvertisedCanHoldGuests
     }
 
     /// Fold a fresh handshake observation onto this record. This is the **single** place the
@@ -189,6 +201,10 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         // rather than keeping a stale budget forever. The not-older guard above is what makes that
         // safe, and it matches the live `Welcome` folds.
         hydrangeaStorage = observed.hydrangeaStorage
+        // Optional, unlike the two `lastAdvertised…` booleans above, so an observation that did
+        // not record it (nil) keeps what is known instead of reading as a regression.
+        lastAdvertisedCanHoldGuests =
+            observed.lastAdvertisedCanHoldGuests ?? lastAdvertisedCanHoldGuests
         observedAt = observed.observedAt ?? observedAt
     }
 
@@ -223,6 +239,7 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         case canRestoreHydrangeaRetainedRootsV1At
         case lastAdvertisedCanRestoreHydrangeaRetainedRootsV1
         case negotiatedWireDialect, channel, hydrangeaStorage, observedAt
+        case lastAdvertisedCanHoldGuests
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -242,6 +259,8 @@ public struct PeerWireObservation: Sendable, Codable, Equatable, Hashable {
         self.hydrangeaStorage =
             try c.decodeIfPresent(WireHydrangeaStoragePresence.self, forKey: .hydrangeaStorage)
         self.observedAt = try c.decodeIfPresent(Date.self, forKey: .observedAt)
+        self.lastAdvertisedCanHoldGuests =
+            try c.decodeIfPresent(Bool.self, forKey: .lastAdvertisedCanHoldGuests)
     }
 }
 
@@ -448,6 +467,14 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
     /// node/app overlay (`PeerClient.Config.clientCaps`) sets it. Encoded only when `true`, so
     /// every existing `Hello` stays byte-identical. Omitted ⇒ `false`.
     public let canReceiveByteStrings: Bool
+    /// Whether this client implements the guest rules (tenancy plan §3.5): it pins a guest
+    /// introduced by roster gossip at its grant's floor, never lets a guest introduce members, and
+    /// filters its own roster pushes per recipient. The same bit as
+    /// `WireCapabilities.canHoldGuests`, carried on `Hello` because a host pushes its roster to the
+    /// devices that dial it and sees only their `Hello`. It **gates traffic**: a host never pushes
+    /// a guest roster entry to a client that did not set it. Encoded only when `true`, so every
+    /// existing `Hello` stays byte-identical. Omitted ⇒ `false`.
+    public let canHoldGuests: Bool
 
     public init(
         mesh: Int = 0, canHost: Bool = false, canRunAgents: Bool = false,
@@ -471,7 +498,8 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         canPageHydrangeaHeads: Bool = false,
         canPageHydrangeaRetentionRoots: Bool = false,
         canDigestHydrangeaHeads: Bool = false,
-        canReceiveByteStrings: Bool = false
+        canReceiveByteStrings: Bool = false,
+        canHoldGuests: Bool = false
     ) {
         self.mesh = mesh
         self.canHost = canHost
@@ -498,6 +526,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         self.canPageHydrangeaRetentionRoots = canPageHydrangeaRetentionRoots
         self.canDigestHydrangeaHeads = canDigestHydrangeaHeads
         self.canReceiveByteStrings = canReceiveByteStrings
+        self.canHoldGuests = canHoldGuests
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -522,6 +551,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         case canPageHydrangeaRetentionRoots
         case canDigestHydrangeaHeads
         case canReceiveByteStrings
+        case canHoldGuests
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -570,6 +600,7 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
             try c.decodeIfPresent(Bool.self, forKey: .canDigestHydrangeaHeads) ?? false
         self.canReceiveByteStrings =
             try c.decodeIfPresent(Bool.self, forKey: .canReceiveByteStrings) ?? false
+        self.canHoldGuests = try c.decodeIfPresent(Bool.self, forKey: .canHoldGuests) ?? false
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -618,6 +649,9 @@ public struct WireClientCapabilities: Sendable, Codable, Equatable {
         }
         if canReceiveByteStrings {
             try c.encode(true, forKey: .canReceiveByteStrings)
+        }
+        if canHoldGuests {
+            try c.encode(true, forKey: .canHoldGuests)
         }
     }
 }
@@ -686,12 +720,20 @@ public struct MeshMember: Sendable, Codable, Equatable {
     /// this, so a re-paired member (fresh, larger `pairedAt`) beats a stale revocation.
     public let pairedAt: Date
     public let lastSeenAt: Date?
+    /// Member or guest (tenancy plan §3.4). Absent (nil) means member, and members are gossiped
+    /// without the key, so a roster with no guests is byte-identical to one from before the field.
+    public let trust: DeviceTrust?
+    /// A guest's signed grant, verified by each receiver against `grant.grantedBy`'s pinned signing
+    /// key (§3.5). Nil for a member. Absent from the encoding when nil. A grant that fails to
+    /// decode (malformed, or over `GuestGrant`'s caps) decodes as nil rather than failing the push.
+    public let grant: GuestGrant?
 
     public init(
         deviceID: String, label: String, kind: PeerKind,
         capabilities: PeerCapabilities = .none, staticPublicKey: Data,
         signingPublicKey: Data? = nil,
-        addresses: PeerAddresses? = nil, pairedAt: Date, lastSeenAt: Date? = nil
+        addresses: PeerAddresses? = nil, pairedAt: Date, lastSeenAt: Date? = nil,
+        trust: DeviceTrust? = nil, grant: GuestGrant? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -702,11 +744,14 @@ public struct MeshMember: Sendable, Codable, Equatable {
         self.addresses = addresses
         self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt
+        self.trust = trust
+        self.grant = grant
     }
 
     private enum CodingKeys: String, CodingKey {
         case deviceID, label, kind, capabilities, staticPublicKey, signingPublicKey
         case addresses, pairedAt, lastSeenAt
+        case trust, grant
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -719,6 +764,10 @@ public struct MeshMember: Sendable, Codable, Equatable {
         self.addresses = try c.decodeIfPresent(PeerAddresses.self, forKey: .addresses)
         self.pairedAt = try c.decodeIfPresent(Date.self, forKey: .pairedAt) ?? Date(timeIntervalSince1970: 0)
         self.lastSeenAt = try c.decodeIfPresent(Date.self, forKey: .lastSeenAt)
+        self.trust = try c.decodeIfPresent(DeviceTrust.self, forKey: .trust)
+        // A malformed or over-cap grant must not fail the whole roster push it rides in: it reads
+        // as nil, and a `trust: guest` entry without a grant is dropped by the merge (§3.5.2).
+        self.grant = try? c.decodeIfPresent(GuestGrant.self, forKey: .grant)
     }
 }
 

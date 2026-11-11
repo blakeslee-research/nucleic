@@ -275,7 +275,15 @@ public final class HydrangeaService {
     /// `hydrangea-trace/` root (C3 §3.2). Per project, so the same holding-ledger allow-list
     /// decides what counts. Nil, or an answer of nil, adds nothing.
     private var auxiliaryUsage: (@Sendable () async -> HydrangeaStoreTotalUsage?)?
-    private let volumeFreeProvider: @Sendable () -> UInt64?
+    /// An injected provider (tests, embedders) is called inline on every evaluation, exactly as
+    /// before. Nil on the default path, which reads ``volumeFreeCache`` instead: the volume query
+    /// is a synchronous XPC round trip to the CacheDelete daemon (hang 2026-11-10T22-47-52Z held
+    /// the main thread in it for 1.8 s+), so the main actor never makes it.
+    private let volumeFreeProvider: (@Sendable () -> UInt64?)?
+    private var volumeFreeCache: HydrangeaVolumeFreeCache?
+    /// A change handler hop is queued and has not started yet: a burst of changes costs one
+    /// evaluation.
+    private var volumeFreeRerunQueued = false
     private var placementRoster: HydrangeaPlacementRosterSnapshot?
     /// The local inputs to this member's hold and admission decisions as last applied. A change
     /// can turn a chain declined as not-assigned, or deferred for disk cap or bulk, into one this
@@ -446,9 +454,10 @@ public final class HydrangeaService {
         self.selfAlwaysOn = selfAlwaysOn
         self.usageProvider = usageProvider
         self.projectHistoryCaptureBudget = projectHistoryCaptureBudget
-        self.volumeFreeProvider = volumeFreeProvider ?? {
-            Self.defaultVolumeFreeBytes(at: root)
-        }
+        self.volumeFreeProvider = volumeFreeProvider
+        self.volumeFreeCache = volumeFreeProvider == nil
+            ? HydrangeaVolumeFreeCache(reader: { Self.defaultVolumeFreeBytes(at: root) })
+            : nil
         self.store = HydrangeaShardStore(root: root, keyProvider: {
             custody.key(for: $0, onFailure: reportHydrangeaKeyReadDiagnostic)
         })
@@ -459,6 +468,47 @@ public final class HydrangeaService {
             // Beside the store's own root-level `eviction-history.json`, outside every project
             // directory, so no per-project file list (memo, usage walk, eviction) sees it.
             compactionLedgerURL: root.appendingPathComponent(HydrangeaCompactionLedger.fileName))
+        // First refresh as early as the service exists, so the launch window where the volume's
+        // free size is unknown lasts one query, not one query plus a tick.
+        startVolumeFreeCache()
+    }
+
+    /// Hooks the cache's change handler to this service and starts its first refresh.
+    private func startVolumeFreeCache() {
+        volumeFreeCache?.start { [weak self] in
+            Task { @MainActor [weak self] in self?.volumeFreeDidChange() }
+        }
+    }
+
+    /// Test seam: replaces the default path's cache (its reader, clock and logger). A no-op for a
+    /// service built with an injected provider, which never uses a cache.
+    func installVolumeFreeCacheForTesting(_ cache: HydrangeaVolumeFreeCache) {
+        guard volumeFreeProvider == nil else { return }
+        volumeFreeCache?.stop()
+        volumeFreeCache = cache
+        startVolumeFreeCache()
+    }
+
+    /// A refresh landed a different free size: evaluate the budget once more from it. Coalesced
+    /// (a burst is one evaluation) and skipped while no policy has been applied, in which case
+    /// `updatePolicy` evaluates from the cache anyway. The evaluation itself re-checks the policy
+    /// after each suspension, so a policy that changed meanwhile is handled there.
+    private func volumeFreeDidChange() {
+        guard policy != nil, !volumeFreeRerunQueued else { return }
+        volumeFreeRerunQueued = true
+        Task { [weak self] in
+            guard let self else { return }
+            self.volumeFreeRerunQueued = false
+            guard self.policy != nil else { return }
+            await self.reevaluateBudget()
+        }
+    }
+
+    /// The injected provider inline (unchanged behaviour), else the cache: never a volume query on
+    /// the main actor, nil until the first refresh lands.
+    private func currentVolumeFreeBytes() -> UInt64? {
+        if let volumeFreeProvider { return volumeFreeProvider() }
+        return volumeFreeCache?.current()
     }
 
     /// Producing calls that arrived while the owner identity was unresolved, and were skipped
@@ -651,7 +701,7 @@ public final class HydrangeaService {
         let previousAdvertisement = await currentStorageAdvertisement()
         let usage = await currentUsage()
         guard self.policy == policy else { return }
-        let volumeFreeBytes = volumeFreeProvider()
+        let volumeFreeBytes = currentVolumeFreeBytes()
         lastBudget = HydrangeaStorageBudget.evaluate(
             role: policy.role,
             capBytes: policy.capBytes,
