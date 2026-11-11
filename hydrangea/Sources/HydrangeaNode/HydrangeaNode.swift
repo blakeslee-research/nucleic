@@ -235,6 +235,27 @@ public actor HydrangeaNode {
     var pairingWindowSnapshot: HydrangeaPairingWindow?
     var pairingWindowGenerationID: UInt64?
     var pendingInboundPairing: HydrangeaPendingInboundPairing?
+    /// Whether this node's host `Welcome` advertises `canHoldGuests`. Always true in production
+    /// (every node of this build applies the guest rules); a test seam so a node can stand in for
+    /// a build that predates guests.
+    var advertisesCanHoldGuests = true
+    func setAdvertisesCanHoldGuestsForTesting(_ value: Bool) { advertisesCanHoldGuests = value }
+    /// Grants other hosts issued to this node when it paired as a guest; local file under the
+    /// persistence root (in memory when there is none). Never sent on the wire.
+    /// Built on first use (a `lazy var` with an isolated initializer does not compile in an actor).
+    var receivedGrantStore: HydrangeaReceivedGrantStore {
+        if let existing = receivedGrantStoreStorage { return existing }
+        let log = diagnosticsLog
+        let clock = serverDependencies.clock
+        let store = HydrangeaReceivedGrantStore.store(
+            persistenceRoot: configuration.persistenceRoot,
+            log: { message in
+                log.append(subsystem: .client, message: message, at: clock.now())
+            })
+        receivedGrantStoreStorage = store
+        return store
+    }
+    private var receivedGrantStoreStorage: HydrangeaReceivedGrantStore?
     var durabilityDiagnosticSnapshot = HydrangeaDurabilityDiagnostics(state: .off)
     var durabilityDiagnosticLastTickAt: Date?
 
@@ -642,8 +663,41 @@ public actor HydrangeaNode {
     public func respondToInboundPairing(_ response: HydrangeaInboundPairingResponse) async {
         guard pendingInboundPairing?.request.requestID == response.requestID else { return }
         await resolveInboundPairing(
-            approved: response.approved,
+            resolution: response.resolution,
             reason: response.approved ? .approved : .declined)
+    }
+
+    /// Replaces a pinned guest's grant with `terms` at the next revision, signed by this node, and
+    /// gossips the roster to peers that hold guests. Refused unless the device is a pinned guest
+    /// and this node is a member Mac (`HydrangeaGuestGrantError`). Revocation stays
+    /// `revokePairedDevice(id:)` (a tombstone). Returns the new signed grant.
+    @discardableResult
+    public func updateGuestGrant(
+        deviceID: String,
+        terms: GuestGrantTerms
+    ) async throws -> GuestGrant {
+        try await updateNodeGuestGrant(deviceID: deviceID, terms: terms)
+    }
+
+    /// The grants hosts issued to this node when it paired as a guest, sorted by host device ID.
+    /// Local only: read from `<persistenceRoot>/received-grants.json`, never sent on the wire.
+    public func receivedGrants() async -> [GuestGrant] {
+        await receivedGrantStore.all()
+    }
+
+    /// Pairs with the node behind `code`, asking it for guest rights. `requestedGrants` rides the
+    /// pairing `Hello`; with `requireGuestHolder`, a host whose `Welcome` lacks `canHoldGuests` is
+    /// refused with `PeerPairError.hostCannotHoldGuests` before this node stores anything. A
+    /// guest's grant arrives in the host's `Welcome` and is kept (see `receivedGrants()`).
+    public func joinMesh(
+        with code: String,
+        requestedGrants: [DeviceGrant]?,
+        requireGuestHolder: Bool = false
+    ) async throws -> MeshPeer {
+        try await joinNodeMesh(
+            with: code,
+            requestedGrants: requestedGrants,
+            requireGuestHolder: requireGuestHolder)
     }
 
     public func pairedDevices() async -> [HydrangeaPairedDevice] {

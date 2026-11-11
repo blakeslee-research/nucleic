@@ -88,6 +88,12 @@ import Glibc
         #expect(!(rung2.workspaces.cgroupParent + "/").hasPrefix(
             (rung2.workspaces.writerCgroup ?? "") + "/"))
         #expect(rung2.stateDirectory == plain.stateDirectory)
+        // The runner image names its kind (node tenancy T2): the default is headless, and a
+        // runner is a `cloud` peer.
+        #expect(rung2.node.kind == "cloud")
+        #expect(rung2.node.kindIsExplicit)
+        #expect(plain.node.kind == "headless")
+        #expect(!plain.node.kindIsExplicit)
     }
 
     @Test("the launchd plist parses and agrees with its configuration")

@@ -52,4 +52,80 @@ import Testing
         let paths = LaneCapturer.walk(root.path, scope: nil)
         #expect(paths == ["keep.txt", "src/keep.swift", "src/nested/also.swift"])
     }
+
+    // MARK: - The walk's type reads are one lstat (Canary 1041: attributesOfItem read every xattr)
+
+    private static func makeTree(_ files: [String]) throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lane-lstat-\(UUID().uuidString)")
+        for file in files {
+            let url = root.appendingPathComponent(file)
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("x".utf8).write(to: url)
+        }
+        return root
+    }
+
+    private final class TypeCalls: @unchecked Sendable {
+        private let lock = NSLock()
+        private var seen: [String] = []
+        func note(_ path: String) { lock.withLock { seen.append(path) } }
+        var paths: [String] { lock.withLock { seen } }
+    }
+
+    @Test func theTypeReadRunsOncePerKeptEntryAndNeverUnderASkippedDirectory() throws {
+        let root = try Self.makeTree([
+            "keep.txt", "src/a.swift", "src/nested/b.swift", ".build/debug/skip.o",
+            "node_modules/p/skip.js", "src/.build/skip.o", ".git/config",
+        ])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let calls = TypeCalls()
+        let paths = LaneCapturer.walk(
+            root.path, scope: nil,
+            fileType: { path in
+                calls.note(path)
+                return LaneCapturer.lstatFileType(path)
+            })
+        #expect(paths == ["keep.txt", "src/a.swift", "src/nested/b.swift"])
+        let prefix = root.path + "/"
+        let relative = calls.paths.map { String($0.dropFirst(prefix.count)) }
+        // Once each: the kept files and the directories the walk descends into; nothing under
+        // `.build`, `node_modules` or `.git`, and not those directories themselves.
+        #expect(
+            Set(relative) == ["keep.txt", "src", "src/a.swift", "src/nested", "src/nested/b.swift"])
+        #expect(relative.count == Set(relative).count)
+    }
+
+    @Test func aSymlinkToADirectoryIsASymlinkAndIsNotDescended() throws {
+        let root = try Self.makeTree(["real/inside.txt", "plain.txt"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(
+            atPath: root.appendingPathComponent("dirlink").path, withDestinationPath: "real")
+        #expect(LaneCapturer.lstatFileType(root.appendingPathComponent("dirlink").path) == .typeSymbolicLink)
+        #expect(
+            LaneCapturer.walk(root.path, scope: nil)
+                == ["real/inside.txt", "plain.txt", "dirlink"])
+    }
+
+    @Test func lstatClassifiesADirectoryAFileAndADanglingSymlink() throws {
+        let root = try Self.makeTree(["dir/file.txt"])
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createSymbolicLink(
+            atPath: root.appendingPathComponent("dangling").path,
+            withDestinationPath: "no/such/target")
+        #expect(LaneCapturer.lstatFileType(root.appendingPathComponent("dir").path) == .typeDirectory)
+        #expect(
+            LaneCapturer.lstatFileType(root.appendingPathComponent("dir/file.txt").path) == .typeRegular)
+        #expect(
+            LaneCapturer.lstatFileType(root.appendingPathComponent("dangling").path) == .typeSymbolicLink)
+        #expect(LaneCapturer.lstatFileType(root.appendingPathComponent("missing").path) == nil)
+        // The same answer `attributesOfItem` gives for each.
+        for name in ["dir", "dir/file.txt", "dangling", "missing"] {
+            let path = root.appendingPathComponent(name).path
+            let old = (try? FileManager.default.attributesOfItem(atPath: path))?[.type] as? FileAttributeType
+            #expect(LaneCapturer.lstatFileType(path) == old, "\(name)")
+        }
+        #expect(LaneCapturer.walk(root.path, scope: nil) == ["dir/file.txt", "dangling"])
+    }
 }

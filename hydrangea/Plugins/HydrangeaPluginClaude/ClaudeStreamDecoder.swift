@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaPluginKit
 import HydrangeaProtocol
 
 /// Translates Claude Code `stream-json` stdout lines into normalized event kinds
@@ -101,22 +102,35 @@ public final class ClaudeStreamDecoder {
         }
     }
 
+    /// How recent a local token-proxy refusal must be for a retry to be attributed to it (seconds).
+    private static let localProxyRejectionWindow: TimeInterval = 60
+
     /// Human-readable text for an `api_retry` system event. The CLI's payload carries no `message`
     /// field — only `error` ("overloaded"), `error_status` (e.g. 529), `attempt`, and `max_retries` —
     /// so the old `root["message"] ?? "API retry"` always rendered the opaque generic. Compose the
     /// real cause instead, e.g. "Anthropic API overloaded (529) — retrying 2/10", so the transcript
     /// says WHY the model is stalling (an Anthropic-side overload/rate-limit vs. a local fault). Falls
     /// back to any explicit `message`, then to "API retry", so an unknown future shape never crashes.
-    static func apiRetryMessage(_ root: JSONValue) -> String {
+    static func apiRetryMessage(
+        _ root: JSONValue,
+        localRejections: ControlSocketLocalRejections = .shared
+    ) -> String {
         if let explicit = root["message"]?.stringValue, !explicit.isEmpty { return explicit }
         let status = root["error_status"]?.intValue
         let error = root["error"]?.stringValue
-        let head: String
+        var head: String
         switch (error, status) {
         case let (err?, code?) where !err.isEmpty: head = "Anthropic API \(err) (\(code))"
         case let (err?, nil) where !err.isEmpty: head = "Anthropic API \(err)"
         case let (_, code?): head = "Anthropic API error \(code)"
         default: head = "Anthropic API retry"
+        }
+        // The CLI reports a refusal by the local token proxy's own concurrency limit as an API rate
+        // limit. When the proxy refused a request within the last minute, the transcript says so.
+        if localRejections.hasRecentRejection(
+            label: ClaudeTokenProxy.listenerLabel, within: localProxyRejectionWindow)
+        {
+            head += " (local token-proxy limit)"
         }
         if let attempt = root["attempt"]?.intValue {
             if let max = root["max_retries"]?.intValue {

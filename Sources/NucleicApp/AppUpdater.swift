@@ -121,6 +121,10 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
     /// Backs the sidebar banner: accept the parked background update and start installing.
     func installSidebarUpdate() {
         guard case .available = sidebar, let reply = updateReply else { return }
+        // Unattended path: a background-discovered update must not start an install Sparkle will
+        // block the main thread on (administrator authorization). The reply stays parked, so
+        // Settings ▸ "Update Now" can still install with the user present.
+        guard refuseUnattendedInstallIfFolderNotWritable() else { return }
         updateReply = nil
         activeSurface = .sidebar
         sidebar = .downloading(fraction: 0)
@@ -139,6 +143,27 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
         sidebar = .none
         manual = .downloading(fraction: 0)
         reply(.install)
+    }
+
+    /// Shown (and logged) when an unattended install is refused because the app can't be replaced
+    /// without administrator authorization.
+    private static let installNeedsAdministratorMessage =
+        "update: install needs an administrator (app folder not writable); not installing automatically"
+
+    /// True when both the app bundle and its parent folder are writable by the current user.
+    private static func appFolderIsWritable() -> Bool {
+        let bundle = Bundle.main.bundleURL
+        let parent = bundle.deletingLastPathComponent()
+        return access(bundle.path, W_OK) == 0 && access(parent.path, W_OK) == 0
+    }
+
+    /// Guard for the unattended install paths. Returns true when it is fine to install; otherwise
+    /// logs one line, surfaces the same sentence in the Settings update row, and returns false.
+    private func refuseUnattendedInstallIfFolderNotWritable() -> Bool {
+        guard !Self.appFolderIsWritable() else { return true }
+        NSLog("%@", Self.installNeedsAdministratorMessage)
+        manual = .error(Self.installNeedsAdministratorMessage)
+        return false
     }
 
     // MARK: - Progress routing
@@ -240,7 +265,13 @@ final class AppUpdater: NSObject, ObservableObject, SPUUserDriver {
     }
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
-        // No second prompt — go straight to install + relaunch.
+        // No second prompt — go straight to install + relaunch. Anything but a Settings-initiated
+        // install is unattended here (including an automatic download with no surface): refuse
+        // rather than let Sparkle wait for administrator authorization on the main queue.
+        if activeSurface != .settings, !refuseUnattendedInstallIfFolderNotWritable() {
+            reply(.dismiss)
+            return
+        }
         if activeSurface == .sidebar { sidebar = .relaunching }
         reply(.install)
     }

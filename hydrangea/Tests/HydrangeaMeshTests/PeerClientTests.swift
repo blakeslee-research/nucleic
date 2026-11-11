@@ -1410,6 +1410,54 @@ import HydrangeaTestSupport
         await a.host.stop()
     }
 
+    /// Canary 1041: the welcome marks a peer connected before its `.sessionList` lands, and the
+    /// empty rows in between read as "the peer dropped every session". `sessionListReceived` says
+    /// which: false from the welcome until the list is applied, true after a list that really
+    /// arrived even when it is empty, and false again once the connection drops.
+    @Test func sessionListReceivedIsFalseFromTheWelcomeUntilTheListAndAfterADisconnect()
+        async throws
+    {
+        actor History {
+            private(set) var snapshots: [PeerClient.PeerPresence] = []
+            func append(_ batch: [PeerClient.PeerPresence]) { snapshots += batch }
+        }
+        let bridge = FakeSyncBridge(
+            sessions: [], localAddresses: PeerAddresses(lanHint: "mac-a.local:41000"))
+        let a = try await HostEnd(bridge: bridge)
+        let dialer = LoopbackPeerDialer()
+        dialer.route(host: "mac-a.local", to: a.listener)
+        let (b, _, _) = makePeerClient(dialer: dialer)
+        let history = History()
+        let stream = await b.start()
+        let recorder = Task { for await batch in stream { await history.append(batch) } }
+        try await b.pair(with: (await a.host.beginPairing(lanHost: "mac-a.local", lanPort: 41000)).qrString())
+
+        // The empty list that was really sent is marked received.
+        let listed = await poll {
+            (await history.snapshots).filter { $0.connected && $0.sessionListReceived }
+        }
+        #expect(listed.first?.sessions.isEmpty == true)
+        // Every connected snapshot before it was published with the flag down.
+        let snapshots = await history.snapshots
+        let firstListed = try #require(
+            snapshots.firstIndex { $0.connected && $0.sessionListReceived })
+        let welcomed = snapshots[..<firstListed].filter(\.connected)
+        #expect(!welcomed.isEmpty)
+        #expect(welcomed.allSatisfy { !$0.sessionListReceived })
+
+        // A drop lowers it again, held rows or not.
+        dialer.lastChannel?.close()
+        let dropped = await poll {
+            (await history.snapshots)[firstListed...].filter { !$0.connected }
+        }
+        #expect(!dropped.isEmpty)
+        #expect(dropped.allSatisfy { !$0.sessionListReceived })
+
+        recorder.cancel()
+        await b.stop()
+        await a.host.stop()
+    }
+
     @Test func treeApprovalUpsertsEveryMatchingPeerSubscriptionExactlyOnce() async throws {
         actor SubscriptionSink {
             private(set) var snapshots: Set<String> = []

@@ -39,6 +39,9 @@ public struct HydrangeadCheckReport: Sendable {
     public let linkedPlugins: [HydrangeadPluginRegistry.Plugin]
     /// The provider logins and keys the daemon holds, and the state of each login.
     public let credentials: HydrangeadCredentialReport
+    /// The node kind and where it came from (configured, default, or kept from an existing
+    /// identity).
+    public let nodeKind: HydrangeadNodeKindResolution
 
     /// The ladder's rung 2 is the one in use.
     public var onHostKernelRung: Bool { ladder.chosen == "hostKernel" }
@@ -53,13 +56,15 @@ public struct HydrangeadCheckReport: Sendable {
     /// microVM engine is L2's).
     public static func probe(
         configuration: HydrangeadConfiguration, path: String?,
-        plugins: HydrangeadPluginRegistry = HydrangeadPluginRegistry(), hostInUse: Int = 0
+        plugins: HydrangeadPluginRegistry = HydrangeadPluginRegistry(), hostInUse: Int = 0,
+        nodeKind: HydrangeadNodeKindResolution? = nil
     ) async -> HydrangeadCheckReport {
         let (ladder, profile) = await probeHost(configuration: configuration, hostInUse: hostInUse)
         return HydrangeadCheckReport(
             configurationPath: path, configuration: configuration, ladder: ladder,
             profile: profile, plugins: plugins.report, linkedPlugins: plugins.plugins,
-            credentials: HydrangeadCredentialReport.read(configuration: configuration))
+            credentials: HydrangeadCredentialReport.read(configuration: configuration),
+            nodeKind: nodeKind ?? HydrangeadNodeKindResolution.resolve(configuration))
     }
 
     #if os(Linux)
@@ -223,9 +228,10 @@ public struct HydrangeadCheckReport: Sendable {
         lines.append("")
         lines.append("node")
         lines.append(
-            "  profile headless, kind \(configuration.node.kind), transports "
+            "  profile headless, \(nodeKind.checkDescription), transports "
                 + "[\(configuration.node.transports.map(\.rawValue).sorted().joined(separator: ", "))], "
                 + "store \(configuration.nodeStoreRoot.path)")
+        if let warning = nodeKind.checkWarning { lines.append("  \(warning)") }
         lines.append(
             "  persistence: identity, paired devices, settings and secrets below the store "
                 + "(not the account's home)")

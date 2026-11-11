@@ -24,7 +24,7 @@ import Testing
         #expect(configuration.toolEndpoint.tokenEnvVar == "HYDRANGEA_MCP_TOKEN")
         #expect(configuration.toolSocketPath == "/run/hydrangead/tools.sock")
         #expect(configuration.controlSocketPath == "/run/hydrangead/control.sock")
-        #expect(configuration.node.kind == "cloud")
+        #expect(configuration.node.kind == "headless")
         #expect(configuration.node.transports.isEmpty)
         #expect(configuration.policy.workspacePolicy == WorkspacePolicy(
             lifecycle: .init(defaultIdleTimeout: 900, doneReapGrace: 300, scratchRetention: 3600),

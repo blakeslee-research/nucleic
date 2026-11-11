@@ -146,6 +146,8 @@ public actor SyncClient {
     private let addresses: PeerAddresses?
     private let protocolVersion: Int
     private let wireDialect: HydrangeaWireDialect
+    /// The rights asked for in the pairing `Hello` (tenancy plan §4). Nil leaves the key absent.
+    private let requestedGrants: [DeviceGrant]?
     /// Open live views on this connection (LiveViewClient.swift).
     let liveViews: LiveViewClientTable
 
@@ -182,7 +184,8 @@ public actor SyncClient {
         releaseChannel: ReleaseChannel? = nil,
         deviceKind: String? = nil, clientCaps: WireClientCapabilities? = nil,
         addresses: PeerAddresses? = nil,
-        protocolVersion: Int = SyncProtocol.defaultOutboundVersion
+        protocolVersion: Int = SyncProtocol.defaultOutboundVersion,
+        requestedGrants: [DeviceGrant]? = nil
     ) {
         precondition(SyncProtocol.supports(protocolVersion), "unsupported sync protocol version")
         self.channel = channel
@@ -202,6 +205,7 @@ public actor SyncClient {
         self.addresses = addresses
         self.protocolVersion = protocolVersion
         self.wireDialect = HydrangeaWireDialect(protocolVersion: protocolVersion)!
+        self.requestedGrants = requestedGrants
     }
 
     /// The session's static public key once established — pin this at pairing.
@@ -422,7 +426,8 @@ public actor SyncClient {
             signingPublicKey: identity.signingPublicKey,
             scopeClaim: scopeClaim, pushToken: pushToken, pushTopic: pushTopic,
             channel: releaseChannel,
-            deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses)
+            deviceKind: deviceKind, clientCaps: clientCaps, addresses: addresses,
+            requestedGrants: requestedGrants)
         send(.hello(hello))
         guard let frame = await nextFrame() else { throw WireError(code: .unauthorized, message: "closed before welcome") }
         guard let session else { throw WireError(code: .malformed, message: "no session") }

@@ -241,6 +241,130 @@ import HydrangeaTestSupport
     #expect(reply.contains("Retry-After: 1"))
   }
 
+  @Test func tokenLimitRefusalBodyNamesTheLocalLimitAndCarriesNoToken() async throws {
+    let secret = "sk-ant-oat-SECRET-do-not-leak"
+    let service = ControlSocketServer(label: "test-listener-body") { request, writer in
+      _ = try? await request.body.collect()
+      try? await writer.writeHead(
+        status: 200, reason: "OK",
+        headers: [("Content-Length", "2"), ("Connection", "keep-alive")])
+      try? await writer.writeBody(Data("ok".utf8))
+      await writer.finish(close: request.requestsConnectionClose)
+    }
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+
+    for _ in 0..<8 {
+      let fd = try connect(port: port)
+      clients.append(fd)
+      try sendRequest(fd, token: secret)
+    }
+    #expect(await eventually { service.debugConnectionCount(token: secret) == 8 })
+
+    let ninth = try connect(port: port)
+    clients.append(ninth)
+    try sendRequest(ninth, token: secret)
+    let reply = String(decoding: receiveHTTPResponse(ninth), as: UTF8.self)
+    #expect(reply.hasPrefix("HTTP/1.1 429 Too Many Requests"))
+    #expect(reply.contains("Retry-After: 1"))
+    #expect(reply.contains("Connection: close"))
+    #expect(reply.lowercased().contains("content-type: application/json"))
+    #expect(!reply.contains(secret))
+
+    let parts = reply.components(separatedBy: "\r\n\r\n")
+    #expect(parts.count == 2)
+    let body = Data((parts.last ?? "").utf8)
+    #expect(reply.contains("Content-Length: \(body.count)"))
+    let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+    let error = object?["error"] as? [String: Any]
+    #expect(object?["type"] as? String == "error")
+    #expect(error?["type"] as? String == "rate_limit_error")
+    let message = error?["message"] as? String ?? ""
+    #expect(message.contains("Local limit: 8 concurrent requests for this credential"))
+    #expect(message.contains("test-listener-body"))
+    #expect(message.contains("not the model provider"))
+  }
+
+  @Test func localRefusalIsRecordedAgainstTheListenerLabelOnly() async throws {
+    let label = "test-listener-recorded"
+    let service = ControlSocketServer(label: label) { request, writer in
+      _ = try? await request.body.collect()
+      try? await writer.writeHead(
+        status: 200, reason: "OK",
+        headers: [("Content-Length", "2"), ("Connection", "keep-alive")])
+      try? await writer.writeBody(Data("ok".utf8))
+      await writer.finish(close: request.requestsConnectionClose)
+    }
+    #expect(service.label == label)
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) == nil)
+    let port = try await service.startTCP(host: "127.0.0.1")
+    defer { service.stop() }
+    var clients: [Int32] = []
+    defer { clients.forEach(controlTestClose) }
+
+    for _ in 0..<8 {
+      let fd = try connect(port: port)
+      clients.append(fd)
+      try sendRequest(fd, token: "same")
+    }
+    #expect(await eventually { service.debugConnectionCount(token: "same") == 8 })
+    let ninth = try connect(port: port)
+    clients.append(ninth)
+    try sendRequest(ninth, token: "same")
+    _ = receive(ninth)
+
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: label) != nil)
+    #expect(
+      ControlSocketLocalRejections.shared.hasRecentRejection(label: label, within: 60))
+    #expect(ControlSocketLocalRejections.shared.lastRejection(label: "test-listener-other") == nil)
+  }
+
+  @Test func rejectionLogLineNamesTheListenerAndTheLimitHit() {
+    let policy = ControlSocketLimitPolicy.approval
+    let line = ControlSocketLocalLimit.logLine(
+      status: 429, rejection: .tokenConnectionLimit,
+      limit: ControlSocketLocalLimit.limit(for: .tokenConnectionLimit, policy: policy),
+      label: "model-proxy", connections: 9, policy: policy)
+    #expect(line.contains("refused with 429 by model-proxy"))
+    #expect(line.contains("token-connection-limit"))
+    #expect(line.contains("limit 8"))
+    #expect(line.contains("9 connections open"))
+    #expect(line.contains("service limit 128"))
+  }
+
+  @Test func globalHandlerRefusalBodyIsAnApiErrorNamingTheListener() throws {
+    let body = ControlSocketLocalLimit.responseBody(
+      status: 503, rejection: .globalHandlerLimit, limit: 256, label: "model-proxy")
+    let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+    let error = object?["error"] as? [String: Any]
+    #expect(object?["type"] as? String == "error")
+    #expect(error?["type"] as? String == "api_error")
+    #expect(
+      error?["message"] as? String
+        == "Local limit: 256 concurrent requests on model-proxy (not the model provider)")
+  }
+
+  @Test func localRejectionReaderExpiresAfterTheWindow() {
+    final class ManualClock: @unchecked Sendable {
+      private let lock = NSLock()
+      private var now = Date(timeIntervalSince1970: 1_000)
+      func read() -> Date { lock.withLock { now } }
+      func advance(_ seconds: TimeInterval) { lock.withLock { now = now.addingTimeInterval(seconds) } }
+    }
+    let clock = ManualClock()
+    let rejections = ControlSocketLocalRejections(clock: { clock.read() })
+    #expect(!rejections.hasRecentRejection(label: "model-proxy", within: 60))
+    rejections.note(label: "model-proxy")
+    clock.advance(59)
+    #expect(rejections.hasRecentRejection(label: "model-proxy", within: 60))
+    #expect(!rejections.hasRecentRejection(label: "approval", within: 60))
+    clock.advance(2)
+    #expect(!rejections.hasRecentRejection(label: "model-proxy", within: 60))
+    #expect(rejections.lastRejection(label: "model-proxy") == Date(timeIntervalSince1970: 1_000))
+  }
+
   @Test func pipeliningPausesAfterEightRequests() async throws {
     let gate = Gate()
     let count = Count()

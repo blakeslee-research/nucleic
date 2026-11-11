@@ -85,6 +85,9 @@ public actor HydrangeaShardStore {
     public typealias KeyProvider = @Sendable (UUID) -> HydrangeaCrypto.ProjectKey?
 
     private let root: URL
+    /// The store's root directory, for a caller that must tell a root that does not exist yet (a
+    /// known zero) from usage it cannot read.
+    public nonisolated var storeRootURL: URL { root }
     private let keyProvider: KeyProvider
     /// Read-through convenience cache for ordinary head queries. GC and head mutations bypass it
     /// so a stale or failed read can never become destructive authority.
@@ -186,6 +189,21 @@ public actor HydrangeaShardStore {
     /// Projects restored whose leaving the restored state the handler has not been told about
     /// yet: replaced by a measure, dropped, or forgotten, whichever way it went.
     private var usageRestoredPending: Set<UUID> = []
+    /// Whether this store may walk a project inline to measure it (the default, kept for tools and
+    /// tests) or never does (production: see ``setUsageMeasurementDeferred(_:)``). Read off the
+    /// actor by the factories that switch it, so it is a flag rather than actor state.
+    private nonisolated let usageModeFlag = HydrangeaUsageModeFlag()
+    /// Projects whose `usage-account.json` was restored from and is deliberately still on disk,
+    /// describing a state no mutation has touched yet. The first mutation under such a project
+    /// removes the file *before* it happens (``invalidateRestoredAccountFile(for:)``); a measure that
+    /// lands rewrites it. A process that restores and changes nothing leaves the file as it found
+    /// it, so the next launch restores again.
+    private var usageRestoredFileLive: Set<UUID> = []
+    /// Strict measures run inline (one actor turn, ``measureUsage(_:now:)``) and deferred measures
+    /// scheduled in their place because no trustworthy account existed or the reconcile fell due.
+    /// Test observability: the seam a test asserts through instead of timing.
+    private(set) var usageInlineMeasureCount = 0
+    private(set) var usageDeferredMeasureCount = 0
     /// Deferred verifications that ended without settling (a walk that failed, or three that
     /// concurrent mutations spoiled) since the last time nothing awaited one. The restored account
     /// stays the answer meanwhile; this only spaces the next attempt out.
@@ -2660,6 +2678,11 @@ public actor HydrangeaShardStore {
     /// The project inventory is listed fresh on every call; each project's bytes come from its
     /// usage account (see ``usage(project:now:)``), so a call costs one directory listing rather
     /// than a walk of every file the store holds.
+    ///
+    /// In deferred mode (``setUsageMeasurementDeferred(_:)``) a project with no trustworthy
+    /// account is not walked here: the call throws ``HydrangeaUsageNotYetMeasured`` (after asking
+    /// every other project too) until the paced walk lands. That is the honest unknown a failed
+    /// measure already is — never zero.
     public func strictTotalUsage(now: Date = Date()) throws -> HydrangeaStoreTotalUsage {
         let projects = try strictKnownProjects()
         let present = Set(projects)
@@ -2667,8 +2690,17 @@ public actor HydrangeaShardStore {
         usageMeasurementFailures = usageMeasurementFailures.filter { present.contains($0.key) }
         var bytesByProject: [UUID: UInt64] = [:]
         var bytesTotal: UInt64 = 0
+        // A project whose walk is deferred makes the total unknown, but the rest are still
+        // asked (so each restores, or schedules its own walk, now rather than one query apart).
+        var unmeasured: HydrangeaUsageNotYetMeasured?
         for project in projects {
-            let bytes = try accountedUsage(project, now: now).totalBytes
+            let bytes: UInt64
+            do {
+                bytes = try accountedUsage(project, now: now).totalBytes
+            } catch let error as HydrangeaUsageNotYetMeasured {
+                unmeasured = unmeasured ?? error
+                continue
+            }
             bytesByProject[project] = bytes
             let sum = bytesTotal.addingReportingOverflow(bytes)
             guard !sum.overflow else {
@@ -2676,6 +2708,7 @@ public actor HydrangeaShardStore {
             }
             bytesTotal = sum.partialValue
         }
+        if let unmeasured { throw unmeasured }
         return HydrangeaStoreTotalUsage(bytesTotal: bytesTotal, bytesByProject: bytesByProject)
     }
 
@@ -3191,16 +3224,27 @@ public actor HydrangeaShardStore {
     /// persisted by the last run (see ``restoreUsageAccount(_:)``). That account is served until
     /// ``verifyRestoredUsage()`` replaces it with a strict measure, so a restored project is
     /// never walked on the caller's time; one that cannot be restored is walked here, as before.
+    ///
+    /// In deferred mode (``setUsageMeasurementDeferred(_:)``, production) this never walks: a
+    /// project with no trustworthy account gets the chunked, paced walk scheduled and the call
+    /// throws ``HydrangeaUsageNotYetMeasured`` — the "unknown" a failed measure already is — until
+    /// it lands; and an account past ``usageReconcileInterval`` keeps being served, as a restored
+    /// one is, while the same walk reconciles it. Nothing is ever answered as zero.
     private func accountedUsage(_ project: UUID, now: Date) throws -> HydrangeaUsageAccount {
-        if let account = usageAccounts[project],
-           account.restoredUnverified
-            || now.timeIntervalSince(account.measuredAt) < Self.usageReconcileInterval
-        {
-            return account
+        let deferred = usageModeFlag.isDeferred
+        if let account = usageAccounts[project] {
+            if account.unmeasured { throw HydrangeaUsageNotYetMeasured(project: project) }
+            if account.restoredUnverified
+                || now.timeIntervalSince(account.measuredAt) < Self.usageReconcileInterval
+            {
+                return account
+            }
+            if deferred { return deferReconcile(project, of: account) }
         }
         // A store that holds nothing of the project (the trace root's, asked about every project
         // the main store collects) has no account to restore: the attempt is neither spent nor
         // logged, so a `not restored` line only ever names a store that holds the project.
+        let restoreAttemptedBefore = usageRestoreAttempted.contains(project)
         if usageAccounts[project] == nil, (try? projectDirectoryExists(project)) != false,
            let restored = restoreUsageAccount(project)
         {
@@ -3210,6 +3254,12 @@ public actor HydrangeaShardStore {
            abs(now.timeIntervalSince(failure.at)) < Self.usageMeasurementRetryInterval
         {
             throw HydrangeaStoreError.io(failure.message)
+        }
+        // A project with no directory measures empty without walking anything; every other one
+        // is walked by the paced pass, never here.
+        if deferred, (try? projectDirectoryExists(project)) != false {
+            deferUnmeasured(project, now: now, restoreLogged: !restoreAttemptedBefore)
+            throw HydrangeaUsageNotYetMeasured(project: project)
         }
         do {
             let account = try measureUsage(project, now: now)
@@ -3646,6 +3696,7 @@ public actor HydrangeaShardStore {
             return HydrangeaUsageAccount(measuredAt: now)
         }
         defer { walk.end() }
+        usageInlineMeasureCount += 1
         while try walk.step() {}
         let account = walk.finish()
         walk.logCompleted()
@@ -3711,9 +3762,38 @@ public actor HydrangeaShardStore {
             + " bytes=\(bytes) measuredAt=\(ISO8601DateFormatter().string(from: measuredAt))"
     }
 
-    /// `usage account: project=39E59D6F not restored reason=…` — the measure walks instead.
-    static func usageAccountNotRestoredLine(project: UUID, reason: String) -> String {
+    /// `usage account: project=39E59D6F not restored reason=…` — the measure walks instead. In
+    /// deferred mode the walk is the paced one, scheduled and not run here, and the line says so:
+    /// `… reason=missing; walk deferred`.
+    static func usageAccountNotRestoredLine(
+        project: UUID, reason: String, walkDeferred: Bool = false
+    ) -> String {
         "usage account: project=\(project.uuidString.prefix(8)) not restored reason=\(reason)"
+            + (walkDeferred ? "; walk deferred" : "")
+    }
+
+    /// `usage account: project=39E59D6F unmeasured reason=…; walk deferred` — an account that was
+    /// there is gone (dropped as inconsistent, forgotten) and the paced walk is scheduled to measure
+    /// the project again; until it lands the project's usage is unknown.
+    static func usageAccountUnmeasuredLine(project: UUID, reason: String) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) unmeasured reason=\(reason); walk deferred"
+    }
+
+    /// `usage account: project=39E59D6F reconcile due reason=age; walk deferred` — the six-hourly
+    /// reconcile of a measured account: the account keeps serving, as a restored one does, while
+    /// the paced walk re-measures it.
+    static func usageAccountReconcileLine(project: UUID, ageSeconds: Int) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) reconcile due reason=age"
+            + " ageSeconds=\(ageSeconds); walk deferred"
+    }
+
+    /// `usage account: project=39E59D6F measured deferred files=… bytes=…` — what the paced walk
+    /// found for a project that had no account to verify.
+    static func usageAccountMeasuredDeferredLine(
+        project: UUID, files: Int, bytes: UInt64
+    ) -> String {
+        "usage account: project=\(project.uuidString.prefix(8)) measured deferred"
+            + " files=\(files) bytes=\(bytes)"
     }
 
     /// `usage account: project=39E59D6F verified restoredBytes=… measuredBytes=… …` — what the
@@ -3747,16 +3827,27 @@ public actor HydrangeaShardStore {
     /// logged, when the file is missing, unreadable, from another format version, or its
     /// fingerprint differs; the caller then measures as it always did.
     ///
-    /// The file is single-use: restoring deletes it. A session that ends before the deferred
-    /// measure lands then leaves nothing for the next launch to trust, which walks instead.
+    /// Restoring does not consume the file (1041: a launch that restored five accounts and quit
+    /// 90 s later, with only one verified, left nothing, and the next launch walked a 546k-file
+    /// project for 27.8 s inside install). The file stays, and is removed — before it happens —
+    /// by the first change to the project's usage while the account is still only restored
+    /// (``invalidateRestoredAccountFile(for:)``, called from ``accounted(_:newBlob:body:)`` ahead of
+    /// every mutation and from ``invalidatePersistedUsage(_:)``), and when it is declined here: a
+    /// file this launch refused to trust is not left for the next one. A launch that restores,
+    /// changes nothing and exits leaves it exactly as found.
     ///
     /// Only the project's first query is eligible. The account comes back marked
     /// ``HydrangeaUsageAccount/restoredUnverified`` and the strict re-measure that settles it is
     /// scheduled here, so it lands even for a store no service drives (the trace root's).
     private func restoreUsageAccount(_ project: UUID) -> HydrangeaUsageAccount? {
         guard usageRestoreAttempted.insert(project).inserted else { return nil }
-        func decline(_ reason: String) -> HydrangeaUsageAccount? {
-            noteUsageAccount(project, Self.usageAccountNotRestoredLine(project: project, reason: reason))
+        func decline(_ reason: String, removeFile: Bool = true) -> HydrangeaUsageAccount? {
+            // A file that exists and was refused (corrupt, foreign, inconsistent, or its
+            // fingerprint differs) describes nothing this launch will trust: gone, not left to be
+            // refused again or, once the directories drift back, believed.
+            if removeFile { removePersistedUsageFile(project) }
+            noteUsageAccount(project, Self.usageAccountNotRestoredLine(
+                project: project, reason: reason, walkDeferred: usageModeFlag.isDeferred))
             return nil
         }
         // Nothing to restore for a project this store holds no directory of. Recorded for the
@@ -3772,7 +3863,9 @@ public actor HydrangeaShardStore {
         do {
             data = try Data(contentsOf: usageAccountURL(project))
         } catch {
-            return decline(isMissingFileError(error) ? "missing" : "unreadable")
+            // Nothing to remove for a missing file; an unreadable one is left, as it may be the
+            // permissions, not the content, that refuse.
+            return decline(isMissingFileError(error) ? "missing" : "unreadable", removeFile: false)
         }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -3804,11 +3897,13 @@ public actor HydrangeaShardStore {
         account.restoredUnverified = true
         usageAccounts[project] = account
         usageRestoredPending.insert(project)
-        // Single use: a restored account is never written back, so the file would otherwise stay
-        // in place describing a state older than every delta this session makes — and be trusted
-        // again by a launch that follows a session which ended before its strict measure landed.
-        // Only a measure that completed writes the next one.
-        try? FileManager.default.removeItem(at: usageAccountURL(project))
+        // The file stays: it describes the project exactly as this launch found it, and a launch
+        // that changes nothing should leave it so. A restored account is never written back
+        // (re-fingerprinting would launder it into a trusted snapshot), so the first mutation
+        // below this project removes the file first — `accounted` calls
+        // `invalidateRestoredAccountFile(for:)` before it touches the disk — and only a measure
+        // that completes writes the next one.
+        usageRestoredFileLive.insert(project)
         usageRestoreCount += 1
         noteUsageAccount(project, Self.usageAccountRestoredLine(
             project: project, files: account.fileCount, bytes: account.totalBytes,
@@ -3902,8 +3997,13 @@ public actor HydrangeaShardStore {
         do {
             try Self.atomicWrite(
                 try encoder.encode(record), to: usageAccountURL(project), root: root)
+            // The file now describes the measured account, not the one that was restored.
+            usageRestoredFileLive.remove(project)
             return true
         } catch {
+            // A failed write may leave the restored file in place, which the measure that just
+            // landed no longer matches: it goes rather than being trusted by the next launch.
+            if usageRestoredFileLive.remove(project) != nil { removePersistedUsageFile(project) }
             Self.usageWalkLog.notice(
                 "usage account: project=\(project.uuidString.prefix(8), privacy: .public) write failed: \(String(describing: error), privacy: .public)")
             return false
@@ -3916,7 +4016,95 @@ public actor HydrangeaShardStore {
     private func invalidatePersistedUsage(_ project: UUID) {
         usageWalks[project]?.invalidated = true
         usageDirtyProjects.remove(project)
-        try? FileManager.default.removeItem(at: usageAccountURL(project))
+        usageRestoredFileLive.remove(project)
+        removePersistedUsageFile(project)
+    }
+
+    /// Removes `usage-account.json` if there is one, and makes the removal durable: the project
+    /// directory is synced, so a power loss after the mutation this precedes cannot bring the file
+    /// back (the mutation's own writes sync their parent directory, which is usually a
+    /// subdirectory of this one). Best effort, like the file itself.
+    private func removePersistedUsageFile(_ project: UUID) {
+        let url = usageAccountURL(project)
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try? FileManager.default.removeItem(at: url)
+        let descriptor = open(url.deletingLastPathComponent().path, O_RDONLY)
+        guard descriptor >= 0 else { return }
+        _ = fsync(descriptor)
+        close(descriptor)
+    }
+
+    /// The crash-safety rule of the kept file: **the file is removed before the first mutation it
+    /// no longer describes**. While an account is only restored, the file on disk is the state this
+    /// launch found; the in-memory account moves with every mutation and is never written back, so
+    /// a file left in place across one would describe a state older than the disk, and a crash
+    /// right after the mutation would have the next launch restore it as if nothing had changed.
+    /// `accounted(_:newBlob:body:)` calls this for every project it is about to touch, before
+    /// `body` runs, so there is no point in time at which the disk holds the mutation and the file
+    /// is still there: a crash between the removal and the mutation leaves no file (the next
+    /// launch measures — costly but exact), a crash after the mutation leaves no file either. Only
+    /// the first mutation pays (one `fileExists`, one `unlink`, one directory sync); afterwards the
+    /// project is no longer in ``usageRestoredFileLive``.
+    private func invalidateRestoredAccountFile(for project: UUID) {
+        guard usageRestoredFileLive.remove(project) != nil else { return }
+        removePersistedUsageFile(project)
+    }
+
+    /// Switches this store between the inline strict measure (default: a project with no account
+    /// is walked, in one actor turn, by the first query that needs it — kept for tools and
+    /// tests) and the deferred one (production): a query never walks; it schedules the chunked,
+    /// paced walk (``verifyRestoredUsage(project:)``), answers
+    /// ``HydrangeaUsageNotYetMeasured`` until that lands, and the budget handler
+    /// (``setUsageVerificationHandler(_:)``) hears when it has. Synchronous and callable from
+    /// anywhere, so a factory can set it before anything can read usage. Logs once when it turns on.
+    public nonisolated func setUsageMeasurementDeferred(_ deferred: Bool) {
+        guard usageModeFlag.set(deferred), deferred else { return }
+        Self.usageWalkLog.notice(
+            "usage: measurement deferred (no inline strict walk) root=\(self.root.lastPathComponent, privacy: .public)")
+    }
+
+    /// Whether the store defers its strict measures (see ``setUsageMeasurementDeferred(_:)``).
+    public nonisolated var usageMeasurementDeferred: Bool { usageModeFlag.isDeferred }
+
+    /// The reconcile of a measured account that has aged out, in deferred mode: the account keeps
+    /// serving — exactly as a restored one does until its strict measure lands — and the paced
+    /// walk is scheduled to re-measure it. It is marked restored-unverified, so the deferred pass,
+    /// the mutation tracking beside the walk, the handler and the "never written back" rule all
+    /// apply to it unchanged.
+    private func deferReconcile(
+        _ project: UUID, of account: HydrangeaUsageAccount
+    ) -> HydrangeaUsageAccount {
+        var serving = account
+        serving.restoredUnverified = true
+        usageAccounts[project] = serving
+        usageRestoredPending.insert(project)
+        // The file (if any) still describes this account's last flush; the first mutation
+        // removes it before it happens, like a restored one.
+        usageRestoredFileLive.insert(project)
+        usageDeferredMeasureCount += 1
+        noteUsageAccount(project, Self.usageAccountReconcileLine(
+            project: project, ageSeconds: Int(Date().timeIntervalSince(account.measuredAt))))
+        scheduleUsageVerification()
+        return serving
+    }
+
+    /// No trustworthy account exists for `project` and the store may not walk inline: leave an
+    /// unmeasured placeholder (see ``HydrangeaUsageAccount/unmeasured``) that the paced walk
+    /// replaces, and schedule that walk. `restoreLogged` is whether this very query's restore
+    /// attempt has just logged why there was nothing to restore, which already says the walk is
+    /// deferred; otherwise (the account was dropped meanwhile) this logs it.
+    private func deferUnmeasured(_ project: UUID, now: Date, restoreLogged: Bool) {
+        var placeholder = HydrangeaUsageAccount(measuredAt: now)
+        placeholder.restoredUnverified = true
+        placeholder.unmeasured = true
+        usageAccounts[project] = placeholder
+        usageRestoredPending.insert(project)
+        usageDeferredMeasureCount += 1
+        if !restoreLogged {
+            noteUsageAccount(project, Self.usageAccountUnmeasuredLine(
+                project: project, reason: "dropped"))
+        }
+        scheduleUsageVerification()
     }
 
     /// Writes every account that has moved since it was last written. The debounced flush
@@ -4389,10 +4577,14 @@ public actor HydrangeaShardStore {
             usageLastWalkMs[project] = max(0, walk.elapsedMs - walk.pausedMs)
             usageReplayedMutationCount += walk.mutations.count
             usageObservedMutationCount += walk.observedMutations
-            let line = Self.usageAccountVerifiedLine(
-                project: project, restoredBytes: restored.totalBytes,
-                measuredBytes: measured.totalBytes, restoredFiles: restored.fileCount,
-                measuredFiles: measured.fileCount)
+            // An unmeasured placeholder has no restored figures to compare against.
+            let line = restored.unmeasured
+                ? Self.usageAccountMeasuredDeferredLine(
+                    project: project, files: measured.fileCount, bytes: measured.totalBytes)
+                : Self.usageAccountVerifiedLine(
+                    project: project, restoredBytes: restored.totalBytes,
+                    measuredBytes: measured.totalBytes, restoredFiles: restored.fileCount,
+                    measuredFiles: measured.fileCount)
             Self.usageWalkLog.notice("\(line, privacy: .public)")
             usageAccounts[project] = measured
             usageMeasurementFailures[project] = nil
@@ -4468,6 +4660,10 @@ public actor HydrangeaShardStore {
                 HydrangeaUsageAccount.Kind(relativePath: location.relativePath))
         }
         guard !tracked.isEmpty else { return try body() }
+        // The first mutation under a restored account: the persisted file it no longer describes
+        // goes first, so no crash can leave the mutation on disk beside it
+        // (``invalidateRestoredAccountFile(for:)``).
+        for entry in tracked { invalidateRestoredAccountFile(for: entry.project) }
         let before = tracked.map { accountedFileState($0.url) }
         defer {
             for (index, entry) in tracked.enumerated() {
@@ -4606,6 +4802,13 @@ public actor HydrangeaShardStore {
         from old: AccountedFileState, to new: AccountedFileState
     ) {
         guard var account = usageAccounts[project] else { return }
+        // An unmeasured placeholder holds no figures to move (a removal of a file it never counted
+        // would not fit and drop it): the mutation is recorded for the walk in flight, which
+        // applies it to what it measures, and nothing is marked for writing.
+        if account.unmeasured {
+            usageWalks[project]?.record(relativePath: relativePath, kind: kind, from: old, to: new)
+            return
+        }
         guard Self.move(&account, kind: kind, from: old, to: new) else {
             usageAccounts[project] = nil
             invalidatePersistedUsage(project)
@@ -7259,6 +7462,14 @@ struct HydrangeaUsageAccount: Equatable {
     /// reconcile), and never written back: re-fingerprinting it would launder it into a trusted
     /// snapshot.
     var restoredUnverified = false
+    /// A placeholder, not a measurement: no trustworthy account existed, so the strict walk was
+    /// deferred (``HydrangeaShardStore/setUsageMeasurementDeferred(_:)``) and this holds the
+    /// project's place — every figure is zero and means *unknown*. Always also
+    /// ``restoredUnverified``, so the deferred walk, the mutation tracking beside it and the
+    /// budget handler treat it as they treat a restored account; unlike one, it is never served:
+    /// ``HydrangeaShardStore/accountedUsage(_:now:)`` throws ``HydrangeaUsageNotYetMeasured``
+    /// while it stands, and a mutation is recorded for the walk instead of being applied to it.
+    var unmeasured = false
 
     /// `false` on overflow, leaving the account unusable.
     mutating func add(_ bytes: UInt64, kind: Kind) -> Bool {
@@ -8064,6 +8275,35 @@ public struct HydrangeaRetentionLedger: Codable, Sendable, Equatable {
             return false
         }
         return copy
+    }
+}
+
+/// A project's usage has not been measured yet: no trustworthy account exists for it and its strict
+/// walk is deferred (``HydrangeaShardStore/setUsageMeasurementDeferred(_:)``), so the store does not
+/// know the figure and says so instead of answering zero. Thrown by ``HydrangeaShardStore/strictTotalUsage(now:)``
+/// until the walk lands; every consumer reads it as the "usage unknown" it already handles for a
+/// failed measure — the budget advertises nothing and reports no pressure, admission defers, an
+/// eviction preparation is refused — and none of them may read it as zero.
+public struct HydrangeaUsageNotYetMeasured: Error, CustomStringConvertible, Sendable {
+    public let project: UUID
+    public init(project: UUID) { self.project = project }
+    public var description: String {
+        "usage not yet measured: project=\(project.uuidString.prefix(8)); strict walk deferred"
+    }
+}
+
+/// The store's measurement mode, readable and settable from outside its actor so the production
+/// factories can switch it on synchronously, before anything can read usage.
+private final class HydrangeaUsageModeFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var deferred = false
+    var isDeferred: Bool { lock.withLock { deferred } }
+    /// `true` when the value changed.
+    func set(_ value: Bool) -> Bool {
+        lock.withLock {
+            defer { deferred = value }
+            return deferred != value
+        }
     }
 }
 

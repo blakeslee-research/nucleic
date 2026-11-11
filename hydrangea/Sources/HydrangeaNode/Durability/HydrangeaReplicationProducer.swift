@@ -111,8 +111,20 @@ actor HydrangeaReplicationGeneration {
             },
             capBytes: { await durability.currentPolicy()?.capBytes },
             mainUsageBytes: {
-                await durability.withRuntime { runtime in
-                    (try? await runtime.hydrangeaService?.store.strictTotalUsage().bytesTotal) ?? 0
+                await durability.withRuntime { runtime -> UInt64 in
+                    // No service means no main store: nothing to count. A store that cannot say
+                    // (usage not yet measured while its paced walk runs, or a failed strict read)
+                    // is unknown, and unknown never reads as zero: `UInt64.max` saturates the
+                    // sum in the trace admission, which then defers rather than reserving against
+                    // an undercount. (`mainUsageBytes` is public, so this stays a sentinel.)
+                    guard let service = await runtime.hydrangeaService else { return 0 }
+                    // A main root that does not exist yet (nothing written) holds nothing.
+                    let mainRoot = service.store.storeRootURL
+                    if HydrangeaNodeTraceReplication.storeRootIsAbsent(mainRoot) { return 0 }
+                    guard let total = try? await service.store.strictTotalUsage() else {
+                        return UInt64.max
+                    }
+                    return total.bytesTotal
                 } ?? 0
             })
     }

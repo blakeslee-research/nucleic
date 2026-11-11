@@ -40,6 +40,13 @@ public struct PairedDevice: Sendable, Codable, Equatable {
     /// to be missed is the one that has been in a drawer for a month. Nil ⇒ no handshake since the
     /// field shipped.
     public var wireObservation: PeerWireObservation?
+    /// Member or guest (tenancy plan §3.4). Nil means member, which is how every pin written
+    /// before the field reads; nil is also left out of the stored JSON, so existing rows are
+    /// unchanged. Anything that is not exactly `.member` counts as a guest (`isGuest`).
+    public var trust: DeviceTrust?
+    /// A guest's signed grant (§3.3), verified before it was stored. Nil for a member, and for a
+    /// guest that is still awaiting confirmation (pinned grantless by roster rule 7).
+    public var grant: GuestGrant?
 
     public init(
         deviceID: String, label: String, staticPublicKey: Data,
@@ -49,7 +56,8 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         kind: PeerKind = .iphone, capabilities: PeerCapabilities = .none,
         addresses: PeerAddresses? = nil,
         relayMembershipToken: String? = nil, relayURL: String? = nil,
-        wireObservation: PeerWireObservation? = nil
+        wireObservation: PeerWireObservation? = nil,
+        trust: DeviceTrust? = nil, grant: GuestGrant? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -65,6 +73,19 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         self.relayMembershipToken = relayMembershipToken
         self.relayURL = relayURL
         self.wireObservation = wireObservation
+        self.trust = trust
+        self.grant = grant
+    }
+
+    /// Whether this pin is a guest: its rights are its grant, whatever kind it declares.
+    public var isGuest: Bool { DeviceTrust.resolved(trust).isGuest }
+
+    /// Whether this device may own sessions as a *recipient* (tenancy plan §3.4): for a member, a
+    /// kind that owns sessions or `headless`; for a guest, only a grant holding `mesh.runner`,
+    /// whatever its kind. Defined here and adopted at no call site yet (that is T3).
+    public var mayOwnSessions: Bool {
+        if isGuest { return grant?.holds(.meshRunner) ?? false }
+        return kind.canOwnSessions || kind == .headless
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -72,6 +93,7 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         case scope, pushToken, pairedAt, lastSeenAt
         case kind, capabilities, addresses, relayMembershipToken, relayURL
         case wireObservation
+        case trust, grant
     }
 
     public init(from decoder: Decoder) throws {
@@ -93,6 +115,10 @@ public struct PairedDevice: Sendable, Codable, Equatable {
         // A store file written before the fleet gate shipped simply has no observation yet.
         self.wireObservation =
             try c.decodeIfPresent(PeerWireObservation.self, forKey: .wireObservation)
+        self.trust = try c.decodeIfPresent(DeviceTrust.self, forKey: .trust)
+        // A stored grant that no longer decodes (for example over a tightened cap) must not fail
+        // the whole store load: it reads as nil, which leaves a guest grantless (fail-closed).
+        self.grant = try? c.decodeIfPresent(GuestGrant.self, forKey: .grant)
     }
 }
 

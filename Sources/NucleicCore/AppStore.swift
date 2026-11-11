@@ -18585,16 +18585,33 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
     /// unarchived since it was queued is skipped: it is live again (the archive-time retire's
     /// generation check, applied here as "still archived").
     private func drainHydrangeaRetireCatchUp() async {
+        let drainClock = ContinuousClock()
+        let drainStart = drainClock.now
+        var drained = 0
+        var skippedUnarchived = 0
         while !Task.isCancelled, let next = hydrangeaRetireCatchUpQueue.popLast() {
-            if let record = persistedSessionRecords[next.id], !record.archived { continue }
+            if let record = persistedSessionRecords[next.id], !record.archived {
+                skippedUnarchived += 1
+                continue
+            }
             guard let node = hydrangeaNode else { continue }
             let snapshot = hydrangeaRetireCatchUpSessions
             await RetireCatchUpScope.$sessionsByProject.withValue(snapshot) {
                 await node.retireDurabilitySession(next.id.rawValue, repoPath: next.repoPath)
             }
+            drained += 1
         }
         hydrangeaRetireCatchUpTask = nil
         hydrangeaRetireCatchUpSessions = [:]
+        if drained + skippedUnarchived > 0 {
+            let elapsed = drainClock.now - drainStart
+            let milliseconds =
+                Int(elapsed.components.seconds) * 1000
+                + Int(elapsed.components.attoseconds / 1_000_000_000_000_000)
+            Self.compactionSweepLog.notice(
+                "retire catch-up: drained \(drained, privacy: .public) chats (skipped \(skippedUnarchived, privacy: .public) unarchived) in \(milliseconds, privacy: .public) ms"
+            )
+        }
     }
 
     /// Whether the Hydrangea node's lanes have run since launch (B9 W3), latched by the
@@ -23806,6 +23823,11 @@ public final class AppStore: ConflictArbiter, HydrangeaTransferPayloadDelegate {
                         writeAheadSuppressed.formUnion(tombstoned)
                     }
                 })
+            // The vault is custody's recovery source and gained these keys behind its back: void
+            // any recorded recovery miss so the next presence probe recovers them at once.
+            for projectUUID in Set(outcome.added.map(\.projectUUID)) {
+                custody?.forgetRecoveryMisses(for: projectUUID)
+            }
             let overSuppressed = writeAheadSuppressed.subtracting(latestPlannedSuppression)
             if !overSuppressed.isEmpty {
                 // Suppression is monotonic. If a concurrent aggregate advance changed the
@@ -27979,7 +28001,8 @@ extension AppStore: SyncHostBridge {
     /// guard makes the gossip converge instead of looping.
     public func mergeMeshRoster(_ push: MeshRosterPush, from deviceID: String) async {
         guard let store = syncPairedStore, let hostID = syncHostID else { return }
-        let changed = await MeshRosterMerge.apply(push, into: store, selfDeviceID: hostID)
+        let changed = await MeshRosterMerge.apply(
+            push, into: store, selfDeviceID: hostID, sender: deviceID)
         if changed { await meshPeersChanged() }
     }
 
@@ -28010,7 +28033,11 @@ extension AppStore: SyncHostBridge {
                             lanHint: $0.lanHint, tailnet: $0.tailnet,
                             relayRoomID: $0.relayRoomID, updatedAt: nil)
                     },
-                    pairedAt: m.pairedAt, lastSeenAt: nil)
+                    pairedAt: m.pairedAt, lastSeenAt: nil,
+                    // A guest's trust and grant (its revision, with the rest of the signed
+                    // grant) are part of the roster: a revised grant must re-gossip. Both are
+                    // nil for a member, so a mesh with no guest signs exactly as before.
+                    trust: m.trust, grant: m.grant)
             },
             tombstones: push.tombstones)
     }
@@ -28757,10 +28784,7 @@ extension AppStore: SyncHostBridge {
                 stored.map { ($0.sessionID, $0) }, uniquingKeysWith: { _, new in new })
         }
         let changes = HydrangeaResuscitationLedger.reconcile(
-            peers: peers.map {
-                HydrangeaResuscitationPeerView(
-                    deviceID: $0.deviceID, connected: $0.connected, sessions: $0.sessions)
-            },
+            peers: peers.map(HydrangeaResuscitationPeerView.init(presence:)),
             known: resuscitationCandidates ?? [:], now: now())
         guard !changes.isEmpty else { return }
         do {
@@ -31027,7 +31051,9 @@ extension AppStore: SyncHostBridge {
                     candidateSlots.formUnion(await service.projectLaneKeySlots())
                 }
                 var decryptable: [HydrangeaDecryptableProjectKey] = []
-                for slot in candidateSlots where service.custody.key(
+                // Presence polls: a recent recovery miss stands (`keyForPresence`), so a slot
+                // this host does not hold costs no escrow round trip per publish.
+                for slot in candidateSlots where service.custody.keyForPresence(
                     for: slot.projectUUID, generation: slot.generation) != nil
                 {
                     decryptable.append(slot)

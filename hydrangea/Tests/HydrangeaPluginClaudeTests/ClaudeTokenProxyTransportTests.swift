@@ -2,13 +2,22 @@ import Foundation
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
+import HydrangeaPluginKit
 import Testing
 
 @testable import HydrangeaPluginClaude
 
 struct ClaudeTokenProxyTransportTests {
+    /// The size, timeout and watermark bounds are docs/CONTAINER_STALL_REMEDIATION.md's. The per-token
+    /// caps are not the approval listener's 8 and 16: every containerized agent sends the same staged
+    /// bearer to this one listener, so a per-token cap is an app-wide cap, and only the service and
+    /// global caps bound it.
     @Test func phase1LimitsMatchRemediationPolicy() {
         let limits = ClaudeTokenProxy.LimitPolicy.phase1
+        #expect(limits.transport.serviceConnections == 128)
+        #expect(limits.transport.tokenConnections == 64)
+        #expect(limits.transport.tokenHandlers == 64)
+        #expect(limits.transport.globalHandlers == 256)
         #expect(limits.transport.maximumHeaderBytes == 64 * 1024)
         #expect(limits.maximumRequestBodyBytes == 32 * 1024 * 1024)
         #expect(limits.maximumBufferedInputBytes == 64 * 1024 * 1024)
@@ -23,6 +32,122 @@ struct ClaudeTokenProxyTransportTests {
         #expect(limits.transport.bodyIdleTimeout == .seconds(90))
         #expect(limits.transport.outputIdleTimeout == .seconds(90))
         #expect(limits.transport.pipelinedRequests == 1)
+    }
+
+    /// Holds upstream calls open and counts how many arrived, so a test can keep N requests in
+    /// flight at once and release them together.
+    private actor HeldUpstream {
+        private(set) var entered = 0
+        private var open = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func enter() async {
+            entered += 1
+            if open { return }
+            await withCheckedContinuation { waiters.append($0) }
+        }
+
+        func release() {
+            open = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending { waiter.resume() }
+        }
+    }
+
+    private func heldProxy(
+        _ hold: HeldUpstream, listenerLabel: String = ClaudeTokenProxy.listenerLabel
+    ) -> ClaudeTokenProxy {
+        var limits = ClaudeTokenProxy.LimitPolicy.phase1
+        limits.listenerLabel = listenerLabel
+        return ClaudeTokenProxy(
+            tokenProvider: { "fresh" },
+            upstream: { _ in
+                await hold.enter()
+                return ClaudeTokenProxy.UpstreamResponse(
+                    status: 200, headers: [], body: AsyncThrowingStream { $0.finish() })
+            },
+            limitPolicy: limits)
+    }
+
+    private func sharedBearerSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 128
+        configuration.timeoutIntervalForRequest = 60
+        return URLSession(configuration: configuration)
+    }
+
+    /// `token` is per test: handler admission is process-wide per bearer, so two of these tests
+    /// running in parallel with one bearer would share its 64 handlers.
+    private func sharedBearerRequest(port: UInt16, token: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        // Every containerized agent sends this one staged token, so admission sees one bearer.
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    private func waitUntilEntered(_ hold: HeldUpstream, count: Int) async throws {
+        for _ in 0..<2_000 {
+            if await hold.entered >= count { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw TestFailure("only \(await hold.entered) of \(count) requests reached the upstream")
+    }
+
+    @Test func twentyConcurrentRequestsWithTheSameBearerAreAllAdmitted() async throws {
+        let hold = HeldUpstream()
+        let proxy = heldProxy(hold)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+        let session = sharedBearerSession()
+        defer { session.invalidateAndCancel() }
+        let request = sharedBearerRequest(port: port, token: "shared-staged-token-twenty")
+
+        let calls = (0..<20).map { _ in
+            Task { try await session.data(for: request).1 as? HTTPURLResponse }
+        }
+        try await waitUntilEntered(hold, count: 20)
+        await hold.release()
+        for call in calls {
+            #expect(try await call.value?.statusCode == 200)
+        }
+    }
+
+    @Test func sixtyFifthConcurrentRequestWithTheSameBearerIsRefusedLocally() async throws {
+        let hold = HeldUpstream()
+        // A label of its own, so this refusal does not mark the process-wide model-proxy label that
+        // the stream decoder's tests read.
+        let label = "test-model-proxy-\(UUID().uuidString.prefix(8))"
+        let proxy = heldProxy(hold, listenerLabel: label)
+        let port = try await proxy.start()
+        defer { Task { await proxy.stop() } }
+        let session = sharedBearerSession()
+        defer { session.invalidateAndCancel() }
+        let request = sharedBearerRequest(port: port, token: "shared-staged-token-sixty-five")
+
+        let calls = (0..<64).map { _ in
+            Task { try await session.data(for: request).1 as? HTTPURLResponse }
+        }
+        try await waitUntilEntered(hold, count: 64)
+
+        let (body, response) = try await session.data(for: request)
+        #expect((response as? HTTPURLResponse)?.statusCode == 429)
+        let object = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        let error = object?["error"] as? [String: Any]
+        #expect(error?["type"] as? String == "rate_limit_error")
+        let message = error?["message"] as? String ?? ""
+        #expect(message.contains("Local limit: 64 concurrent requests"))
+        #expect(message.contains(label))
+        #expect(!message.contains("shared-staged-token-sixty-five"))
+        #expect(
+            ControlSocketLocalRejections.shared.hasRecentRejection(label: label, within: 60))
+
+        await hold.release()
+        for call in calls {
+            #expect(try await call.value?.statusCode == 200)
+        }
     }
 
     @Test func upstreamHeaderDeadlineReturns504AndCancelsUpstream() async throws {

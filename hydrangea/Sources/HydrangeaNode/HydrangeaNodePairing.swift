@@ -27,6 +27,12 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
     public let staticPublicKey: Data?
     public let requestedAt: Date
     public let deadline: Date
+    /// The kind the asking device declares: a claim to show as one, never a right. `.mac` for every
+    /// request that predates guests, and left out of the encoding when it is `.mac`.
+    public let kind: PeerKind
+    /// The rights the device asked for in its pairing `Hello` (tenancy plan §4); empty when it
+    /// asked for none. The accepting user may grant fewer. Left out of the encoding when empty.
+    public let requestedGrants: [DeviceGrant]
 
     public init(
         requestID: UUID,
@@ -34,7 +40,9 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
         label: String,
         staticPublicKey: Data? = nil,
         requestedAt: Date,
-        deadline: Date
+        deadline: Date,
+        kind: PeerKind = .mac,
+        requestedGrants: [DeviceGrant] = []
     ) {
         self.requestID = requestID
         self.deviceID = deviceID
@@ -42,6 +50,39 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
         self.staticPublicKey = staticPublicKey
         self.requestedAt = requestedAt
         self.deadline = deadline
+        self.kind = kind
+        self.requestedGrants = requestedGrants
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case requestID, deviceID, label, staticPublicKey, requestedAt, deadline
+        case kind, requestedGrants
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            requestID: try c.decode(UUID.self, forKey: .requestID),
+            deviceID: try c.decode(String.self, forKey: .deviceID),
+            label: try c.decode(String.self, forKey: .label),
+            staticPublicKey: try c.decodeIfPresent(Data.self, forKey: .staticPublicKey),
+            requestedAt: try c.decode(Date.self, forKey: .requestedAt),
+            deadline: try c.decode(Date.self, forKey: .deadline),
+            kind: try c.decodeIfPresent(PeerKind.self, forKey: .kind) ?? .mac,
+            requestedGrants: try c.decodeIfPresent(
+                [DeviceGrant].self, forKey: .requestedGrants) ?? [])
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(requestID, forKey: .requestID)
+        try c.encode(deviceID, forKey: .deviceID)
+        try c.encode(label, forKey: .label)
+        try c.encodeIfPresent(staticPublicKey, forKey: .staticPublicKey)
+        try c.encode(requestedAt, forKey: .requestedAt)
+        try c.encode(deadline, forKey: .deadline)
+        if kind != .mac { try c.encode(kind, forKey: .kind) }
+        if !requestedGrants.isEmpty { try c.encode(requestedGrants, forKey: .requestedGrants) }
     }
 }
 
@@ -49,11 +90,44 @@ public struct HydrangeaInboundPairingRequest: Codable, Sendable, Equatable {
 public struct HydrangeaInboundPairingResponse: Codable, Sendable, Equatable {
     public let requestID: UUID
     public let approved: Bool
+    /// `.guest` pins the device as a guest holding `guestTerms`; nil (or `.member`) pins it as one
+    /// of the owner's own, exactly as an approval always did. Ignored when `approved` is false.
+    public let trust: DeviceTrust?
+    /// The rights to sign into the guest's grant. Meaningful only with `trust == .guest`; a guest
+    /// approved with no terms gets an empty grant (the lowest floor, no rights).
+    public let guestTerms: GuestGrantTerms?
 
     public init(requestID: UUID, approved: Bool) {
         self.requestID = requestID
         self.approved = approved
+        self.trust = nil
+        self.guestTerms = nil
     }
+
+    /// An answer that also chooses member or guest for the asking device.
+    public init(
+        requestID: UUID,
+        approved: Bool,
+        trust: DeviceTrust?,
+        guestTerms: GuestGrantTerms? = nil
+    ) {
+        self.requestID = requestID
+        self.approved = approved
+        self.trust = trust
+        self.guestTerms = guestTerms
+    }
+}
+
+/// Why `HydrangeaNode.updateGuestGrant` refused.
+public enum HydrangeaGuestGrantError: Error, Sendable, Equatable {
+    /// The node's server is not running.
+    case serverUnavailable
+    /// Only a member Mac signs grants; this node's kind is not `mac`.
+    case notAMemberMac
+    /// The device is not paired here as a guest.
+    case notAPairedGuest
+    /// The grant could not be signed (it exceeds a cap).
+    case signingFailed(String)
 }
 
 /// Why an inbound confirmation ceased to be actionable.
@@ -86,6 +160,14 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
     /// §7.1.1, §7.4 steps 2/5) — the projection of `PairedDevice.wireObservation`, and the raw
     /// per-device evidence `HydrangeaFleetGateSummary` aggregates.
     public let wireObservation: PeerWireObservation?
+    /// `.guest` for a guest pin; nil for a member (left out of the encoding, so a mesh without
+    /// guests encodes exactly as before).
+    public let trust: DeviceTrust?
+    /// A guest's signed grant; nil for a member and for a guest awaiting confirmation.
+    public let grant: GuestGrant?
+
+    /// Whether this pin is a guest: its rights are its grant, whatever kind it declares.
+    public var isGuest: Bool { DeviceTrust.resolved(trust).isGuest }
 
     public init(
         deviceID: String,
@@ -103,8 +185,12 @@ public struct HydrangeaPairedDevice: Codable, Sendable, Equatable {
         // Deliberately **no default**. The sibling overlay in `HydrangeaServerBridgeAdapter`
         // showed how a forgotten fleet-gate field compiles clean and silently reports `false`;
         // requiring it here turns that hazard into a build error at every construction site.
-        wireObservation: PeerWireObservation?
+        wireObservation: PeerWireObservation?,
+        trust: DeviceTrust? = nil,
+        grant: GuestGrant? = nil
     ) {
+        self.trust = trust
+        self.grant = grant
         self.deviceID = deviceID
         self.label = label
         self.staticPublicKey = staticPublicKey
@@ -153,16 +239,23 @@ struct HydrangeaPairingHints: Sendable {
     }
 }
 
+/// How one inbound pairing request ended: the user's answer, before a grant is signed.
+enum HydrangeaInboundPairingResolution: Sendable, Equatable {
+    case declined
+    case member
+    case guest(GuestGrantTerms)
+}
+
 final class HydrangeaPendingInboundPairing: @unchecked Sendable {
     let generationID: UInt64
     let request: HydrangeaInboundPairingRequest
-    let continuation: CheckedContinuation<Bool, Never>
+    let continuation: CheckedContinuation<HydrangeaInboundPairingResolution, Never>
     var timeoutTask: Task<Void, Never>?
 
     init(
         generationID: UInt64,
         request: HydrangeaInboundPairingRequest,
-        continuation: CheckedContinuation<Bool, Never>
+        continuation: CheckedContinuation<HydrangeaInboundPairingResolution, Never>
     ) {
         self.generationID = generationID
         self.request = request
@@ -264,16 +357,46 @@ extension HydrangeaNode {
         return window
     }
 
-    func requestInboundPairing(
+    /// The Mac promotion path (`SyncHostBridge.approveMacPairing`): a member decision only. A
+    /// guest answer cannot be honored here (there is no grant to carry), so it fails closed.
+    func requestInboundMacApproval(
         generationID: UInt64,
         deviceID: String,
         label: String,
         staticPublicKey: Data
     ) async -> MacPairingApprovalOutcome {
+        switch await requestInboundPairing(
+            generationID: generationID,
+            deviceID: deviceID,
+            label: label,
+            staticPublicKey: staticPublicKey)
+        {
+        case .member: return .approved
+        case .busy: return .busy
+        case .declined, .guest: return .declined
+        }
+    }
+
+    /// One inbound first pairing that needs the user's decision (a Mac, or a `headless` device).
+    /// On a guest answer this node signs a `GuestGrant` at revision 1 with its own identity, and
+    /// only when its own kind is `mac`: grants are signed by member Macs only, so any other node
+    /// declines a guest answer rather than issue one.
+    func requestInboundPairing(
+        generationID: UInt64,
+        deviceID: String,
+        label: String,
+        staticPublicKey: Data,
+        kind: PeerKind = .mac,
+        requestedGrants: [DeviceGrant] = []
+    ) async -> InboundPairingDecision {
         guard currentCommittedServer(expectedGenerationID: generationID) != nil else {
             return .declined
         }
-        if configuration.inboundPairingPolicy == .autoApprove { return .approved }
+        // An auto-approving node pins as a member, which a device that asked for guest rights
+        // never asked for: those requests still go to the user.
+        if configuration.inboundPairingPolicy == .autoApprove, requestedGrants.isEmpty {
+            return .member
+        }
         guard pendingInboundPairing == nil else { return .busy }
         guard pairingWindowSnapshot != nil,
               pairingWindowGenerationID == generationID
@@ -286,9 +409,11 @@ extension HydrangeaNode {
             label: label,
             staticPublicKey: staticPublicKey,
             requestedAt: requestedAt,
-            deadline: requestedAt.addingTimeInterval(120))
+            deadline: requestedAt.addingTimeInterval(120),
+            kind: kind,
+            requestedGrants: requestedGrants)
         let clock = serverDependencies.clock
-        let approved: Bool = await withCheckedContinuation { continuation in
+        let resolution: HydrangeaInboundPairingResolution = await withCheckedContinuation { continuation in
             let pending = HydrangeaPendingInboundPairing(
                 generationID: generationID,
                 request: request,
@@ -310,7 +435,56 @@ extension HydrangeaNode {
                 }
             }
         }
-        return approved ? .approved : .declined
+        switch resolution {
+        case .declined:
+            return .declined
+        case .member:
+            return .member
+        case .guest(let terms):
+            return signGuestPairing(
+                generationID: generationID, deviceID: deviceID, terms: terms)
+        }
+    }
+
+    /// Signs the revision-1 grant for a device the user approved as a guest, with this node's
+    /// identity. Declines (and logs) when this node is not a member Mac or the signing fails.
+    private func signGuestPairing(
+        generationID: UInt64,
+        deviceID: String,
+        terms: GuestGrantTerms
+    ) -> InboundPairingDecision {
+        guard let server = currentCommittedServer(expectedGenerationID: generationID) else {
+            return .declined
+        }
+        let now = serverDependencies.clock.now()
+        guard server.configuration.selfKind == .mac else {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: guest grant for \(deviceID.prefix(8)) refused: "
+                    + "this node is not a member mac",
+                at: now)
+            return .declined
+        }
+        do {
+            let grant = try GuestGrant.issue(
+                to: deviceID,
+                terms: terms,
+                revision: 1,
+                grantedAtMilliseconds: Self.milliseconds(now),
+                by: server.identity)
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: \(deviceID.prefix(8)) approved as guest r1 "
+                    + "(\(grant.grants.map(\.rawValue).joined(separator: ",")))",
+                at: now)
+            return .guest(grant)
+        } catch {
+            diagnosticsLog.append(
+                subsystem: .server,
+                message: "pairing: guest grant for \(deviceID.prefix(8)) not signed: \(error)",
+                at: now)
+            return .declined
+        }
     }
 
     func timeoutInboundPairing(requestID: UUID, generationID: UInt64) async {
@@ -340,10 +514,19 @@ extension HydrangeaNode {
         approved: Bool,
         reason: HydrangeaInboundPairingCloseReason
     ) async {
+        await resolveInboundPairing(
+            resolution: approved ? .member : .declined,
+            reason: reason)
+    }
+
+    func resolveInboundPairing(
+        resolution: HydrangeaInboundPairingResolution,
+        reason: HydrangeaInboundPairingCloseReason
+    ) async {
         guard let pending = pendingInboundPairing else { return }
         pendingInboundPairing = nil
         pending.timeoutTask?.cancel()
-        pending.continuation.resume(returning: approved)
+        pending.continuation.resume(returning: resolution)
         eventsContinuation.yield(.inboundPairingClosed(
             requestID: pending.request.requestID,
             reason: reason))
@@ -366,7 +549,7 @@ extension HydrangeaNode {
 
         if cancelHostSecret { await host?.cancelPairing() }
         if let pending {
-            pending.continuation.resume(returning: false)
+            pending.continuation.resume(returning: .declined)
             eventsContinuation.yield(.inboundPairingClosed(
                 requestID: pending.request.requestID,
                 reason: reason))
@@ -428,6 +611,16 @@ extension HydrangeaNode {
     }
 }
 
+extension HydrangeaInboundPairingResponse {
+    /// The decision this answer carries. A decline wins over everything else; `.guest` with no
+    /// terms is an empty grant, and an unknown trust value counts as a guest (it fails closed).
+    var resolution: HydrangeaInboundPairingResolution {
+        guard approved else { return .declined }
+        guard DeviceTrust.resolved(trust).isGuest else { return .member }
+        return .guest(guestTerms ?? GuestGrantTerms(grants: []))
+    }
+}
+
 private extension HydrangeaPairedDevice {
     init(_ device: PairedDevice) {
         self.init(
@@ -443,6 +636,8 @@ private extension HydrangeaPairedDevice {
             addresses: device.addresses,
             relayMembershipToken: device.relayMembershipToken,
             relayURL: device.relayURL,
-            wireObservation: device.wireObservation)
+            wireObservation: device.wireObservation,
+            trust: device.isGuest ? (device.trust ?? .guest) : nil,
+            grant: device.isGuest ? device.grant : nil)
     }
 }

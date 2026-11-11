@@ -537,6 +537,10 @@ extension HydrangeaNode {
                 log.append(subsystem: .durability, message: line, at: clock.now())
                 await delegate.convergenceDidLog(line)
             })
+        // Canary 1041: the election ran for a session once it named a standby or found none.
+        environment.standbyElectionRan = { [assignments = standbyAssignments] id in
+            assignments.all[id] != nil || assignments.standbyMisses(for: id) != nil
+        }
         environment.leaseGrantorIDs = { [stamps = leaseGrantorStamps] in stamps.grantorIDs(for: $0) }
         environment.leaseLanes = leaseLanePort()
         environment.transcriptTap = laneTranscriptTap

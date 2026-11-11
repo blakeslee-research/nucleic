@@ -61,7 +61,8 @@ struct ResuscitationOptOutPolicyTests {
         ]
         let withdrawn = HydrangeaResuscitationLedger.reconcile(
             peers: [HydrangeaResuscitationPeerView(
-                deviceID: "dev-A", connected: true, sessions: [summary(stamped: false)])],
+                deviceID: "dev-A", connected: true, listed: true,
+                sessions: [summary(stamped: false)])],
             known: known, now: now)
         #expect(withdrawn.removals == [SessionID(rawValue: "s1")])
         #expect(withdrawn.upserts.isEmpty)

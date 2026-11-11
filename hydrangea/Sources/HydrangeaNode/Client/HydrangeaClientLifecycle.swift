@@ -240,7 +240,7 @@ extension HydrangeaNode {
         }
         nodeStartLaps?.lap("client.discovery")
 
-        let config = PeerClient.Config(
+        var config = PeerClient.Config(
             deviceID: server.identity.hostID,
             deviceLabel: server.configuration.hostName,
             releaseChannel: server.configuration.releaseChannel,
@@ -248,7 +248,9 @@ extension HydrangeaNode {
             intelligenceProfile: serverDependencies.clientDependencies.intelligenceProfile,
             directEnabled: server.configuration.transports.directPathEnabled,
             mirrorsHydrangea: true,
-            alwaysOn: server.configuration.selfKind == .cloud,
+            // The rule `HydrangeaNodeHostCondition` uses: a `headless` daemon advertises it too.
+            alwaysOn: server.configuration.selfKind == .cloud
+                || server.configuration.alwaysOnHint,
             // §7.2's sole emit knob, behind the `v2Emit` cutover switch (off by default, which
             // keeps the pre-cutover `defaultOutboundVersion` offer).
             outboundProtocolVersion: HydrangeaCutoverActivation.v2Emit
@@ -263,6 +265,8 @@ extension HydrangeaNode {
                         at: nodeClock.now())
                 }
             })
+        // True in production; the node's test seam stands in for a build that predates guests.
+        config.advertisesCanHoldGuests = advertisesCanHoldGuests
 
         let runtime: any HydrangeaPeerClientRuntime
         do {
@@ -516,6 +520,7 @@ extension HydrangeaNode {
                 from: deviceID,
                 generationID: generationID)
         }
+        await installReceivedGrantHandler(runtime, generationID: generationID)
         await runtime.setRunnerPoolCredentialHandler { [weak self] credential in
             await self?.mergeRunnerPoolCredential(
                 credential,

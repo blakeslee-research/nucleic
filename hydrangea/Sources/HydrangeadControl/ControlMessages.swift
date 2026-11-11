@@ -510,10 +510,16 @@ public struct ControlPairingRequest: Codable, Sendable, Equatable {
     public var staticPublicKey: String?
     public var requestedAt: Date
     public var deadline: Date
+    /// The kind the device declared (node tenancy T2). Absent from a daemon that predates it;
+    /// the approver sees it before saying yes.
+    public var kind: PeerKind?
+    /// The grants the device asked for. Absent when it asked for none.
+    public var requestedGrants: [DeviceGrant]?
 
     public init(
         requestID: String, deviceID: String, label: String, staticPublicKey: String?,
-        requestedAt: Date, deadline: Date
+        requestedAt: Date, deadline: Date, kind: PeerKind? = nil,
+        requestedGrants: [DeviceGrant]? = nil
     ) {
         self.requestID = requestID
         self.deviceID = deviceID
@@ -521,6 +527,8 @@ public struct ControlPairingRequest: Codable, Sendable, Equatable {
         self.staticPublicKey = staticPublicKey
         self.requestedAt = requestedAt
         self.deadline = deadline
+        self.kind = kind
+        self.requestedGrants = requestedGrants
     }
 }
 
@@ -548,7 +556,13 @@ public struct ControlPairingResponded: Codable, Sendable, Equatable {
 /// Join another host's mesh with the code it shows. The reply waits for its owner's approval.
 public struct ControlPairingJoin: Codable, Sendable, Equatable {
     public var code: String
-    public init(code: String) { self.code = code }
+    /// The grants to ask the host for (node tenancy T2). Absent or empty: an ordinary join. A
+    /// non-empty list pairs as a guest and refuses a host that cannot hold guests.
+    public var requestedGrants: [DeviceGrant]?
+    public init(code: String, requestedGrants: [DeviceGrant]? = nil) {
+        self.code = code
+        self.requestedGrants = requestedGrants
+    }
 }
 
 public struct ControlMeshPeer: Codable, Sendable, Equatable {
@@ -557,16 +571,19 @@ public struct ControlMeshPeer: Codable, Sendable, Equatable {
     public var kind: PeerKind
     public var connected: Bool
     public var grantedScope: DeviceScope?
+    /// `guest` for a guest; absent for a member and from a daemon that predates it.
+    public var trust: DeviceTrust?
 
     public init(
         deviceID: String, label: String, kind: PeerKind, connected: Bool,
-        grantedScope: DeviceScope?
+        grantedScope: DeviceScope?, trust: DeviceTrust? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
         self.kind = kind
         self.connected = connected
         self.grantedScope = grantedScope
+        self.trust = trust
     }
 }
 
@@ -582,10 +599,14 @@ public struct ControlPairedDevice: Codable, Sendable, Equatable {
     public var scope: DeviceScope
     public var pairedAt: Date
     public var lastSeenAt: Date?
+    /// `guest` for a guest; absent for a member and from a daemon that predates it.
+    public var trust: DeviceTrust?
+    /// The rights the guest's signed grant carries; absent for a member.
+    public var grants: [DeviceGrant]?
 
     public init(
         deviceID: String, label: String, kind: PeerKind, scope: DeviceScope, pairedAt: Date,
-        lastSeenAt: Date?
+        lastSeenAt: Date?, trust: DeviceTrust? = nil, grants: [DeviceGrant]? = nil
     ) {
         self.deviceID = deviceID
         self.label = label
@@ -593,6 +614,8 @@ public struct ControlPairedDevice: Codable, Sendable, Equatable {
         self.scope = scope
         self.pairedAt = pairedAt
         self.lastSeenAt = lastSeenAt
+        self.trust = trust
+        self.grants = grants
     }
 }
 

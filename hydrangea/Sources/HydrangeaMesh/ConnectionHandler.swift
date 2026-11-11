@@ -40,6 +40,10 @@ actor ConnectionHandler {
     /// "join"). Gates pushing `HostMsg.meshRoster` to it — an older client that never advertised
     /// it stays on the display-only `listPeers` path and would `.unknown`-drop a roster push.
     private var clientSyncsRoster = false
+    /// Whether the authenticated peer advertised `WireClientCapabilities.canHoldGuests` (tenancy
+    /// plan §3.5.7). False ⇒ every roster pushed to it has its guest members removed
+    /// (`MeshRosterFilter`).
+    private var clientHoldsGuests = false
     /// Whether the authenticated peer advertised `WireClientCapabilities.canCast` (mesh
     /// casting). An old client would `.unknown`-drop a cast anyway; the gate saves the metered
     /// relay bytes.
@@ -477,6 +481,7 @@ actor ConnectionHandler {
         self.peerKind = peerKind
         self.deviceName = hello.deviceLabel
         self.clientSyncsRoster = hello.clientCaps?.canSyncRoster ?? false
+        self.clientHoldsGuests = hello.clientCaps?.canHoldGuests ?? false
         self.clientCasts = hello.clientCaps?.canCast ?? false
         self.clientMirrorsHydrangea = hello.clientCaps?.canMirrorHydrangea ?? false
         self.clientReadsHydrangeaWriterHeads =
@@ -519,7 +524,11 @@ actor ConnectionHandler {
             negotiatedWireDialect: hello.protocolVersion,
             channel: hello.channel,
             hydrangeaStorage: hello.clientCaps?.hydrangeaStorage,
-            observedAt: now)
+            observedAt: now,
+            // Live, not sticky: `MeshRosterMerge` reads it as the sender's bit (rule 7).
+            lastAdvertisedCanHoldGuests: clientHoldsGuests)
+        // The signed grant this connection's `Welcome` carries: set only for a guest.
+        var welcomeGrant: GuestGrant?
         if let existing = await store.device(deviceID) {
             // The deviceID is the client's plaintext preamble claim; only the pinned static key
             // is authenticated. A reconnect (IK) already proved key possession above, but a
@@ -534,10 +543,27 @@ actor ConnectionHandler {
                       existing.signingPublicKey == nil || existing.signingPublicKey == signingKey
                 else { throw WireError(code: .unauthorized, message: "device signing key mismatch") }
             }
+            // A guest is served only under a grant naming it (tenancy plan §3.5): one pinned
+            // without a grant (introduced by a sender that predates guests) waits until a Mac
+            // confirms it. Its declared kind counts for nothing: the pinned kind stands.
+            if existing.isGuest {
+                guard let grant = existing.grant, grant.deviceID == deviceID else {
+                    throw WireError(
+                        code: .unauthorized,
+                        message: MeshPairing.guestAwaitingConfirmationMessage)
+                }
+                welcomeGrant = grant
+                self.peerKind = existing.kind
+            }
             // A peer may not silently promote itself to a session-owning kind (mac/cloud) on a
             // later hello — that grant needs the same accepting-side confirm as a fresh mac
-            // pairing (locked decision #4). A same-or-lower kind change is harmless.
-            if peerKind.canOwnSessions, !existing.kind.canOwnSessions {
+            // pairing (locked decision #4). A same-or-lower kind change is harmless. `headless`
+            // counts as promoted from a phone (a member headless device may own sessions, §3.4),
+            // and a guest never changes kind, so it is never asked about.
+            let promotesKind = (peerKind.canOwnSessions && !existing.kind.canOwnSessions)
+                || (peerKind == .headless && !existing.kind.canOwnSessions
+                    && existing.kind != .headless)
+            if !existing.isGuest, promotesKind {
                 switch await bridge.approveMacPairing(
                     deviceID: deviceID,
                     label: hello.deviceLabel,
@@ -558,8 +584,11 @@ actor ConnectionHandler {
             updated.label = hello.deviceLabel
             updated.pushToken = hello.pushToken ?? existing.pushToken
             updated.lastSeenAt = now
-            updated.kind = peerKind
-            updated.capabilities = peerCaps
+            // A guest's kind and capabilities are what was pinned; its hello cannot change them.
+            if !existing.isGuest {
+                updated.kind = peerKind
+                updated.capabilities = peerCaps
+            }
             // Merge per-field rather than replace: a reconnect hello sent before the peer's tailnet
             // node is up carries a LAN-only snapshot, and overwriting would drop the tailnet IP we
             // need to redial it off-LAN. See `PeerAddresses.merged(with:)`.
@@ -580,15 +609,30 @@ actor ConnectionHandler {
             }
             // Pairing a peer that can own sessions (a Mac) hands it control of this one —
             // QR-secret possession alone isn't enough; the accepting Mac's user confirms
-            // (mesh P4 locked decision). Phones keep the existing pure-TOFU flow.
-            if peerKind.canOwnSessions {
-                switch await bridge.approveMacPairing(
-                    deviceID: deviceID,
-                    label: hello.deviceLabel,
-                    staticPublicKey: session!.remoteStaticKey)
-                {
-                case .approved:
+            // (mesh P4 locked decision). A `headless` device takes the same path, where the user
+            // also chooses member or guest (tenancy plan §4). Phones keep the pure-TOFU flow.
+            var guestGrant: GuestGrant?
+            if peerKind.canOwnSessions || peerKind == .headless {
+                if peerKind == .headless {
+                    MeshRosterLog.notice(
+                        "pairing: \(MeshRosterLog.shortID(deviceID)) (headless) awaits approval")
+                }
+                let ask = InboundPairingAsk(
+                    deviceID: deviceID, label: hello.deviceLabel,
+                    staticPublicKey: session!.remoteStaticKey, kind: peerKind,
+                    requestedGrants: hello.requestedGrants ?? [])
+                switch await bridge.decideInboundPairing(ask) {
+                case .member:
                     break
+                case .guest(let grant):
+                    // Fail closed on a grant this host could not stand behind: it must name
+                    // this device and verify against this host's own signing key.
+                    guard grant.deviceID == deviceID, grant.grantedBy == identity.hostID,
+                          grant.verify(signingPublicKey: identity.signingPublicKey)
+                    else {
+                        throw WireError(code: .unauthorized, message: "invalid guest grant")
+                    }
+                    guestGrant = grant
                 case .declined:
                     throw WireError(code: .unauthorized, message: MeshPairing.declinedMessage)
                 case .busy:
@@ -597,8 +641,10 @@ actor ConnectionHandler {
                 }
             }
             // First pairing (TOFU): pin the peer static we just authenticated. The phone is
-            // a full control-scope client (parity with the Mac), so grant up to control.
-            grantedScope = min(hello.scopeClaim, .control)
+            // a full control-scope client (parity with the Mac), so grant up to control. A
+            // guest is pinned at its grant's floor instead, never above it.
+            grantedScope = guestGrant?.scopeFloor ?? min(hello.scopeClaim, .control)
+            welcomeGrant = guestGrant
             await store.upsert(PairedDevice(
                 deviceID: deviceID, label: hello.deviceLabel,
                 staticPublicKey: session!.remoteStaticKey,
@@ -606,7 +652,8 @@ actor ConnectionHandler {
                 scope: grantedScope,
                 pushToken: hello.pushToken, pairedAt: now, lastSeenAt: now,
                 kind: peerKind, capabilities: peerCaps, addresses: hello.addresses,
-                wireObservation: peerObservation))
+                wireObservation: peerObservation,
+                trust: guestGrant == nil ? nil : .guest, grant: guestGrant))
             await host?.didPair()  // pairing consumed; host can drop the QR
         }
         await bridge.meshPeersChanged()
@@ -654,14 +701,17 @@ actor ConnectionHandler {
             hostKind: (await bridge.hostKind).rawValue,
             // Stamp the account-level synced settings so a device starts from the host's truth
             // without waiting for a `HostMsg.settings` broadcast. Only when we actually sync them.
-            settings: capabilities.canSyncSettings ? await bridge.syncedSettings : nil)
+            settings: capabilities.canSyncSettings ? await bridge.syncedSettings : nil,
+            // A guest learns its rights from the grant it was pinned under (tenancy plan §4).
+            grant: welcomeGrant)
         send(.welcome(welcome))
 
         // Mesh "join": push our roster right after the welcome so a device that scanned a
         // *different* member (or reconnected) converges to the whole group. Gated both ways —
-        // only when we serve rosters and the client advertised it can merge them.
+        // only when we serve rosters and the client advertised it can merge them. Filtered for
+        // this recipient: a guest sees Macs only, a peer without `canHoldGuests` sees no guest.
         if capabilities.canSyncRoster, clientSyncsRoster {
-            send(.meshRoster(await bridge.meshRoster()))
+            send(.meshRoster(await rosterForPeer(await bridge.meshRoster())))
         }
 
         // Hydrangea direct (SYNC §3.3): arm the mux's control layer when both ends advertise
@@ -2388,10 +2438,22 @@ actor ConnectionHandler {
 
     /// Push the current mesh roster to this client (mesh "join"), when membership changed while it
     /// was connected. A no-op for a client that didn't advertise `canSyncRoster` (it stays on the
-    /// display-only `listPeers` path). Called by `SyncHost` fanout.
-    func deliverMeshRoster(_ push: MeshRosterPush) {
+    /// display-only `listPeers` path). Called by `SyncHost` fanout. Filtered for this recipient
+    /// (`MeshRosterFilter`), which is why it reads the store and is async.
+    func deliverMeshRoster(_ push: MeshRosterPush) async {
         guard clientSyncsRoster, session != nil else { return }
-        send(.meshRoster(push))
+        let filtered = await rosterForPeer(push)
+        guard session != nil, !closed else { return }
+        send(.meshRoster(filtered))
+    }
+
+    /// `push` as this connection's peer may receive it (tenancy plan §3.5, rules 4 and 7),
+    /// keyed on the peer's pin and the `canHoldGuests` bit its hello advertised. Unchanged when
+    /// the push holds no guest and the peer is not one.
+    private func rosterForPeer(_ push: MeshRosterPush) async -> MeshRosterPush {
+        MeshRosterFilter.outbound(
+            push, to: deviceID, recipient: await store.device(deviceID),
+            recipientHoldsGuests: clientHoldsGuests)
     }
 
     private func isPartialDelta(_ event: AgentEvent) -> Bool {

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 
+import HydrangeaPluginKit
 import HydrangeaProtocol
 
 @testable import HydrangeaPluginClaude
@@ -225,6 +226,53 @@ import HydrangeaProtocol
         #expect(error.message == "Anthropic API overloaded (529) — retrying 2/10")
         // The raw payload is retained so downstream (status-refresh, cards) can read error_status.
         #expect(error.native?["error_status"]?.intValue == 529)
+    }
+
+    /// Wall-clock time a test moves by hand, so no test sleeps.
+    private final class RetryClock: @unchecked Sendable {
+        private let lock = NSLock()
+        private var now = Date(timeIntervalSince1970: 5_000)
+        func read() -> Date { lock.withLock { now } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { now = now.addingTimeInterval(seconds) } }
+    }
+
+    @Test func apiRetryMessageNamesALocalTokenProxyLimitOnlyWhenOneWasRecent() throws {
+        let line = #"{"type":"system","subtype":"api_retry","attempt":3,"max_retries":10,"error":"rate_limit","error_status":429}"#
+        let root = try JSONValue(parsing: Data(line.utf8))
+        let clock = RetryClock()
+        let rejections = ControlSocketLocalRejections(clock: { clock.read() })
+
+        // No local refusal recorded: the upstream wording is unchanged.
+        #expect(
+            ClaudeStreamDecoder.apiRetryMessage(root, localRejections: rejections)
+                == "Anthropic API rate_limit (429) — retrying 3/10")
+
+        // A refusal on another listener does not count.
+        rejections.note(label: "approval")
+        #expect(
+            ClaudeStreamDecoder.apiRetryMessage(root, localRejections: rejections)
+                == "Anthropic API rate_limit (429) — retrying 3/10")
+
+        // The model proxy refused a request 59 seconds ago: the suffix is appended.
+        rejections.note(label: ClaudeTokenProxy.listenerLabel)
+        clock.advance(59)
+        #expect(
+            ClaudeStreamDecoder.apiRetryMessage(root, localRejections: rejections)
+                == "Anthropic API rate_limit (429) (local token-proxy limit) — retrying 3/10")
+
+        // Past 60 seconds it is the upstream's again.
+        clock.advance(2)
+        #expect(
+            ClaudeStreamDecoder.apiRetryMessage(root, localRejections: rejections)
+                == "Anthropic API rate_limit (429) — retrying 3/10")
+    }
+
+    @Test func apiRetryMessageKeepsAnExplicitMessageVerbatimDespiteALocalRejection() throws {
+        let line = #"{"type":"system","subtype":"api_retry","attempt":1,"message":"overloaded"}"#
+        let root = try JSONValue(parsing: Data(line.utf8))
+        let rejections = ControlSocketLocalRejections()
+        rejections.note(label: ClaudeTokenProxy.listenerLabel)
+        #expect(ClaudeStreamDecoder.apiRetryMessage(root, localRejections: rejections) == "overloaded")
     }
 
     @Test func maxTurnsOutcome() {

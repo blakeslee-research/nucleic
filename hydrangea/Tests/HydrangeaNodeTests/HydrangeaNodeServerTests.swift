@@ -1152,3 +1152,53 @@ private final class IdentityBox: @unchecked Sendable {
         set { lock.withLock { value = newValue } }
     }
 }
+
+@Suite("HydrangeaNode always-on advertisement", .serialized)
+struct HydrangeaNodeAlwaysOnAdvertisementTests {
+    /// The node's client builds one `PeerClient.Config` per generation; `alwaysOn` in it is what
+    /// every dial's `Hello` advertises. A `headless` daemon (a configured always-on hint, the way
+    /// `hydrangead` builds its node) must keep advertising it, as `.cloud` always has.
+    @Test("A headless node with the always-on hint still advertises always-on")
+    func headlessNodeStillAdvertisesAlwaysOn() async throws {
+        let headless = try await startedClientConfig { configuration in
+            configuration.selfKind = .headless
+            configuration.alwaysOnHint = true
+        }
+        #expect(headless.selfKind == .headless)
+        #expect(headless.alwaysOn)
+
+        let cloud = try await startedClientConfig { $0.selfKind = .cloud }
+        #expect(cloud.alwaysOn)
+
+        let plainHeadless = try await startedClientConfig { $0.selfKind = .headless }
+        #expect(!plainHeadless.alwaysOn)
+
+        let mac = try await startedClientConfig { $0.selfKind = .mac }
+        #expect(!mac.alwaysOn)
+    }
+
+    @Test("Every node of this build advertises canHoldGuests on its dials")
+    func clientConfigAdvertisesCanHoldGuests() async throws {
+        let config = try await startedClientConfig { _ in }
+        #expect(config.advertisesCanHoldGuests)
+    }
+
+    private func startedClientConfig(
+        _ configure: @escaping (inout HydrangeaNode.Configuration) -> Void
+    ) async throws -> PeerClient.Config {
+        let runtime = NodeTestRuntime()
+        let node = runtime.makeNode(enabled: [.lan], configure: configure)
+        await node.start()
+        guard await nodeTestEventually(timeout: .seconds(10), {
+            !runtime.peerClientConfigs().isEmpty
+        }) else {
+            await node.stop()
+            throw AlwaysOnAdvertisementError.clientNeverStarted
+        }
+        let config = try #require(runtime.peerClientConfigs().first)
+        await node.stop()
+        return config
+    }
+}
+
+private enum AlwaysOnAdvertisementError: Error { case clientNeverStarted }

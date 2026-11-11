@@ -208,6 +208,100 @@ struct HydrangeaRootedFileSecretStore: VerifiedSecretStore {
     }
 }
 
+/// List and presence over `<root>/hydrangea/secrets/`, with the behaviour of the Linux file
+/// store: nothing is ever opened, a missing directory lists empty, dotfiles (including
+/// `SecretFile`'s temporary files), directories and symlinks are skipped, and a failure is never
+/// reported as absent or as an empty list. `service` is ignored, as for every call on this store.
+/// A held store root refuses both calls before the disk is touched.
+extension HydrangeaRootedFileSecretStore: EnumerableSecretStore {
+    func listAccounts(
+        service: String?, accountPrefix: String
+    ) -> Result<[String], SecretStoreFailure> {
+        if let refusal { return .failure(SecretStoreFailure(operation: .list, message: refusal)) }
+        guard !accountPrefix.contains("/") else {
+            return .failure(SecretStoreFailure(
+                operation: .list, message: "prefix contains a path separator"))
+        }
+        let names: [String]
+        do {
+            names = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+        } catch {
+            let nsError = error as NSError
+            if Self.isMissing(nsError) { return .success([]) }
+            return .failure(SecretStoreFailure(
+                operation: .list, code: Self.errorCode(nsError),
+                message: "Secret directory listing failed"))
+        }
+        var accounts: Set<String> = []
+        for name in names where !name.hasPrefix(".") && name.hasPrefix(accountPrefix) {
+            switch Self.lstatIsRegularFile(directory.appendingPathComponent(name).path) {
+            case .success(let isRegular):
+                if isRegular { accounts.insert(name) }
+            case .failure(let failure):
+                // Removed between the listing and the check: not an entry any more.
+                if failure.code == Int(ENOENT) { continue }
+                return .failure(SecretStoreFailure(
+                    operation: .list, code: failure.code,
+                    message: "Secret directory listing failed"))
+            }
+        }
+        return .success(accounts.sorted())
+    }
+
+    func secretPresence(service: String?, account: String) -> SecretStorePresence {
+        if let refusal { return .failure(SecretStoreFailure(operation: .read, message: refusal)) }
+        guard !account.contains("/") else {
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "account contains a path separator"))
+        }
+        switch Self.lstatIsRegularFile(url(for: account).path) {
+        case .success(true):
+            return .present
+        case .success(false):
+            return .failure(SecretStoreFailure(
+                operation: .read, message: "Secret file is not a regular file"))
+        case .failure(let failure):
+            if failure.code == Int(ENOENT) { return .absent }
+            return .failure(SecretStoreFailure(
+                operation: .read, code: failure.code, message: "Secret file presence check failed"))
+        }
+    }
+
+    private struct LstatFailure: Error { let code: Int }
+
+    /// `lstat` (never follows a symlink): true for a regular file, false for anything else.
+    private static func lstatIsRegularFile(_ path: String) -> Result<Bool, LstatFailure> {
+        #if os(Windows)
+        return .failure(LstatFailure(code: -1))
+        #else
+        var status = stat()
+        guard lstat(path, &status) == 0 else { return .failure(LstatFailure(code: Int(errno))) }
+        return .success(status.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG))
+        #endif
+    }
+
+    /// The POSIX code when Foundation carries one, otherwise Foundation's own code.
+    private static func errorCode(_ error: NSError) -> Int {
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError,
+            underlying.domain == NSPOSIXErrorDomain
+        {
+            return underlying.code
+        }
+        return error.code
+    }
+
+    private static func isMissing(_ error: NSError) -> Bool {
+        if error.domain == NSCocoaErrorDomain,
+            error.code == CocoaError.fileReadNoSuchFile.rawValue
+                || error.code == CocoaError.fileNoSuchFile.rawValue
+        {
+            return true
+        }
+        return errorCode(error) == Int(ENOENT)
+            && (error.domain == NSPOSIXErrorDomain || error.userInfo[NSUnderlyingErrorKey] != nil)
+    }
+}
+
 /// The legacy-document medium for a rooted node: the five documents the app keeps in user
 /// defaults and in its paired-devices file, held as files below the root. The shapes and
 /// validation are the standalone port's, so a document that imports from one medium imports from

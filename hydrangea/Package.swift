@@ -528,6 +528,26 @@ let toolServerTestsTarget: Target = .testTarget(
         "HydrangeaProtocol",
     ])
 
+// The bundled Public Suffix List snapshot (MPL-2.0; see its README and LICENSE): one generated
+// string literal and nothing else, kept in its own unit so the licence boundary is a directory.
+// Used only inside HydrangeaVault, so it has no library product. No `resources:`: the snapshot is
+// source, which avoids resource-bundle work on Linux.
+let publicSuffixDataTarget: Target = .target(
+    name: "HydrangeaPublicSuffixData",
+    exclude: ["LICENSE", "README.md"])
+
+// The credential vault's local half (hydrangea/docs/HYDRANGEA_CREDENTIAL_VAULT_PLAN.md §3.2, §3.4;
+// Track V wave V1): the canonical entry model and codec, bindings and origin matching over the
+// bundled suffix list, the grant evaluator and a minimal entry store over EnumerableSecretStore.
+// Nothing in it crosses the mesh. Its golden corpus is hydrangea/fixtures/vault-entry/v1.
+let vaultTarget: Target = .target(
+    name: "HydrangeaVault",
+    dependencies: ["HydrangeaProtocol", "HydrangeaMesh", "HydrangeaPublicSuffixData"])
+
+let vaultTestsTarget: Target = .testTarget(
+    name: "HydrangeaVaultTests",
+    dependencies: ["HydrangeaVault", "HydrangeaMesh", "HydrangeaProtocol"])
+
 // The daemon's local control protocol v1 (platform plan D1 slice 2): its CBOR-envelope messages,
 // framing and a Unix-socket client, on HydrangeaProtocol alone so a client links no daemon code.
 // Its corpus is hydrangea/fixtures/hydrangead-control/v1.
@@ -593,6 +613,7 @@ let allProducts: [Product] = [
     .library(name: "HydrangeaToolServer", targets: ["HydrangeaToolServer"]),
     .library(name: "HydrangeadCore", targets: ["HydrangeadCore"]),
     .library(name: "HydrangeadControl", targets: ["HydrangeadControl"]),
+    .library(name: "HydrangeaVault", targets: ["HydrangeaVault"]),
     .executable(name: "hydrangead", targets: ["hydrangead"]),
     // Test-only fixtures (see `testSupportTarget`); never linked by a production target.
     .library(name: "HydrangeaTestSupport", targets: ["HydrangeaTestSupport"]),
@@ -654,6 +675,9 @@ let allTargets: [Target] = [
     hydrangeadTarget,
     hydrangeadControlTarget,
     hydrangeadControlTestsTarget,
+    publicSuffixDataTarget,
+    vaultTarget,
+    vaultTestsTarget,
 ] + (tailscaleKitAvailable
     ? [.binaryTarget(
         name: "TailscaleKit",

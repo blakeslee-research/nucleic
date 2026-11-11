@@ -3,6 +3,7 @@
   "stateDirectory": "/var/lib/hydrangead",
   "runtimeDirectory": "/run/hydrangead",
   "node": {
+    "kind": "cloud",
     "transports": ["lan"]
   },
   "control": {

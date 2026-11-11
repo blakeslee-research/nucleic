@@ -115,6 +115,30 @@ actor HydrangeaNodeConvergence {
     private var followAgain: Set<String> = []
     /// Follow passes a pushed head started, outside the 2 s loop. Read by tests.
     private(set) var headTriggeredFollows = 0
+    /// Pins whose objects this node applied but whose follow left refs pending (a dirty root's
+    /// branch no root replay carried, or a deferred root), per `project|namespace|writer`. Only
+    /// a statement that the objects went in once: the refs are retried from it without a new
+    /// apply, and `applied` is still set only by a complete follow.
+    private var objectsApplied: [String: ObjectsMemo] = [:]
+    /// Follows that threw (the apply or the follower), per key: the next attempt waits.
+    private var followBackoff: [String: FollowBackoff] = [:]
+    /// Follows finished per key, so a pass that queued behind the writer lease sees that another
+    /// pass finished the same pin meanwhile.
+    private var followsFinished: [String: Int] = [:]
+    /// Passes skipped per key since the last skip line, and when that line was logged.
+    private var skippedFollows: [String: SkippedFollows] = [:]
+    /// Projects a pushed head reached since their last follow pass: a pending pin's refs retry.
+    private var headAdvanced: Set<String> = []
+    /// Test seam: stands in for `ProjectConvergenceFollower.follow`. Nil runs the follower.
+    private var followerOverride: FollowerRun?
+    /// How long a pin with refs pending waits before its refs are tried again, absent a lane
+    /// change or a pushed head.
+    static let refsRetryInterval: TimeInterval = 30
+    /// A failed follow's back-off: doubles from the floor up to the ceiling.
+    static let followBackoffFloor: TimeInterval = 2
+    static let followBackoffCeiling: TimeInterval = 60
+    /// At most one `apply skipped` line per key per this interval.
+    static let skipLogInterval: TimeInterval = 60
 
     // Capture.
     private var targets: [String: HydrangeaCaptureTarget] = [:]
@@ -212,6 +236,7 @@ actor HydrangeaNodeConvergence {
         for project in await environment.delegate.convergenceProjects()
         where project.namespaces.contains(namespace) {
             headTriggeredFollows += 1
+            headAdvanced.insert(project.projectID)
             await followOnce(project)
         }
     }
@@ -226,15 +251,25 @@ actor HydrangeaNodeConvergence {
         defer { following.remove(project.projectID) }
         repeat {
             followAgain.remove(project.projectID)
-            _ = await converge(project)
+            _ = await converge(project, retryPendingRefs: false)
         } while followAgain.contains(project.projectID) && !stopped
     }
 
     /// Follow every other writer's lanes for one checkout, returning the pins that were current
     /// (applied or not). Takes and releases the project's integration writer per pin, so it must
     /// not run while that writer is held.
+    ///
+    /// A pin is applied (its objects indexed, then followed) once per identity. When the follow
+    /// leaves refs pending, later passes retry only the refs, from the objects already applied,
+    /// and only when the root lane came or went, `refsRetryInterval` passed, a pushed head
+    /// reached the project, or `retryPendingRefs` (a direct call: an integration waiting, a
+    /// "converge now"). A follow that threw waits out `followBackoff` before its next attempt.
     @discardableResult
-    func converge(_ project: HydrangeaConvergenceProject) async -> [HydrangeaMaterializationPin] {
+    func converge(
+        _ project: HydrangeaConvergenceProject, retryPendingRefs: Bool = true
+    ) async -> [HydrangeaMaterializationPin] {
+        let headArrived = headAdvanced.remove(project.projectID) != nil
+        let retryRefs = retryPendingRefs || headArrived
         var current: [HydrangeaMaterializationPin] = []
         for namespace in project.namespaces {
             guard case .success(let pins)? = await environment.followablePins(namespace)
@@ -249,18 +284,54 @@ actor HydrangeaNodeConvergence {
                 let identity = pin.history.manifestID + "/" + pin.rootCheckout.manifestID
                 guard applied[key] != identity else { continue }
                 let laneLive = await environment.rootLaneLive(namespace, pin.sourceDeviceID)
+                guard let plan = followPlan(
+                    key: key, identity: identity, repositoryPath: project.rootPath,
+                    laneLive: laneLive, retryRefs: retryRefs)
+                else { continue }
+                if case .skip(let reason, let retryAt) = plan {
+                    await noteSkipped(project, pin, key: key, reason: reason, retryAt: retryAt)
+                    continue
+                }
                 // A lane that just went away may hold applied files its marker does not name
                 // yet: write it before phase 1 compares the root against it.
                 if !laneLive { await environment.rootLaneFlush(namespace, pin.sourceDeviceID) }
-                if await follow(
-                    pin, project: project,
-                    followRoot: pin.sourceDeviceID == project.rootSourceDeviceID && !laneLive)
-                {
-                    applied[key] = identity
-                }
+                _ = await follow(
+                    pin, project: project, key: key, identity: identity, laneLive: laneLive,
+                    followRoot: pin.sourceDeviceID == project.rootSourceDeviceID && !laneLive,
+                    plan: plan)
             }
         }
         return current
+    }
+
+    /// What a pass does for the pin `identity` of `key` now; nil when it is already applied.
+    /// Drops a memo or back-off left by another identity or repository path first, so a changed
+    /// pin always takes the full path once.
+    private func followPlan(
+        key: String, identity: String, repositoryPath: String, laneLive: Bool, retryRefs: Bool
+    ) -> FollowPlan? {
+        if applied[key] == identity { return nil }
+        if let memo = objectsApplied[key],
+            memo.identity != identity || memo.repositoryPath != repositoryPath
+        {
+            objectsApplied[key] = nil
+        }
+        if let backoff = followBackoff[key],
+            backoff.identity != identity || backoff.repositoryPath != repositoryPath
+        {
+            followBackoff[key] = nil
+        }
+        let now = environment.clock.now()
+        if let backoff = followBackoff[key], now < backoff.retryAt {
+            return .skip(reason: "backoff", retryAt: backoff.retryAt)
+        }
+        if let memo = objectsApplied[key] {
+            guard retryRefs || memo.laneLive != laneLive || now >= memo.retryAt else {
+                return .skip(reason: "refsPending", retryAt: memo.retryAt)
+            }
+            return .refsOnly(memo.objects)
+        }
+        return .apply
     }
 
     /// The newest root pin seen from `writer` in `namespace`, as the floor a root lane stamps on
@@ -314,50 +385,98 @@ actor HydrangeaNodeConvergence {
         throw HydrangeaConvergenceBehind(branch: branch, writers: behind)
     }
 
+    /// One follow of `pin` under the project's integration writer lease, as `plan` says (the
+    /// full apply, or the refs from objects already applied), with its bookkeeping recorded
+    /// before the lease goes. A pass that queued behind another pass of the same pin plans again
+    /// once it holds the lease, so it never repeats what that pass just finished.
     private func follow(
-        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, followRoot: Bool
-    ) async -> Bool {
+        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, key: String,
+        identity: String, laneLive: Bool, followRoot: Bool, plan: FollowPlan
+    ) async -> FollowOutcome {
+        let finished = followsFinished[key, default: 0]
         let lease: HydrangeaProjectWriterLease
         do {
             lease = try await environment.fence.acquireWriter(
                 projectUUID: project.projectUUID, reason: "converge-follow")
         } catch {
-            return false
+            return .unavailable
         }
-        let complete = await followHoldingLease(pin, project: project, followRoot: followRoot)
+        var plan = plan
+        if applied[key] == identity {
+            await environment.fence.releaseWriter(lease)
+            return .superseded
+        }
+        if followsFinished[key, default: 0] != finished {
+            guard let next = followPlan(
+                key: key, identity: identity, repositoryPath: project.rootPath,
+                laneLive: laneLive, retryRefs: false)
+            else {
+                await environment.fence.releaseWriter(lease)
+                return .superseded
+            }
+            if case .skip = next {
+                await environment.fence.releaseWriter(lease)
+                return .superseded
+            }
+            plan = next
+        }
+        var memo: HydrangeaPinnedCheckoutObjects?
+        if case .refsOnly(let objects) = plan { memo = objects }
+        let (outcome, objects) = await followHoldingLease(
+            pin, project: project, followRoot: followRoot, laneLive: laneLive, memo: memo)
+        recordFollow(
+            outcome, key: key, identity: identity, repositoryPath: project.rootPath,
+            laneLive: laneLive, objects: objects)
         await environment.fence.releaseWriter(lease)
-        return complete
+        return outcome
     }
 
+    /// Applies the pin's objects (unless `memo` holds them from an earlier apply of the same
+    /// pin) and follows it. Returns the outcome and the objects the follow used.
     private func followHoldingLease(
-        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, followRoot: Bool
-    ) async -> Bool {
+        _ pin: HydrangeaMaterializationPin, project: HydrangeaConvergenceProject, followRoot: Bool,
+        laneLive: Bool, memo: HydrangeaPinnedCheckoutObjects?
+    ) async -> (FollowOutcome, HydrangeaPinnedCheckoutObjects?) {
+        let started = environment.clock.now()
         let objects: HydrangeaPinnedCheckoutObjects
-        switch await environment.applyFollowedPinObjects(pin, project.rootPath) {
-        case .success(let value)?:
-            objects = value
-        case .failure(let error)?:
-            await note(project, pin, "objects not applied: \(error)")
-            return false
-        case nil:
-            return false
+        if let memo {
+            objects = memo
+        } else {
+            switch await environment.applyFollowedPinObjects(pin, project.rootPath) {
+            case .success(let value)?:
+                objects = value
+            case .failure(let error)?:
+                await note(project, pin, "objects not applied: \(error)")
+                await logApply(project, pin, laneLive: laneLive, outcome: .failed, since: started)
+                return (.failed, nil)
+            case nil:
+                return (.unavailable, nil)
+            }
         }
+        let outcome: FollowOutcome
         do {
-            let report = try await ProjectConvergenceFollower(git: git, now: environment.clock.now)
-                .follow(pin, objects: objects, repoPath: project.rootPath, followRoot: followRoot)
+            let report: (refs: [String: ProjectConvergenceFollower.RefOutcome],
+                root: ProjectConvergenceFollower.RootOutcome)
+            if let followerOverride {
+                report = try await followerOverride(pin, objects, project.rootPath, followRoot)
+            } else {
+                let full = try await ProjectConvergenceFollower(git: git, now: environment.clock.now)
+                    .follow(pin, objects: objects, repoPath: project.rootPath, followRoot: followRoot)
+                report = (full.refs, full.root)
+            }
             var complete = true
             var notes: [String] = []
-            for (ref, outcome) in report.refs.sorted(by: { $0.key < $1.key }) {
-                switch outcome {
+            for (ref, refOutcome) in report.refs.sorted(by: { $0.key < $1.key }) {
+                switch refOutcome {
                 case .unchanged, .localAhead:
                     break
                 case .created, .fastForwarded, .checkedOutElsewhere, .diverged:
-                    notes.append("\(ref) \(outcome)")
+                    notes.append("\(ref) \(refOutcome)")
                 case .deferredDirtyRoot:
                     // The root replay may already have carried it; only a non-replayed root
                     // leaves the branch behind.
                     if case .replayed = report.root {} else { complete = false }
-                    notes.append("\(ref) \(outcome)")
+                    notes.append("\(ref) \(refOutcome) laneLive=\(laneLive)")
                 }
             }
             switch report.root {
@@ -373,15 +492,149 @@ actor HydrangeaNodeConvergence {
                 notes.append("root \(report.root)")
             }
             if !notes.isEmpty { await note(project, pin, notes.joined(separator: "; ")) }
-            return complete
+            outcome = complete ? .complete : .refsPending
         } catch {
             await note(project, pin, "follow failed: \(error)")
-            return false
+            outcome = .failed
         }
+        if memo == nil {
+            await logApply(project, pin, laneLive: laneLive, outcome: outcome, since: started)
+        }
+        return (outcome, objects)
     }
 
-    /// Logged on change only: a deferred root is retried every pass, and an unconditional line
-    /// would repeat forever.
+    /// The bookkeeping one finished follow leaves: `complete` marks the pin applied,
+    /// `refsPending` keeps its objects for a refs-only retry after `refsRetryInterval`, and
+    /// `failed` drops them and backs off (doubling from `followBackoffFloor` up to
+    /// `followBackoffCeiling`), so the next attempt is a full apply and not every pass.
+    private func recordFollow(
+        _ outcome: FollowOutcome, key: String, identity: String, repositoryPath: String,
+        laneLive: Bool, objects: HydrangeaPinnedCheckoutObjects?
+    ) {
+        let now = environment.clock.now()
+        switch outcome {
+        case .complete:
+            applied[key] = identity
+            objectsApplied[key] = nil
+            followBackoff[key] = nil
+            skippedFollows[key] = nil
+        case .refsPending:
+            followBackoff[key] = nil
+            if let objects {
+                objectsApplied[key] = ObjectsMemo(
+                    identity: identity, objects: objects, laneLive: laneLive,
+                    repositoryPath: repositoryPath,
+                    retryAt: now.addingTimeInterval(Self.refsRetryInterval))
+            }
+        case .failed:
+            // Whatever the memo said, the objects are not to be trusted now: a full apply next.
+            objectsApplied[key] = nil
+            var failures = 1
+            if let previous = followBackoff[key], previous.identity == identity,
+                previous.repositoryPath == repositoryPath
+            {
+                failures = previous.failures + 1
+            }
+            let delay = min(
+                Self.followBackoffCeiling,
+                Self.followBackoffFloor * Double(1 << min(failures - 1, 16)))
+            followBackoff[key] = FollowBackoff(
+                identity: identity, repositoryPath: repositoryPath, failures: failures,
+                retryAt: now.addingTimeInterval(delay))
+        case .unavailable, .superseded:
+            return
+        }
+        followsFinished[key, default: 0] += 1
+    }
+
+    /// One line per actual apply of a pin's objects (a refs-only retry logs none).
+    private func logApply(
+        _ project: HydrangeaConvergenceProject, _ pin: HydrangeaMaterializationPin,
+        laneLive: Bool, outcome: FollowOutcome, since started: Date
+    ) async {
+        let ms = max(0, Int((environment.clock.now().timeIntervalSince(started) * 1000).rounded()))
+        await environment.log(
+            "convergence: apply project=\(project.name) writer=\(pin.sourceDeviceID.prefix(8))"
+                + " history=\(pin.history.manifestID.prefix(8))"
+                + " root=\(pin.rootCheckout.manifestID.prefix(8)) laneLive=\(laneLive)"
+                + " outcome=\(outcome.rawValue) ms=\(ms)")
+    }
+
+    /// A pass that left a pin alone: counted, and logged at most once per key per
+    /// `skipLogInterval` with the passes skipped since the last line.
+    private func noteSkipped(
+        _ project: HydrangeaConvergenceProject, _ pin: HydrangeaMaterializationPin, key: String,
+        reason: String, retryAt: Date
+    ) async {
+        let now = environment.clock.now()
+        var skipped = skippedFollows[key] ?? SkippedFollows()
+        skipped.count += 1
+        if let last = skipped.loggedAt, now.timeIntervalSince(last) < Self.skipLogInterval {
+            skippedFollows[key] = skipped
+            return
+        }
+        skippedFollows[key] = SkippedFollows(count: 0, loggedAt: now)
+        let next = max(0, Int(retryAt.timeIntervalSince(now).rounded(.up)))
+        await environment.log(
+            "convergence: apply skipped project=\(project.name)"
+                + " writer=\(pin.sourceDeviceID.prefix(8)) reason=\(reason)"
+                + " skipped=\(skipped.count) nextRetryIn=\(next)s")
+    }
+
+    /// Test seam: runs `run` in place of `ProjectConvergenceFollower.follow` (nil: the follower).
+    func overrideFollower(_ run: FollowerRun?) {
+        followerOverride = run
+    }
+
+    typealias FollowerRun = @Sendable (
+        HydrangeaMaterializationPin, HydrangeaPinnedCheckoutObjects, String, Bool
+    ) async throws -> (
+        refs: [String: ProjectConvergenceFollower.RefOutcome],
+        root: ProjectConvergenceFollower.RootOutcome
+    )
+
+    /// What one follow came to.
+    enum FollowOutcome: String, Sendable {
+        /// Every ref and the root where they should be: the pin is applied.
+        case complete
+        /// The objects went in but refs wait (a dirty root, a deferred root).
+        case refsPending
+        /// The apply or the follow threw.
+        case failed
+        /// Nothing ran: no lease, or the environment cannot apply now.
+        case unavailable
+        /// Another pass finished this pin while this one waited for the lease.
+        case superseded
+    }
+
+    private enum FollowPlan {
+        case apply
+        case refsOnly(HydrangeaPinnedCheckoutObjects)
+        case skip(reason: String, retryAt: Date)
+    }
+
+    private struct ObjectsMemo {
+        var identity: String
+        var objects: HydrangeaPinnedCheckoutObjects
+        var laneLive: Bool
+        var repositoryPath: String
+        var retryAt: Date
+    }
+
+    private struct FollowBackoff {
+        var identity: String
+        var repositoryPath: String
+        var failures: Int
+        var retryAt: Date
+    }
+
+    private struct SkippedFollows {
+        var count = 0
+        var loggedAt: Date?
+    }
+
+    /// Logged on change only: a pin with refs pending is retried (see `converge`), and an
+    /// unconditional line would repeat with every retry.
     private func note(
         _ project: HydrangeaConvergenceProject, _ pin: HydrangeaMaterializationPin, _ message: String
     ) async {

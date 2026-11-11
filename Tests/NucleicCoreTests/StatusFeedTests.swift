@@ -353,4 +353,28 @@ struct StatusFeedTests {
         #expect(StatusProvider.forModel("mystery-model") == nil)
         #expect(StatusProvider.forModel(nil) == nil)
     }
+
+    // MARK: - Parse reuse
+
+    /// Parsing the same body twice (the 30 s poll's common case) yields equal results.
+    @Test func parsingSameBodyTwiceYieldsEqualResults() throws {
+        let first = try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude)
+        let second = try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude)
+        #expect(first == second)
+        #expect(!first.incidents.isEmpty)
+    }
+
+    /// The unchanged-body shortcut must not serve a stale result once the bytes change.
+    @Test func changedBodyIsParsedAgain() throws {
+        let original = try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude)
+        let changed = Data(
+            String(decoding: Self.claudeSample, as: UTF8.self)
+                .replacingOccurrences(of: "Elevated errors on Claude Opus 4.8", with: "Elevated errors on Claude Sonnet 5")
+                .utf8)
+        let reparsed = try StatusFeedFetcher.parse(changed, provider: .claude)
+        #expect(reparsed != original)
+        #expect(reparsed.incidents.contains { $0.title == "Elevated errors on Claude Sonnet 5" })
+        // And the original body still parses to its original result afterwards.
+        #expect(try StatusFeedFetcher.parse(Self.claudeSample, provider: .claude) == original)
+    }
 }

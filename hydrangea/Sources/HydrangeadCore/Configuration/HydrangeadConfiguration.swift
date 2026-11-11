@@ -1,4 +1,5 @@
 import Foundation
+import HydrangeaMesh
 import HydrangeaNode
 import HydrangeaProtocol
 import HydrangeaWorkspaces
@@ -16,7 +17,7 @@ import HydrangeaWorkspaces
 ///   "naming": { "prefix": "hydrangea", "channelSuffix": "", "nonReleaseSuffixes": [] },
 ///   "policy": { "gateMode": "observe", "defaultIdleTimeoutSeconds": 900 },
 ///   "toolEndpoint": { "serverName": "hydrangea", "tokenEnvVar": "HYDRANGEA_MCP_TOKEN" },
-///   "node": { "kind": "cloud", "transports": [], "inboundPairingPolicy": "requireApproval" },
+///   "node": { "kind": "headless", "transports": [], "inboundPairingPolicy": "requireApproval" },
 ///   "control": { "allowedGroups": ["hydrangead"], "legacyV0": false },
 ///   "sessions": { "defaultBackend": "claudeCode", "maxUnavailable": 32, "eventBacklog": 2048 },
 ///   "plugins": { "executables": { "codexExec": "/opt/codex/bin/codex" }, "acp": { "executable": "my-agent", "arguments": "--stdio" } },
@@ -129,8 +130,20 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
 
     /// The daemon's mesh node. Slice 1 starts it with no listeners unless some are named.
     public struct Node: Codable, Sendable, Equatable {
-        /// The peer kind presence reports (`cloud` for an always-on server).
-        public var kind: String = PeerKind.cloud.rawValue
+        /// The peer kind presence reports. The default is `headless`: a daemon is not a runner
+        /// and holds no project keys or sessions of its own unless an operator says so. A runner
+        /// box sets `"kind": "cloud"` explicitly. An install that already has an identity and no
+        /// `kind` keeps `cloud` (``HydrangeadNodeKindResolution``), so taking this default never
+        /// silently rewrites the kind its peers have pinned.
+        public var kind: String = Node.defaultKind {
+            didSet { kindIsExplicit = true }
+        }
+        /// The kind a daemon advertises when the configuration names none and the state
+        /// directory holds no earlier identity.
+        public static let defaultKind = PeerKind.headless.rawValue
+        /// Whether the configuration set `kind` (the file named it, or code assigned it). Not
+        /// part of the file: it tells the kind resolution an absent key from a configured one.
+        public private(set) var kindIsExplicit: Bool = false
         public var transports: [ListenerTransport] = []
         public var inboundPairingPolicy: InboundPairingPolicy = .requireApproval
         public var traceEnabled: Bool = false
@@ -159,10 +172,20 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
 
         public init() {}
 
+        private enum CodingKeys: String, CodingKey {
+            case kind, transports, inboundPairingPolicy, traceEnabled, lanPort, serviceName
+        }
+
         public init(from decoder: any Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             let defaults = Node()
-            kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? defaults.kind
+            if let configured = try c.decodeIfPresent(String.self, forKey: .kind) {
+                kind = configured
+                kindIsExplicit = true
+            } else {
+                kind = defaults.kind
+                kindIsExplicit = false
+            }
             transports = try c.decodeIfPresent([ListenerTransport].self, forKey: .transports)
                 ?? defaults.transports
             inboundPairingPolicy = try c.decodeIfPresent(
@@ -172,6 +195,18 @@ public struct HydrangeadConfiguration: Codable, Sendable, Equatable {
                 ?? defaults.traceEnabled
             lanPort = try c.decodeIfPresent(UInt16.self, forKey: .lanPort)
             serviceName = try c.decodeIfPresent(String.self, forKey: .serviceName)
+        }
+
+        /// Writes `kind` only when it is explicit, so an encoded configuration decodes back to
+        /// itself: an implicit kind stays implicit and the sticky resolution still applies.
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            if kindIsExplicit { try c.encode(kind, forKey: .kind) }
+            try c.encode(transports, forKey: .transports)
+            try c.encode(inboundPairingPolicy, forKey: .inboundPairingPolicy)
+            try c.encode(traceEnabled, forKey: .traceEnabled)
+            try c.encodeIfPresent(lanPort, forKey: .lanPort)
+            try c.encodeIfPresent(serviceName, forKey: .serviceName)
         }
     }
 
@@ -747,5 +782,140 @@ public enum HydrangeadConfigurationError: Error, Sendable, Equatable, CustomStri
             return "configuration version \(version) is not supported (expected \(HydrangeadConfiguration.currentVersion))"
         case .invalid(let field, let value): return "invalid \(field): \"\(value)\""
         }
+    }
+}
+
+// MARK: Node kind resolution (node tenancy wave T2, the sticky kind)
+
+/// The kind a daemon advertises, and why. The default is `headless`; an install that already
+/// has a node identity and names no `node.kind` keeps `cloud`, so a box that ran an earlier
+/// build (which declared `cloud` by default) is not silently re-kinded when it takes this one:
+/// every peer would rewrite its pin to `headless` and stop dialing, sending keys or dispatching
+/// to it.
+///
+/// - `configured`: the configuration names `node.kind`.
+/// - `default`: a fresh install, no `node.kind`: `headless`.
+/// - `kept from existing identity`: no `node.kind`, and either `<stateDirectory>/node-kind`
+///   holds `cloud` (a build that wrote it advertised cloud) or the node's identity already exists
+///   from before that file did.
+///
+/// The identity is the node's host identity secret, the rooted persistence's 0600 file
+/// `<stateDirectory>/node/hydrangea/secrets/<host identity account>`, created by the node's
+/// persistence coordinator when the node is built. Resolution reads it and never creates it, and
+/// the daemon resolves before it builds the node, so a brand-new state directory cannot be taken
+/// for an existing identity.
+public struct HydrangeadNodeKindResolution: Sendable, Equatable {
+    public enum Source: String, Sendable, Equatable {
+        case configured
+        case defaulted = "default"
+        case keptFromExistingIdentity = "kept from existing identity"
+    }
+
+    /// The kind to advertise (a `PeerKind` raw value).
+    public let kind: String
+    public let source: Source
+
+    public init(kind: String, source: Source) {
+        self.kind = kind
+        self.source = source
+    }
+
+    /// The sticky rule decided it: the kind is implicit and was kept from an earlier install.
+    public var keptFromExistingIdentity: Bool { source == .keptFromExistingIdentity }
+
+    /// The secret account of the host identity (the rooted secret store names its file by it).
+    static let identityAccount = HostIdentityStore.account
+
+    /// The file the advertised kind is recorded in.
+    public static func kindFilePath(stateDirectory: String) -> String {
+        (stateDirectory as NSString).appendingPathComponent("node-kind")
+    }
+
+    /// The node's host identity secret under the daemon's rooted persistence.
+    public static func identityFilePath(stateDirectory: String) -> String {
+        URL(fileURLWithPath: stateDirectory, isDirectory: true)
+            .appendingPathComponent("node", isDirectory: true)
+            .appendingPathComponent("hydrangea", isDirectory: true)
+            .appendingPathComponent("secrets", isDirectory: true)
+            .appendingPathComponent(identityAccount).path
+    }
+
+    /// Resolve the kind for `configuration`. Pure: reads two files, writes nothing.
+    public static func resolve(
+        _ configuration: HydrangeadConfiguration, fileManager: FileManager = .default
+    ) -> HydrangeadNodeKindResolution {
+        if configuration.node.kindIsExplicit {
+            return HydrangeadNodeKindResolution(kind: configuration.node.kind, source: .configured)
+        }
+        let stateDirectory = configuration.stateDirectory
+        let recorded = (try? String(
+            contentsOfFile: kindFilePath(stateDirectory: stateDirectory), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let kept: Bool
+        if let recorded, !recorded.isEmpty {
+            kept = recorded == PeerKind.cloud.rawValue
+        } else {
+            // No record: an identity from before the record existed is an install that ran an
+            // earlier build, which advertised `cloud`.
+            kept = fileManager.fileExists(
+                atPath: identityFilePath(stateDirectory: stateDirectory))
+        }
+        if kept {
+            return HydrangeadNodeKindResolution(
+                kind: PeerKind.cloud.rawValue, source: .keptFromExistingIdentity)
+        }
+        return HydrangeadNodeKindResolution(kind: configuration.node.kind, source: .defaulted)
+    }
+
+    /// Record the advertised kind in `<stateDirectory>/node-kind`: a temporary file made 0600 and
+    /// renamed over the target, so a reader sees the old or the new content and no one else can
+    /// read or write it.
+    public func record(stateDirectory: String, fileManager: FileManager = .default) throws {
+        let path = Self.kindFilePath(stateDirectory: stateDirectory)
+        let temporary = path + ".tmp-\(UUID().uuidString.prefix(8))"
+        guard fileManager.createFile(
+            atPath: temporary, contents: Data((kind + "\n").utf8),
+            attributes: [.posixPermissions: 0o600])
+        else {
+            throw HydrangeadStartError.nodeKindNotRecorded(path, "cannot create \(temporary)")
+        }
+        if rename(temporary, path) != 0 {
+            let reason = String(cString: strerror(errno))
+            try? fileManager.removeItem(atPath: temporary)
+            throw HydrangeadStartError.nodeKindNotRecorded(path, reason)
+        }
+    }
+
+    /// The log lines `start()` writes: always the kind and its source, and a second line when the
+    /// sticky rule applied.
+    public var startLogLines: [String] {
+        var lines = ["hydrangead: node kind \(kind) (\(source.rawValue))"]
+        if keptFromExistingIdentity {
+            lines.append(
+                "hydrangead: node.kind absent; keeping cloud from an existing identity "
+                    + "(set node.kind explicitly)")
+        }
+        return lines
+    }
+
+    /// The `--check` text: `kind headless (default)`, `kind cloud (configured)` or
+    /// `kind cloud (kept from existing identity)`.
+    public var checkDescription: String { "kind \(kind) (\(source.rawValue))" }
+
+    /// The `--check` warning for an implicit kind kept from an existing identity; nil otherwise.
+    public var checkWarning: String? {
+        guard keptFromExistingIdentity else { return nil }
+        return "WARNING: node.kind is not set; cloud is kept from an existing identity; "
+            + "set node.kind explicitly (\"node\": { \"kind\": \"cloud\" }) so this does not "
+            + "depend on files in the state directory."
+    }
+}
+
+extension HydrangeadConfiguration {
+    /// This configuration with the resolved kind applied, as the node is built from.
+    public func applying(_ resolution: HydrangeadNodeKindResolution) -> HydrangeadConfiguration {
+        var copy = self
+        copy.node.kind = resolution.kind
+        return copy
     }
 }

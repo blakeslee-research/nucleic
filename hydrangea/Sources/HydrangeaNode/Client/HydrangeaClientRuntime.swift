@@ -213,6 +213,14 @@ protocol HydrangeaPeerClientRuntime: Sendable {
     func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection
     func reconcile() async
     func pair(with code: String) async throws -> PeerClient.PeerPresence
+    /// Pairing that may ask for guest grants (tenancy plan §4). Defaulted: a runtime that cannot
+    /// carry them throws rather than pairing as if none were requested.
+    func pair(
+        with code: String, requestedGrants: [DeviceGrant]?, requireGuestHolder: Bool
+    ) async throws -> PeerClient.PeerPresence
+    /// Where a grant the host returns in `Welcome.grant` lands (grant, host device ID). Defaulted
+    /// to a no-op for runtime doubles.
+    func setReceivedGrantHandler(_ handler: (@Sendable (GuestGrant, String) async -> Void)?) async
     func pushRoster(_ push: MeshRosterPush) async
     func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async
     func networkPathChanged() async
@@ -317,6 +325,21 @@ extension HydrangeaPeerClientRuntime {
     func lockAuthorityConnection(to deviceID: String) async -> PeerClient.LockAuthorityConnection {
         .unknownPeer
     }
+}
+
+extension HydrangeaPeerClientRuntime {
+    func pair(
+        with code: String, requestedGrants: [DeviceGrant]?, requireGuestHolder: Bool
+    ) async throws -> PeerClient.PeerPresence {
+        guard requestedGrants?.isEmpty ?? true, !requireGuestHolder else {
+            throw PeerPairError.hostCannotHoldGuests
+        }
+        return try await pair(with: code)
+    }
+
+    func setReceivedGrantHandler(
+        _ handler: (@Sendable (GuestGrant, String) async -> Void)?
+    ) async {}
 }
 
 extension HydrangeaPeerClientRuntime {
@@ -437,6 +460,16 @@ private struct HydrangeaLivePeerClientRuntime: HydrangeaPeerClientRuntime {
     func pair(with code: String) async throws -> PeerClient.PeerPresence {
         try await client.pair(with: code)
     }
+    func pair(
+        with code: String, requestedGrants: [DeviceGrant]?, requireGuestHolder: Bool
+    ) async throws -> PeerClient.PeerPresence {
+        try await client.pair(
+            with: code, requestedGrants: requestedGrants,
+            requireGuestHolder: requireGuestHolder)
+    }
+    func setReceivedGrantHandler(
+        _ handler: (@Sendable (GuestGrant, String) async -> Void)?
+    ) async { await client.setReceivedGrantHandler(handler) }
     func pushRoster(_ push: MeshRosterPush) async { await client.pushRoster(push) }
     func pushCredentialRevocation(_ tombstones: [CredentialTombstone]) async {
         await client.pushCredentialRevocation(tombstones)

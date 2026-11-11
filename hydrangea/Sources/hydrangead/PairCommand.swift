@@ -1,6 +1,7 @@
 import Foundation
 import HydrangeadControl
 import HydrangeadCore
+import HydrangeaProtocol
 #if canImport(Glibc)
 import Glibc
 #elseif canImport(Darwin)
@@ -14,14 +15,17 @@ import Darwin
 
 let pairUsage = """
     usage: hydrangead pair [--config <path> | --socket <path>] --open [--no-wait] [--timeout <seconds>]
-           hydrangead pair [--config <path> | --socket <path>] --code <code>
-      --open       open a pairing window, print its code, and wait for a device to ask to join;
+           hydrangead pair [--config <path> | --socket <path>] --code <code> [--request <grants>]
+      --open      open a pairing window, print its code, and wait for a device to ask to join;
                    each request is shown with its authenticated key and approved or declined
                    at the terminal (anything but y declines)
       --no-wait    print the code and leave the window open (answer with `hydrangead control pair
                    requests` / `accept` / `decline`)
       --timeout    stop waiting after this many seconds (default 300) and close the window
       --code       join the mesh of another host from the code its `pair --open` printed
+      --request    with --code: join as a guest and ask for these grants, comma-separated
+                   (mesh.view, mesh.dispatch, mesh.runner, credentials.receive); the host
+                   must support guests, and refuses the pairing otherwise
     """
 
 /// Set from the SIGINT handler; the wait loop closes the window when it sees it.
@@ -38,7 +42,7 @@ enum PairCommand {
     struct Options: Equatable {
         enum Mode: Equatable {
             case open(wait: Bool, timeout: TimeInterval)
-            case join(code: String)
+            case join(code: String, requestedGrants: [DeviceGrant])
         }
         var socketPath: String?
         var configPath: String?
@@ -54,6 +58,7 @@ enum PairCommand {
         var wait = true
         var timeout: TimeInterval = 300
         var code: String?
+        var requestedGrants: [DeviceGrant]?
         while let argument = arguments.popFirst() {
             switch argument {
             case "--socket":
@@ -73,8 +78,19 @@ enum PairCommand {
                     return .failure(.init("--code needs the pairing code"))
                 }
                 code = value
+            case "--request":
+                guard let value = arguments.popFirst() else {
+                    return .failure(.init("--request needs a comma-separated list of grants"))
+                }
+                switch HydrangeadGrantList.parse(value) {
+                case .success(let grants): requestedGrants = grants
+                case .failure(let invalid): return .failure(.init(invalid.message))
+                }
             default: return .failure(.init("unknown argument \(argument)"))
             }
+        }
+        if requestedGrants != nil, code == nil {
+            return .failure(.init("--request goes with --code <code>"))
         }
         switch (open, code) {
         case (true, nil):
@@ -83,7 +99,8 @@ enum PairCommand {
                 mode: .open(wait: wait, timeout: timeout)))
         case (false, let code?):
             return .success(Options(
-                socketPath: socketPath, configPath: configPath, mode: .join(code: code)))
+                socketPath: socketPath, configPath: configPath,
+                mode: .join(code: code, requestedGrants: requestedGrants ?? [])))
         case (true, _?): return .failure(.init("--open and --code are different commands"))
         case (false, nil): return .failure(.init("say --open or --code <code>"))
         }
@@ -109,7 +126,8 @@ enum PairCommand {
             let client = try await HydrangeadControlClient.connect(path: path, client: "hydrangead pair")
             defer { client.close() }
             switch options.mode {
-            case .join(let code): return try await join(client, code: code)
+            case .join(let code, let grants):
+                return try await join(client, code: code, requestedGrants: grants)
             case .open(let wait, let timeout): return try await open(client, wait: wait, timeout: timeout)
             }
         } catch let error as ControlError {
@@ -119,9 +137,25 @@ enum PairCommand {
         }
     }
 
-    private static func join(_ client: HydrangeadControlClient, code: String) async throws -> Int32 {
-        let peer = try await client.joinMesh(code: code)
-        print("paired with \(peer.label) (\(peer.deviceID)), \(peer.kind.rawValue)")
+    private static func join(
+        _ client: HydrangeadControlClient, code: String, requestedGrants: [DeviceGrant]
+    ) async throws -> Int32 {
+        let peer: ControlMeshPeer
+        if requestedGrants.isEmpty {
+            peer = try await client.joinMesh(code: code)
+        } else {
+            // `joinMesh(code:)` sends no grants; the verb itself carries them.
+            let reply = try await client.send(
+                .pairingJoin(ControlPairingJoin(code: code, requestedGrants: requestedGrants)))
+            switch reply {
+            case .pairingJoined(let joined): peer = joined.peer
+            case .error(let error): throw error
+            default: throw ControlError(code: .malformed, message: "unexpected reply \(reply.tag)")
+            }
+        }
+        let suffix = requestedGrants.isEmpty
+            ? "" : ", guest with \(requestedGrants.map(\.rawValue).joined(separator: ", "))"
+        print("paired with \(peer.label) (\(peer.deviceID)), \(peer.kind.rawValue)\(suffix)")
         return 0
     }
 

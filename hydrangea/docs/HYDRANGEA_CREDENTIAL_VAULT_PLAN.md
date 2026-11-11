@@ -3,15 +3,16 @@
 Status: PLANNED, 2026-11-08. Scouted read-only at `nucleic/tidy-coral-lynx-jkxd` `276df7bde`; nothing built. The tracker row is
 written by another worker; "Track V" is a proposed label. Wave V0 is DONE (2026-11-10): [docs/spikes/VAULT_V0_RESULTS.md](../../docs/spikes/VAULT_V0_RESULTS.md)
 measured the executor paths in a Linux desktop VM and a macOS VM, §3.5 to §3.7 now state what was measured, §8 items 7 and 9 are
-RETURNED TO THE OWNER with a proposed revised shape, and §10 items 16 to 25 are new UNDECIDED questions from the spike.
+APPROVED AS REVISED by the owner on 2026-11-10 (second round), and §10 questions 16 to 25 (raised by the spike) are DECIDED at their
+recommended defaults.
 
 The owner's credential store grows from a fixed set of provider logins into a vault of arbitrary entries (website logins, app
 logins, API tokens, TOTP seeds, free-form secrets). An agent never receives a vault secret. It holds an opaque handle and asks for
 a fill; a host-trusted executor outside the agent's reach attests the target field and its origin, the broker checks the entry's
 grant, and only then is the secret sealed to that executor for that one element. The Hydrangea package owns the vault, its
 replication, grants, audit and the broker contract, so a mesh with only `hydrangead` on it can hold, replicate and fill
-credentials. Nucleic ships one executor family (its VM guest accessibility agents) and the Mac UI. Eleven waves (V0-V9 plus V5b), about 49 eng-days
-for the core (all but the optional V9; V0's measurements move three waves, so 52 is proposed, §6, pending the owner's answer on §8 items 7 and 9), plus V9 as an optional host-side browser executor (6 d) and a recommended companion item
+credentials. Nucleic ships one executor family (its VM guest accessibility agents) and the Mac UI. Eleven waves (V0-V9 plus V5b), 52 eng-days
+for the core (all but the optional V9; the earlier figure was 49, and V0's measurements moved three waves, so the owner approved 52 on 2026-11-10, §6), plus V9 as an optional host-side browser executor (6 d) and a recommended companion item
 that moves today's plaintext credential deliveries behind the same pattern (E1-E4, about 17 d). protocol-abi stays byte-identical; the SDK additions needing owner
 approval are listed in §8.
 
@@ -439,7 +440,7 @@ were not run.
 includes the guest agent the model drives, can press the page's own show-password control and read the value: macOS `ax_press`
 then `AXValue`, Linux `DoAction` then `Text`. The watch only reacts after the flip, and once the field is shown a screenshot shows
 the plaintext too. No browser policy covers it. Today's `ax_dump` returns `value` verbatim, so the model's normal tool would read
-it. The proposed answer is in §8 item 9 (redact the value of any element the executor filled, by fingerprint, for the life of
+it. The proposed answer is in §8 item 9 (approved 2026-11-10; redact the value of any element the executor filled, by fingerprint, for the life of
 the page, and blank screenshots by the same fingerprint) and §10 Q20 (refuse the toggle during the watch).
 
 **Username.** Non-secret, so it may fill a plain `AXTextField` or `input type=email|text`, but only after the same origin, app,
@@ -693,17 +694,17 @@ each wave rides with, as in the platform plan's Track V Placement paragraph.
 
 | Wave | Size | Days | Scope | Rides with (2026-11-09) |
 |---|---|---|---|---|
-| V0 Spike (Darwin and Linux VMs) **DONE 2026-11-10** ([results](../../docs/spikes/VAULT_V0_RESULTS.md)) | S | 2 | **Result.** The role and subrole attestation, the per-frame origin and the Tier B keys largely hold: a real password input is `password text` (Linux) or `AXSecureTextField` (macOS) in every browser tried, origin is readable for the top document and a cross-origin iframe, and the Chrome, Safari and Firefox 159 keys blocked the paths they were tested against (two Safari keys had no recorded effect). What changed: no fill path is shared (macOS Chrome and Firefox take an AX set, Safari needs in-guest typing, Linux takes only uinput typing, because `SetTextContents` is dead in both Linux browsers), the foreground gate is stricter than planned on both platforms, Firefox on macOS replaces the field on every show-password flip, Firefox ESR 140 on Linux leaves its WebDriver BiDi port open under `DisableDeveloperTools`, and the page's own show-password control stays a read-back path at Tier B. What goes back to the owner: §8 items 7 and 9 with a proposed revised shape, ten new questions (§10 Q16 to Q25), and a proposed core estimate of 52 days (below). *Original scope:* Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths, and whether §8 items 7 and 9 keep their shape | Scheduled after the 1040 wave (owner, 2026-11-10): run by the supervisor from the Orchestra session with the VM tools, under a one-time exception to the no-VM rule, once 1040 is deployed and its soak fixes are committed so nothing is in flight; the crash risk is accepted |
-| V1 Store and model (portable) | M | 5 | `EnumerableSecretStore` on Keychain, file and both wrappers, plus the Managed Git presence cache retired (1.5). Canonical `VaultEntry`, bindings with a bundled PSL snapshot and exact-host or registrable-domain matching (1.5). Grant, limits and lease evaluator (1). `fixtures/vault-entry/v1` and tests (1) | Track S S5's presence-only Keychain follow-up, which it closes |
+| V0 Spike (Darwin and Linux VMs) **DONE 2026-11-10** ([results](../../docs/spikes/VAULT_V0_RESULTS.md)) | S | 2 | **Result.** The role and subrole attestation, the per-frame origin and the Tier B keys largely hold: a real password input is `password text` (Linux) or `AXSecureTextField` (macOS) in every browser tried, origin is readable for the top document and a cross-origin iframe, and the Chrome, Safari and Firefox 159 keys blocked the paths they were tested against (two Safari keys had no recorded effect). What changed: no fill path is shared (macOS Chrome and Firefox take an AX set, Safari needs in-guest typing, Linux takes only uinput typing, because `SetTextContents` is dead in both Linux browsers), the foreground gate is stricter than planned on both platforms, Firefox on macOS replaces the field on every show-password flip, Firefox ESR 140 on Linux leaves its WebDriver BiDi port open under `DisableDeveloperTools`, and the page's own show-password control stays a read-back path at Tier B. What went back to the owner: §8 items 7 and 9 with a revised shape, ten new questions (§10 Q16 to Q25), and a core estimate of 52 days (below); all were approved or decided on 2026-11-10 (second round). *Original scope:* Measure on the current bases: `AXURL` on Safari and Chrome web areas and nested frames; the `AXSecureTextField` subrole flip on show-password; whether `AXValue` sets fire input events in React and Vue forms; `CGEventPostToPid` into Safari and Chrome; AT-SPI `password text` and `DocURL` in Firefox and Chromium; the Tier B profile keys on the macOS base (DevTools, Apple Events JavaScript, app blocking, non-admin guest user). Output: a result table that fixes the executor paths, and whether §8 items 7 and 9 keep their shape | Scheduled after the 1040 wave (owner, 2026-11-10): run by the supervisor from the Orchestra session with the VM tools, under a one-time exception to the no-VM rule, once 1040 is deployed and its soak fixes are committed so nothing is in flight; the crash risk is accepted |
+| V1 Store and model (portable) | M | 5 | `EnumerableSecretStore` on Keychain, file and both wrappers, plus the Managed Git presence cache retired (1.5). Canonical `VaultEntry`, bindings with a bundled PSL snapshot and exact-host or registrable-domain matching (1.5). Grant, limits and lease evaluator (1). `fixtures/vault-entry/v1` and tests (1) | Track S S5's presence-only Keychain follow-up, which it closes. **Status 2026-11-10: V1 landed in code 2026-11-10 (`a02a4ab0a1`).** Two plan-versus-code findings V1 resolved. (1) The code stored Keychain items as after-first-unlock, not this-device-only; vault items are now this-device-only, for the `hydrangea.vault` service only, and every other service keeps its accessibility class. (2) Three file-backed stores needed the list API, not one: `LinuxSecretStore` (the file backend, which gained `listAccounts` and `presence`), `FileSecretStore` (on top of it) and `HydrangeaRootedFileSecretStore`, besides the Keychain store and the two wrappers. |
 | V2 Replication (portable) | M | 6 | `vault-entry/<uuid>` kinds, prefix admission in the SDK and `hydrangead`, `canHoldVaultEntries`, plaintext version and clock checks, widening classifier and held store, `autoAccept` honoured only for member-Mac authors (a `hydrangead`-authored widening held until confirmed on a Mac, confirm re-signs), withdrawn stubs, tombstones, conflict rule with `history` (3.5). Grant lease renewed by member heartbeats (never the broker's own), hard expiry, per-entry kill switch (1). Audit hash chain and the `vault.audit` cast channel with per-recipient filtering for guests (1.5) | After V1 and Track T's T2, with S1's sealed `mcp-secret-bundle` kind |
-| V3 Broker and tools (portable) | M | 6 | `HydrangeaVault` module: `credentials_list`, `credentials_fill`, `credentials_request_operator` on the tool endpoint, session-scoped handles, the decision pipeline with reason codes, nonces, token buckets, breaker (2.5). Executor registry and `vault.executors` channel (automatic class admission on member Macs only), signed attestations and receipts, the `org.hydrangea.vault.fill` live view admitting control scope or `credentials.receive` (2). Private-result marker, log redaction, TOTP, `fixtures/vault-fill/v1`, a fake executor and the conformance suite (1.5). The attestation and receipt formats, the fake executor and the conformance suite follow §8 item 7 as the owner answers it (V0 returned it); the suite gains V0's cases (Safari's save-password sheet, a background target, a minimised window, Firefox's element replacement, a CSS look-alike that reads as bullets, an event-less set, the reveal toggle, a `SetTextContents` that returns `true` and does nothing), absorbed in the 1.5 d | A3 (approvals and session control in the SDK), after V2 |
+| V3 Broker and tools (portable) | M | 6 | `HydrangeaVault` module: `credentials_list`, `credentials_fill`, `credentials_request_operator` on the tool endpoint, session-scoped handles, the decision pipeline with reason codes, nonces, token buckets, breaker (2.5). Executor registry and `vault.executors` channel (automatic class admission on member Macs only), signed attestations and receipts, the `org.hydrangea.vault.fill` live view admitting control scope or `credentials.receive` (2). Private-result marker, log redaction, TOTP, `fixtures/vault-fill/v1`, a fake executor and the conformance suite (1.5). The attestation and receipt formats, the fake executor and the conformance suite follow §8 item 7 as approved in its revised shape (2026-11-10, second round; no longer blocked on the owner); the suite gains V0's cases (Safari's save-password sheet, a background target, a minimised window, Firefox's element replacement, a CSS look-alike that reads as bullets, an event-less set, the reveal toggle, a `SetTextContents` that returns `true` and does nothing), absorbed in the 1.5 d | A3 (approvals and session control in the SDK), after V2 |
 | V4 `hydrangead` | S | 3 | Daemon wiring, control verbs and CLI with tty secret entry, `fixtures/hydrangead-control` additions, a Linux end-to-end run with the fake executor | D2, after T2's `headless` kind and grants |
-| V5 macOS guest executor | M | 6 → 7 (proposed, +1: the fill-mode table, the per-keystroke gate, the fresh-frontmost fix and value redaction below are not in the 6 d; an estimate, not measured) | `vault_attest`, `vault_fill`, `vault_watch`; bundle ID, designated-requirement code identity and `AXURL` attestation; every §3.5 check; re-verify-then-set; read-back (length and masking only); a fill mode chosen per attested app (AX set for Chrome and Firefox, in-guest `CGEventPostToPid` typing for Safari) and written into the attestation and receipt; the foreground gate before focusing, before the fill and after (per keystroke when the owner agrees, §10 Q23), comparing the app's `AXFocusedUIElement`; operator handoff when no accessible secure field exists (no host keystrokes, decision f); watch and clear, re-resolving by URL chain, DOM identifier and frame and tripping on an invalidated element; privileged key helper; `ax_dump` `bundleID`, `pid`, `url` per web area, `domId`, window `main`/`minimized`, a frontmost flag and a fresh frontmost source, with the value of an executor-filled element redacted by fingerprint; registration through the VM engine; the engine's input lock and screenshot blanking keyed on that fingerprint; agent protocol version bump | C5's remaining VM lease items (guest-agent feed, kernel facets): one agent protocol bump |
-| V5b Tier B base image (Darwin) | M | 4 → 5 (proposed, +1: the browsers' password managers and PPPC are untested, the Chrome keys need confirming under the real `com.google.Chrome` domain, and V0's own red-team pass was not run, so the base build carries it; an estimate) | A separate hardened macOS base (decision g) beside today's unchanged one: a provisioning variant with a non-admin `agent` user (1); the lockdown profile as a configuration profile, with the measured per-product keys (§3.6: Safari `AllowJavaScriptFromAppleEvents` and `IncludeDevelopMenu`, Chrome `DeveloperToolsAvailability=2` and `RemoteDebuggingAllowed=false` under `com.google.Chrome`, Firefox `DisableDeveloperTools`), extension installs and `javascript:` URLs turned off, Terminal, Script Editor and `osascript` blocked, and, untested and proposed, the browsers' password managers off (§10 Q21) and Automation pre-denied by PPPC (§10 Q25) (1); the VM engine booting this base for sessions that hold standing-grant fills, with no exec tool bound, and reporting the tier (1); a base build and the red-team pass (V0 did not run it) on it (1); the key effects not recorded in V0 (Safari `AutoFillPasswords`, `WebKitDeveloperExtrasEnabledPreferenceKey`) and the Chrome keys under `com.google.Chrome` verified on the built base (1) | The UAMDM base build under provisioning recipe 21 (a C1 owner step): one base-build round |
-| V6 Linux AT-SPI executor | S | 3 → 4 (proposed, +1: the fill is a uinput typing helper whose same-uid caller authentication is not designed, not a `SetTextContents` call, and the dump needs active-frame selection and redaction; an estimate) | The same ops over AT-SPI; role `password text`, `DocURL`/`URI` origin, process attestation through the bus pid and `/proc/<pid>/exe`; the fill by uinput typing through a root, socket-activated helper holding the key (not `SetTextContents`), after an AT-SPI focus, under the input lock; the frame `active` plus element `focused` gate with Chromium's asynchronous focus, before and after; app selection by active frame; value redaction in the dump; reports Tier C until a hardened Linux base exists (§10 Q17, Q19); version bump | Right after V5, reusing its executor contract (no tracker item touches the Linux desktop guest agent) |
+| V5 macOS guest executor | M | 6 → 7 (approved 2026-11-10, +1: the fill-mode table, the per-keystroke gate, the fresh-frontmost fix and value redaction below are not in the 6 d; an estimate, not measured) | `vault_attest`, `vault_fill`, `vault_watch`; bundle ID, designated-requirement code identity and `AXURL` attestation; every §3.5 check; re-verify-then-set; read-back (length and masking only); a fill mode chosen per attested app (AX set for Chrome and Firefox, in-guest `CGEventPostToPid` typing for Safari) and written into the attestation and receipt; the foreground gate before focusing, before the fill and after (per keystroke when the owner agrees, §10 Q23), comparing the app's `AXFocusedUIElement`; operator handoff when no accessible secure field exists (no host keystrokes, decision f); watch and clear, re-resolving by URL chain, DOM identifier and frame and tripping on an invalidated element; privileged key helper; `ax_dump` `bundleID`, `pid`, `url` per web area, `domId`, window `main`/`minimized`, a frontmost flag and a fresh frontmost source, with the value of an executor-filled element redacted by fingerprint; registration through the VM engine; the engine's input lock and screenshot blanking keyed on that fingerprint; agent protocol version bump | C5's remaining VM lease items (guest-agent feed, kernel facets): one agent protocol bump |
+| V5b Tier B base image (Darwin) | M | 4 → 5 (approved 2026-11-10, +1: the browsers' password managers and PPPC are untested, the Chrome keys need confirming under the real `com.google.Chrome` domain, and V0's own red-team pass was not run, so the base build carries it; an estimate) | A separate hardened macOS base (decision g) beside today's unchanged one: a provisioning variant with a non-admin `agent` user (1); the lockdown profile as a configuration profile, with the measured per-product keys (§3.6: Safari `AllowJavaScriptFromAppleEvents` and `IncludeDevelopMenu`, Chrome `DeveloperToolsAvailability=2` and `RemoteDebuggingAllowed=false` under `com.google.Chrome`, Firefox `DisableDeveloperTools`), extension installs and `javascript:` URLs turned off, Terminal, Script Editor and `osascript` blocked, and, untested and proposed, the browsers' password managers off (§10 Q21) and Automation pre-denied by PPPC (§10 Q25) (1); the VM engine booting this base for sessions that hold standing-grant fills, with no exec tool bound, and reporting the tier (1); a base build and the red-team pass (V0 did not run it) on it (1); the key effects not recorded in V0 (Safari `AutoFillPasswords`, `WebKitDeveloperExtrasEnabledPreferenceKey`) and the Chrome keys under `com.google.Chrome` verified on the built base (1) | The UAMDM base build under provisioning recipe 21 (a C1 owner step): one base-build round |
+| V6 Linux AT-SPI executor | S | 3 → 4 (approved 2026-11-10, +1: the fill is a uinput typing helper whose same-uid caller authentication is not designed, not a `SetTextContents` call, and the dump needs active-frame selection and redaction; an estimate) | The same ops over AT-SPI; role `password text`, `DocURL`/`URI` origin, process attestation through the bus pid and `/proc/<pid>/exe`; the fill by uinput typing through a root, socket-activated helper holding the key (not `SetTextContents`), after an AT-SPI focus, under the input lock; the frame `active` plus element `focused` gate with Chromium's asynchronous focus, before and after; app selection by active frame; value redaction in the dump; reports Tier C until a hardened Linux base exists (§10 Q17, Q19); version bump | Right after V5, reusing its executor contract (no tracker item touches the Linux desktop guest agent) |
 | V7 Nucleic Mac UI and wiring | M | 8 | Settings, Passwords (hard expiry and "Disable now" per entry); the per-use approval card; the Mesh Viewer Vault section with held, executors, audit, breaker and Revoke all; the transcript card and private diversion in the session event path; `CommandLabelRedaction`; the "no exec tool" state and Tier B base selection for fill-capable VMs; the kill switch (6). The three vault tools on the Nucleic side, through `MCPApprovalServer` and `NucleicToolEndpoint`, over the same broker (2) | The next app-surface slice: the rest of B9 W3 and S3's held-entry UI |
 | V8 Acceptance | M | 6 | Drills D1 to D7, Darwin `make test`, a cross-device run (3). A minimal relay of computer-use actions over the workspace-lease view for D1's cross-host leg, unless C5 carries computer-use frames first (3) | D2's acceptance and C5's VM lease acceptance (M4, M5) |
-| **Core total** | | **49** (approved figure); **52** proposed (V5 +1, V5b +1, V6 +1), pending the owner's answer on §8 items 7 and 9 | | |
+| **Core total** | | **52** (approved 2026-11-10: V5 7, V5b 5, V6 4); the earlier approved figure was 49 (V5 6, V5b 4, V6 3) | | |
 | V9 Host-side browser executor (optional, Tier A) | M | 6 | Playwright outside the container, the constrained action API, DOM attestation, conformance | After V8 |
 | E1-E4 Companion (approved 2026-11-10: GO after V3, E1 first) | L | 17 | §4 | E2 with platform open question 8, E3 with the S5 follow-up, E4 with C3's A5 DNS wiring; E1 after V8 |
 
@@ -716,12 +717,12 @@ Darwin). V5, V5b, V7 and the drills need the macOS VM and Darwin `make test`.
 machinery is reused for held arrivals. Cross-host computer use is needed by D1 only, and V8 builds the minimal relay itself (counted)
 unless C5 has it first. V5b needs V0's profile results (now in hand, §3.6); D1 needs V5b. E4's allowlist mode strengthens Tier B but does not block it.
 V0 is done, and its effect on the order is narrow. V1 (store and model) and V2 (replication) do not touch the executor contract or the
-guest agent protocol, so they are not blocked by the returned items. V3 builds the executor registry, the attestation and receipt
-formats and the conformance suite, which are §8 item 7, so those parts wait for the owner's answer; the rest of V3 (handles, the
-decision pipeline, the tools, the breaker) does not. V5 and V6 change the guest agents (§8 item 9) and wait for it too; V4 waits on
-V3 as before. V5b needs no §8 answer, but its estimate depends on §10 Q21 and Q25.
+guest agent protocol. V3 builds the executor registry, the attestation and receipt formats and the conformance suite, which are §8
+item 7; V5 and V6 change the guest agents (§8 item 9). Both items were approved as revised on 2026-11-10 (second round), so V3, V5 and
+V6 are no longer blocked on the owner (the earlier text said V3 waited on item 7 and V5 and V6 on item 9); V4 waits on V3 as before.
+V5b needs no §8 answer, and §10 Q21 and Q25 are decided at their defaults, so its 5 d estimate stands.
 
-**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes (done 2026-11-10: all ten approved, all open defaults accepted); answer §8 items 7 and 9 as returned by V0 and §10 Q16 to Q25 (open, 2026-11-10); after V5b, build the Tier B base and install the
+**Owner steps.** Take or change the §10 defaults and approve the §8 SDK changes (done 2026-11-10: all ten approved, all open defaults accepted); answer §8 items 7 and 9 as returned by V0 and §10 Q16 to Q25 (done 2026-11-10, second round: items 7 and 9 approved as revised, Q16 to Q25 decided at their defaults); after V5b, build the Tier B base and install the
 canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) with a test site and a throwaway account.
 
 ## 7. Tests
@@ -754,10 +755,10 @@ canary on the Mac and on a Linux `hydrangead`; run D1 to D7 (about 45 minutes) w
 ## 8. Wire and SDK changes needing owner approval
 
 **Approval status (owner, 2026-11-10): all ten items APPROVED.** Items 7 (executor contract) and 9 (guest agent protocol versions)
-are built only after the V0 spike has measured the executor paths, and come back to the owner if V0 changes their shape.
-**Update (2026-11-10, V0 done): items 7 and 9 are RETURNED TO THE OWNER** because V0 changed both shapes; the other eight items keep
-their approval. Each returned item keeps its approved text and carries a proposed revised shape, which is not approved. Nothing for
-items 7 or 9 is built until the owner answers.
+were to be built only after the V0 spike had measured the executor paths, and to come back to the owner if V0 changed their shape.
+**Update (2026-11-10, V0 done): items 7 and 9 were RETURNED TO THE OWNER** because V0 changed both shapes. **Update (2026-11-10, second
+round, afternoon): both are APPROVED AS REVISED.** The revised shape is each item's text below; the originally approved text is kept
+under it as superseded. Items 7 and 9 are no longer blocked on the owner.
 
 1. **New `CredentialKind` family** `vault-entry/<uuid>`, and prefix-based admission in `managedCredentialKinds` and in
    `hydrangead`'s accept list (today both are fixed lists).
@@ -772,11 +773,9 @@ items 7 or 9 is built until the owner answers.
 5. **`EnumerableSecretStore`** (list and presence) on the public `SecretStore` surface.
 6. **SDK-provided tools** on `HydrangeaToolServer`: today it provides exactly one tool (the permission prompt); this adds three
    vault tools the SDK owns, plus the `private` result marker on the runtime event path.
-7. **RETURNED TO THE OWNER 2026-11-10 (V0 changed the shape).** *Approved text, kept for reference:* **Executor contract**: the
-   `HydrangeaVaultExecutor` protocol, the attestation and receipt formats, the AAD string `hydrangea-vault-fill-v1|…`, and the
-   conformance suite as public SDK API.
-
-   *Proposed revised shape, NOT approved* (from the V0 critic pass; the owner decides). Relative to the approved text:
+7. **APPROVED AS REVISED 2026-11-10 (second round).** **Executor contract**: the `HydrangeaVaultExecutor` protocol, the attestation
+   and receipt formats, the AAD string `hydrangea-vault-fill-v1|…`, and the conformance suite as public SDK API, with the revised
+   shape below (from the V0 critic pass). Relative to the originally approved text:
    - **Add (both platforms):** a `fillMode` in the attestation and the receipt (`axSet`, `typePid` on macOS, `typeUinput` on Linux).
      It is chosen at attestation from a per-app table keyed by code identity, never inferred from a return code.
    - **Add (both):** an origin chain in the attestation, with the nearest and outermost web-area URL. macOS uses `AXURL`; Linux
@@ -799,11 +798,13 @@ items 7 or 9 is built until the owner answers.
      does nothing.
    - **Remove:** "fill by SetTextContents" as the Linux path, and "fall back when a web form ignores the set" as a runtime
      detection on macOS.
-8. **`HydrangeadControl` verbs** `vault.*` and `vault.executors.*`, with corpus additions.
-9. **RETURNED TO THE OWNER 2026-11-10 (V0 changed the shape).** *Approved text, kept for reference:* **Guest agent protocol**
-   versions for `NucleicVMAgent` and `nucleic-a11y-agent` (new ops; `ax_dump` gains `bundleID` and `url`).
 
-   *Proposed revised shape, NOT approved* (from the V0 critic pass; the owner decides):
+   *Originally approved text (2026-11-10, morning), SUPERSEDED by the revised shape above on 2026-11-10 (second round), kept for
+   reference:* **Executor contract**: the `HydrangeaVaultExecutor` protocol, the attestation and receipt formats, the AAD string
+   `hydrangea-vault-fill-v1|…`, and the conformance suite as public SDK API.
+8. **`HydrangeadControl` verbs** `vault.*` and `vault.executors.*`, with corpus additions.
+9. **APPROVED AS REVISED 2026-11-10 (second round).** **Guest agent protocol** versions for `NucleicVMAgent` and
+   `nucleic-a11y-agent`, with the revised shape below (from the V0 critic pass):
    - **`NucleicVMAgent` (macOS):** `vault_attest`, `vault_fill` and `vault_watch` as planned; `vault_fill` posts with
      `CGEventPostToPid`, which is new (today's `type` uses the HID tap). `ax_dump` gains `bundleID`, `pid`, `url` on every web area,
      `domId`, window `main`/`minimized`, and a frontmost flag. The frontmost source is fixed (§9 "Found during V0"). Version bump.
@@ -812,7 +813,12 @@ items 7 or 9 is built until the owner answers.
      app. `ax_set_value` is fixed (§9 "Found during V0"). New: a request channel to a root, socket-activated uinput typing helper
      that holds the key, including how that helper authenticates a same-uid caller. Version bump.
    - **Both:** `ax_dump` redacts the value of any element the executor filled, by fingerprint, for the life of the page. During
-     the watch, `ax_action` and `ax_set_value` are refused on the filled element and its form's controls, subject to §10 Q20.
+     the watch, `ax_action` and `ax_set_value` are refused on the filled element and its form's controls (§10 Q20, decided at its
+     default).
+
+   *Originally approved text (2026-11-10, morning), SUPERSEDED by the revised shape above on 2026-11-10 (second round), kept for
+   reference:* **Guest agent protocol** versions for `NucleicVMAgent` and `nucleic-a11y-agent` (new ops; `ax_dump` gains `bundleID`
+   and `url`).
 10. **Fixtures** `vault-entry/v1`, `vault-fill/v1`, `vault-audit/v1`.
 
 Not changed: `SealedCredentialBox`, `SealedCredentialRecord`, `CredentialManifest`, `Risk`, `ApprovalRequest`, every existing
@@ -857,6 +863,15 @@ message kind.
 - **R12 Lease renewal by machines.** Because any member heartbeat renews the grant lease, a compromised or stale member `hydrangead`
   keeps a partitioned broker's lease alive as long as it hears from it. Renewals name the entry version, so a revocation that reaches
   the renewing device stops its renewals; the hard expiry, which nothing renews, and the per-entry kill switch bound the rest.
+- **R13 One item per entry (added 2026-11-10, from V1).** A vault entry is one secret-store item holding the whole record, so reading
+  a label, a binding or a grant decrypts the secret too. V1 softens it with `VaultEntryCodec.decodeMetadata`, which decodes the
+  record into non-secret fields only (and `decodeMetadata(wiping:)`, which wipes the input), but the store still reads and parses the
+  whole item, so the secret bytes are in memory for that time. To be settled before V3's `credentials_list`, which returns labels and
+  origins for every entry on every call. Not decided; two options are a metadata index next to the items, or splitting metadata from
+  secret.
+- **R14 This-device-only items are lost on restore or migration (added 2026-11-10, from V1).** Vault Keychain items are
+  this-device-only, so a restore from backup or a migration to another Mac does not carry them. Until V2's replication exists, the
+  only copy of an entry is on the Mac that authored it.
 
 **Found during V0, outside the vault's scope.** Two defects in today's guest agents, confirmed in source by the V0 critic pass
 (line numbers as of this commit). They are scheduled for the next wave as ordinary fixes, not as vault work, though V5 and V6 depend
@@ -883,7 +898,8 @@ on both being fixed.
 ## 10. Open decisions for the owner (each with a default)
 
 All open defaults (1 to 13 and 15) ACCEPTED by the owner on 2026-11-10 (decision i); 14 was decided 2026-11-08. Each item below is marked.
-Items 16 to 25 are new, raised by the V0 results on 2026-11-10, and are all UNDECIDED; nothing in them is decided or approved.
+Items 16 to 25 were raised by the V0 results on 2026-11-10 and are all DECIDED on 2026-11-10 (second round) at their recommended
+defaults. Items 26 to 34 are the V1 defaults accepted in the same round.
 
 1. **Minimum tier for standing grants.** Default: B. Alternative: allow C with a per-entry warning. Decided 2026-11-10 (default).
 2. **Grant lease.** Default: 7 days, renewed by the heartbeat of any member device other than the broker (a Mac or a member
@@ -913,44 +929,58 @@ Items 16 to 25 are new, raised by the V0 results on 2026-11-10, and are all UNDE
 14. **Tier B "no exec" rule.** Decided 2026-11-08 (decision g): a session holding standing-grant fills boots the hardened Tier B
     base and is computer-use only; `mac_vm_exec` and `linux_vm_exec` are not bound. Kept here so the numbering holds.
 15. **Naming.** Default: "Passwords" in the Mac UI, `vault` in code and CLI, proposed tracker label Track V. Decided 2026-11-10 (default).
-16. **macOS fill mode per browser.** UNDECIDED (V0, 2026-11-10). Recommended default: AX set for Chrome and Firefox, in-guest typing
+16. **macOS fill mode per browser.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: AX set for Chrome and Firefox, in-guest typing
     for Safari. AX set fires `input` and cannot land in another element (Chrome for Testing 156 and Firefox 159, one emulated
     React-style page), while Safari's AX set silently leaves controlled forms blank.
-17. **Linux fill path.** UNDECIDED (V0, 2026-11-10). Recommended default: uinput typing as the only browser fill path, at Tier C
+17. **Linux fill path.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: uinput typing as the only browser fill path, at Tier C
     (per-use only) on Linux until a hardened Linux base exists, because it cannot be aimed at one process and a same-user
     listener sees the keys.
-18. **Firefox ESR on Linux Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: exclude ESR 140 from Linux Tier B while its
+18. **Firefox ESR on Linux Tier B.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: exclude ESR 140 from Linux Tier B while its
     debug port cannot be closed by policy, and re-test a current Firefox before V6, because one same-user process read the filled
     value through that port.
-19. **A separate system user for the Linux agent.** UNDECIDED (V0, 2026-11-10). Recommended default: no for the AT-SPI client (it
+19. **A separate system user for the Linux agent.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: no for the AT-SPI client (it
     must be on the session bus), yes for the key and the typing helper, and take `agent` out of `sudo` and `input` on any
     fill-capable Linux base, because that is where the secret is actually exposed.
-20. **Redaction and the reveal toggle.** UNDECIDED (V0, 2026-11-10). Recommended default: redact filled values from `ax_dump` and
+20. **Redaction and the reveal toggle.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: redact filled values from `ax_dump` and
     refuse the show-password control during the watch, plus screenshot blanking by fingerprint and clearing the field on a flip,
     because R2 is confirmed open on both platforms and the model's normal tools can press the toggle.
-21. **The browsers' own password managers on Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: turn them off for all
+21. **The browsers' own password managers on Tier B.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: turn them off for all
     three, with the effect verified in V5b, because Safari's save sheet took keystrokes and showed a character in clear.
-22. **Restrict fills to browsers identified by code signature.** UNDECIDED (V0, 2026-11-10). Recommended default: yes, by
+22. **Restrict fills to browsers identified by code signature.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: yes, by
     designated requirement on macOS and an exe allowlist on Linux, because policy keys bind to a product's domain, so an unlisted
     Chromium build runs unlocked.
-23. **Focus check per keystroke on macOS.** UNDECIDED (V0, 2026-11-10). Recommended default: per keystroke rather than only before
+23. **Focus check per keystroke on macOS.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: per keystroke rather than only before
     and after, because it costs one accessibility call per key, small next to about 60 ms per character, and it caught the
     save-sheet case.
-24. **Watch duration.** UNDECIDED (V0, 2026-11-10). Recommended default: until navigation, capped (for example 10 minutes),
+24. **Watch duration.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: until navigation, capped (for example 10 minutes),
     because the reveal toggle can be pressed at any time after 15 s.
-25. **Pre-deny Automation through a PPPC profile on Tier B.** UNDECIDED (V0, 2026-11-10). Recommended default: yes, because the
+25. **Pre-deny Automation through a PPPC profile on Tier B.** DECIDED 2026-11-10 (second round, default adopted; raised by V0). Recommended default: yes, because the
     TCC consent prompt was clicked through computer use.
+26. **Vault entry secret shape (V1).** Decided 2026-11-10 (second round, default): an entry's secret is one JSON key, `password`,
+    `token` or `value`, according to the entry type.
+27. **UUID case (V1).** Decided 2026-11-10 (second round, default): UUIDs in `vault-entry/<uuid>` and in the model are lowercase.
+28. **Unknown top-level fields (V1).** Decided 2026-11-10 (second round, default): unknown top-level fields of a `VaultEntry` are
+    preserved on read and write.
+29. **Host storage form (V1).** Decided 2026-11-10 (second round, default): binding hosts are stored as ASCII (punycode) labels.
+30. **Binding `path` matching (V1).** Decided 2026-11-10 (second round, default): a binding `path` matches as a segment prefix.
+31. **Hard expiry (V1).** Decided 2026-11-10 (second round, default): a hard expiry (`limits.notAfter`) refuses with
+    `grantHardExpired` and offers no per-use approval.
+32. **`VaultEntryStore` in V1.** Decided 2026-11-10 (second round, default): V1 includes a minimal `VaultEntryStore` with no
+    production caller.
+33. **Keychain accessibility (V1).** Decided 2026-11-10 (second round, default): vault Keychain items are this-device-only.
+34. **Managed Git when the presence check fails (V1).** Decided 2026-11-10 (second round, default): Managed Git shows "unknown"
+    when the Keychain presence check fails.
 
 ## 11. Tracker summary (Track V)
 
 ```
-Track V Credential vault and fill broker | L | planned 2026-11-08, ~49 eng-days core, 52 proposed after V0 (HYDRANGEA_CREDENTIAL_VAULT_PLAN.md).
-V0 done 2026-11-10 (docs/spikes/VAULT_V0_RESULTS.md): §8 items 7 and 9 returned to the owner with a proposed revised shape; §10 Q16 to Q25 undecided; V5 +1, V5b +1, V6 +1 proposed.
+Track V Credential vault and fill broker | L | planned 2026-11-08, 52 eng-days core (49 until V0; 52 approved 2026-11-10) (HYDRANGEA_CREDENTIAL_VAULT_PLAN.md).
+V0 done 2026-11-10 (docs/spikes/VAULT_V0_RESULTS.md): §8 items 7 and 9 approved as revised 2026-11-10 (second round); §10 Q16 to Q25 decided at their defaults and the V1 defaults Q26 to Q34 accepted; V5 +1, V5b +1, V6 +1 approved (core 52).
 Owner decisions 2026-11-08: Hydrangea owns the vault and fill-broker contract (hydrangead serves it, no Nucleic needed); per-entry standing grants with site/app binding, per-use optional; fills only by host-trusted executors into verified secure fields, never by code in the agent container.
 Second round 2026-11-08: hydrangead defaults to PeerKind headless (runner boxes set node.kind=cloud); secrets never typed by host keystrokes, set only by the attesting guest a11y agent under the host input lock, else operator handoff; Tier B is a separate hardened macOS base (non-admin agent user, lockdown profile, no exec) for sessions with standing-grant fills.
 Entries: one CredentialKind per entry (vault-entry/<uuid>) on SecretStore, sealed per consenting device; widening changes held until confirmed, auto-applied by signed autoAccept only when authored on a member Mac; grant lease 7 d renewed by any other member's heartbeat, optional hard expiry, per-entry kill switch; replicated signed audit (vault.audit), filtered per recipient for guests.
 Broker: agents hold session handles; credentials_list / credentials_fill / credentials_request_operator (SDK tool endpoint, and on the Nucleic side through MCPApprovalServer / NucleicToolEndpoint); no read verb; executor attests app, origin and secure field over org.hydrangea.vault.fill (admits control scope or credentials.receive), re-verifies before set, watches after; tiers A/B/C, standing needs B.
 Wire: new kinds family, canHoldVaultEntries + canHostVaultExecutors bits, two cast channels, one SDK live view, EnumerableSecretStore (closes S5 presence gap); protocol-abi byte-identical.
-Waves: V0 spike 2 (done), V1 store 5, V2 replication 6, V3 broker 6, V4 hydrangead 3, V5 macOS executor 6 (7 proposed), V5b Tier B base image 4 (5 proposed), V6 Linux executor 3 (4 proposed), V7 Mac UI and Nucleic-side tools 8, V8 acceptance with the cross-host computer-use relay 6; optional V9 browser executor 6; companion E1-E4 (no plaintext creds in containers, egress policy) 17.
+Waves: V0 spike 2 (done), V1 store 5, V2 replication 6, V3 broker 6, V4 hydrangead 3, V5 macOS executor 7 (6 before V0), V5b Tier B base image 5 (4 before V0), V6 Linux executor 4 (3 before V0), V7 Mac UI and Nucleic-side tools 8, V8 acceptance with the cross-host computer-use relay 6; optional V9 browser executor 6; companion E1-E4 (no plaintext creds in containers, egress policy) 17.
 Decided 2026-11-10: all 14 owner decisions with defaults (Q14 decided by g), including external password-manager import; the §8 SDK list is approved and the companion item is a GO.
 ```
