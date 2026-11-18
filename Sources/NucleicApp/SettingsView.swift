@@ -3394,14 +3394,14 @@ private struct AgentsSettingsTab: View {
 
             Section("Orchestra") {
                 // Model + effort in one control: the supervisor conducts (plan, delegate,
-                // synthesize), so only the two long-horizon leaders are offered, each at the top
-                // two efforts. The two halves persist to their own keys — see `supervisorBinding`.
+                // synthesize), so only the long-horizon leaders are offered, each at the top
+                // three efforts. The two halves persist to their own keys — see `supervisorBinding`.
                 Picker("Supervisor model", selection: supervisorBinding) {
                     ForEach(ModelCatalog.supervisorChoices) { choice in
                         Text(choice.displayName).tag(choice)
                     }
                 }
-                .help("The model that plans the work and drives the subagents. Deep runs at xhigh effort; Max runs at max.")
+                .help("The model that plans the work and drives the subagents. Balanced runs at high effort; Deep at xhigh; Max at max.")
                 Picker("Subagent model", selection: orchestraWorkerBinding) {
                     // Intelligent first, above the fixed SKUs it chooses among.
                     Text(ModelCatalog.intelligentWorkerDisplayName)

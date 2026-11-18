@@ -10,8 +10,8 @@ import Testing
 /// reads as Intelligent rather than as a choice that silently doesn't apply.
 @Suite("Orchestra worker model choice")
 struct OrchestraWorkerModelChoiceTests {
-    /// One entry per distinct supervisor SKU — `supervisorChoices` lists each model twice (Deep and
-    /// Max), and the reservation is about the model, not the effort.
+    /// One entry per distinct supervisor SKU — `supervisorChoices` lists each model once per level
+    /// (Balanced, Deep, Max), and the reservation is about the model, not the effort.
     private var supervisorModels: [String] {
         var seen = Set<String>()
         return ModelCatalog.supervisorChoices.map(\.model).filter { seen.insert($0).inserted }
