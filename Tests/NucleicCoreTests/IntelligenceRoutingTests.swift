@@ -156,6 +156,18 @@ import Testing
         }
     }
 
+    /// Opus 5.5's `max` rung costs far more than `xhigh` for no measurable gain, so the router
+    /// never suggests it — a user who wants it overrides by hand.
+    @Test func opusNeverRoutesAtMax() {
+        for (purpose, row) in IntelligenceRouter.matrix {
+            for (level, cell) in row {
+                for candidate in cell where candidate.sku == "claude-opus-5-5" {
+                    #expect(candidate.effort != "max", "\(purpose)/\(level) routes Opus 5.5 at max")
+                }
+            }
+        }
+    }
+
     /// Opus 5.5 at `high` or above is more capable than any Astra variant. Wherever Opus runs
     /// at `high`, `xhigh` or `max`, it must outscore and outrank every Astra candidate in the
     /// same cell, whatever effort Astra runs at.
@@ -730,14 +742,15 @@ import Testing
         }
     }
 
-    /// At the top stop the row spends the top of the ladder too, on both lanes. Astra outranks
-    /// Sol here by more than the marginal band, so a Pro account gets Astra at `max` rather than
-    /// Sol's `ultra` — the wire mode is worth less than the stronger analytical model.
+    /// At the top stop the row spends the top of each lane's routed ladder: `xhigh` on Opus, which
+    /// is never routed at `max`, and `max` on Astra. Astra outranks Sol here by more than the
+    /// marginal band, so a Pro account gets Astra at `max` rather than Sol's `ultra` — the wire
+    /// mode is worth less than the stronger analytical model.
     @Test func adversarialReviewTopStopReachesTheTopOfTheLadder() {
         let claude = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .max, connected: [.claudeCode],
             fallback: fallback)
-        #expect(claude.model == "claude-opus-5-5" && claude.effort == "max")
+        #expect(claude.model == "claude-opus-5-5" && claude.effort == "xhigh")
         let pro = IntelligenceRouter.route(
             purpose: .adversarialReview, level: .max, connected: [.codex],
             codexPro: true, fallback: fallback)

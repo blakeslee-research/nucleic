@@ -1140,8 +1140,11 @@ public actor MCPApprovalServer {
         "enum": .array(IntelligenceLevel.allCases.map { .string($0.effortToken) }),
         "description": .string(
             "How much capability this task deserves — low for throwaway lookups and trivial "
-                + "edits, medium for routine work, high for ordinary substantive work, xhigh "
-                + "for hard or far-reaching work, max for the genuinely hardest pieces. This is "
+                + "edits, medium for routine work, high for implementation work (the usual "
+                + "choice for BACKEND, FRONTEND, REFACTOR and DEBUGGING tasks, even substantial "
+                + "ones), xhigh only for the rare exceptionally hard or far-reaching task, max "
+                + "only for the very hardest piece of a run. Overusing xhigh and max makes the "
+                + "run much slower and more expensive without better results. This is "
                 + "a budget for THIS subtask, not your own effort: spend it where the work is "
                 + "hard and save it where it isn't, since every worker bills separately. It "
                 + "combines with `purpose` to select the worker's model and its reasoning "
