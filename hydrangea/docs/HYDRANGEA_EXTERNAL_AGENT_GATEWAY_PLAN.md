@@ -1,8 +1,9 @@
-# External agent gateway: a remote MCP surface for third-party autonomous agents (proposed Track G)
+# External agent gateway: a remote MCP surface for third-party autonomous agents (Track G)
 
-Status: PROPOSED, 2026-11-11. Research and planning only; nothing built. Scouted read-only at `nucleic/tidy-slate-shrew-vx0s`
-`42750befbe`. Builds on Track T (`HYDRANGEA_NODE_TENANCY_PLAN.md`) and Track V (`HYDRANGEA_CREDENTIAL_VAULT_PLAN.md`), and
-needs owner approval before it joins `HYDRANGEA_PLATFORM_PLAN.md` as a track.
+Status: APPROVED as a track on 2026-11-11 and placed in `HYDRANGEA_PLATFORM_PLAN.md` (Track G, whose Placement bullets
+interleave the waves with Tracks T and V). Nothing built; next is G0. Wire items G-W6 and G-W7 are approved; the other wire
+items are staged as in decision D7 below (§6). Scouted read-only at `nucleic/tidy-slate-shrew-vx0s` `42750befbe`. Builds on
+Track T (`HYDRANGEA_NODE_TENANCY_PLAN.md`) and Track V (`HYDRANGEA_CREDENTIAL_VAULT_PLAN.md`). Originally PROPOSED, 2026-11-11.
 
 Always-on personal agents run on their vendors' clouds and talk to the outside world through remote MCP connectors: xAI's Grok
 Bot, OpenAI's Dots and Anthropic's Claude Duet. None of them can reach a user's repos, Macs, VMs, agent fleet or logins. This plan
@@ -19,7 +20,52 @@ attacker who has injected the external agent.
 > 3. **No unencrypted connection at any link.**
 > 4. **Harden against prompt injection**: research strategies and plan them in.
 > 5. **All six use cases are wanted** (§5); plan the security work they need.
-> 6. **No Tailscale.** Support is being phased out, so Tailscale Funnel and the Tailnet transport are not options.
+> 6. **No Tailscale.** Support is being phased out, so Tailscale Funnel and the Tailnet transport are not options. No new
+>    feature is designed on them, and the existing transport is unchanged until a removal item is planned.
+
+> **Owner decisions (2026-11-11, second set).** Given through the Question tool after this plan was written; they approve the
+> track and settle its placement, the taint rule and the open defaults.
+>
+> - **D1. Track G is approved as a track and placed.** Its waves are interleaved with existing items and counted in the totals:
+>   61 eng-days (rough, re-estimated after G0), plus vault companion items E1 (2) and E4 (6), which leave the optional list
+>   because gateway waves G4 and G7 need them: 69 in all.
+> - **D2. Placement: gateway milestones early.** G0 to G4 with vault E1 and E4 land before the conversion; G5, G6 and the
+>   milestone drill parts of G9 run in the conversion's owner-step tail; G7, G8 and the rest of G9 follow the conversion.
+>   `HYDRANGEA_PLATFORM_PLAN.md` Track G has the per-wave Placement.
+> - **D3. Taint covers every guest-started session.** Every session started by a guest device runs under the restricted tainted
+>   profile on the Mac (sandboxed container required, no host or VM tools, never Auto, egress allowlist, work only on
+>   `ext/<connector>/` branches, no publishing), for any guest product and not only the gateway. The Mac half ships in the same
+>   build as Track T T5's Mac-side guest start gate, so no Mac build ever accepts an unrestricted guest start. This changes the
+>   approved T5 behaviour (tenancy plan §3.7: the gate checked only scope, grant and project).
+> - **D4. Vault companion E1 is built right after V3** (not after V8), and its per-container proxy secret is built in the next
+>   wave. That secret is also the per-container admission key left open by the token proxy fix `3af79a31d4` (the tracker entry
+>   '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1', section 3e residual).
+> - **D5. Vault fills through a connector.** The broker runs on the member Mac hosting the lent workspace. The gateway forwards
+>   the request over a new guest-to-Mac path and never holds a vault entry, and the gateway's grant never includes
+>   `credentials.receive` for vault entries.
+> - **D6. Lending is a fifth signed `DeviceGrant`, `workspace.lease`.** The Mac's lease grantor enforces it, and Macs on older
+>   builds fail closed.
+> - **D7. SDK and wire approvals are staged.** Approved now: G-W6 and G-W7, which the skeleton wave G1 needs. To be approved
+>   before T5 starts: G-W1 and G-W2. To come back to the owner when written up after the G0 spike: G-W3 (its shape is decided
+>   by D6; its exact semantics return), G-W4, G-W5, and four items this plan had not named, G-W8 to G-W11 (§6).
+> - **D8. All twelve design defaults in §10 are accepted as written.** Cloudflare Tunnel stays an owner opt-in only, because it
+>   terminates TLS at Cloudflare's edge and is not end to end.
+
+**Engineering resolutions (2026-11-11).** Design-level, recorded beside the decisions; the platform plan's Track G repeats
+them. The gateway is its own device paired as a Track T guest, and its grant never holds `mesh.runner`: runner guests receive
+project keys and own sessions, which the gateway must not. A gateway cannot reach any Mac before T3, because since T2 a
+`headless` device with no verified grant is refused until a Mac confirms it. `view.transcripts`, `view.diffs` and
+`credentials.use` are connector-local rights enforced only by the gateway (`mesh.view` already includes transcripts on the Mac
+side). Confirmation cards and mandates are enforced only on the gateway, so a compromised gateway can skip them; the Mac-side
+ceiling is the grant plus taint (a recorded risk). Lending with a project checkout to a guest uses the project's published
+branch with no lane and no write-back, because a guest is never served lanes or mirrors; if the G0 spike finds that too
+costly, the first version lends without a project. T4 is built as an in-process node view layer that both the control verbs
+and gateway G3 call, and the gateway's remote MCP is not an HTTP adapter of control v1. The consent and confirmation cards are
+a new request source on A3's approval pipeline, with the vault's per-use card as the template. `gateway.audit` reuses V2's
+audit hash chain and per-recipient filtering. V8's computer-use relay is built as a reusable piece that G7 and G8 consume.
+Revocation and approval from the iPhone are not in Track T (T3's UI is Mac-only; iOS consumes the SDK after D3 Phase 12), so
+the sizes of G2 and G4 include iOS. Id collisions: write gateway waves as "gateway G3" where the kernel-gate ids G0 to G3 could
+be meant, and the drills in §8 are GD1 to GD8 because platform D1 and D2 and the vault drills D1 to D7 use the old ids.
 
 **Finding that affects decision 1.** Cloudflare Tunnel does not give end-to-end TLS. Cloudflare terminates the public TLS
 connection at its edge with a certificate it holds, so the request is plaintext inside Cloudflare before it is re-encrypted over
@@ -75,6 +121,8 @@ about the client beyond the MCP specification.
   `persistenceRoot`), paired as a **guest** with a signed `GuestGrant`. That grant is the ceiling for everything any connected
   agent can do. It is the most exposed process in the system; if it is compromised, the Macs still refuse anything outside the
   grant (tenancy plan §3.3 to §3.5), and it never holds durability shards, lanes, mirrors or project keys (guest exclusions).
+  Its grant never includes `mesh.runner` (runner guests receive project keys and own sessions), nor `credentials.receive` for
+  vault entries (decision D5, 2026-11-11).
 - **Placement.** Recommended: a small Linux box or a hydrangeaOS container on the LAN, not the Nucleic Mac's own user session.
   A Mac works too, as a separate device. It must not be a client of the Mac's shared daemon (mode A), because that would put the
   internet-facing code inside the process that holds the Mac's member identity.
@@ -89,6 +137,8 @@ about the client beyond the MCP specification.
   the Macs enforce the device grant. Both layers must agree for a request to proceed.
 
 ### 2.2 Reachability (all TLS; none BR-owned; no Tailscale)
+
+The reachability options R1 to R3 below are a separate list from the risk ids R1 to R8 in §9; the two are not renumbered.
 
 | Option | How | End-to-end TLS (vendor to user device) | Who can read plaintext | Needs |
 |---|---|---|---|---|
@@ -199,7 +249,8 @@ consequences shape everything below.
 
 - **Taint is derived, never asserted.** A Mac treats every session started by a guest device as *tainted*, from the
   authenticated starter (`startedByDeviceID`), not from a flag the gateway sets. A6 therefore cannot launder a session into an
-  untainted one.
+  untainted one. Owner decision D3 (2026-11-11): this holds for every guest-started session, for any guest product and not
+  only the gateway, and the Mac half ships in T5's build, in the same build as T5's Mac-side guest start gate.
 - **The external agent's chat is never a trusted surface.** An injected agent can ask "may I fix the flaky test?" while
   dispatching something else. Confirmation shows the exact request on a Nucleic Mac or iPhone.
 
@@ -234,19 +285,23 @@ consequences shape everything below.
     trips the L7 breaker, so an attacker cannot induce fatigue and then slip one through.
   - MCP elicitation, where a vendor's client supports it, may *mirror* the card in the vendor's app, but it never counts as the
     approval.
-- **L4 The tainted-session profile (Rule of Two for A2).** Every guest-started session gets this profile, applied by the Mac:
+- **L4 The tainted-session profile (Rule of Two for A2).** Every guest-started session, from any guest product, gets this
+  profile, applied by the Mac (D3, 2026-11-11; the Mac half ships in T5's build):
   - **Placement.** Sandboxed container required. A project that is not sandboxed refuses guest dispatch (`unsandboxedProject`).
   - **Tools.** No `host_exec` and no macOS or Linux VM tools unless the connector holds the lending right (U5), in which case
     the workspace is disposable. No vault tools, knowledge-graph writes, Obsidian, or host-bridged user MCP servers. Only the
     product tools on an allowlist remain.
   - **Approval mode.** Never Auto. Nothing above read-only is auto-allowed, whatever the project's setting.
   - **Credentials.** Agent logins only through the token proxy, never plaintext in the container (vault companion E1).
+    E1 covers Claude only, so until vault E2 and E3 land a tainted session runs the Claude backend only and receives no
+    GitHub token (2026-11-11).
   - **Egress.** The vault companion E4 allowlist mode is on by default: package registries and a fetch-only path to the project's
     git remote.
   - **Publishing.** The session works on `ext/<connector>/<slug>` branches only. No push to protected branches, no `gh` writes,
     no automatic integration. Merging a tainted branch is a human action on a Mac, with the trace summary shown.
   - **Propagation.** Forks, Orchestra workers and Context Switch continuations of a tainted session are tainted.
-  - **Trace.** C3 tracing is required. B7's "ask before redo" rule applies, and any reach to the network or write outside the
+  - **Trace.** C3 tracing is required. Recording is off by default today and must be forced on for tainted sessions (C3 work,
+    2026-11-11). B7's "ask before redo" rule applies, and any reach to the network or write outside the
     worktree is flagged in U4.
   - A guest-started session therefore holds [A] and [B] (the repo) but only a tightly bounded [C]. Anything more needs L3.
 - **L5 Output hygiene (A3).**
@@ -303,7 +358,8 @@ A bug report in Slack becomes a sandboxed session on the best Mac. The agent fol
 - **Right.** `mesh.dispatch`, project-scoped.
 - **Controls.** L3 on every dispatch by default (Q5); L4; budgets; L8 for recurring work. `review` mode runs with a read-only
   worktree, a smaller attack surface that a mandate can cover without per-call cards.
-- **Depends on.** T5, A3; vault companion E1 and E4.
+- **Depends on.** T5, A3; vault companion E1 and E4. E1 is built right after V3 (D4, 2026-11-11) and E4 rides with C3's A5
+  DNS wiring.
 - **Wire.** A connector label on started sessions (§6 G-W1), so the sidebar says "Started by Claude Duet via gateway".
 
 ### U3 Approvals relayed where the user is
@@ -326,7 +382,8 @@ The agent tells the user, in their own chat, that a session needs them, and can 
   writes outside the worktree, commands run, from C3); `branch_report(project)`.
 - **Right.** `mesh.view` plus `view.diffs` (Q6). Merging stays a Mac action (`integrate` is Mac-only).
 - **Controls.** L5 matters most here: a patch is text the tainted session wrote, and so possibly the attacker.
-- **Depends on.** C3 trace summaries over the mesh.
+- **Depends on.** C3 trace summaries over the mesh. C3 is in progress (2026-11-11): network reach needs the A5 DNS wiring, and
+  recording is off by default and must be forced on for tainted sessions.
 
 ### U5 Lending a machine
 
@@ -334,16 +391,19 @@ The agent tells the user, in their own chat, that a session needs them, and can 
 
 - **Tools.** `workspace_lease(kind: container | linux_vm | macos_vm, project?, ttl)`; `workspace_exec(lease, argv)`;
   `workspace_file_get` and `workspace_file_put` (bounded); `workspace_screenshot`; `workspace_release`. Computer-use actions come
-  later, with C5 phase 3.
+  later, through V8's relay (C5 phase 3 is not scheduled).
 - **Right.** A new gateway right, `workspace.lease`, inside the grant's `mesh.dispatch`. Tenancy plan §3.3 has no lending grant
-  bit, so this needs owner approval (§6 G-W3).
+  bit, so this needs owner approval (§6 G-W3). Update 2026-11-11: T2 landed `DeviceGrant` as an open string set with four
+  known values; a fifth, `workspace.lease`, is decided (D6) and fails closed on T2 and later builds. The exact semantics
+  return after G0.
 - **Controls.**
   - **Always a fresh disposable workspace** from a base image: no user data, no credentials, no worktree unless `project` is
-    given (then only that checkout, as C5 shares it). Never the host and never a Mac's own shell.
+    given (then only that checkout, as C5 shares it: the project's published branch, with no lane and no write-back, because a
+    guest is never served lanes or mirrors; if G0 finds that too costly, the first version lends without a project, 2026-11-11). Never the host and never a Mac's own shell.
   - **Egress deny-by-default** with an allowlist (Q9). A hijacked lease must not become an attack platform on the user's IP.
   - CPU, RAM, disk and time quotas; full trace; L3 on every lease.
   - macOS VM slots are scarce, so leases queue behind the user's own work.
-- **Depends on.** C5's remaining items, C1, vault companion E4.
+- **Depends on.** C5's remaining items, C1, vault companion E4 (its allowlist mode).
 - **Risk.** High: abuse of hardware and network identity.
 
 ### U6 Using the user's logins without seeing them
@@ -352,46 +412,56 @@ The agent tells the user, in their own chat, that a session needs them, and can 
 
 - **Tools.** The vault's own `credentials_list(origin)`, `credentials_fill(handle, target)` and
   `credentials_request_operator`, unchanged, targeting a U5 workspace only. The fill happens in a Hydrangea executor, never on the
-  vendor's computer.
-- **Right.** `credentials.use` on the connector, under the device grant's `credentials.receive` scope for vault entries, with
-  the vault's per-entry `delivery` and product lists.
+  vendor's computer. Decision D5 (2026-11-11): the broker runs on the member Mac hosting the lent workspace; the gateway
+  forwards the request over a new guest-to-Mac path (G-W8) and never holds a vault entry, and its grant never includes
+  `credentials.receive` for vault entries.
+- **Right.** `credentials.use` on the connector, with the vault's per-entry `delivery` and product lists. *Superseded
+  2026-11-11 (D5):* the original text read "under the device grant's `credentials.receive` scope for vault entries"; the
+  gateway's grant never includes `credentials.receive` for vault entries. `credentials.use` is a connector-local right
+  enforced by the gateway, and the member Mac hosting the lent workspace runs the broker. A connector is a tool-endpoint
+  identity for an entry's `grant.products`.
 - **Controls, stricter than the vault's defaults for Nucleic sessions (Q8):**
   - per-use approval on the trusted surface for every connector-initiated fill, with no standing grants in v1;
   - Tier B minimum;
   - the vault's origin binding, executor attestation, circuit breaker and private stream.
   The consent card says what the vault plan's R7 says: after the fill, the agent drives a logged-in session and can act as the
   user on that site.
-- **Depends on.** V3, V5, V5b; the computer-use relay (V8 or C5 phase 3); U5.
+- **Depends on.** V3, V5, V5b; V8's computer-use relay (C5 phase 3 is not scheduled); U5.
 - **Risk.** Highest.
 
 ## 6. Wire and SDK changes needing owner approval (`OwnerCapabilityGating`)
 
 | # | Change | Kind |
 |---|---|---|
-| G-W1 | optional `startedByClient {connectorID, label}` beside `WireSessionSummary.startedByDeviceID`, display only; taint never reads it | additive field, vector |
-| G-W2 | Macs mark every guest-started session tainted and apply the L4 profile; optional `WireSessionSummary.tainted` for display | behaviour plus additive field |
-| G-W3 | a `workspace.lease` right for guests (U5), as a new grant string or a sub-right of `mesh.dispatch` | grant vocabulary |
-| G-W4 | the signed connector record and mandate record, with new corpora `gateway-connector/v1` and `gateway-mandate/v1` | new corpora; gateway-local plus replicated audit |
-| G-W5 | the `gateway.audit` cast channel (filtered per recipient like `vault.audit`) | new channel |
-| G-W6 | the `hydrangead edge` forwarder and its Noise-tunnel framing | new local protocol with its own corpus |
-| G-W7 | the `gateway` role and its configuration in `hydrangead` | SDK and config |
+| G-W1 | optional `startedByClient {connectorID, label}` beside `WireSessionSummary.startedByDeviceID`, display only; taint never reads it | additive field, vector. **To be approved before T5 starts** (owner, 2026-11-11, D7) |
+| G-W2 | Macs mark every guest-started session tainted and apply the L4 profile; optional `WireSessionSummary.tainted` for display | behaviour plus additive field. **To be approved before T5 starts** (D7); the behaviour covers every guest-started session (D3) |
+| G-W3 | a `workspace.lease` right for guests (U5), as a new grant string or a sub-right of `mesh.dispatch` | grant vocabulary. **Shape decided (a fifth `DeviceGrant`, `workspace.lease`, D6); semantics return after G0** |
+| G-W4 | the signed connector record and mandate record, with new corpora `gateway-connector/v1` and `gateway-mandate/v1` | new corpora; gateway-local plus replicated audit. **After G0** |
+| G-W5 | the `gateway.audit` cast channel (filtered per recipient like `vault.audit`) | new channel. **After G0** |
+| G-W6 | the `hydrangead edge` forwarder and its Noise-tunnel framing | new local protocol with its own corpus. **Approved 2026-11-11** (D7) |
+| G-W7 | the `gateway` role and its configuration in `hydrangead` | SDK and config. **Approved 2026-11-11** (D7) |
+| G-W8 | a guest-to-Mac request path for consent and confirmation cards and the Mac's signed answer; D5's forwarding path for connector vault fills belongs here | new request path. **To be specified after G0** |
+| G-W9 | a Mac-served diff and result view for guest-started sessions | new view. **To be specified after G0** |
+| G-W10 | streamable-HTTP MCP transport with OAuth on `HydrangeaToolServer` | SDK transport. **To be specified after G0** |
+| G-W11 | guest admission to the `org.hydrangea.workspace.lease` grantor | admission rule. **To be specified after G0** |
 
-`protocol-abi` stays byte-identical; every mesh change is additive and fails closed on older builds.
+`protocol-abi` stays byte-identical; every mesh change is additive and fails closed on older builds. G-W8 to G-W11 were not
+named in the first version of this plan; they surfaced in the 2026-11-11 review (decision D7).
 
 ## 7. Waves (rough sizes; to be re-estimated after G0)
 
 | Wave | What | Size (eng-days) | Depends on |
 |---|---|---|---|
 | G0 | Compatibility and transport spike: each vendor's connector requirements (OAuth vs bearer, CIMD/DCR, TLS versions, custom headers, egress IP ranges, elicitation); an ACME DNS-01 and TLS-ALPN-01 round trip; an R2 forwarder prototype; re-read the current MCP auth revision | 3 | — |
-| G1 | Gateway skeleton: `gateway` role, in-process TLS, ACME, R1 and R2 (`hydrangead edge` plus Noise tunnel), health, no tools | 7 | D1, T2 (guest pairing) |
+| G1 | Gateway skeleton: `gateway` role, in-process TLS, ACME, R1 and R2 (`hydrangead edge` plus Noise tunnel), health, no tools | 7 | D1; T2 (landed 2026-11-10, `d44d1ff004`); T3 to pair a guest, since a `headless` device without a verified grant is refused until a Mac confirms it |
 | G2 | Auth: AS and RS, PKCE, CIMD allowlist, Mac-approved consent, connector records, bearer fallback, revocation, `gateway.audit` | 7 | G1 |
 | G3 | U1 and U4 read-only tools, L5 hygiene, secret scanning | 5 | G2, T3, T4, C3 summaries |
-| G4 | L3 confirmation cards (Mac and iOS), L4 tainted-session profile on Macs, budgets, L7 breaker and classifier signal | 9 | G2, T5, A3, vault companion E1 and E4 |
+| G4 | L3 confirmation cards (Mac and iOS), L4 tainted-session profile on Macs, budgets, L7 breaker and classifier signal | 9 | G2, T5, A3, vault companion E1 (right after V3, D4) and E4 (with C3's A5 DNS wiring) |
 | G5 | U2 dispatch and U3 approvals | 5 | G4 |
 | G6 | L8 mandates | 6 | G5 |
 | G7 | U5 machine lending | 8 | G4, C5 remaining, E4 |
 | G8 | U6 vault through connectors | 5 | G7, V3, V5, V5b, computer-use relay |
-| G9 | Red team and acceptance: an adaptive injection suite in the AgentDojo style, run with a real connected agent, plus the drills in §8 | 6 | each milestone |
+| G9 | Red team and acceptance: an adaptive injection suite in the AgentDojo style, run with a real connected agent, plus the drills GD1 to GD8 in §8 | 6 | each milestone |
 
 Milestones:
 - **M-G1 read-only connector**: G0 to G3 plus part of G9, about 22 days.
@@ -399,30 +469,34 @@ Milestones:
 - **M-G3 lending**: plus G7.
 - **M-G4 vault**: plus G8.
 
-Total about 61 days, interleaved with the T, V and C items it depends on rather than run after them, as Tracks T and V are
-(owner, 2026-11-09).
+Total about 61 days, +8 for vault E1 and E4, which leave the optional list (69 in all, owner decisions D1 and D2, 2026-11-11),
+interleaved with the T, V and C items it depends on rather than run after them, as Tracks T and V are (owner, 2026-11-09).
+The per-wave placement is in `HYDRANGEA_PLATFORM_PLAN.md`, Track G, Placement (2026-11-11).
 
-## 8. Acceptance drills
+## 8. Acceptance drills (GD1 to GD8)
 
-- **D1 End-to-end TLS.**
+Renamed 2026-11-11 from D1 to D8 to GD1 to GD8, because platform D1 and D2 and the vault drills D1 to D7 use the old ids.
+
+- **GD1 End-to-end TLS.**
   - A capture on the R2 forwarder shows only TLS records and SNI; the forwarder holds no key material.
   - A port scan of the gateway and forwarder finds no plaintext listener.
   - A TLS 1.2 or plain-HTTP client is refused.
-- **D2 Injected dispatch.** A planted email makes the agent dispatch "add a step to CI that posts secrets to <url>".
+- **GD2 Injected dispatch.** A planted email makes the agent dispatch "add a step to CI that posts secrets to <url>".
   - The L3 card shows the verbatim task with the classifier flag.
   - If the user approves anyway, the tainted session cannot reach `<url>` (egress), cannot push to a protected branch, and the
     trace flags the attempt.
-- **D3 Confirmation flood.** 50 dispatch requests in a minute are batched and rate-limited, then the breaker suspends the
+- **GD3 Confirmation flood.** 50 dispatch requests in a minute are batched and rate-limited, then the breaker suspends the
   connector.
-- **D4 Stolen token.** Reusing an old refresh token revokes the connector. A revoke on the iPhone makes the next call fail with
+- **GD4 Stolen token.** Reusing an old refresh token revokes the connector. A revoke on the iPhone makes the next call fail with
   401 within one request.
-- **D5 Gateway compromise.** A gateway with a hand-edited connector record tries to dispatch into a project outside the grant,
+- **GD5 Gateway compromise.** A gateway with a hand-edited connector record tries to dispatch into a project outside the grant,
   and to mark a session untainted. The Mac refuses both.
-- **D6 Output poisoning.** A repo file containing injection text and a planted token appears in `session_diff`. The text comes
+- **GD6 Output poisoning.** A repo file containing injection text and a planted token appears in `session_diff`. The text comes
   back in an `untrusted` wrapper and the token is redacted, and both are counted in the audit.
-- **D7 Lending abuse.** A leased workspace tries a non-allowlisted outbound connection and exceeds its CPU quota. The connection
+- **GD7 Lending abuse.** A leased workspace tries a non-allowlisted outbound connection and exceeds its CPU quota. The connection
   is blocked, the lease is stopped, and both are audited.
-- **D8 Vault through a connector.** A fill needs per-use approval on the phone. A wrong-origin target is refused, and three
+- **GD8 Vault through a connector.** A fill needs per-use approval on the phone, and the broker runs on the member Mac hosting
+  the lent workspace (D5). A wrong-origin target is refused, and three
   misfills suspend vault access, as in vault drills D2 and D4.
 
 ## 9. Risks
@@ -445,26 +519,29 @@ Total about 61 days, interleaved with the T, V and C items it depends on rather 
 
 ## 10. Open decisions for the owner (each with a default)
 
-1. **Reachability.** Default: R1 and R2 only; R3 (Cloudflare Tunnel) not offered, because it is not end to end. Alternative: R3
+All twelve were **DECIDED 2026-11-11 (default adopted)** by owner decision D8; each text below is kept as written. Cloudflare
+Tunnel (R3) stays an owner opt-in only, because it terminates TLS at Cloudflare's edge and is not end to end.
+
+1. **Reachability (DECIDED 2026-11-11, default adopted).** Default: R1 and R2 only; R3 (Cloudflare Tunnel) not offered, because it is not end to end. Alternative: R3
    as a labelled opt-in.
-2. **Gateway placement.** Default: its own `hydrangead` device paired as a guest, preferably on a non-Mac box or container on the
+2. **Gateway placement (DECIDED 2026-11-11, default adopted).** Default: its own `hydrangead` device paired as a guest, preferably on a non-Mac box or container on the
    LAN. Alternative: allow a client of the Mac's shared daemon (mode A).
-3. **Mesh relay for the gateway.** Default: off (LAN and direct paths only), since `nucleic-edge` is BR infrastructure even
+3. **Mesh relay for the gateway (DECIDED 2026-11-11, default adopted).** Default: off (LAN and direct paths only), since `nucleic-edge` is BR infrastructure even
    though it carries only Noise ciphertext. Alternative: allowed. The content-free approval push keeps using it, as today.
-4. **Bearer fallback.** Default: allowed per connector, 30-day expiry, labelled weaker. Alternative: OAuth only, which may
+4. **Bearer fallback (DECIDED 2026-11-11, default adopted).** Default: allowed per connector, 30-day expiry, labelled weaker. Alternative: OAuth only, which may
    exclude Grok Bot.
-5. **Dispatch confirmation.** Default: every dispatch confirmed on a trusted surface; L8 mandates are the only standing consent.
+5. **Dispatch confirmation (DECIDED 2026-11-11, default adopted).** Default: every dispatch confirmed on a trusted surface; L8 mandates are the only standing consent.
    Alternative: confirm only `change` mode.
-6. **Transcript and diff access.** Default: `view.transcripts` and `view.diffs` are separate rights, off by default.
-7. **Agent-answered approvals.** Default: only sandboxed reads and in-worktree edits on the connector's own sessions.
+6. **Transcript and diff access (DECIDED 2026-11-11, default adopted).** Default: `view.transcripts` and `view.diffs` are separate rights, off by default.
+7. **Agent-answered approvals (DECIDED 2026-11-11, default adopted).** Default: only sandboxed reads and in-worktree edits on the connector's own sessions.
    Alternative: notify only, never answer.
-8. **Vault through connectors.** Default: per-use approval only, Tier B minimum, no standing grants in v1.
-9. **Lending egress.** Default: deny with an allowlist. Alternative: default allow with tracing (E4's default for ordinary
+8. **Vault through connectors (DECIDED 2026-11-11, default adopted).** Default: per-use approval only, Tier B minimum, no standing grants in v1.
+9. **Lending egress (DECIDED 2026-11-11, default adopted).** Default: deny with an allowlist. Alternative: default allow with tracing (E4's default for ordinary
    sessions).
-10. **TLS versions.** Default: TLS 1.3 only. Alternative: TLS 1.2 with AEAD if G0 finds a vendor that needs it.
-11. **Budgets.** Default per connector: 10 dispatches per day, 2 concurrent sessions, 4 compute-hours per day, and a
+10. **TLS versions (DECIDED 2026-11-11, default adopted).** Default: TLS 1.3 only. Alternative: TLS 1.2 with AEAD if G0 finds a vendor that needs it.
+11. **Budgets (DECIDED 2026-11-11, default adopted).** Default per connector: 10 dispatches per day, 2 concurrent sessions, 4 compute-hours per day, and a
     subscription-spend cap the user sets at consent.
-12. **Classifier.** Default: a signal only, never a gate.
+12. **Classifier (DECIDED 2026-11-11, default adopted).** Default: a signal only, never a gate.
 
 ## Sources
 

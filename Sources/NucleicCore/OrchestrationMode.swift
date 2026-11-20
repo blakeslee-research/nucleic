@@ -134,7 +134,10 @@ public enum OrchestrationMode {
     /// already knows each subtask's intent, so it states it and Nucleic routes on it directly
     /// instead of spending an inference trip classifying the prompt back into one
     /// (``OrchestraTaskIntent``). It says what the work is worth and is deliberately told nothing
-    /// about which model that buys — that depends on the user's providers, pin, and quota.
+    /// about which model that buys — that depends on the user's providers, pin, and quota. It
+    /// steers implementation tasks to `high` (the Balanced stop) explicitly, because left to
+    /// itself a supervisor reaches for `xhigh` (Deep) on most substantive work, which made runs
+    /// slow and expensive for no better result.
     /// The one-worker-one-task paragraph is load-bearing for worker reuse (LOCKING §11.6): a model
     /// that has read a worker's transcript is strongly drawn to spend that context on the next
     /// piece of work, so the prompt has to name the pull and refuse it explicitly rather than
@@ -182,7 +185,13 @@ public enum OrchestrationMode {
         Tell Nucleic what each task is worth. Every task takes a `purpose` — what kind of work it \
         is (PLANNING, BACKEND, FRONTEND, QUICKFIX, REFACTOR, DEBUGGING, REVIEW, WRITING) — and an \
         `effort` — how much capability it deserves, from `low` for a throwaway lookup or trivial \
-        edit up through `max` for the genuinely hardest pieces. You decomposed the work, so you \
+        edit up through `max` for the genuinely hardest pieces. `high` is the right effort for \
+        implementation work — BACKEND, FRONTEND, REFACTOR, and DEBUGGING tasks, including \
+        substantial ones — and should be your usual choice for them. Reserve `xhigh` for the rare \
+        task that is exceptionally hard or far-reaching (a subtle concurrency or security bug, a \
+        cross-cutting architectural change) and `max` for the very hardest piece of a run, if any; \
+        overusing them makes the run much slower and more expensive without better results. \
+        Routine or well-scoped work gets `medium` or `low`. You decomposed the work, so you \
         already know both; state them per task rather than leaving Nucleic to guess them from your \
         prompt, and vary them within a plan, since one batch routinely mixes a cheap lookup with \
         the hard work that depends on it. Omit `effort` to accept the user's configured default. \

@@ -61,6 +61,14 @@ they ride on changes already being made (Track E).
 | Gap defaults accepted for T2 and V1 (owner, 2026-11-10, second round) | **T2:** a `headless` device with no verified grant is pinned as a guest at view scope and its connection is refused until a Mac confirms it; `hydrangead pair` refuses a host without `canHoldGuests` only when grants are requested; a received grant is kept in `received-grants.json` under the node's persistence root, never on the wire; `hydrangead` never issues grants (as an accepting host it approves an inbound `headless` device as a member or declines). **V1:** an entry's secret is one JSON key (`password`, `token` or `value`); UUIDs are lowercase; unknown top-level fields are preserved; hosts are stored as ASCII (punycode) labels; a binding `path` matches as a segment prefix; a hard expiry (`limits.notAfter`) refuses with `grantHardExpired` and offers no per-use approval; V1 includes a minimal `VaultEntryStore` with no production caller; vault Keychain items are this-device-only; Managed Git shows "unknown" when the Keychain presence check fails (vault plan §10 Q26 to Q34) | — |
 | Vault SDK items 7 and 9 approved as revised, Q16 to Q25 decided, core 52 eng-days (owner, 2026-11-10, second round) | Vault plan §8 items 7 (executor contract) and 9 (guest agent protocol), returned after the V0 measurements, are approved as revised. Questions Q16 to Q25 are decided at their recommended defaults. The core estimate becomes 52 eng-days (V5 7, V5b 5, V6 4). See [Track V](#track-v-credential-vault-and-fill-broker-owner-decisions-2026-11-08) | The "Track V SDK changes and companion item" row above, for items 7 and 9 ("return to the owner if V0 changes their shape"), and the approved 49 eng-day core |
 | Atlas `services` account made an admin (owner, 2026-11-10) | The `services` account on atlas is an admin. That answers both parts of open question 11: the account can read the unified log, and `/Applications` (`root:admin`, group-writable) is writable for it, so Sparkle should no longer need an authorization prompt there. To be confirmed at the next update: no new hang report on atlas | The open request for admin-group log access and a different Canary install location |
+| External agent gateway: owner direction (owner, 2026-11-11) | A user's own `hydrangead` serves a narrow, internet-reachable remote MCP endpoint (the gateway) so that external autonomous agents such as Grok Bot, OpenAI Dots and Claude Duet can reach the user's mesh. Direction: a thin proxy with TLS end to end; no BR-owned or BR-managed infrastructure on the request path; no unencrypted connection at any link; harden against prompt injection; all six use cases (U1 to U6) are wanted. See [Track G](#track-g-external-agent-gateway) and `hydrangea/docs/HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md` | None |
+| Tailscale phased out (owner, 2026-11-11) | Tailscale support is being phased out. No new feature is designed on Tailscale Funnel or the Tailnet transport. The existing transport is unchanged until a removal item is planned | Any plan text that offers Tailscale Funnel or the Tailnet transport as an option for new work |
+| Track G approved and placed (owner, 2026-11-11, decisions D1 and D2) | **D1:** Track G is approved as a track, and its waves are interleaved with existing items and counted in the totals: 61 eng-days (rough, re-estimated after G0), plus vault companion items E1 (2) and E4 (6), which leave the optional list because gateway waves G4 and G7 need them: 69 in all. **D2:** gateway milestones come early. G0 to G4 with vault E1 and E4 land before the conversion; G5, G6 and the milestone drill parts of G9 run in the conversion's owner-step tail; G7, G8 and the rest of G9 follow the conversion. See [Track G](#track-g-external-agent-gateway) | The 2026-11-11 status of the gateway plan ("proposed, needs owner approval"); the optional status of vault E1 and E4 in the 2026-11-10 companion row |
+| Every guest-started session is tainted (owner, 2026-11-11, decision D3) | Every session started by a guest device runs under the restricted tainted profile on the Mac, for any guest product and not only the gateway: sandboxed container required, no host or VM tools, never Auto, egress allowlist, work only on `ext/<connector>/` branches, no publishing. The Mac half ships in the same build as Track T T5's Mac-side guest start gate, so no Mac build ever accepts an unrestricted guest start | The T5 guest start behaviour approved with Track T (tenancy plan §3.7: the gate checked only scope, grant and project); the scope, grant and project checks stay and the taint profile is added to them |
+| Vault companion E1 timing (owner, 2026-11-11, decision D4) | E1 (no plaintext agent logins in the container, through the token proxy) is built right after V3, not after V8, and its per-container proxy secret is built in the next wave. That secret is also the per-container admission key left open by the token proxy fix `3af79a31d4` (section 3e residual of '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1') | "E1 after V8" in the Track V Placement and in the vault plan (the 2026-11-10 companion row already said E1 first after V3) |
+| Connector vault fills and the lending grant (owner, 2026-11-11, decisions D5 and D6) | **D5:** for a vault fill requested through a connector, the broker runs on the member Mac hosting the lent workspace. The gateway forwards the request over a new guest-to-Mac path and never holds a vault entry, and its grant never includes `credentials.receive` for vault entries. **D6:** lending is expressed as a new, fifth signed `DeviceGrant`, `workspace.lease`. The Mac's lease grantor enforces it, and Macs on older builds fail closed | D6 extends the four grants of 'Third-party headless agent products' (2026-11-08); D5 adds a rule to the vault broker placement in vault plan §3.4 |
+| Gateway SDK and wire approvals are staged (owner, 2026-11-11, decision D7) | **Approved now:** G-W6 (the framing for the user-owned `hydrangead edge` forwarder) and G-W7 (the `gateway` role and its configuration), which the skeleton wave G1 needs. **To be approved before T5 starts:** G-W1 (`WireSessionSummary.startedByClient`) and G-W2 (the taint behaviour and `WireSessionSummary.tainted`). **To come back to the owner when written up after the G0 spike:** G-W3 (the `workspace.lease` grant: its shape is decided by D6, its exact semantics return with the write-up), G-W4 (the `gateway-connector/v1` and `gateway-mandate/v1` corpora), G-W5 (the `gateway.audit` channel), and four items the gateway plan had not named: G-W8 (a guest-to-Mac request path for consent and confirmation cards and the Mac's signed answer; D5's forwarding path belongs here), G-W9 (a Mac-served diff and result view for guest-started sessions), G-W10 (streamable-HTTP MCP transport with OAuth on `HydrangeaToolServer`), G-W11 (guest admission to the `org.hydrangea.workspace.lease` grantor) | The gateway plan's single approval request for all of §6 |
+| Gateway design defaults accepted (owner, 2026-11-11, decision D8) | All twelve open design defaults of the gateway plan's section 10 are accepted as written. Cloudflare Tunnel stays an owner opt-in only, because it terminates TLS at Cloudflare's edge and is not end to end | None |
 
 ## Starting point (verified 2026-10-08)
 
@@ -2131,7 +2139,9 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
 
 **Dependencies.** Stage 2 starts after D2 and T1-T3. T7 is cross-listed under D2, which retires
 `nucleicd` in favour of `hydrangead` as a runner. Track V's V4 depends on Track T's `headless` kind and
-`credentials.receive` grant for headless delivery.
+`credentials.receive` grant for headless delivery. Track G (2026-11-11): gateway G1 needs T3 to pair the
+gateway as a guest, gateway G3 wraps T4's view layer, and gateway G4's Mac half (the tainted-session profile
+for every guest-started session, owner decision D3) ships in T5's build. See [Track G](#track-g-external-agent-gateway).
 
 **Placement (2026-11-09).** The waves are interleaved with existing items, not run after them (owner,
 2026-11-09). Each rides with the item it shares work or a prerequisite with:
@@ -2143,14 +2153,17 @@ Team-ID signed) serving delegates over control v2, with the in-process node kept
   `hydrangead` install that has an identity and no `node.kind` keeps `cloud` (sticky kind) and logs a warning, fresh installs
   default to `headless`, and machines running `nucleicd` are unaffected.
 - T3 (6): after T2, landing before D2 closes because Stage 2 reuses T1-T3; its S1, S2 and S3 guest rules
-  follow those items' app waves.
+  follow those items' app waves. +G0 beside it (2026-11-11); the gateway pairs as a guest from here.
 - T4 (4): with the Track S S2 and S3 follow-ups, since `meshValues` and `meshProjectSettings` serve S2's
-  values map and S3's project settings.
-- T5 (6): with D2, because its delegate split is T7's prerequisite.
+  values map and S3's project settings. +G3 (2026-11-11): gateway G3 wraps its view layer, so T4 is built as
+  an in-process node view layer that both the control verbs and G3 call.
+- T5 (6): with D2, because its delegate split is T7's prerequisite. + gateway G4's Mac half (owner decision
+  2026-11-11, D3): the Mac-side guest start gate also applies the tainted-session profile, so no Mac build
+  accepts an unrestricted guest start; G-W1 and G-W2 are approved before T5 starts.
 - T6 (5): with S1's `mcp-secret-bundle` kind (Macs only, so the guest recipient filter excludes it) and
   Open question 8, which sets its rotation default; its vault part follows Track V's V2.
 - T7 (10): is D2's runner switch, counted once (2.5 of D2's baseline 5).
-- T8 (3): any time after T1, beside T2 and T3.
+- T8 (3): any time after T1, beside T2 and T3. +G1 (2026-11-11): both are `hydrangead`'s outward client surfaces.
 - T9 (3): with D2's acceptance (M4); drills A to D share its Linux two-node setup and Darwin `make test`.
 - Stage 2 (T10-T15, 44): starts after D2 and T1-T3 and overlaps the conversion. T10-T14 run in the
   conversion's owner-step tail with `nucleic.hydrangea.nodeHost` left at `inProcess`, so the M1 and M2
@@ -2190,7 +2203,7 @@ Owner decisions (2026-11-08):
 |---|---|---|
 | Core (V0-V8 with V5b): spike 2, store and model 5, replication 6, broker and tools 6, `hydrangead` 3, macOS guest executor 7, Tier B base image 5, Linux AT-SPI executor 4, Nucleic Mac UI, wiring and Nucleic-side vault tools 8, acceptance with the cross-host computer-use relay 6 | 52 eng-days | planned (2026-11-08); wave V0 DONE 2026-11-10 (run from the Orchestra session under the owner's one-time exception to the no-VM rule; results in `docs/spikes/VAULT_V0_RESULTS.md`); SDK changes (design §8) approved 2026-11-10, including items 7 (executor contract) and 9 (guest agent protocol versions), which V0 changed in shape and which the owner approved as revised on 2026-11-10 (second round). Nothing in V3, V5 or V6 is blocked on the owner any more. The core estimate is 52 eng-days, approved 2026-11-10 (second round; it was 49, and V5 6 to 7, V5b 4 to 5 and V6 3 to 4 account for the 3). The ten questions V0 raised, design §10 Q16 to Q25, are decided at their recommended defaults; wave V1 (entry model and local store) landed in code 2026-11-10 (`a02a4ab0a1`; see '2026-11-10 Canary 1041 soak, 1042 slices, Track T T2, Track V V1'), next is V2 |
 | V9 Browser executor (optional) | 6 eng-days | planned (2026-11-08); not in the core total |
-| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total |
+| Companion E1-E4 (no plaintext credentials in containers, egress policy) | 17 eng-days | approved 2026-11-10: GO after V3, all four, E1 first, each riding with the related work in Placement; not in the core total. Update 2026-11-11 (owner decisions D1 and D4): E1 (2) and E4 (6) now count in the platform total with [Track G](#track-g-external-agent-gateway), because gateway waves G4 and G7 need them, and leave the optional list; E2 (4) and E3 (5) stay optional. E1 is built right after V3 with its per-container proxy secret in the next wave |
 
 Design: `hydrangea/docs/HYDRANGEA_CREDENTIAL_VAULT_PLAN.md` (§11 holds the tracker summary). Entries
 are one `CredentialKind` per entry (`vault-entry/<uuid>`) on the secret store, sealed per consenting
@@ -2211,7 +2224,9 @@ external password-manager import.
 `credentials.receive` grant for headless delivery. Cross-host computer use is not built yet, so V8
 builds a minimal relay of computer-use actions for drill D1 (3 eng-days, counted in the core) unless
 C5 carries computer-use frames first. V5, V5b, V7 and the drills need the macOS VM and Darwin
-`make test`.
+`make test`. Track G (2026-11-11): gateway G2 reuses V2's audit chain for `gateway.audit`, and gateway G8 uses
+V3, V5, V5b and V8's computer-use relay, which is built as a reusable piece that G7 and G8 consume. See
+[Track G](#track-g-external-agent-gateway).
 
 **Placement (2026-11-09).** The waves are interleaved with existing items, not run after them (owner,
 2026-11-09). Each rides with the item it shares work or a prerequisite with:
@@ -2236,10 +2251,120 @@ C5 carries computer-use frames first. V5, V5b, V7 and the drills need the macOS 
   frames first.
 - Optional, outside the core: vault E2 with Open question 8 (host-side refresh under
   `CredentialRefreshLease`), vault E3 with the S5 follow-up (the same Managed Git credential code as V1),
-  vault E4 with C3's A5 DNS wiring (its tracing default); vault E1 and V9 after V8.
+  vault E4 with C3's A5 DNS wiring (its tracing default); vault E1 and V9 after V8. *Superseded 2026-11-11
+  (owner decisions D1 and D4) for E1 and E4:* vault E1 (2) is built right after V3, with its per-container
+  proxy secret (also the per-container admission key left open by the token proxy fix `3af79a31d4`) in the next
+  wave, and vault E4 (6) rides with C3's A5 DNS wiring as before; both now count in the platform total with
+  Track G, because gateway G4 and G7 need them. The optional remainder is V9 after V8, E2 and E3.
+- G2 (Track G) reuses V2's audit chain; G8 uses V3, V5, V5b and V8's relay (see [Track G](#track-g-external-agent-gateway)).
 
 **Acceptance.** The drills of the design doc §5, run in V8: D1 headless fill, D2 plain-field misfill,
 D3 show password, D4 wrong origin, D5 revocation and audit, D6 widening held, D7 Tier C.
+
+---
+
+## Track G: External agent gateway
+
+Goal: a user connects an external autonomous agent, such as Grok Bot, OpenAI Dots or Claude Duet, to their
+mesh with exactly the rights they choose. The worst a prompt-injected agent can do is bounded by grants,
+budgets, sandboxing and confirmations on a surface the agent cannot forge. A `hydrangead` in a new `gateway`
+role serves the narrow remote MCP endpoint; the Macs enforce its signed guest grant whatever the gateway
+claims.
+
+Owner direction (2026-11-11):
+- **Thin proxy, TLS end to end.** No BR-owned or BR-managed infrastructure on the request path, and no
+  unencrypted connection at any link.
+- **Harden against prompt injection.** The research is summarised and planned in the gateway plan §4.
+- **All six use cases wanted:** briefings (U1), dispatch (U2), relayed approvals (U3), review and audit (U4),
+  machine lending (U5) and logins without seeing them (U6).
+- **No Tailscale.** Support is being phased out: no new feature is designed on Tailscale Funnel or the
+  Tailnet transport, and the existing transport is unchanged until a removal item is planned.
+
+| Item | Size | Status |
+|---|---|---|
+| G0 spike 3, G1 skeleton and reachability 7, G2 authorization server and consent 7, G3 read-only tools 5, G4 confirmation, taint profile and budgets 9, G5 dispatch and approvals 5, G6 mandates 6, G7 machine lending 8, G8 vault through connectors 5, G9 red team 6 | 61 eng-days, rough, re-estimated after G0 | approved 2026-11-11 (owner decisions D1 to D8); G-W6 and G-W7 approved, the other wire items staged (see the Decisions table); nothing built; next is G0 |
+
+Design: `hydrangea/docs/HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md`. The gateway is a `hydrangead` in a new
+`gateway` role, running as its own device and paired as a Track T guest, whose signed grant is the ceiling the
+Macs enforce. TLS 1.3 terminates inside the gateway process with an ACME certificate obtained by DNS-01 or
+TLS-ALPN-01. Reachability is either a direct inbound 443 or a user-owned VPS running the `hydrangead edge`
+SNI passthrough, reached over an outbound Noise tunnel; Cloudflare Tunnel is an owner opt-in only, because it
+terminates TLS at Cloudflare's edge. The gateway is its own OAuth 2.1 authorization server and resource server
+under the MCP authorization specification, and consent completes only after approval on a member Mac or the
+iPhone, which signs a connector record. The BR relay is off for the gateway and no Tailnet is used.
+
+Milestones:
+- **M-G1 read-only connector** = G0 to G3, about 22 days.
+- **M-G2 dispatch** = plus G4, G5 and G6, about 20 days.
+- **M-G3 lending** = plus G7.
+- **M-G4 vault** = plus G8.
+
+**Dependencies.** G1 needs T3 to pair the gateway as a guest (since T2, a `headless` device with no verified
+grant is refused until a Mac confirms it). G3 wraps T4's view layer. G4's Mac half ships in T5's build. A3
+carries the approval pipeline that G4's cards join. C3's A5 DNS wiring gives the trace summary part of G3 and
+carries vault E4. Vault companion items E1 and E4 are counted with this track, because G4 and G7 need them.
+V2's audit chain is reused by `gateway.audit`. G7 needs C5's remaining VM lease items (D4+M3). G8 needs V3,
+V5, V5b and V8's computer-use relay.
+
+**Engineering resolutions (2026-11-11).** Design-level, not owner decisions:
+- The gateway is its own device paired as a Track T guest, and its grant never holds `mesh.runner`: runner
+  guests receive project keys and own sessions, which the gateway must not. Its grant never holds
+  `credentials.receive` for vault entries either (decision D5).
+- A gateway cannot reach any Mac before T3, because since T2 a `headless` device with no verified grant is
+  refused until a Mac confirms it.
+- `view.transcripts`, `view.diffs` and `credentials.use` are connector-local rights, enforced only by the
+  gateway (`mesh.view` already includes transcripts on the Mac side).
+- Confirmation cards and mandates are enforced only on the gateway, so a compromised gateway can skip them.
+  The Mac-side ceiling is the grant plus the taint profile (see Risks).
+- Lending with a project checkout to a guest uses the project's published branch, with no lane and no
+  write-back, because a guest is never served lanes or mirrors. If the G0 spike finds that too costly, the
+  first version lends without a project.
+- The taint profile promises that agent logins never sit in plaintext in the container, but vault E1 covers
+  Claude only. Until E2 and E3 land, a tainted session runs the Claude backend only and receives no GitHub
+  token. C3 recording, off by default today, is forced on for tainted sessions (C3 work).
+- T4 is built as an in-process node view layer that both the control verbs and gateway G3 call. The gateway's
+  remote MCP is not an HTTP adapter of control v1.
+- The consent and confirmation cards are a new request source on A3's approval pipeline, with the vault's
+  per-use card as the template.
+- `gateway.audit` reuses V2's audit hash chain and per-recipient filtering.
+- V8's computer-use relay is built as a reusable piece that G7 and G8 consume.
+- Revocation and approval from the iPhone are not in Track T: T3's UI is Mac-only, and iOS consumes the SDK
+  after D3 Phase 12. The sizes of G2 and G4 must therefore include iOS.
+- Id collisions: write gateway waves as "gateway G3" wherever the kernel-gate ids G0 to G3 could be meant. The
+  gateway plan's drills are renamed GD1 to GD8, because platform D1 and D2 and the vault drills D1 to D7 use
+  the old ids. The gateway plan's reachability options R1 to R3 and its risk ids R1 to R8 are separate lists.
+
+**Placement (2026-11-11).** The waves are interleaved with existing items, not run after them (owner,
+2026-11-11). Each rides with the item it shares work or a prerequisite with:
+- G0 (3): now, beside T3. A research and Linux prototype spike with no VM. Owner step: the domain and the DNS
+  token.
+- G1 (7): with T8 (after T1, beside T2 and T3), since both are `hydrangead`'s outward client surfaces. The
+  skeleton is portable; pairing the gateway as a guest needs T3.
+- G2 (7): after G1, V2 and T3. `gateway.audit` reuses V2's audit chain; the consent card and connector rows
+  join T3's guest pairing sheet, Peers row and Mesh Viewer guest section.
+- G3 (5): with T4, whose view layer it wraps. Its trace summary part follows C3's A5 DNS wiring (with vault
+  E4). M-G1 closes here.
+- G4 (9), in two halves. The Mac half (taint from `startedByDeviceID` and guest trust, the restricted
+  profile, `startedByClient` and `tainted` on `WireSessionSummary`, the start-path audit) ships in the same
+  build as T5's Mac-side guest start gate, inside D2. The gateway half (cards, budgets, breaker, classifier)
+  follows G2 and A3 [+V3], after vault E1 and E4.
+- G5 (5): after G4, in the conversion's owner-step tail; it adds gateway tools over T5's verbs.
+- G6 (6): in the conversion's owner-step tail beside T10 to T14; gateway-only. M-G2 closes here.
+- G7 (8): after the conversion, once C5's remaining VM lease items (D4+M3) and E4's allowlist mode are on dev.
+- G8 (5): after G7 and V8, using V8's computer-use relay; its drill mirrors the vault's.
+- G9 (6): the M-G1 and M-G2 drill parts (4) in the owner-step tail; the full adaptive suite with a real
+  connected agent (2) after G8.
+
+**Acceptance.** The drills of the gateway plan §8, GD1 to GD8 (end-to-end TLS, injected dispatch,
+confirmation flood, stolen token, gateway compromise, output poisoning, lending abuse, vault through a
+connector), run in G9 at each milestone.
+
+**Owner steps.**
+- Approve G-W1 and G-W2 before T5 starts.
+- A domain and a DNS-provider token scoped to one TXT record, before G0's ACME round trip.
+- Optionally a VPS for the `hydrangead edge` forwarder.
+- One vendor account per agent, for G9.
+- The remaining wire items (G-W3, G-W4, G-W5, G-W8 to G-W11) after G0.
 
 ---
 
@@ -4619,19 +4744,19 @@ The 1042 watch list, as exact lines to look for or to find absent:
 ## Order and milestones
 
 ```
-F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3 [+V3], A4→A5 ──┬─ B2 ── B6/B7 ── B10
-    ├─ F3, F4, F5     │   B1 ── B3                │   B4 ──┘
-    └─ C2 (in app)    │   B5 ─────────────────────┘
+F1 ─┬─ F2 (cutover) ──┬─ A1→A2→A3 [+V3 → vault E1], A4→A5 ──┬─ B2 ── B6/B7 ── B10
+    ├─ F3, F4, F5     │   B1 ── B3                          │   B4 ──┘
+    └─ C2 (in app)    │   B5 ───────────────────────────────┘
                       │   B9 W4 drill, 1036 soak [+T0, V0];  rest of B9 W3 [+V7]
-                      ├─ C1 → C3 → C4 → C5 [+V5 → V6];  recipe 21 base build [+V5b];  C6 research in parallel
-                      └─ D1 open items [+T1 → T2 → T3;  T8 after T1] → D2 [+T5 → T7 (= D2 runner), V4]
+                      ├─ C1 → C3 [A5 DNS wiring +vault E4, gateway G3's trace part] → C4 → C5 [+V5 → V6];  recipe 21 base build [+V5b];  C6 research in parallel
+                      └─ D1 open items [+T1 → T2 → T3 [+G0];  T8 after T1 [+G1]] → D2 [+T5 with gateway G4's Mac half, G4, T7 (= D2 runner), V4]
                             → D2 acceptance with C5's VM lease (M4, M5) [+T9, V8];  D3 when needed (Phase 12 → B8)
-                            D2 + T1-T3 → T10 … T14 in the conversion's owner-step tail → T15 after the conversion
+                            D2 + T1-T3 → T10 … T14 in the conversion's owner-step tail [+G5, G6, G9 parts] → T15 after the conversion [+G7, G8, G9]
                                     E-a with B1, E-b with B8;  E1–E4 last
-S:  S5 presence follow-up [+V1] → S1 mcp-secret-bundle [+V2 after T2, T6];  S2/S3 follow-ups [+T4];  S3 held UI [+V7]
-[+X]: Track T or V wave X rides with that item (T 96 + V 52, 3 counted once with D2; V was 49 before 2026-11-10; see each track's Placement).
-Optional, not in the total: vault E2 with Open question 8, vault E3 with the S5 follow-up, vault E4 with C3's A5
-DNS wiring;  V9 (6) and vault E1 after V8.
+S:  S5 presence follow-up [+V1] → S1 mcp-secret-bundle [+V2 after T2, T6 → G2 after T3];  S2/S3 follow-ups [+T4 → G3];  S3 held UI [+V7]
+G:  G0 → G1 → G2 → G3 (M-G1) → G4 → G5 → G6 (M-G2);  G7 (M-G3);  G8 (M-G4);  G9 at each milestone
+[+X]: Track T, V or G wave X rides with that item (T 96 + V 52 + G 61 + vault E1 and E4 8, with 3 counted once with D2; V was 49 before 2026-11-10; see each track's Placement).
+Optional, not in the total: vault E2 with Open question 8, vault E3 with the S5 follow-up;  V9 (6) after V8.
 ```
 
 | Milestone | Proves (video beat) | Status |
@@ -4692,7 +4817,31 @@ before-conversion add 52 + 52 - 3 = 101 (was 98), engineering before the convers
 half a day (3 / 6): the conversion about 2026-12-22 (was 2026-12-21), completion about 2026-12-23 (was 2026-12-22). Not re-sampled
 against throughput.
 Track V's optional V9 (6) and vault E1-E4 (17) would add 23, or 3.8 days, if taken; M6's 30 follow as
-before. Not re-sampled against throughput.
+before. Not re-sampled against throughput. *(2026-11-11: vault E1 and E4 now count in the total; see the next note.)*
+
+*Revised 2026-11-11 (Track G approved and interleaved).* The owner approved Track G on 2026-11-11 (decisions D1 and D2) and
+placed its waves with existing items (the diagram above, and Track G's Placement). The sums are redone with the document's
+own method (6 eng-days per calendar day, the dates above as the base, the conversion moving by the added pre-conversion
+eng-days divided by 6) and with the figures this document holds after the 2026-11-10 revision, all of which were checked
+before use: remaining total 306 (336 with M6), engineering before the conversion 262, conversion about 2026-12-22 (best
+about 2026-12-14), completion about 2026-12-23, and an owner-step tail of 9 days (about 54 eng-days), of which T10 to T14
+use 39. Not re-sampled against throughput, and the gateway's 61 is rough until G0.
+- Added: Track G 61 + vault E1 2 + vault E4 6 = **69 eng-days**, so the remaining total is 306 + 69 =
+  **375 eng-days excluding M6** (336 + 69 = 405 with M6). Nothing overlaps an existing sized item.
+- Before the conversion: G0 3 + G1 7 + G2 7 + G3 5 + G4 9 = 31, plus E1 2 and E4 6 = 39 eng-days. Engineering before the
+  conversion is 262 + 39 = **301 eng-days**, done about 2026-12-19 (301 / 6 = 50.2 days from 2026-10-30). The conversion
+  moves by 39 / 6 = 6.5 days: **2026-12-22 + 6.5 days = about 2026-12-29** (best 2026-12-14 + 6.5 days = about 2026-12-21).
+- The owner-step tail (9 days, about 54 eng-days) carries T10 to T14 (39), G5 5, G6 6 and the M-G1 and M-G2 drill parts of
+  G9 (4): 39 + 5 + 6 + 4 = 54.
+- After the conversion: T15 5 + G7 8 + G8 5 + the rest of G9 2 = 20 eng-days, or 3.3 days (20 / 6). **Completion
+  (excluding M6): 2026-12-29 + 3.3 days = about 2027-01-01** (it was about 2026-12-23), plus T15's one canary soak. The
+  best case is bound by engineering rather than owner steps: the 74 eng-days left after 2026-12-19 (T10 to T15 44, G5 5,
+  G6 6, G7 8, G8 5, G9 6) take 12.3 days, which is also about 2027-01-01.
+- For comparison, appending Track G and the two vault items after everything would leave the conversion at about
+  2026-12-22 and put completion at 2026-12-22 + (5 + 69) / 6 = 12.3 days, about 2027-01-03.
+- Check of the split: G0 to G4 31 + G5 5 + G6 6 + G7 8 + G8 5 + G9 (4 + 2) = 61.
+- The optional remainder is V9 6 + vault E2 4 + vault E3 5 = 15 eng-days (2.5 days if taken), outside the total; M6's
+  30 follow as before.
 
 ## Validation (applies to every item)
 
@@ -4729,6 +4878,10 @@ before. Not re-sampled against throughput.
   repositories. The risk is an unaudited upstream obligation or proprietary code exposed by a child
   repo; F6's audit and break-out come before any child repo is made visible, which matters more now
   that the OS and shell live there.
+- **The external agent gateway puts TLS, HTTP and MCP parsing on the internet (2026-11-11).** G9 fuzzes that
+  stack. A compromised gateway is bounded on the Macs by its guest grant and the taint profile, while
+  confirmation cards and mandates are enforced on the gateway only, so a compromised gateway can skip them.
+  See [Track G](#track-g-external-agent-gateway).
 
 ## Open questions
 
@@ -4785,3 +4938,17 @@ before. Not re-sampled against throughput.
     location: atlas's Canary sits in `/Applications` (`root:admin` 775) and `services` is not an admin, so every Sparkle update makes
     the main thread wait on an authorization call (the ten hang reports). Run atlas's Canary from a folder `services` can write, for
     example `~/Applications`. See '2026-11-10 atlas capture with a dedicated key (Canary 1040)' in Hardening and incidents.
+12. **Gateway wire items G-W1 and G-W2 (OPEN, 2026-11-11; approve before T5 starts):** `WireSessionSummary.startedByClient`
+    (G-W1) and the taint behaviour with `WireSessionSummary.tainted` (G-W2). Owner decision D3 fixes the behaviour (every
+    guest-started session is tainted); the owner approves the wire items before T5 starts, because the Mac half ships in T5's
+    build. See [Track G](#track-g-external-agent-gateway).
+13. **Gateway wire items after the G0 spike (OPEN, 2026-11-11):** write-up and approval of G-W3 (the `workspace.lease` grant:
+    its shape is decided by D6, its exact semantics return), G-W4 (the `gateway-connector/v1` and `gateway-mandate/v1`
+    corpora), G-W5 (the `gateway.audit` channel), G-W8 (guest-to-Mac request path for cards and the Mac's signed answer), G-W9
+    (Mac-served diff and result view for guest-started sessions), G-W10 (streamable-HTTP MCP transport with OAuth on
+    `HydrangeaToolServer`) and G-W11 (guest admission to the `org.hydrangea.workspace.lease` grantor).
+14. **G0 owner steps (OPEN, 2026-11-11):** a domain, and a DNS-provider token scoped to one TXT record, before G0's ACME round
+    trip. A VPS for the `hydrangead edge` forwarder is optional.
+15. **Does the first lending version include a project checkout? (OPEN, 2026-11-11; decided by G0's finding):** the design lends
+    a project's published branch with no lane and no write-back. If the G0 spike finds that too costly, the first version
+    lends without a project.

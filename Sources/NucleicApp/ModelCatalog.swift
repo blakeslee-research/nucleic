@@ -263,8 +263,9 @@ enum ModelCatalog {
     // MARK: - Orchestra supervisor & worker selection
 
     /// One "Supervisor model" choice: a model paired with the effort it conducts at. Orchestra used
-    /// to pin every supervisor to `xhigh`; the two levels make that selectable without adding a
-    /// second control, since the only supervisor efforts worth offering are the top two.
+    /// to pin every supervisor to `xhigh`; the levels make that selectable without adding a second
+    /// control. Only the top three efforts are offered — Balanced (`high`) exists because `xhigh`
+    /// is often more deliberation than routine conducting needs.
     ///
     /// The list is deliberately short. A supervisor plans, delegates, and synthesizes — long-horizon
     /// reasoning work — so it is offered only the models that lead that lane rather than the whole
@@ -272,7 +273,8 @@ enum ModelCatalog {
     /// Planning and Adversarial-review Max cells) and Sol.
     struct SupervisorChoice: Hashable, Identifiable {
         let model: String
-        /// The API effort this choice conducts at — `xhigh` for Deep, `max` for Max.
+        /// The API effort this choice conducts at — `high` for Balanced, `xhigh` for Deep, `max`
+        /// for Max.
         let effort: String
         /// The level's product name, shown in parentheses after the model.
         let levelName: String
@@ -283,17 +285,19 @@ enum ModelCatalog {
 
     /// The supervisor choices, Claude lane first (matching `models` order).
     static let supervisorChoices: [SupervisorChoice] = [
-        SupervisorChoice(model: "claude-fable-5-2", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "claude-fable-5-2", effort: "max", levelName: "Max"),
-        SupervisorChoice(model: "gpt-6-astra", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "gpt-6-astra", effort: "max", levelName: "Max"),
-        SupervisorChoice(model: "gpt-6.1-sol", effort: "xhigh", levelName: "Deep"),
-        SupervisorChoice(model: "gpt-6.1-sol", effort: "max", levelName: "Max"),
-    ]
+        "claude-fable-5-2", "gpt-6-astra", "gpt-6.1-sol",
+    ].flatMap { model in
+        [
+            SupervisorChoice(model: model, effort: "high", levelName: "Balanced"),
+            SupervisorChoice(model: model, effort: "xhigh", levelName: "Deep"),
+            SupervisorChoice(model: model, effort: "max", levelName: "Max"),
+        ]
+    }
 
     /// Fable 5.2 at `xhigh` — the Claude lane's long-horizon model at the effort Orchestra has
     /// always conducted at, so an untouched install behaves as before on the current SKU.
-    static let fallbackSupervisorChoice = supervisorChoices[0]
+    static let fallbackSupervisorChoice =
+        supervisorChoices.first { $0.model == "claude-fable-5-2" && $0.effort == "xhigh" }!
     static let fallbackSupervisorModel = fallbackSupervisorChoice.model
     static let fallbackSupervisorEffort = fallbackSupervisorChoice.effort
 
@@ -305,7 +309,11 @@ enum ModelCatalog {
             return exact
         }
         // A known model whose stored effort is no longer offered keeps the model, at Deep.
-        if let sameModel = supervisorChoices.first(where: { $0.model == model }) { return sameModel }
+        if let sameModel = supervisorChoices.first(where: {
+            $0.model == model && $0.effort == fallbackSupervisorEffort
+        }) {
+            return sameModel
+        }
         return fallbackSupervisorChoice
     }
 

@@ -78,6 +78,22 @@ owner decisions with defaults.
 >    on the wire. `hydrangead` never issues grants: as an accepting host it approves an inbound `headless` device as a member or
 >    declines. (The vault V1 defaults accepted in the same round are in `HYDRANGEA_CREDENTIAL_VAULT_PLAN.md` §10.)
 
+> **Owner decisions (2026-11-11; the external agent gateway, Track G).** Given with the approval of Track G
+> (`HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md`); the ones that touch this plan are recorded here. D4, D5 and D8 are in the vault and
+> gateway plans.
+>
+> o. **Placement (D2).** Gateway waves ride with Track T items: G0 beside T3, G1 with T8, G3 with T4, and G4's Mac half in T5's
+>    build (§7). The gateway is a separate device paired as a guest over the mesh; it adds no remote control socket (§1).
+> p. **Every guest-started session is tainted (D3).** For any guest product and not only the gateway, a session started by a guest
+>    device runs on the Mac under the restricted tainted profile: sandboxed container required, no host or VM tools, never Auto,
+>    egress allowlist, work only on `ext/<connector>/` branches, no publishing. The Mac half ships in the same build as T5's
+>    Mac-side guest start gate, so no Mac build accepts an unrestricted guest start. This changes the approved T5 behaviour (§3.7:
+>    the gate checked only scope, grant and project) and adds to those checks.
+> q. **A fifth grant, `workspace.lease` (D6).** Machine lending is expressed as a new signed `DeviceGrant`. The Mac's lease grantor
+>    enforces it, and Macs on older builds fail closed (§3.3).
+> r. **The gateway's wire items are staged (D7).** G-W6 and G-W7 are approved; G-W1 and G-W2 are to be approved before T5 starts;
+>    the rest return after the G0 spike (§6 note).
+
 **History.** SDK plan decision 2026-08-12 (KG `HydrangeaSDKPlan` obs 358): "Nucleic is to become a GUI client of the Hydrangea
 system". 2026-08-14 (obs 690): `hydrangead` as a reverse-RPC companion executor, superseded on 2026-10-08 by plugins in the SDK
 (D1 plan inputs). D2 kept the app's in-process node (`PLAN:1969-1971`). This plan makes the 2026-08-12 direction concrete and
@@ -107,6 +123,8 @@ already allows. No remote control socket: the control endpoint stays local; a re
 sub-identity keys (one device, one static key, as today). No change to the Noise handshake, the relay, or `protocol-abi` vectors
 that exist today (every wire change is additive, §6). The vault's own storage, UI and sync are the vault plan's. Stage 2 does not
 move product state (projects, transcripts, Orchestra, nvrsion) into the SDK; it moves the node's process boundary.
+Added 2026-11-11: the external agent gateway (`HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md`, Track G) is a separate device paired as a
+guest over the mesh; it adds no remote control socket.
 
 ## 2. Current behaviour (verified at 276df7bdee)
 
@@ -263,6 +281,11 @@ every verb already checks, and a guest carries an additional set of **grants**, 
 A grant also carries `projects` (a list of repo identities, the S3 key, or `all`) and, for `credentials.receive`, `kinds`. A
 member's pin has no grants and behaves exactly as today. A guest's scope floor is the highest floor its grants need.
 
+*Update 2026-11-11 (owner decision D6):* a fifth grant, `workspace.lease`, is decided for machine lending and is specified with the
+gateway plan's G-W3. T2 landed `DeviceGrant` as an open string set, so the new value decodes on T2 and later builds and fails
+closed there until a Mac's lease grantor honours it, and Macs on older builds fail closed. The exact semantics return after the
+G0 spike.
+
 **Trust decides, not kind.** `Hello.deviceKind` is self-declared, so a third-party program can claim `cloud` or `mac`. A guest's
 rights are its grants and nothing its declared kind would otherwise imply; §3.4 lists the recipient sites where guest status
 overrides kind.
@@ -365,6 +388,11 @@ by grant and project for guests, and (b) `hydrangead` exposing what its node alr
 - **Mac-side gate.** An inbound start from a guest needs control scope, `mesh.dispatch` and the project in the grant; a guest may
   answer approvals and send input only for sessions it started. The Mac records the authenticated starter in a new optional
   `WireSessionSummary.startedByDeviceID`, so the sidebar shows "Started by <product>".
+- **Taint (owner decision D3, 2026-11-11).** Every guest-started session is tainted and runs under the restricted profile (sandboxed
+  container required, no host or VM tools, never Auto, egress allowlist, work only on `ext/<connector>/` branches, no publishing),
+  for any guest product. The Mac half ships in T5's build, with the gate above, so no Mac build accepts an unrestricted guest
+  start. This adds to the scope, grant and project checks approved earlier; it does not replace them. Wire items G-W1
+  (`startedByClient`) and G-W2 (the taint behaviour and `WireSessionSummary.tainted`) are to be approved before T5 starts.
 
 ### 3.8 Runner
 
@@ -427,7 +455,8 @@ Control v1 is CBOR with a Swift client. Recommendation: publish the contract, ad
   `meshSessions`, `meshTranscript` and `meshStartChat` examples.
 - **Rejected for now:** an HTTP adapter (v0 was HTTP and was replaced on purpose; long-poll and ordering are simpler on frames; an
   out-of-tree proxy can add it) and gRPC (a new toolchain for little gain). TCP is never offered: remote programs pair over the
-  mesh.
+  mesh. Note 2026-11-11: the external agent gateway's remote MCP is not an HTTP adapter of control v1. It is its own surface on a
+  separate guest device, and gateway G3 calls the same in-process node view layer that T4 builds for the control verbs.
 
 ### 3.11 Same-Mac coexistence (Stage 1)
 
@@ -566,6 +595,16 @@ Every item is additive: absent means today's behaviour, and every existing `prot
 approved and comes back to the owner when Stage 2 is designed in detail; the `HydrangeaLockClient` seam in item 8 is Stage 2 work
 and waits with it. T1 starts in the next wave.
 
+**Gateway wire items (owner decision D7, 2026-11-11).** The external agent gateway adds wire and SDK items G-W1 to G-W11
+(`HYDRANGEA_EXTERNAL_AGENT_GATEWAY_PLAN.md` §6); they are not numbered in the table below. Approved now: G-W6 (framing for the
+`hydrangead edge` forwarder) and G-W7 (the `gateway` role and its configuration). To be approved before T5 starts: G-W1
+(`WireSessionSummary.startedByClient`) and G-W2 (the taint behaviour and `WireSessionSummary.tainted`). To come back to the owner
+when written up after the G0 spike: G-W3 (the `workspace.lease` grant; its shape is decided by D6, its semantics return), G-W4
+(the `gateway-connector/v1` and `gateway-mandate/v1` corpora), G-W5 (the `gateway.audit` channel), G-W8 (a guest-to-Mac request
+path for cards and the Mac's signed answer), G-W9 (a Mac-served diff and result view for guest-started sessions), G-W10
+(streamable-HTTP MCP transport with OAuth on `HydrangeaToolServer`) and G-W11 (guest admission to the
+`org.hydrangea.workspace.lease` grantor).
+
 | # | Surface | Change | Fixtures |
 |---|---|---|---|
 | 1 | `PeerKind` | raw value `headless`; `hydrangead`'s default `node.kind` becomes `headless` (decision e; configuration, not wire) | round-trip vector |
@@ -597,12 +636,12 @@ follows it.
 | T0 Same-Mac groundwork | S | 3 | Store-root claim in both node hosts, with the `host-id` check (1). `hydrangead install --user` LaunchAgent, short runtime path and `sun_path` check, strict port default, Bonjour instance name, first Darwin run of both plists (1.5). `GitSpawnGate` knob (0.25). `--check` mode and coexistence lines (0.25) | Now, beside the B9 W4 two-Mac drill and the 1036 soak; the first Darwin launchd run is D2's launchd item, counted once |
 | T1 Multi-client control socket | M | 5 | Declared client names, `clientVersion`, Darwin audit-token Team-ID check, Linux exe telemetry (1). Client registry, pending state, operator verbs and CLI (1.5). Per-client ownership of sessions and leases, approval routing, long-poll caps and fair wake-up (1.5). Corpus and caps tests (1) | D1's open items, beside moving the runner control plane to the v1 verbs |
 | T2 Grants and guest trust (wire) | M | 7 | `headless`, `trust`, `GuestGrant` with signing and verification, `DeviceGrant` (1.5). Roster merge guest rules, per-recipient roster filtering, `canHoldGuests` floor, the extended forged-identity check (2). `requestedGrants` and `Welcome.grant` in the node pairing path, revocation and revision rules (1.5). `protocol-abi` round-trip tests, `guest-grant/v1` corpus, fake-mesh tests (2) | Before D2's runner image switch, which sets `node.kind = cloud` on the runner boxes. **Status 2026-11-10: T2 landed in code 2026-11-10 (`d44d1ff004`).** |
-| T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) | Lands before D2 closes (Stage 2 reuses T1-T3); guest rules follow the S1, S2 and S3 app waves |
-| T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors | Track S S2 and S3 follow-ups (the values map and project settings it serves) |
-| T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) | D2, as T7's prerequisite |
+| T3 Mac enforcement and UI (Darwin) | M | 6 | Grant and project filters on lists, transcripts, dashboards, live views, approvals and starts; S1/S2/S3 guest rules; lane, mirror, durability and standby exclusions; `mayOwnSessions` at every recipient site (3). Headless pairing sheet, Peers row edit and revoke, Mesh Viewer guest section, Network activity rows (2). Darwin tests (1) | Lands before D2 closes (Stage 2 reuses T1-T3); guest rules follow the S1, S2 and S3 app waves. +G0; the gateway pairs as a guest from here (2026-11-11) |
+| T4 View API on `hydrangead` | S | 4 | `meshPeers`, `meshSessions`, `meshTranscript`, `meshPresence`, `meshValues`, `meshProjectSettings` over the node's fold and client APIs, right checks, CLI, vectors | Track S S2 and S3 follow-ups (the values map and project settings it serves). +gateway G3 (2026-11-11), which wraps its view layer: build it as an in-process node service |
+| T5 Dispatch from `hydrangead` | M | 6 | Direct start, input, interrupt, stop and approvals (1.5). Delegate split, source-only delegate, daemon dispatch store, `meshDispatch` and `meshDispatches` (2.5). `startedByDeviceID`, Mac-side guest start gate, tests (2) | D2, as T7's prerequisite. + gateway G4's Mac half (taint; 2026-11-11) |
 | T6 Credentials to headless devices | M | 5 | Recipient filter by grant kinds on Macs, consent UI, guest sender refusal (1.5). Access-only codecs for the rotating kinds and the Mac's re-seal before expiry, for guests only (1.5). Member `hydrangead` hosts and runner boxes take the refresh lease and send rotations back sealed (owner, 2026-11-10; sized when T6 is scheduled). The `vault-entry/*` grant pattern intersected with the vault's per-entry `delivery` and `canHoldVaultEntries`, `credentialStatus`, `credentialRead` behind `credentials.read`, audit (1). Tests (1) | S1's `mcp-secret-bundle` kind and platform open question 8 (decided 2026-11-10); vault part after V2 |
 | T7 Runner on `hydrangead` (shared with D2) | L | 10 | `HydrangeadProjects` with clones and worktrees on `HydrangeaCore` (3). Runner delegate: `runDispatchedChat` into the session controller, `materializeProject`, card with `isolation`, no rebalance (3). Per-dispatch keys and Git bundles to runner guests with consent (2). Tests incl. a Linux two-node dispatch e2e (2) | Is D2's runner switch, counted once |
-| T8 Non-Swift clients | S | 3 | CDDL and its corpus check (1). `json.sock` (0.75). Python and TypeScript reference clients with examples (1.25) | Any time after T1, beside T2 and T3 |
+| T8 Non-Swift clients | S | 3 | CDDL and its corpus check (1). `json.sock` (0.75). Python and TypeScript reference clients with examples (1.25) | Any time after T1, beside T2 and T3. +G1 (2026-11-11) |
 | T9 Stage 1 acceptance | S | 3 | Drills A, B, C and D (§8), Linux suite serially in a scratch container, Darwin `make test` | D2's acceptance (M4) |
 | **Stage 1** | | **52** | | |
 | T10 Control v2 and delegate bridge | M | 8 | Bidirectional envelope, primary-client role, delegate calls with deadlines and fail-closed defaults, v2 corpus | The conversion's owner-step tail, after D2 and T1-T3 |

@@ -155,22 +155,112 @@ final class OAuthLoopback: @unchecked Sendable {
     }
 
     private static func httpResponse(success: Bool) -> Data {
-        let title = success ? "Signed in" : "Sign-in error"
+        let title = success ? "You're in." : "Sign-in error"
         let message = success
             ? "Nucleic captured your sign-in. You can close this tab and return to Nucleic."
             : "Nucleic could not read the sign-in response. Return to Nucleic and try again."
-        let html = """
-        <!doctype html><html><head><meta charset="utf-8"><title>\(title)</title>
-        <style>body{font:15px -apple-system,system-ui,sans-serif;background:#0b0b0d;color:#e6e6e6;\
-        display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}\
-        .card{max-width:26rem;padding:2rem;text-align:center;line-height:1.5}</style></head>
-        <body><div class="card"><h2>\(title)</h2><p>\(message)</p></div></body></html>
-        """
+        let kicker = success ? "Signed in" : "Something went sideways"
+        let html = pageTemplate
+            .replacingOccurrences(of: "{{TITLE}}", with: title)
+            .replacingOccurrences(of: "{{KICKER}}", with: kicker)
+            .replacingOccurrences(of: "{{MESSAGE}}", with: message)
+            .replacingOccurrences(of: "{{STATE}}", with: success ? "ok" : "err")
+            .replacingOccurrences(of: "{{ICON}}", with: success ? "M5 12.5l4.5 4.5L19 7.5" : "M12 6v7M12 18v.01")
+            .replacingOccurrences(of: "{{FINE}}", with: success ? "Your agents are already orbiting." : "")
         let body = Data(html.utf8)
         let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
             + "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         return Data(header.utf8) + body
     }
+
+    /// Self-contained landing page (no network fetches — it is served from a loopback socket). The
+    /// atom is the website's brand mark (three orbits of agents round one nucleus), blown up and
+    /// anchored so it runs off the right edge. Placeholders are filled by `httpResponse`.
+    private static let pageTemplate = """
+    <!doctype html><html lang="en"><head><meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{{TITLE}}</title>
+    <style>
+    :root{--blue:#5e9bd8;--pink:#db5f97;--rust:#c47e69;--green:#5fa775;--amber:#d7a23f}
+    *{box-sizing:border-box}
+    html,body{height:100%;margin:0;overflow:hidden}
+    body{font:16px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif;color:#f1ece6;
+      background:radial-gradient(90% 90% at 78% 50%,#1a1726 0%,#0b0b0d 62%);
+      display:flex;align-items:center}
+    .atom{position:fixed;top:50%;right:-24vmin;width:128vmin;height:128vmin;overflow:visible;
+      transform:translateY(-50%);z-index:0;pointer-events:none;
+      animation:atom-in 1.1s cubic-bezier(.2,.8,.2,1) both}
+    .sys{transform-origin:200px 200px;animation:spin 90s linear infinite}
+    .ring{fill:none;stroke-width:3.2;opacity:.9}
+    .node{filter:drop-shadow(0 0 6px rgba(255,255,255,.35))}
+    .nucleus{fill:#f6f0e8;transform-origin:200px 200px;animation:pulse 2.8s ease-in-out infinite}
+    .halo{fill:none;stroke:#f6f0e8;stroke-width:1.2;opacity:.3;transform-origin:200px 200px;
+      animation:ping 2.8s ease-out infinite}
+    .err .nucleus{fill:var(--amber)}.err .halo{stroke:var(--amber)}
+    .card{position:relative;z-index:1;max-width:30rem;margin-left:clamp(1.5rem,9vw,8rem);
+      padding:1rem 0;text-shadow:0 1px 18px rgba(11,11,13,.9);animation:rise .8s .15s ease-out both}
+    .kicker{display:inline-flex;align-items:center;gap:.55rem;font:600 12px/1 ui-monospace,SFMono-Regular,Menlo,monospace;
+      letter-spacing:.14em;text-transform:uppercase;color:var(--green)}
+    .err .kicker{color:var(--amber)}
+    .badge{width:22px;height:22px;border-radius:50%;background:currentColor;display:grid;place-items:center}
+    .badge svg{width:13px;height:13px;stroke:#0b0b0d;stroke-width:3;fill:none;stroke-linecap:round;stroke-linejoin:round}
+    .badge path{stroke-dasharray:24;stroke-dashoffset:24;animation:draw .5s .7s ease-out forwards}
+    h1{font-size:clamp(2.6rem,7vw,4.4rem);line-height:1.02;letter-spacing:-.03em;margin:1rem 0 .9rem;font-weight:700}
+    p{margin:0;font-size:1.08rem;color:#cfc8c0;max-width:26rem}
+    .fine{margin-top:1.6rem;font-size:.85rem;color:#8d8780}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    @keyframes pulse{50%{transform:scale(1.35)}}
+    @keyframes ping{0%{transform:scale(1);opacity:.45}100%{transform:scale(4.2);opacity:0}}
+    @keyframes atom-in{from{opacity:0;transform:translateY(-50%) scale(.82) rotate(-12deg)}}
+    @keyframes rise{from{opacity:0;transform:translateY(14px)}}
+    @keyframes draw{to{stroke-dashoffset:0}}
+    @media (max-width:700px){
+      .atom{right:-52vmin;width:150vmin;height:150vmin;opacity:.55}
+      .card{margin:0 1.5rem}
+    }
+    @media (prefers-reduced-motion:reduce){
+      *{animation:none!important}.badge path{stroke-dashoffset:0}.dot,.halo{display:none}
+    }
+    </style></head>
+    <body class="{{STATE}}">
+    <svg class="atom" viewBox="0 0 400 400" xmlns="http://www.w3.org/2000/svg"
+      xmlns:xlink="http://www.w3.org/1999/xlink" aria-hidden="true">
+      <defs>
+        <path id="oA" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+        <path id="oB" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+        <path id="oC" d="M 0,0 a 140,58 0 1,0 280,0 a 140,58 0 1,0 -280,0"/>
+      </defs>
+      <g class="sys">
+        <g transform="rotate(80 200 200)">
+          <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#5e9bd8"/>
+          <circle class="node dot" cx="60" cy="200" r="7" fill="#5e9bd8">
+            <animateMotion dur="6s" repeatCount="indefinite"><mpath xlink:href="#oA" href="#oA"/></animateMotion>
+          </circle>
+        </g>
+        <g transform="rotate(20 200 200)">
+          <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#db5f97"/>
+          <circle class="node dot" cx="60" cy="200" r="7" fill="#db5f97">
+            <animateMotion dur="8s" begin="-3s" repeatCount="indefinite"><mpath xlink:href="#oB" href="#oB"/></animateMotion>
+          </circle>
+        </g>
+        <g transform="rotate(140 200 200)">
+          <ellipse class="ring" cx="200" cy="200" rx="140" ry="58" stroke="#c47e69"/>
+          <circle class="node dot" cx="60" cy="200" r="7" fill="#c47e69">
+            <animateMotion dur="10s" begin="-1.5s" repeatCount="indefinite"><mpath xlink:href="#oC" href="#oC"/></animateMotion>
+          </circle>
+        </g>
+      </g>
+      <circle class="halo" cx="200" cy="200" r="9"/>
+      <circle class="nucleus" cx="200" cy="200" r="9"/>
+    </svg>
+    <main class="card">
+      <div class="kicker"><span class="badge"><svg viewBox="0 0 24 24"><path d="{{ICON}}"/></svg></span>{{KICKER}}</div>
+      <h1>{{TITLE}}</h1>
+      <p>{{MESSAGE}}</p>
+      <div class="fine">{{FINE}}</div>
+    </main>
+    </body></html>
+    """
 
     // MARK: - One-shot resolution
 
