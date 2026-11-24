@@ -198,11 +198,9 @@ final class TerminalIO: ManagedProcess.IO & Sendable {
     func closeAfterExec() throws {}
 
     func closeStdin() throws {
+        // [Nucleic vendored patch] Graceful: don't drop stdin bytes the child hasn't read yet.
         self.state.withLock {
-            if let stdin = $0.stdin {
-                stdin.close()
-                $0.stdin = nil
-            }
+            $0.stdin?.closeGracefully()
         }
     }
 }

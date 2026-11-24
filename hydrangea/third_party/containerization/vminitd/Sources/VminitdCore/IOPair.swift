@@ -43,6 +43,11 @@ final class IOPair: Sendable {
         var pending: [UInt8]
         var pendingOffset: Int
         var writeFdRegistered: Bool
+        // [Nucleic vendored patch] Graceful stdin close (see `closeGracefully`): set once a close was
+        // requested; `generation` bumps on every successful source read so the settle timer can tell
+        // "quiet since I was armed" from "more data arrived".
+        var closeRequested: Bool
+        var generation: Int
 
         func drain() {
             let readFrom = OSFile(fd: from.fileDescriptor)
@@ -147,7 +152,9 @@ final class IOPair: Sendable {
                 registeredFd: nil,
                 pending: [],
                 pendingOffset: 0,
-                writeFdRegistered: false
+                writeFdRegistered: false,
+                closeRequested: false,
+                generation: 0
             ))
         self.reason = reason
         self.logger = logger
@@ -241,6 +248,7 @@ final class IOPair: Sendable {
         while true {
             let r = readFrom.read(io.buffer)
             if r.read > 0 {
+                io.generation &+= 1
                 let view = UnsafeMutableBufferPointer(
                     start: io.buffer.baseAddress,
                     count: r.read
@@ -318,6 +326,53 @@ final class IOPair: Sendable {
             try ProcessSupervisor.default.unregisterFd(io.to.fileDescriptor)
         } catch {
             self.logger?.error("failed to unregister relay write fd: \(error)")
+        }
+    }
+
+    /// How long the source must stay quiet (and the backlog empty) after a graceful close request
+    /// before the relay closes. Covers bytes still in flight on the vsock when the control-plane
+    /// close RPC (a separate connection) overtakes them.
+    static let gracefulCloseSettle: DispatchTimeInterval = .milliseconds(250)
+    /// Upper bound on a graceful close, for a child that never drains its stdin.
+    static let gracefulCloseDeadline: DispatchTimeInterval = .seconds(30)
+
+    /// [Nucleic vendored patch] Close the relay WITHOUT discarding stdin the child hasn't taken yet.
+    ///
+    /// The host writes the whole prompt line and then asks us to close stdin; that RPC runs on a
+    /// separate connection and used to call `close()` immediately. A prompt larger than the pipe
+    /// (64 KiB) written while the child was still starting up was therefore cut off at the pipe
+    /// capacity: the unread tail sat in `pending` / the vsock buffer and was dropped, so the CLI
+    /// died parsing a truncated NDJSON line ("Error parsing streaming input line ... 65532 chars").
+    ///
+    /// Now: keep relaying (the normal pump flow), and close when the source reports EOF, or when it
+    /// has been quiet with an empty backlog for ``gracefulCloseSettle``, or at the hard deadline.
+    func closeGracefully() {
+        let generation: Int? = self.io.withLock { io in
+            guard !io.closed, !io.closeRequested else { return nil }
+            io.closeRequested = true
+            // Move whatever is already readable; closes (loss-free) itself on EOF.
+            self.pump(&io, mask: [], ignoreHup: true)
+            return io.closed ? nil : io.generation
+        }
+        guard let generation else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.gracefulCloseDeadline) { [self] in
+            self.close()
+        }
+        self.scheduleSettle(generation: generation)
+    }
+
+    private func scheduleSettle(generation: Int) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.gracefulCloseSettle) { [self] in
+            self.io.withLock { io in
+                guard !io.closed, io.closeRequested else { return }
+                if io.generation == generation && io.pending.isEmpty && !io.writeFdRegistered {
+                    self.logger?.info("closing relay for \(reason) after graceful settle")
+                    io.close(logger: self.logger)
+                } else {
+                    // More data arrived, or the child is still draining the backlog: check again.
+                    self.scheduleSettle(generation: io.generation)
+                }
+            }
         }
     }
 
